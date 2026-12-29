@@ -15,15 +15,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/hub/auth"
+	"github.com/66Ronghua99/Hydra/internal/hub/notify"
+	"github.com/66Ronghua99/Hydra/internal/hub/store"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/coder/websocket"
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/hub/auth"
-	"github.com/cory/actrls/internal/hub/notify"
-	"github.com/cory/actrls/internal/hub/store"
-	"github.com/cory/actrls/internal/protocol"
 )
 
 type testHubEnv struct {
+	dbPath     string
 	st         *store.Store
 	authSvc    *auth.Service
 	rt         *Router
@@ -40,7 +41,8 @@ type testHubEnv struct {
 func newTestHubEnv(t *testing.T) *testHubEnv {
 	t.Helper()
 
-	st, err := store.Open(filepath.Join(t.TempDir(), "hub.db"))
+	dbPath := filepath.Join(t.TempDir(), "hub.db")
+	st, err := store.Open(dbPath)
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
@@ -70,6 +72,7 @@ func newTestHubEnv(t *testing.T) *testHubEnv {
 	}
 
 	env := &testHubEnv{
+		dbPath:     dbPath,
 		st:         st,
 		totpSecret: totpSecret,
 		ownerPub:   ownerPub,
@@ -283,7 +286,12 @@ func TestHubEnrollHandshakeRelayAndOfflineNotify(t *testing.T) {
 	// 4. Machine connects over /ws/agent and completes Ed25519 challenge-response
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	agentConn, err := dialAndAuthAgent(t, ctx, env.srv.URL, machineID, mPriv)
+	agentConn, err := dialAndAuthAgentWithMeta(t, ctx, env.srv.URL, machineID, mPriv, protocol.AuthResponse{
+		Capabilities: &protocol.AgentCapabilities{
+			ReadActions:  []string{protocol.ActionListSessions, protocol.ActionReadMessages},
+			WriteActions: []string{protocol.ActionSendPrompt},
+		},
+	})
 	if err != nil {
 		t.Fatalf("dialAndAuthAgent: %v", err)
 	}
@@ -848,19 +856,35 @@ func TestRevokeDeviceDisconnectsClientWSAndReenablesPush(t *testing.T) {
 	if err := agentConn.Write(ctx, websocket.MessageText, evBytes); err != nil {
 		t.Fatalf("write live event: %v", err)
 	}
-	if _, _, err := clientA.Read(ctx); err != nil {
-		t.Fatalf("expected Device A to receive live event: %v", err)
+	readDeadline := time.Now().Add(3 * time.Second)
+	gotLiveEvent := false
+	for !gotLiveEvent {
+		readCtx, readCancel := context.WithDeadline(ctx, readDeadline)
+		_, data, err := clientA.Read(readCtx)
+		readCancel()
+		if err != nil {
+			t.Fatalf("expected Device A to receive live event: %v", err)
+		}
+		var frame protocol.WireFrame
+		if json.Unmarshal(data, &frame) == nil && frame.Action == "session.turn_completed" {
+			gotLiveEvent = true
+		}
 	}
 	time.Sleep(100 * time.Millisecond)
 	if env.pushHits.Load() != 0 {
 		t.Fatalf("expected 0 offline pushes while Device A connected, got %d", env.pushHits.Load())
 	}
 
-	// Start reading from Device A to detect server-initiated disconnect
+	// Start reading from Device A to detect server-initiated disconnect (drain any buffered frames first)
 	clientAClosed := make(chan error, 1)
 	go func() {
-		_, _, rErr := clientA.Read(ctx)
-		clientAClosed <- rErr
+		for {
+			_, _, rErr := clientA.Read(ctx)
+			if rErr != nil {
+				clientAClosed <- rErr
+				return
+			}
+		}
 	}()
 
 	// Revoke Device A using Device B
@@ -1159,41 +1183,5 @@ func TestInteractionRequestedTriggersOfflinePushWithoutPersistence(t *testing.T)
 	}
 	if env.pushHits.Load() != 1 {
 		t.Fatalf("expected 1 offline push for interaction_requested, got %d", env.pushHits.Load())
-	}
-}
-
-func TestIsKnownActionIncludesFileSearch(t *testing.T) {
-	if !isKnownAction(protocol.ActionFileSearch) {
-		t.Fatalf("expected Hub router allowlist to accept %q", protocol.ActionFileSearch)
-	}
-	if isKnownAction("unknown_rpc_action") {
-		t.Fatalf("expected Hub router allowlist to reject unknown actions")
-	}
-}
-
-func TestIsKnownActionIncludesTaskHubActions(t *testing.T) {
-	actions := []string{
-		protocol.ActionListBots,
-		protocol.ActionListTasks,
-		protocol.ActionGetTaskDetail,
-		protocol.ActionListWorktrees,
-		protocol.ActionGetBotMemory,
-		protocol.ActionGetTaskMetrics,
-		protocol.ActionCreateTask,
-		protocol.ActionCancelTask,
-		protocol.ActionRetryTask,
-		protocol.ActionResumeTask,
-		protocol.ActionResolveTaskAsk,
-		protocol.ActionTrustBot,
-		protocol.ActionSetBotEnabled,
-		protocol.ActionInitBotPack,
-		protocol.ActionCleanupWorktree,
-		protocol.ActionSaveBotMemory,
-		protocol.ActionArchiveTasks,
-	}
-	for _, a := range actions {
-		if !isKnownAction(a) {
-			t.Fatalf("expected Hub router allowlist to accept %q", a)
-		}
 	}
 }

@@ -1,0 +1,651 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional explicit SemVer tag (e.g. v0.2.0); leave blank to auto-compute"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-publish
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Go & TypeScript Verification
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go & Node workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Verify Go & TypeScript
+        uses: ./.github/actions/verify-go-ts
+
+  build-desktop-darwin:
+    name: Build Desktop Companion (darwin-arm64)
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    outputs:
+      signed_core_darwin: ${{ steps.core_sign.outputs.signed_core_darwin }}
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup desktop toolchain
+        uses: ./.github/actions/setup-desktop-toolchain
+        with:
+          setup-go: "true"
+
+      - name: Install workspace dependencies & build embedded Web UI
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: Resolve release version
+        id: ver
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          SEMVER_RE='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          if [[ "${REF_TYPE}" == "tag" ]]; then
+            VERSION="${REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            VERSION="${INPUT_TAG}"
+          else
+            NEXT="$(./scripts/next-semver.sh)"
+            VERSION="${NEXT#ALREADY_TAGGED=}"
+          fi
+          if [[ ! "${VERSION}" =~ ${SEMVER_RE} ]]; then
+            echo "Error: resolved release version '${VERSION}' is not valid SemVer" >&2
+            exit 1
+          fi
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "tag=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION#v}" >> "${GITHUB_OUTPUT}"
+          echo "built_at=${BUILD_TIME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build bundled macOS sidecars
+        uses: ./.github/actions/build-sidecars
+        with:
+          goos: darwin
+          goarch: arm64
+          triple: aarch64-apple-darwin
+          channel: release
+          version: ${{ steps.ver.outputs.tag }}
+          build-time: ${{ steps.ver.outputs.built_at }}
+
+      - name: Install desktop dependencies
+        run: pnpm --dir desktop install --frozen-lockfile
+
+      - name: Test desktop frontend
+        run: pnpm --dir desktop test
+
+      - name: Build desktop frontend
+        run: pnpm --dir desktop build
+
+      - name: Rust clippy (-D warnings)
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_VERSION: ${{ steps.ver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_VERSION: ${{ steps.ver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Package self-contained desktop companion (darwin-arm64)
+        env:
+          HYDRA_COMPANION_VERSION: ${{ steps.ver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+          BUILT_AT: ${{ steps.ver.outputs.built_at }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          export SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          ./scripts/package-desktop.sh --binaries-from dist/sidecars --out dist/desktop
+          node -e 'console.log(JSON.stringify({ platform: "darwin-arm64", version: process.env.HYDRA_COMPANION_VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
+            > dist/desktop/build-meta-darwin-arm64.json
+
+      - name: Sign, notarize, and package signed Core darwin-arm64 OTA tarballs
+        id: core_sign
+        uses: ./.github/actions/sign-core-darwin
+        with:
+          apple-certificate: ${{ secrets.APPLE_CERTIFICATE }}
+          apple-certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          apple-signing-identity: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          apple-api-key: ${{ secrets.APPLE_API_KEY }}
+          apple-api-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          apple-api-issuer: ${{ secrets.APPLE_API_ISSUER }}
+          apple-id: ${{ secrets.APPLE_ID }}
+          apple-password: ${{ secrets.APPLE_PASSWORD }}
+          apple-team-id: ${{ secrets.APPLE_TEAM_ID }}
+
+      - name: Upload macOS desktop companion artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-companion-darwin-arm64
+          path: dist/desktop/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload signed Core darwin-arm64 OTA artifact
+        if: steps.core_sign.outputs.signed_core_darwin == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-signed-darwin-arm64
+          path: dist/core-darwin/
+          if-no-files-found: error
+          retention-days: 1
+
+  build-desktop-linux:
+    name: Build Desktop Companion (linux-amd64)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup desktop toolchain
+        uses: ./.github/actions/setup-desktop-toolchain
+        with:
+          install-linux-deps: "true"
+          setup-go: "true"
+
+      - name: Install workspace dependencies & build embedded Web UI
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: Resolve release version
+        id: ver
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          SEMVER_RE='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          if [[ "${REF_TYPE}" == "tag" ]]; then
+            VERSION="${REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            VERSION="${INPUT_TAG}"
+          else
+            NEXT="$(./scripts/next-semver.sh)"
+            VERSION="${NEXT#ALREADY_TAGGED=}"
+          fi
+          if [[ ! "${VERSION}" =~ ${SEMVER_RE} ]]; then
+            echo "Error: resolved release version '${VERSION}' is not valid SemVer" >&2
+            exit 1
+          fi
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "tag=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION#v}" >> "${GITHUB_OUTPUT}"
+          echo "built_at=${BUILD_TIME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build bundled Linux sidecars
+        uses: ./.github/actions/build-sidecars
+        with:
+          goos: linux
+          goarch: amd64
+          triple: x86_64-unknown-linux-gnu
+          channel: release
+          version: ${{ steps.ver.outputs.tag }}
+          build-time: ${{ steps.ver.outputs.built_at }}
+
+      - name: Install desktop dependencies
+        run: pnpm --dir desktop install --frozen-lockfile
+
+      - name: Test desktop frontend
+        run: pnpm --dir desktop test
+
+      - name: Build desktop frontend
+        run: pnpm --dir desktop build
+
+      - name: Rust clippy (-D warnings)
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_VERSION: ${{ steps.ver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_VERSION: ${{ steps.ver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Package self-contained desktop companion (linux-amd64)
+        env:
+          HYDRA_COMPANION_VERSION: ${{ steps.ver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+          BUILT_AT: ${{ steps.ver.outputs.built_at }}
+        run: |
+          set -euo pipefail
+          export SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          ./scripts/package-desktop.sh --binaries-from dist/sidecars --out dist/desktop
+          node -e 'console.log(JSON.stringify({ platform: "linux-amd64", version: process.env.HYDRA_COMPANION_VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
+            > dist/desktop/build-meta-linux-amd64.json
+
+      - name: Upload Linux desktop companion artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-companion-linux-amd64
+          path: dist/desktop/
+          if-no-files-found: error
+          retention-days: 1
+
+  build-desktop-windows:
+    name: Build Desktop Self-Contained (windows-amd64)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup desktop toolchain
+        uses: ./.github/actions/setup-desktop-toolchain
+        with:
+          setup-go: "true"
+
+      - name: Install workspace dependencies & build embedded Web UI
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: Native Windows Go security & runtime tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: |
+          set -euo pipefail
+          go test \
+            ./internal/fssec/... \
+            ./internal/hub/store/... \
+            ./internal/agent/store/... \
+            ./internal/agent/config/... \
+            ./internal/agent/guard/... \
+            ./internal/agent/procutil/... \
+            ./internal/agent/fspolicy/... \
+            ./internal/agent/files/... \
+            ./internal/agent/runtime \
+            ./internal/agent/adapters/... \
+            ./internal/agent/accounts/... \
+            ./internal/agent/skillsmgr/... \
+            ./internal/tailscale/... \
+            ./internal/agent/hubdial/... \
+            ./cmd/hub/...
+
+      - name: Resolve release version
+        id: winver
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          SEMVER_RE='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          if [[ "${REF_TYPE}" == "tag" ]]; then
+            VERSION="${REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            VERSION="${INPUT_TAG}"
+          else
+            NEXT="$(./scripts/next-semver.sh)"
+            VERSION="${NEXT#ALREADY_TAGGED=}"
+          fi
+          if [[ ! "${VERSION}" =~ ${SEMVER_RE} ]]; then
+            echo "Error: resolved release version '${VERSION}' is not valid SemVer" >&2
+            exit 1
+          fi
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "tag=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION#v}" >> "${GITHUB_OUTPUT}"
+          echo "built_at=${BUILD_TIME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build bundled Windows sidecars (hydra-hub & hydra-agent-server)
+        uses: ./.github/actions/build-sidecars
+        with:
+          goos: windows
+          goarch: amd64
+          triple: x86_64-pc-windows-msvc
+          channel: release
+          version: ${{ steps.winver.outputs.tag }}
+          build-time: ${{ steps.winver.outputs.built_at }}
+          out-dir: desktop/src-tauri/binaries
+          smoke-check: "false"
+
+      - name: Install, test & build desktop frontend
+        run: |
+          set -euo pipefail
+          pnpm --dir desktop install --frozen-lockfile
+          pnpm --dir desktop test
+          pnpm --dir desktop build
+
+      - name: Rust clippy (-D warnings)
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_VERSION: ${{ steps.winver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_VERSION: ${{ steps.winver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Package self-contained Windows NSIS installer
+        env:
+          HYDRA_COMPANION_VERSION: ${{ steps.winver.outputs.version }}
+          HYDRA_COMPANION_COMMIT: ${{ github.sha }}
+          BUILT_AT: ${{ steps.winver.outputs.built_at }}
+        run: |
+          set -euo pipefail
+          export SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          ./scripts/package-desktop.sh --out dist/desktop
+          node -e 'console.log(JSON.stringify({ platform: "windows-amd64", version: process.env.HYDRA_COMPANION_VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
+            > dist/desktop/build-meta-windows-amd64.json
+
+      - name: Upload Windows desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-companion-windows-amd64
+          path: dist/desktop/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-release:
+    name: Build & Publish Immutable GitHub Release
+    needs: [test, build-desktop-darwin, build-desktop-linux, build-desktop-windows]
+    if: github.repository == '66Ronghua99/Hydra'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine release tag
+        id: tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          SEMVER_RE='^v[0-9]+\.[0-9]+\.[0-9]+$'
+          TAG=""
+          CREATE_TAG="false"
+          SKIP="false"
+
+          if [[ "${REF_TYPE}" == "tag" ]]; then
+            if [[ ! "${REF_NAME}" =~ ${SEMVER_RE} ]]; then
+              echo "Error: tag '${REF_NAME}' does not match vMAJOR.MINOR.PATCH" >&2
+              exit 1
+            fi
+            TAG="${REF_NAME}"
+            CREATE_TAG="false"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            if [[ ! "${INPUT_TAG}" =~ ${SEMVER_RE} ]]; then
+              echo "Error: input tag '${INPUT_TAG}' does not match vMAJOR.MINOR.PATCH" >&2
+              exit 1
+            fi
+            TAG="${INPUT_TAG}"
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              if [[ "$(git rev-list -n 1 "${TAG}")" != "$(git rev-parse HEAD)" ]]; then
+                echo "Error: tag '${TAG}' already exists and points to a different commit" >&2
+                exit 1
+              fi
+              CREATE_TAG="false"
+            else
+              CREATE_TAG="true"
+            fi
+          else
+            NEXT="$(./scripts/next-semver.sh)"
+            if [[ "${NEXT}" == ALREADY_TAGGED=* ]]; then
+              echo "HEAD is already tagged (${NEXT#ALREADY_TAGGED=}); skipping release."
+              SKIP="true"
+            else
+              if [[ ! "${NEXT}" =~ ${SEMVER_RE} ]]; then
+                echo "Error: next-semver.sh returned unexpected value '${NEXT}'" >&2
+                exit 1
+              fi
+              TAG="${NEXT}"
+              CREATE_TAG="true"
+            fi
+          fi
+
+          if [[ "${SKIP}" != "true" ]] && gh release view "${TAG}" >/dev/null 2>&1; then
+            ASSETS="$(gh release view "${TAG}" --json assets --jq '.assets[].name')"
+            if printf '%s\n' "${ASSETS}" | grep -qx 'manifest.json' \
+              && printf '%s\n' "${ASSETS}" | grep -qx 'checksums.txt'; then
+              echo "GitHub Release '${TAG}' already exists with manifest.json and checksums.txt; skipping."
+              SKIP="true"
+            else
+              echo "Error: GitHub Release '${TAG}' already exists but is missing manifest.json or checksums.txt (incomplete release)" >&2
+              exit 1
+            fi
+          fi
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "create_tag=${CREATE_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "skip=${SKIP}" >> "${GITHUB_OUTPUT}"
+
+      - name: Setup Go & Node workspace
+        if: steps.tag.outputs.skip != 'true'
+        uses: ./.github/actions/setup-workspace
+
+      - name: Build multi-platform release artifacts
+        if: steps.tag.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ./scripts/build-release.sh \
+            --channel release \
+            --version "${TAG}" \
+            --tag "${TAG}" \
+            --repo "${REPO_SLUG}" \
+            --out dist/release
+
+      - name: Download signed Core darwin-arm64 OTA artifact
+        if: steps.tag.outputs.skip != 'true' && needs.build-desktop-darwin.outputs.signed_core_darwin == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: core-signed-darwin-arm64
+          path: dist/core-darwin-in
+
+      - name: Overlay signed Core darwin-arm64 tarballs & recalculate checksums/manifest
+        if: steps.tag.outputs.skip != 'true' && needs.build-desktop-darwin.outputs.signed_core_darwin == 'true'
+        run: ./scripts/overlay-signed-core-darwin.sh dist/core-darwin-in dist/release
+
+      - name: Download macOS desktop artifact
+        if: steps.tag.outputs.skip != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-companion-darwin-arm64
+          path: dist/desktop-all
+
+      - name: Download Linux desktop artifact
+        if: steps.tag.outputs.skip != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-companion-linux-amd64
+          path: dist/desktop-all
+
+      - name: Download Windows desktop artifact
+        if: steps.tag.outputs.skip != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-companion-windows-amd64
+          path: dist/desktop-all
+
+      - name: Assemble and verify desktop companion checksums & desktop-builds.json
+        if: steps.tag.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          cd dist/desktop-all
+          for req in \
+            hydra-companion-darwin-arm64.dmg \
+            hydra-companion-darwin-arm64.app.tar.gz \
+            hydra-companion-linux-amd64.deb \
+            hydra-windows-amd64-setup.exe \
+            build-meta-darwin-arm64.json \
+            build-meta-linux-amd64.json \
+            build-meta-windows-amd64.json; do
+            if [[ ! -s "${req}" ]]; then
+              echo "Error: missing required desktop package or metadata '${req}'" >&2
+              exit 1
+            fi
+          done
+          LC_ALL=C sort -k2 checksums-*.sha256 > hydra-companion-checksums.txt
+          sha256sum -c hydra-companion-checksums.txt
+
+          python3 - <<'PYEOF'
+          import json
+          import re
+
+          line_re = re.compile(r"^([0-9a-f]{64})  (\S+)$")
+          checksums = {}
+          with open("hydra-companion-checksums.txt", "r", encoding="utf-8") as fh:
+              for raw in fh:
+                  s = raw.strip()
+                  if not s:
+                      continue
+                  m = line_re.match(s)
+                  if not m:
+                      raise SystemExit(f"Malformed checksum line: {s!r}")
+                  checksums[m.group(2)] = m.group(1)
+
+          specs = {
+              "darwin-arm64": (
+                  "hydra-companion-darwin-arm64.app.tar.gz",
+                  [
+                      "hydra-companion-darwin-arm64.dmg",
+                      "hydra-companion-darwin-arm64.app.tar.gz",
+                  ],
+                  "build-meta-darwin-arm64.json",
+              ),
+              "linux-amd64": (
+                  "hydra-companion-linux-amd64.deb",
+                  ["hydra-companion-linux-amd64.deb"],
+                  "build-meta-linux-amd64.json",
+              ),
+              "windows-amd64": (
+                  "hydra-windows-amd64-setup.exe",
+                  ["hydra-windows-amd64-setup.exe"],
+                  "build-meta-windows-amd64.json",
+              ),
+          }
+
+          platforms = {}
+          for plat_key, (primary, assets, meta_file) in specs.items():
+              with open(meta_file, "r", encoding="utf-8") as fh:
+                  meta = json.load(fh)
+              platforms[plat_key] = {
+                  "version": str(meta["version"]).strip(),
+                  "commit": str(meta["commit"]).strip().lower(),
+                  "sha256": checksums[primary],
+                  "asset": primary,
+                  "assets": {a: checksums[a] for a in assets},
+                  "built_at": str(meta["built_at"]).strip(),
+              }
+
+          with open("desktop-builds.json", "w", encoding="utf-8", newline="\n") as out:
+              json.dump({"schema_version": 1, "platforms": platforms}, out, indent=2)
+              out.write("\n")
+          PYEOF
+
+          cat desktop-builds.json
+          rm -f checksums-*.sha256 build-meta-*.json
+
+      - name: Create and push git tag
+        if: steps.tag.outputs.skip != 'true' && steps.tag.outputs.create_tag == 'true'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag "${TAG}" HEAD
+          git push origin "refs/tags/${TAG}"
+
+      - name: Publish immutable GitHub Release
+        if: steps.tag.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "${NOTES_FILE}"' EXIT
+          python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["notes"])' dist/release/manifest.json > "${NOTES_FILE}"
+
+          # Two-phase publish: upload all binaries/installers/scripts first, then metadata last.
+          gh release create "${TAG}" \
+            dist/release/*.tar.gz \
+            dist/release/uninstall.sh \
+            dist/desktop-all/hydra-companion-darwin-arm64.dmg \
+            dist/desktop-all/hydra-companion-darwin-arm64.app.tar.gz \
+            dist/desktop-all/hydra-companion-linux-amd64.deb \
+            dist/desktop-all/hydra-windows-amd64-setup.exe \
+            --title "Hydra ${TAG}" \
+            --notes-file "${NOTES_FILE}" \
+            --verify-tag
+          gh release upload "${TAG}" \
+            dist/release/checksums.txt \
+            dist/release/manifest.json \
+            dist/desktop-all/hydra-companion-checksums.txt \
+            dist/desktop-all/desktop-builds.json \
+            --clobber

@@ -1,0 +1,1377 @@
+{
+  "version": 1,
+  "ed25519_test_vector": {
+    "seed_hex": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+    "public_key_b64": "ebVWLo/mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ="
+  },
+  "canonical_write_vectors": [
+    {
+      "name": "send_prompt_multimodal_attachments",
+      "envelope": {
+        "req_id": "req-att-1",
+        "machine_id": "m-01",
+        "action": "send_prompt",
+        "issued_at": 1796220010,
+        "nonce": "nonce-att-1",
+        "payload": {
+          "agent": "agy",
+          "session_id": "s-1",
+          "project_path": "/tmp/proj",
+          "text": "check this",
+          "attachments": [
+            {
+              "type": "image",
+              "mime_type": "image/png",
+              "data_base64": "iVBORw0KGgo=",
+              "name": "shot.png"
+            },
+            {
+              "type": "project_file",
+              "path": "src/app.ts",
+              "start_line": 10,
+              "end_line": 25
+            }
+          ]
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"send_prompt\",\"issued_at\":1796220010,\"machine_id\":\"m-01\",\"nonce\":\"nonce-att-1\",\"payload\":{\"agent\":\"agy\",\"attachments\":[{\"data_base64\":\"iVBORw0KGgo=\",\"mime_type\":\"image/png\",\"name\":\"shot.png\",\"type\":\"image\"},{\"end_line\":25,\"path\":\"src/app.ts\",\"start_line\":10,\"type\":\"project_file\"}],\"project_path\":\"/tmp/proj\",\"session_id\":\"s-1\",\"text\":\"check this\"},\"req_id\":\"req-att-1\"}",
+      "expected_ed25519_sig_b64": "t2U5oWmblGdg7r3+UOH+o9knBCBZSrY8mGWvpPbScaObkIt2q16CikYR7+xyT8UilvkHD+oqVMQ2uzOC9vLhAg=="
+    },
+    {
+      "name": "rewind_and_fork_session",
+      "envelope": {
+        "req_id": "req-rw-1",
+        "machine_id": "m-01",
+        "action": "rewind_session",
+        "issued_at": 1796220020,
+        "nonce": "nonce-rw-1",
+        "payload": {
+          "agent": "agy",
+          "session_id": "s-1",
+          "target_seq": 4,
+          "restore_files": true
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"rewind_session\",\"issued_at\":1796220020,\"machine_id\":\"m-01\",\"nonce\":\"nonce-rw-1\",\"payload\":{\"agent\":\"agy\",\"restore_files\":true,\"session_id\":\"s-1\",\"target_seq\":4},\"req_id\":\"req-rw-1\"}",
+      "expected_ed25519_sig_b64": "3tiNPo8m8iqMYtAyDL9+ZP4ALXJVXqMBDRe8tqWKp10EO6dhShhaj9VSmOlxs21TP+Xbr6RvWNOA7vYOe5oDBA=="
+    },
+    {
+      "name": "queue_prompt_insert",
+      "envelope": {
+        "req_id": "req-q-1",
+        "machine_id": "m-01",
+        "action": "insert_queued_prompt",
+        "issued_at": 1796220030,
+        "nonce": "nonce-q-1",
+        "payload": {
+          "agent": "agy",
+          "session_id": "s-1",
+          "queue_id": "q-42"
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"insert_queued_prompt\",\"issued_at\":1796220030,\"machine_id\":\"m-01\",\"nonce\":\"nonce-q-1\",\"payload\":{\"agent\":\"agy\",\"queue_id\":\"q-42\",\"session_id\":\"s-1\"},\"req_id\":\"req-q-1\"}",
+      "expected_ed25519_sig_b64": "05XBVYhNnq5OsOzxLumKeehxMPGDLvwlrAs4To47PEcs9LYGpLimZLh+H0a5FtEIYH58+Sea2y39rEKnXSLhDg=="
+    },
+    {
+      "name": "file_write_with_cas_sha256",
+      "envelope": {
+        "req_id": "req-fw-1",
+        "machine_id": "m-01",
+        "action": "file_write",
+        "issued_at": 1796220040,
+        "nonce": "nonce-fw-1",
+        "payload": {
+          "project_path": "/repo",
+          "path": "docs/notes.md",
+          "content": "# Title\n\nBody <tag> & \"quote\"\n",
+          "expected_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"file_write\",\"issued_at\":1796220040,\"machine_id\":\"m-01\",\"nonce\":\"nonce-fw-1\",\"payload\":{\"content\":\"# Title\\n\\nBody <tag> & \\\"quote\\\"\\n\",\"expected_sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"path\":\"docs/notes.md\",\"project_path\":\"/repo\"},\"req_id\":\"req-fw-1\"}",
+      "expected_ed25519_sig_b64": "/5JvbTLINDeiMBSd8m9ULl6jVoZ6y4ArEOI9LN99hh2nUSnKts9Z+BAPYLEPl39Yx/ntQ7ms8skFdR3fLlBbAA=="
+    },
+    {
+      "name": "file_delete_recursive",
+      "envelope": {
+        "req_id": "req-fd-1",
+        "machine_id": "m-01",
+        "action": "file_delete",
+        "issued_at": 1796220045,
+        "nonce": "nonce-fd-1",
+        "payload": {
+          "project_path": "/repo",
+          "path": "tmp/scratch",
+          "recursive": true
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"file_delete\",\"issued_at\":1796220045,\"machine_id\":\"m-01\",\"nonce\":\"nonce-fd-1\",\"payload\":{\"path\":\"tmp/scratch\",\"project_path\":\"/repo\",\"recursive\":true},\"req_id\":\"req-fd-1\"}",
+      "expected_ed25519_sig_b64": "7wauRpWxeKvwN4MvjVSo42GM3WkmBrkH9UyuIZQiWnhujVFSmDfkoshNZv8Xes3XnLmBCzbSVsRXqdKfzNKHCA=="
+    },
+    {
+      "name": "taskhub_create_task",
+      "envelope": {
+        "req_id": "req-ct-1",
+        "machine_id": "m-01",
+        "action": "create_task",
+        "issued_at": 1796220050,
+        "nonce": "nonce-ct-1",
+        "payload": {
+          "type": "dev.implement",
+          "title": "Build protocol codegen",
+          "project_root": "/repo",
+          "fields": {
+            "priority": "p1",
+            "tags": [
+              "go",
+              "ts"
+            ]
+          }
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"create_task\",\"issued_at\":1796220050,\"machine_id\":\"m-01\",\"nonce\":\"nonce-ct-1\",\"payload\":{\"fields\":{\"priority\":\"p1\",\"tags\":[\"go\",\"ts\"]},\"project_root\":\"/repo\",\"title\":\"Build protocol codegen\",\"type\":\"dev.implement\"},\"req_id\":\"req-ct-1\"}",
+      "expected_ed25519_sig_b64": "+BZ6CGEF3nmQH3Hf6ANdpgnEIAg7WWhv/N2aRAYYqCxkei7EOfGpzMtOEcwVORafpUw49/9L/kofp+032aptDA=="
+    },
+    {
+      "name": "taskhub_start_draft",
+      "envelope": {
+        "req_id": "req-thd-1",
+        "machine_id": "m-01",
+        "action": "start_taskhub_draft",
+        "issued_at": 1796220060,
+        "nonce": "nonce-thd-1",
+        "payload": {
+          "mode": "workflow",
+          "scope_root": "/repo",
+          "prompt": "Generate QA pipeline",
+          "cli": "agy"
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"start_taskhub_draft\",\"issued_at\":1796220060,\"machine_id\":\"m-01\",\"nonce\":\"nonce-thd-1\",\"payload\":{\"cli\":\"agy\",\"mode\":\"workflow\",\"prompt\":\"Generate QA pipeline\",\"scope_root\":\"/repo\"},\"req_id\":\"req-thd-1\"}",
+      "expected_ed25519_sig_b64": "WW5qW90+yYzcAyCVrmrDuSW+/mV0L23UfJKNR/5QJCTzMJ4fy0cPoMJiTiwIwM+urvOGnH55IuqOJNx+c39kAA=="
+    },
+    {
+      "name": "self_update_and_network_accel",
+      "envelope": {
+        "req_id": "req-net-1",
+        "machine_id": "m-01",
+        "action": "set_machine_network_config",
+        "issued_at": 1796220070,
+        "nonce": "nonce-net-1",
+        "payload": {
+          "mode": "proxy",
+          "proxy_url": "http://127.0.0.1:7890",
+          "apply_to_runtimes": true
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"set_machine_network_config\",\"issued_at\":1796220070,\"machine_id\":\"m-01\",\"nonce\":\"nonce-net-1\",\"payload\":{\"apply_to_runtimes\":true,\"mode\":\"proxy\",\"proxy_url\":\"http://127.0.0.1:7890\"},\"req_id\":\"req-net-1\"}",
+      "expected_ed25519_sig_b64": "Qlug33L4iq6wYI5CeY7NA7HuGBURouWf8EhulHZgXr7RM1jQIqdVI0+8LaLlHhTDDhjVkzQbR4P17J2JU6jFDQ=="
+    },
+    {
+      "name": "machine_config_update",
+      "envelope": {
+        "req_id": "req-mc-1",
+        "machine_id": "m-01",
+        "action": "update_machine_config",
+        "issued_at": 1796220080,
+        "nonce": "nonce-mc-1",
+        "payload": {
+          "expected_version": 3,
+          "machine_name": "mac-studio",
+          "allowed_roots": [
+            "/work"
+          ],
+          "enabled_clis": [
+            "agy",
+            "codex"
+          ]
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"update_machine_config\",\"issued_at\":1796220080,\"machine_id\":\"m-01\",\"nonce\":\"nonce-mc-1\",\"payload\":{\"allowed_roots\":[\"/work\"],\"enabled_clis\":[\"agy\",\"codex\"],\"expected_version\":3,\"machine_name\":\"mac-studio\"},\"req_id\":\"req-mc-1\"}",
+      "expected_ed25519_sig_b64": "00NxYtgSB5wkWkoNIQ+ptjDZrFlUTUN/nhIWcp7M2wFzpPWEs/bOdVMtdA+BZlWDNy/BxS7eoflvPCVHkcXqAg=="
+    },
+    {
+      "name": "cli_install_and_restart",
+      "envelope": {
+        "req_id": "req-cli-1",
+        "machine_id": "m-01",
+        "action": "install_machine_cli",
+        "issued_at": 1796220090,
+        "nonce": "nonce-cli-1",
+        "payload": {
+          "cli": "codex",
+          "action": "update",
+          "confirm_major": true
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"install_machine_cli\",\"issued_at\":1796220090,\"machine_id\":\"m-01\",\"nonce\":\"nonce-cli-1\",\"payload\":{\"action\":\"update\",\"cli\":\"codex\",\"confirm_major\":true},\"req_id\":\"req-cli-1\"}",
+      "expected_ed25519_sig_b64": "28SBLFPUakcW4KGSkWDqy/5eKxWLHu8dQSLBI4LniVoxh4Tg4bMyrA4THULd+A3Q7bNt8xJV5YAx9W573XEtCA=="
+    },
+    {
+      "name": "api_key_and_claude_profile",
+      "envelope": {
+        "req_id": "req-cp-1",
+        "machine_id": "m-01",
+        "action": "upsert_claude_profile",
+        "issued_at": 1796220100,
+        "nonce": "nonce-cp-1",
+        "payload": {
+          "id": "minimax",
+          "name": "MiniMax",
+          "base_url": "https://api.minimaxi.com/anthropic",
+          "auth_mode": "auth_token",
+          "activate": true
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"upsert_claude_profile\",\"issued_at\":1796220100,\"machine_id\":\"m-01\",\"nonce\":\"nonce-cp-1\",\"payload\":{\"activate\":true,\"auth_mode\":\"auth_token\",\"base_url\":\"https://api.minimaxi.com/anthropic\",\"id\":\"minimax\",\"name\":\"MiniMax\"},\"req_id\":\"req-cp-1\"}",
+      "expected_ed25519_sig_b64": "nU6uCE72rSmH7Bepe7zrNLMx7XhofPJxZ1Dwouf3d/+WQWYxOvJBMJ6eGK9NFQyizYgry6uAhp/wO1KADaCjBw=="
+    },
+    {
+      "name": "cli_account_switch",
+      "envelope": {
+        "req_id": "req-acc-1",
+        "machine_id": "m-01",
+        "action": "switch_cli_account",
+        "issued_at": 1796220110,
+        "nonce": "nonce-acc-1",
+        "payload": {
+          "cli": "codex",
+          "account_id": "acc-1"
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"switch_cli_account\",\"issued_at\":1796220110,\"machine_id\":\"m-01\",\"nonce\":\"nonce-acc-1\",\"payload\":{\"account_id\":\"acc-1\",\"cli\":\"codex\"},\"req_id\":\"req-acc-1\"}",
+      "expected_ed25519_sig_b64": "RjutpCMvnAPSl0KvibLjdw1newOIrvhd3jzJ0wgbjKkN8mXf+m1S5oA+wObkiritnGuardioslNK00oanBW8Ag=="
+    },
+    {
+      "name": "coworker_create_with_auto_trust",
+      "envelope": {
+        "req_id": "req-cw-1",
+        "machine_id": "m-01",
+        "action": "create_coworker",
+        "issued_at": 1796220120,
+        "nonce": "nonce-cw-1",
+        "payload": {
+          "id": "qa-lead",
+          "name": "QA Lead",
+          "title": "Lead QA",
+          "auto_trust": true,
+          "runtime": {
+            "cli": "agy",
+            "effort": "low"
+          },
+          "permissions": {
+            "cli_permission": "default"
+          },
+          "soul_md": "# QA Lead\n"
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"create_coworker\",\"issued_at\":1796220120,\"machine_id\":\"m-01\",\"nonce\":\"nonce-cw-1\",\"payload\":{\"auto_trust\":true,\"id\":\"qa-lead\",\"name\":\"QA Lead\",\"permissions\":{\"cli_permission\":\"default\"},\"runtime\":{\"cli\":\"agy\",\"effort\":\"low\"},\"soul_md\":\"# QA Lead\\n\",\"title\":\"Lead QA\"},\"req_id\":\"req-cw-1\"}",
+      "expected_ed25519_sig_b64": "Gjo/P0saXcEAxYECxrXgmW9XlLGINHbQBGoQZCT7FMdAcwWskfhPckoMy0DFZXxux8ChA2FI9atluNoC6w8xCg=="
+    },
+    {
+      "name": "workroom_create_explicit_zero_stall_and_auto_rotate",
+      "envelope": {
+        "req_id": "req-wr-1",
+        "machine_id": "m-01",
+        "action": "create_workroom",
+        "issued_at": 1796220130,
+        "nonce": "nonce-wr-1",
+        "payload": {
+          "title": "Stall Room",
+          "workspaces": [],
+          "members": [
+            {
+              "coworker_id": "swarm",
+              "workspace_access": {
+                "ws-1": "rw"
+              }
+            }
+          ],
+          "turn_stall_warn_sec": 0,
+          "turn_stall_hard_sec": 1800,
+          "auto_rotate_on_idle": true
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"create_workroom\",\"issued_at\":1796220130,\"machine_id\":\"m-01\",\"nonce\":\"nonce-wr-1\",\"payload\":{\"auto_rotate_on_idle\":true,\"members\":[{\"coworker_id\":\"swarm\",\"workspace_access\":{\"ws-1\":\"rw\"}}],\"title\":\"Stall Room\",\"turn_stall_hard_sec\":1800,\"turn_stall_warn_sec\":0,\"workspaces\":[]},\"req_id\":\"req-wr-1\"}",
+      "expected_ed25519_sig_b64": "EnDJoe6RINyja0FHZml9c6NxBlEDQMJBiQpQGEHt5cIxQRYx1A4s+AXt/p2XLygc0M++yfnE4dlMPRKFB17CCg=="
+    },
+    {
+      "name": "workroom_post_message_mixed_attachments",
+      "envelope": {
+        "req_id": "req-wm-1",
+        "machine_id": "m-01",
+        "action": "post_workroom_message",
+        "issued_at": 1796220140,
+        "nonce": "nonce-wm-1",
+        "payload": {
+          "room_id": "rm-001",
+          "recipients": [
+            "swarm"
+          ],
+          "body_md": "Review `src/index.ts`",
+          "attachments": [
+            {
+              "type": "image",
+              "mime_type": "image/png",
+              "data_base64": "iVBORw0KGgo=",
+              "name": "ui.png"
+            },
+            {
+              "type": "project_file",
+              "path": "src/index.ts",
+              "start_line": 1,
+              "end_line": 20
+            }
+          ]
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"post_workroom_message\",\"issued_at\":1796220140,\"machine_id\":\"m-01\",\"nonce\":\"nonce-wm-1\",\"payload\":{\"attachments\":[{\"data_base64\":\"iVBORw0KGgo=\",\"mime_type\":\"image/png\",\"name\":\"ui.png\",\"type\":\"image\"},{\"end_line\":20,\"path\":\"src/index.ts\",\"start_line\":1,\"type\":\"project_file\"}],\"body_md\":\"Review `src/index.ts`\",\"recipients\":[\"swarm\"],\"room_id\":\"rm-001\"},\"req_id\":\"req-wm-1\"}",
+      "expected_ed25519_sig_b64": "gglK4jCBbHXIhIft3T7e9uaTWMASFhin5OW/FXfD0q6+LAyk/i57LQer/MIHDAHQe9dThbfH+OF4IrNqMti4BA=="
+    },
+    {
+      "name": "workroom_schedule_and_group",
+      "envelope": {
+        "req_id": "req-ws-1",
+        "machine_id": "m-01",
+        "action": "create_workroom_schedule",
+        "issued_at": 1796220150,
+        "nonce": "nonce-ws-1",
+        "payload": {
+          "room_id": "rm-001",
+          "name": "Nightly CI",
+          "cron_expr": "0 3 * * *",
+          "timezone": "Asia/Shanghai",
+          "recipients": [
+            "errand-runner"
+          ],
+          "body_md": "Check nightly build"
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"create_workroom_schedule\",\"issued_at\":1796220150,\"machine_id\":\"m-01\",\"nonce\":\"nonce-ws-1\",\"payload\":{\"body_md\":\"Check nightly build\",\"cron_expr\":\"0 3 * * *\",\"name\":\"Nightly CI\",\"recipients\":[\"errand-runner\"],\"room_id\":\"rm-001\",\"timezone\":\"Asia/Shanghai\"},\"req_id\":\"req-ws-1\"}",
+      "expected_ed25519_sig_b64": "gBaIh1ruACa43k3f/6SmGZ4ZcKDFC6bBjVOzlgBsdojtEDrFDFpX5azGFYMtck6k4D3Y2ihEdqIs+npThsbRCw=="
+    },
+    {
+      "name": "rfc8785_html_utf16_es6_numbers",
+      "envelope": {
+        "req_id": "req-rfc-1",
+        "machine_id": "m-01",
+        "action": "send_prompt",
+        "issued_at": 1796220160,
+        "nonce": "nonce-rfc-1",
+        "payload": {
+          "": "private-use-after-surrogate",
+          "😀": "surrogate-pair-before-E000",
+          "html": "<script>&\"test\"</script>",
+          "nums": [
+            0,
+            1,
+            -1,
+            0.5,
+            0.000001,
+            1e+21
+          ],
+          "z": {
+            "b": 2,
+            "a": 1
+          }
+        }
+      },
+      "expected_canonical_json": "{\"action\":\"send_prompt\",\"issued_at\":1796220160,\"machine_id\":\"m-01\",\"nonce\":\"nonce-rfc-1\",\"payload\":{\"html\":\"<script>&\\\"test\\\"</script>\",\"nums\":[0,1,-1,0.5,0.000001,1e+21],\"z\":{\"a\":1,\"b\":2},\"😀\":\"surrogate-pair-before-E000\",\"\":\"private-use-after-surrogate\"},\"req_id\":\"req-rfc-1\"}",
+      "expected_ed25519_sig_b64": "PGkUqU87chEhuebZofhfWXOAmQuqJ7NBSv9VCJe0AK88oyDApqv6ZQZZGYHlHZm2J6xGU/HLwSkdkytSr53EDA=="
+    }
+  ],
+  "canonical_error_vectors": [
+    {
+      "name": "missing_req_id",
+      "envelope": {
+        "req_id": "",
+        "machine_id": "m-1",
+        "action": "send_prompt",
+        "issued_at": 1,
+        "nonce": "n",
+        "payload": {}
+      }
+    },
+    {
+      "name": "missing_machine_id",
+      "envelope": {
+        "req_id": "r",
+        "machine_id": "",
+        "action": "send_prompt",
+        "issued_at": 1,
+        "nonce": "n",
+        "payload": {}
+      }
+    },
+    {
+      "name": "missing_action",
+      "envelope": {
+        "req_id": "r",
+        "machine_id": "m-1",
+        "action": "",
+        "issued_at": 1,
+        "nonce": "n",
+        "payload": {}
+      }
+    },
+    {
+      "name": "missing_nonce",
+      "envelope": {
+        "req_id": "r",
+        "machine_id": "m-1",
+        "action": "send_prompt",
+        "issued_at": 1,
+        "nonce": "",
+        "payload": {}
+      }
+    },
+    {
+      "name": "non_positive_issued_at",
+      "envelope": {
+        "req_id": "r",
+        "machine_id": "m-1",
+        "action": "send_prompt",
+        "issued_at": 0,
+        "nonce": "n",
+        "payload": {}
+      }
+    }
+  ],
+  "canonical_raw_payload_error_vectors": [
+    {
+      "name": "malformed_json",
+      "raw_json": "{\"a\":1"
+    },
+    {
+      "name": "trailing_tokens",
+      "raw_json": "{\"a\":1} {\"b\":2}"
+    },
+    {
+      "name": "duplicate_keys",
+      "raw_json": "{\"a\":1,\"a\":2}"
+    },
+    {
+      "name": "excessive_nesting_depth",
+      "raw_json": "{\"a\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}"
+    }
+  ],
+  "action_classification_vectors": {
+    "control_writes": [
+      {
+        "name": "ActionSendPrompt",
+        "value": "send_prompt"
+      },
+      {
+        "name": "ActionCreateSession",
+        "value": "create_session"
+      },
+      {
+        "name": "ActionAbortSession",
+        "value": "abort_session"
+      },
+      {
+        "name": "ActionTmuxSendKeys",
+        "value": "tmux_send_keys"
+      },
+      {
+        "name": "ActionSetMachineMode",
+        "value": "set_machine_mode"
+      },
+      {
+        "name": "ActionSetSessionConfig",
+        "value": "set_session_config"
+      },
+      {
+        "name": "ActionRespondInteraction",
+        "value": "respond_interaction"
+      },
+      {
+        "name": "ActionTakeoverNative",
+        "value": "takeover_native"
+      },
+      {
+        "name": "ActionRewindSession",
+        "value": "rewind_session"
+      },
+      {
+        "name": "ActionForkSession",
+        "value": "fork_session"
+      },
+      {
+        "name": "ActionRenameSession",
+        "value": "rename_session"
+      },
+      {
+        "name": "ActionCancelQueuedPrompt",
+        "value": "cancel_queued_prompt"
+      },
+      {
+        "name": "ActionInsertQueuedPrompt",
+        "value": "insert_queued_prompt"
+      },
+      {
+        "name": "ActionFileWrite",
+        "value": "file_write"
+      },
+      {
+        "name": "ActionFileCreate",
+        "value": "file_create"
+      },
+      {
+        "name": "ActionFileMkdir",
+        "value": "file_mkdir"
+      },
+      {
+        "name": "ActionFileRename",
+        "value": "file_rename"
+      },
+      {
+        "name": "ActionFileDelete",
+        "value": "file_delete"
+      },
+      {
+        "name": "ActionCreateTask",
+        "value": "create_task"
+      },
+      {
+        "name": "ActionCancelTask",
+        "value": "cancel_task"
+      },
+      {
+        "name": "ActionRetryTask",
+        "value": "retry_task"
+      },
+      {
+        "name": "ActionResumeTask",
+        "value": "resume_task"
+      },
+      {
+        "name": "ActionResolveTaskAsk",
+        "value": "resolve_task_ask"
+      },
+      {
+        "name": "ActionTrustBot",
+        "value": "trust_bot"
+      },
+      {
+        "name": "ActionSetBotEnabled",
+        "value": "set_bot_enabled"
+      },
+      {
+        "name": "ActionInitBotPack",
+        "value": "init_bot_pack"
+      },
+      {
+        "name": "ActionCleanupWorktree",
+        "value": "cleanup_worktree"
+      },
+      {
+        "name": "ActionSaveBotMemory",
+        "value": "save_bot_memory"
+      },
+      {
+        "name": "ActionArchiveTasks",
+        "value": "archive_tasks"
+      },
+      {
+        "name": "ActionSyncMachineSkills",
+        "value": "sync_machine_skills"
+      },
+      {
+        "name": "ActionUninstallMachineSkills",
+        "value": "uninstall_machine_skills"
+      },
+      {
+        "name": "ActionCreateTaskGroup",
+        "value": "create_task_group"
+      },
+      {
+        "name": "ActionApproveTaskGroup",
+        "value": "approve_task_group"
+      },
+      {
+        "name": "ActionUpdateTaskGroup",
+        "value": "update_task_group"
+      },
+      {
+        "name": "ActionCancelTaskGroup",
+        "value": "cancel_task_group"
+      },
+      {
+        "name": "ActionArchiveTaskGroup",
+        "value": "archive_task_group"
+      },
+      {
+        "name": "ActionStartTaskHubDraft",
+        "value": "start_taskhub_draft"
+      },
+      {
+        "name": "ActionCancelTaskHubDraft",
+        "value": "cancel_taskhub_draft"
+      },
+      {
+        "name": "ActionRetryTaskHubDraft",
+        "value": "retry_taskhub_draft"
+      },
+      {
+        "name": "ActionApplyTaskHubDraft",
+        "value": "apply_taskhub_draft"
+      },
+      {
+        "name": "ActionDismissTaskHubDraft",
+        "value": "dismiss_taskhub_draft"
+      },
+      {
+        "name": "ActionSelfUpdate",
+        "value": "self_update"
+      },
+      {
+        "name": "ActionSetMachineNetworkConfig",
+        "value": "set_machine_network_config"
+      },
+      {
+        "name": "ActionUpdateMachineConfig",
+        "value": "update_machine_config"
+      },
+      {
+        "name": "ActionCreateProjectDir",
+        "value": "create_project_dir"
+      },
+      {
+        "name": "ActionInstallMachineCLI",
+        "value": "install_machine_cli"
+      },
+      {
+        "name": "ActionCancelMachineCLIInstall",
+        "value": "cancel_machine_cli_install"
+      },
+      {
+        "name": "ActionRestartMachineAgent",
+        "value": "restart_machine_agent"
+      },
+      {
+        "name": "ActionSetMachineAPIKey",
+        "value": "set_machine_api_key"
+      },
+      {
+        "name": "ActionDeleteMachineAPIKey",
+        "value": "delete_machine_api_key"
+      },
+      {
+        "name": "ActionUpsertClaudeProfile",
+        "value": "upsert_claude_profile"
+      },
+      {
+        "name": "ActionDeleteClaudeProfile",
+        "value": "delete_claude_profile"
+      },
+      {
+        "name": "ActionActivateClaudeProfile",
+        "value": "activate_claude_profile"
+      },
+      {
+        "name": "ActionStartCLILogin",
+        "value": "start_cli_login"
+      },
+      {
+        "name": "ActionSubmitCLILoginCode",
+        "value": "submit_cli_login_code"
+      },
+      {
+        "name": "ActionCancelCLILogin",
+        "value": "cancel_cli_login"
+      },
+      {
+        "name": "ActionSwitchCLIAccount",
+        "value": "switch_cli_account"
+      },
+      {
+        "name": "ActionRefreshCLIAccount",
+        "value": "refresh_cli_account"
+      },
+      {
+        "name": "ActionUpdateCLIAccount",
+        "value": "update_cli_account"
+      },
+      {
+        "name": "ActionDeleteCLIAccount",
+        "value": "delete_cli_account"
+      },
+      {
+        "name": "ActionCreateCoworker",
+        "value": "create_coworker"
+      },
+      {
+        "name": "ActionUpdateCoworker",
+        "value": "update_coworker"
+      },
+      {
+        "name": "ActionDeleteCoworker",
+        "value": "delete_coworker"
+      },
+      {
+        "name": "ActionTrustCoworker",
+        "value": "trust_coworker"
+      },
+      {
+        "name": "ActionAIDraftCoworker",
+        "value": "ai_draft_coworker"
+      },
+      {
+        "name": "ActionCancelCoworkerDraft",
+        "value": "cancel_coworker_draft"
+      },
+      {
+        "name": "ActionDismissCoworkerDraft",
+        "value": "dismiss_coworker_draft"
+      },
+      {
+        "name": "ActionCreateWorkroom",
+        "value": "create_workroom"
+      },
+      {
+        "name": "ActionUpdateWorkroom",
+        "value": "update_workroom"
+      },
+      {
+        "name": "ActionPostWorkroomMessage",
+        "value": "post_workroom_message"
+      },
+      {
+        "name": "ActionEditWorkroomMessage",
+        "value": "edit_workroom_message"
+      },
+      {
+        "name": "ActionWithdrawWorkroomMessage",
+        "value": "withdraw_workroom_message"
+      },
+      {
+        "name": "ActionPauseWorkroom",
+        "value": "pause_workroom"
+      },
+      {
+        "name": "ActionResumeWorkroom",
+        "value": "resume_workroom"
+      },
+      {
+        "name": "ActionAcknowledgeWorkroom",
+        "value": "acknowledge_workroom"
+      },
+      {
+        "name": "ActionArchiveWorkroom",
+        "value": "archive_workroom"
+      },
+      {
+        "name": "ActionUnarchiveWorkroom",
+        "value": "unarchive_workroom"
+      },
+      {
+        "name": "ActionInviteWorkroomMember",
+        "value": "invite_workroom_member"
+      },
+      {
+        "name": "ActionRemoveWorkroomMember",
+        "value": "remove_workroom_member"
+      },
+      {
+        "name": "ActionSetWorkroomLead",
+        "value": "set_workroom_lead"
+      },
+      {
+        "name": "ActionRefreshWorkroomMember",
+        "value": "refresh_workroom_member"
+      },
+      {
+        "name": "ActionRefreshWorkroomAll",
+        "value": "refresh_workroom_all"
+      },
+      {
+        "name": "ActionAbortWorkroomMember",
+        "value": "abort_workroom_member"
+      },
+      {
+        "name": "ActionUpdateWorkroomMemory",
+        "value": "update_workroom_memory"
+      },
+      {
+        "name": "ActionPromoteMemoryCandidate",
+        "value": "promote_memory_candidate"
+      },
+      {
+        "name": "ActionDismissMemoryCandidate",
+        "value": "dismiss_memory_candidate"
+      },
+      {
+        "name": "ActionRollbackMemoryRevision",
+        "value": "rollback_memory_revision"
+      },
+      {
+        "name": "ActionCreateWorkroomSchedule",
+        "value": "create_workroom_schedule"
+      },
+      {
+        "name": "ActionUpdateWorkroomSchedule",
+        "value": "update_workroom_schedule"
+      },
+      {
+        "name": "ActionDeleteWorkroomSchedule",
+        "value": "delete_workroom_schedule"
+      },
+      {
+        "name": "ActionTriggerWorkroomSchedule",
+        "value": "trigger_workroom_schedule"
+      },
+      {
+        "name": "ActionDeleteCoworkerSkill",
+        "value": "delete_coworker_skill"
+      },
+      {
+        "name": "ActionStartCoworkerSetupSession",
+        "value": "start_coworker_setup_session"
+      },
+      {
+        "name": "ActionSendCoworkerSetupPrompt",
+        "value": "send_coworker_setup_prompt"
+      },
+      {
+        "name": "ActionRespondCoworkerSetupInteraction",
+        "value": "respond_coworker_setup_interaction"
+      },
+      {
+        "name": "ActionAbortCoworkerSetupTurn",
+        "value": "abort_coworker_setup_turn"
+      },
+      {
+        "name": "ActionCloseCoworkerSetupSession",
+        "value": "close_coworker_setup_session"
+      },
+      {
+        "name": "ActionCreateCoworkerGroup",
+        "value": "create_coworker_group"
+      },
+      {
+        "name": "ActionUpdateCoworkerGroup",
+        "value": "update_coworker_group"
+      },
+      {
+        "name": "ActionDeleteCoworkerGroup",
+        "value": "delete_coworker_group"
+      },
+      {
+        "name": "ActionImportGroupToWorkroom",
+        "value": "import_group_to_workroom"
+      },
+      {
+        "name": "ActionSyncWorkroomGroup",
+        "value": "sync_workroom_group"
+      },
+      {
+        "name": "ActionUpdateWorkroomGroupLink",
+        "value": "update_workroom_group_link"
+      },
+      {
+        "name": "ActionUpdateWorkroomOrg",
+        "value": "update_workroom_org"
+      }
+    ],
+    "read_only_actions": [
+      {
+        "name": "ActionListSessions",
+        "value": "list_sessions_summary"
+      },
+      {
+        "name": "ActionReadMessages",
+        "value": "read_messages"
+      },
+      {
+        "name": "ActionMarkRead",
+        "value": "mark_read"
+      },
+      {
+        "name": "ActionSetWatch",
+        "value": "set_watch"
+      },
+      {
+        "name": "ActionSetPin",
+        "value": "set_pin"
+      },
+      {
+        "name": "ActionDismissError",
+        "value": "dismiss_error"
+      },
+      {
+        "name": "ActionGitDiff",
+        "value": "git_diff"
+      },
+      {
+        "name": "ActionCheckpointDiff",
+        "value": "checkpoint_diff"
+      },
+      {
+        "name": "ActionFileTree",
+        "value": "file_tree"
+      },
+      {
+        "name": "ActionFileRead",
+        "value": "file_read"
+      },
+      {
+        "name": "ActionFileReadRaw",
+        "value": "file_read_raw"
+      },
+      {
+        "name": "ActionFileStreamRange",
+        "value": "file_stream_range"
+      },
+      {
+        "name": "ActionFileStreamAck",
+        "value": "file_stream_ack"
+      },
+      {
+        "name": "ActionFileStreamCancel",
+        "value": "file_stream_cancel"
+      },
+      {
+        "name": "ActionFileSearch",
+        "value": "file_search"
+      },
+      {
+        "name": "ActionListDirs",
+        "value": "list_dirs"
+      },
+      {
+        "name": "ActionTmuxTail",
+        "value": "tmux_tail"
+      },
+      {
+        "name": "ActionGetCLICatalog",
+        "value": "get_cli_catalog"
+      },
+      {
+        "name": "ActionGetSessionLiveState",
+        "value": "get_session_live_state"
+      },
+      {
+        "name": "ActionListBots",
+        "value": "list_bots"
+      },
+      {
+        "name": "ActionListTasks",
+        "value": "list_tasks"
+      },
+      {
+        "name": "ActionGetTaskDetail",
+        "value": "get_task_detail"
+      },
+      {
+        "name": "ActionListWorktrees",
+        "value": "list_worktrees"
+      },
+      {
+        "name": "ActionGetBotMemory",
+        "value": "get_bot_memory"
+      },
+      {
+        "name": "ActionGetTaskMetrics",
+        "value": "get_task_metrics"
+      },
+      {
+        "name": "ActionGetMachineSkillsStatus",
+        "value": "get_machine_skills_status"
+      },
+      {
+        "name": "ActionListTaskGroups",
+        "value": "list_task_groups"
+      },
+      {
+        "name": "ActionGetTaskGroupDetail",
+        "value": "get_task_group_detail"
+      },
+      {
+        "name": "ActionGetBotSchema",
+        "value": "get_bot_schema"
+      },
+      {
+        "name": "ActionListTaskHubDrafts",
+        "value": "list_taskhub_drafts"
+      },
+      {
+        "name": "ActionGetTaskHubDraft",
+        "value": "get_taskhub_draft"
+      },
+      {
+        "name": "ActionHubSelfUpdate",
+        "value": "hub_self_update"
+      },
+      {
+        "name": "ActionGetMachineNetworkConfig",
+        "value": "get_machine_network_config"
+      },
+      {
+        "name": "ActionSetHubNetworkConfig",
+        "value": "set_hub_network_config"
+      },
+      {
+        "name": "ActionGetMachineConfig",
+        "value": "get_machine_config"
+      },
+      {
+        "name": "ActionDiscoverCLIBinaries",
+        "value": "discover_cli_binaries"
+      },
+      {
+        "name": "ActionGetMachineCLIStatus",
+        "value": "get_machine_cli_status"
+      },
+      {
+        "name": "ActionListMachineAPIKeys",
+        "value": "list_machine_api_keys"
+      },
+      {
+        "name": "ActionListClaudeProfiles",
+        "value": "list_claude_profiles"
+      },
+      {
+        "name": "ActionListCLIAccounts",
+        "value": "list_cli_accounts"
+      },
+      {
+        "name": "ActionGetCLILoginStatus",
+        "value": "get_cli_login_status"
+      },
+      {
+        "name": "ActionListCoworkers",
+        "value": "list_coworkers"
+      },
+      {
+        "name": "ActionGetCoworker",
+        "value": "get_coworker"
+      },
+      {
+        "name": "ActionListWorkrooms",
+        "value": "list_workrooms"
+      },
+      {
+        "name": "ActionGetWorkroom",
+        "value": "get_workroom"
+      },
+      {
+        "name": "ActionGetWorkroomMemory",
+        "value": "get_workroom_memory"
+      },
+      {
+        "name": "ActionListMemoryCandidates",
+        "value": "list_memory_candidates"
+      },
+      {
+        "name": "ActionListMemoryRevisions",
+        "value": "list_memory_revisions"
+      },
+      {
+        "name": "ActionListWorkroomSchedules",
+        "value": "list_workroom_schedules"
+      },
+      {
+        "name": "ActionListCoworkerSkills",
+        "value": "list_coworker_skills"
+      },
+      {
+        "name": "ActionGetCoworkerSkill",
+        "value": "get_coworker_skill"
+      },
+      {
+        "name": "ActionGetCoworkerSetupSession",
+        "value": "get_coworker_setup_session"
+      },
+      {
+        "name": "ActionListCoworkerGroups",
+        "value": "list_coworker_groups"
+      },
+      {
+        "name": "ActionGetCoworkerGroup",
+        "value": "get_coworker_group"
+      },
+      {
+        "name": "ActionPreviewWorkroomGroupSync",
+        "value": "preview_workroom_group_sync"
+      }
+    ],
+    "events": [
+      {
+        "name": "EventSessionQueueUpdated",
+        "value": "session.queue_updated"
+      },
+      {
+        "name": "EventTaskUpdated",
+        "value": "task.updated"
+      },
+      {
+        "name": "EventTaskEventAppended",
+        "value": "task.event"
+      },
+      {
+        "name": "EventTaskAskOpened",
+        "value": "task.ask"
+      },
+      {
+        "name": "EventTaskChainCompleted",
+        "value": "task.chain_completed"
+      },
+      {
+        "name": "EventBotRegistryUpdated",
+        "value": "bot.registry"
+      },
+      {
+        "name": "EventTaskGroupUpdated",
+        "value": "task_group.updated"
+      },
+      {
+        "name": "EventTaskHubDraftJobUpdated",
+        "value": "taskhub.draft_job_updated"
+      },
+      {
+        "name": "EventFleetUpdateProgress",
+        "value": "system.fleet_update"
+      },
+      {
+        "name": "EventMachineConfigUpdated",
+        "value": "machine.config_updated"
+      },
+      {
+        "name": "EventMachineCLIInstallUpdated",
+        "value": "machine.cli_install_updated"
+      },
+      {
+        "name": "EventCLIAccountUpdated",
+        "value": "cli_account.updated"
+      },
+      {
+        "name": "EventCLILoginUpdated",
+        "value": "cli_account.login_updated"
+      },
+      {
+        "name": "EventCoworkerRosterUpdated",
+        "value": "coworker.roster_updated"
+      },
+      {
+        "name": "EventCoworkerGroupsUpdated",
+        "value": "coworker.groups_updated"
+      },
+      {
+        "name": "EventCoworkerDraftJobUpdated",
+        "value": "coworker.draft_job_updated"
+      },
+      {
+        "name": "EventCoworkerSetupSessionUpdated",
+        "value": "coworker.setup_session_updated"
+      },
+      {
+        "name": "EventWorkroomUpdated",
+        "value": "workroom.updated"
+      },
+      {
+        "name": "EventWorkroomMessage",
+        "value": "workroom.message"
+      },
+      {
+        "name": "EventWorkroomMessageUpdated",
+        "value": "workroom.message_updated"
+      },
+      {
+        "name": "EventWorkroomMessageDeleted",
+        "value": "workroom.message_deleted"
+      },
+      {
+        "name": "EventWorkroomMemberStatus",
+        "value": "workroom.member_status"
+      },
+      {
+        "name": "EventWorkroomNeedsAttention",
+        "value": "workroom.needs_attention"
+      },
+      {
+        "name": "EventWorkroomSchedulesUpdated",
+        "value": "workroom.schedules_updated"
+      }
+    ]
+  },
+  "dto_roundtrip_vectors": [
+    {
+      "type": "MachineInfo",
+      "json": {
+        "machine_id": "m-01",
+        "name": "mac-mini",
+        "os": "darwin",
+        "arch": "arm64",
+        "mode": "control",
+        "online": true,
+        "last_seen_at": 1796220000
+      }
+    },
+    {
+      "type": "SessionSummary",
+      "json": {
+        "machine_id": "m-01",
+        "agent_type": "agy",
+        "project_id": "p1",
+        "project_name": "Hydra",
+        "project_path": "/repo",
+        "is_git_repo": true,
+        "session_id": "s1",
+        "title": "Refactor",
+        "status": "idle",
+        "control_mode": "native",
+        "last_content_seq": 5,
+        "last_read_seq": 5,
+        "has_unread": false,
+        "watched": true
+      }
+    },
+    {
+      "type": "FileContentResponse",
+      "json": {
+        "path": "README.md",
+        "size": 42,
+        "content": "# Hydra\n",
+        "truncated": false,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "type": "TaskSummary",
+      "json": {
+        "id": "tsk-1",
+        "root_id": "tsk-1",
+        "hop_count": 0,
+        "type": "dev.implement",
+        "title": "Task",
+        "project_root": "/repo",
+        "status": "ready",
+        "created_by": "owner",
+        "created_at": 1796220000,
+        "updated_at": 1796220010
+      }
+    },
+    {
+      "type": "TaskHubDraftJob",
+      "json": {
+        "job_id": "thdraft-1234567890ab",
+        "machine_id": "m-01",
+        "mode": "workflow",
+        "scope_root": "/repo",
+        "status": "running",
+        "phase": "generating",
+        "prompt": "Build CI",
+        "cli": "agy",
+        "timeout_sec": 120,
+        "attempt": 1,
+        "created_at": 1796220000,
+        "updated_at": 1796220005
+      }
+    },
+    {
+      "type": "NetworkAccelConfigView",
+      "json": {
+        "mode": "proxy",
+        "proxy_url": "http://127.0.0.1:7890",
+        "has_proxy_credentials": true,
+        "apply_to_runtimes": true,
+        "effective_source": "store"
+      }
+    },
+    {
+      "type": "CLIAccountSummary",
+      "json": {
+        "account_id": "acc-1",
+        "cli": "codex",
+        "label": "Work",
+        "storage_format": "unified",
+        "active": true,
+        "keepalive_enabled": true,
+        "status": "valid"
+      }
+    },
+    {
+      "type": "CoworkerSummary",
+      "json": {
+        "id": "swarm",
+        "scope_root": "",
+        "name": "Swarm",
+        "title": "Lead Dev",
+        "runtime": {
+          "cli": "agy"
+        },
+        "permissions": {
+          "cli_permission": "default"
+        },
+        "trust_status": "trusted",
+        "config_hash": "abc123",
+        "updated_at": 1796220000
+      }
+    },
+    {
+      "type": "WorkroomSummary",
+      "json": {
+        "id": "rm-1",
+        "title": "Mega-Cooking",
+        "status": "active",
+        "pause_reason": "",
+        "workspaces": [
+          {
+            "id": "ws-1",
+            "path": "/repo",
+            "access": "rw",
+            "is_primary": true
+          }
+        ],
+        "max_autonomous_turns": 30,
+        "soft_escalate_turns": 12,
+        "turn_stall_warn_sec": 0,
+        "turn_stall_hard_sec": 1800,
+        "autonomous_turns_since_owner": 0,
+        "needs_owner_attention": false,
+        "members": [],
+        "message_count": 1,
+        "created_at": 1796220000,
+        "updated_at": 1796220010
+      }
+    },
+    {
+      "type": "WorkroomSchedule",
+      "json": {
+        "id": "sch-1",
+        "room_id": "rm-1",
+        "name": "Daily Check",
+        "cron_expr": "30 10 * * *",
+        "timezone": "Asia/Shanghai",
+        "recipients": [
+          "errand-runner"
+        ],
+        "prompt_md": "Run sentinel",
+        "enabled": true,
+        "skip_if_busy": true,
+        "run_count": 3,
+        "created_by_type": "owner",
+        "created_by_id": "owner",
+        "created_at": 1796220000,
+        "updated_at": 1796220000
+      }
+    },
+    {
+      "type": "CoworkerGroup",
+      "json": {
+        "id": "grp-1",
+        "name": "Core Eng",
+        "revision": 2,
+        "members": [
+          {
+            "coworker_id": "swarm",
+            "default_access": "rw",
+            "sort_order": 1
+          }
+        ],
+        "created_at": 1796220000,
+        "updated_at": 1796220000
+      }
+    }
+  ]
+}

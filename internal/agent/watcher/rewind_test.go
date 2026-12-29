@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/adapters"
-	"github.com/cory/actrls/internal/agent/checkpoint"
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/agent/runtime"
-	"github.com/cory/actrls/internal/agent/store"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/agent/checkpoint"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
+	"github.com/66Ronghua99/Hydra/internal/agent/store"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 type stubRewindAdapter struct {
@@ -69,6 +69,8 @@ type stubRewindDriver struct {
 	reverts            []string
 	forks              []string
 	closed             []string
+	openedAppDataDirs  map[string]string
+	openCalls          int
 	onRevertTruncateFn func(sessionID string, userTurnIdx int)
 	onSendRecordFn     func(sessionID string, input runtime.PromptInput)
 }
@@ -92,11 +94,16 @@ func (d *stubRewindDriver) ListCatalog(_ context.Context, _ config.CLIPolicy, _ 
 func (d *stubRewindDriver) OpenSession(_ context.Context, req runtime.OpenSessionRequest) (*runtime.ActiveSessionSnapshot, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.openCalls++
 	sid := req.SessionID
 	if req.CreateNew || sid == "" {
 		d.nextID++
 		sid = d.agentType + "-new-" + string(rune('0'+d.nextID))
 	}
+	if d.openedAppDataDirs == nil {
+		d.openedAppDataDirs = make(map[string]string)
+	}
+	d.openedAppDataDirs[sid] = req.AppDataDir
 	return &runtime.ActiveSessionSnapshot{
 		SessionID: sid,
 		Config:    protocol.SessionConfigState{PermissionMode: "default", RuntimeActive: true},
@@ -118,7 +125,7 @@ func (d *stubRewindDriver) SendPrompt(_ context.Context, sessionID string, input
 		fn(sessionID, input)
 	}
 	if cb.OnTurnFinished != nil {
-		cb.OnTurnFinished(runtime.SessionKey{AgentType: d.agentType, SessionID: sessionID}, "turn-done", nil)
+		cb.OnTurnFinished(runtime.SessionKey{AgentType: d.agentType, SessionID: sessionID}, runtime.TurnOutcomeFromError("turn-done", nil))
 	}
 	return nil
 }
@@ -512,5 +519,424 @@ func TestCodexNativeRevertAndMidHistoryFork(t *testing.T) {
 	msgs, _ := mgr.ReadMessages(ctx, "codex", "c1", 0, 50)
 	if len(msgs) != 2 {
 		t.Fatalf("expected 2 messages after native codex revert, got %+v", msgs)
+	}
+}
+
+func TestOrcaSessionLazyMonitorBlocksWhileRunningAndControlsInPlaceWhenIdle(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "CoResidentAgents")
+	orcaAppDataDir := filepath.Join(root, "orca-agy-sessions", "hash-1")
+	_ = os.MkdirAll(proj, 0o755)
+	_ = os.MkdirAll(orcaAppDataDir, 0o755)
+	orcaFile := filepath.Join(orcaAppDataDir, "orca-s1.jsonl")
+	_ = os.WriteFile(orcaFile, []byte("stub"), 0o644)
+
+	st, err := store.Open(filepath.Join(root, "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		MachineID:    "m-orca",
+		AllowedRoots: []string{root},
+		EnabledCLIs:  []string{"agy"},
+	}
+	adp := &stubRewindAdapter{
+		name:       "agy",
+		watchRoots: []string{filepath.Join(root, "orca-agy-sessions")},
+		records: map[string]adapters.SessionRecord{
+			orcaFile: {
+				AgentType:               "agy",
+				SessionID:               "orca-s1",
+				Title:                   "Benchmark and Baseline Planning",
+				ProjectPath:             proj,
+				FilePath:                orcaFile,
+				Status:                  "running", // Orca is actively executing right now
+				AppDataDir:              orcaAppDataDir,
+				ExternalSource:          "orca",
+				UpdatedAt:               1700000100,
+				LatestUserSeq:           1,
+				LatestAssistantSeq:      2,
+				LatestAssistantMarkdown: "Running benchmark step 1...",
+				Messages: []protocol.ContentMessage{
+					{Seq: 1, Role: "user", Markdown: "Help me plan benchmarks", Timestamp: 1700000090},
+					{Seq: 2, Role: "assistant", Markdown: "Running benchmark step 1...", Timestamp: 1700000100},
+				},
+			},
+		},
+	}
+
+	mgr := NewManager(cfg, st, nil, []adapters.AgentAdapter{adp}, nil)
+	drv := &stubRewindDriver{agentType: "agy"}
+	rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{drv}, runtime.ManagerCallbacks{
+		LookupSessionAppDataDir: mgr.LookupSessionAppDataDir,
+	})
+	defer rtMgr.Shutdown(context.Background())
+	mgr.SetRuntime(rtMgr)
+
+	ctx := context.Background()
+	mgr.InitBaseline(ctx)
+
+	// 1. Summary exposes native control mode + external_source="orca" and running status.
+	list, err := mgr.ListSessions(ctx)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("ListSessions: len=%d err=%v", len(list), err)
+	}
+	if list[0].ControlMode != "native" || list[0].ExternalSource != "orca" || list[0].Status != "running" {
+		t.Fatalf("expected native + orca + running summary, got %+v", list[0])
+	}
+
+	// 2. Monitoring via GetSessionLiveState does NOT eagerly spawn an ACP process on Orca's dir,
+	// and preserves Orca's live "running" status from disk.
+	live, rpcErr := mgr.GetSessionLiveState(ctx, "agy", "orca-s1")
+	if rpcErr != nil || live == nil || live.Status != "running" || live.Config.RuntimeActive {
+		t.Fatalf("expected lazy monitor live state (status=running, runtime_active=false), got live=%+v err=%v", live, rpcErr)
+	}
+	drv.mu.Lock()
+	opensWhileMonitoring := drv.openCalls
+	drv.mu.Unlock()
+	if opensWhileMonitoring != 0 {
+		t.Fatalf("monitoring Orca session must not eagerly open ACP process, got %d opens", opensWhileMonitoring)
+	}
+
+	// 3. While Orca is running, write RPCs, TakeoverNative, and AbortSession are blocked without
+	// falsely marking the external Orca session as idle.
+	if _, rpcErr := mgr.SendPrompt(ctx, "agy", "orca-s1", "don't clobber", nil, runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrSessionBusy {
+		t.Fatalf("expected SendPrompt blocked while Orca is running, got %v", rpcErr)
+	}
+	perm := "full-access"
+	if _, rpcErr := mgr.SetSessionConfig(ctx, "agy", "orca-s1", proj, runtime.ConfigPatch{PermissionMode: &perm}); rpcErr == nil || rpcErr.Code != protocol.ErrSessionBusy {
+		t.Fatalf("expected SetSessionConfig blocked while Orca is running, got %v", rpcErr)
+	}
+	if _, rpcErr := mgr.TakeoverNative(ctx, "agy", "orca-s1", proj); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected TakeoverNative rejected on isolated Orca session, got %v", rpcErr)
+	}
+	if rpcErr := mgr.AbortSession(ctx, "agy", "orca-s1"); rpcErr == nil || rpcErr.Code != protocol.ErrSessionBusy {
+		t.Fatalf("expected AbortSession to refuse clearing externally running Orca session, got %v", rpcErr)
+	}
+	if _, rpcErr := mgr.SendPrompt(ctx, "agy", "orca-s1", "still blocked after abort", nil, runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrSessionBusy {
+		t.Fatalf("expected SendPrompt still blocked after external AbortSession attempt, got %v", rpcErr)
+	}
+
+	// 4. Once Orca finishes (disk status becomes idle), ACtrls controls the session IN PLACE
+	// by passing the Orca AppDataDir to OpenSession and dispatching the prompt directly.
+	adp.mu.Lock()
+	rec := adp.records[orcaFile]
+	rec.Status = "idle"
+	adp.records[orcaFile] = rec
+	adp.mu.Unlock()
+	mgr.scanAll(ctx, false)
+
+	if _, rpcErr := mgr.SendPrompt(ctx, "agy", "orca-s1", "Continue step 2 in place", nil, runtime.ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt in-place on idle Orca session failed: %v", rpcErr)
+	}
+	drv.mu.Lock()
+	gotAppDir := drv.openedAppDataDirs["orca-s1"]
+	sent := drv.prompts["orca-s1"]
+	drv.mu.Unlock()
+	if gotAppDir != orcaAppDataDir {
+		t.Fatalf("expected OpenSession routed to Orca AppDataDir %q, got %q", orcaAppDataDir, gotAppDir)
+	}
+	if len(sent) != 1 || sent[0].Text != "Continue step 2 in place" {
+		t.Fatalf("expected prompt sent directly in-place to orca-s1, got %+v", sent)
+	}
+
+	// 5. Explicit ForkSession on an Orca session uses context-seeded fork into default dir
+	// (never stranding an untracked session on the isolated Orca connection).
+	fk, rpcErr := mgr.ForkSession(ctx, protocol.ForkSessionPayload{Agent: "agy", SessionID: "orca-s1"})
+	if rpcErr != nil || !fk.OK || fk.Native {
+		t.Fatalf("expected context-seeded fork for Orca session, got %+v err=%v", fk, rpcErr)
+	}
+	drv.mu.Lock()
+	nativeForks := len(drv.forks)
+	drv.mu.Unlock()
+	if nativeForks != 0 {
+		t.Fatalf("expected native ForkSession skipped for Orca session, got %d calls", nativeForks)
+	}
+
+	// 6. If Orca starts a newer external turn on disk while ACtrls holds an idle overlay,
+	// scanAll releases ACtrls's stale handle, surfaces "running", and re-blocks concurrent writes.
+	adp.mu.Lock()
+	rec = adp.records[orcaFile]
+	rec.Status = "running"
+	rec.UpdatedAt = time.Now().Unix() + 60
+	adp.records[orcaFile] = rec
+	adp.mu.Unlock()
+	mgr.scanAll(ctx, false)
+
+	listAfter, err := mgr.ListSessions(ctx)
+	if err != nil {
+		t.Fatalf("ListSessions after external Orca turn: %v", err)
+	}
+	foundRunning := false
+	for _, s := range listAfter {
+		if s.SessionID == "orca-s1" && s.Status == "running" {
+			foundRunning = true
+		}
+	}
+	if !foundRunning {
+		t.Fatalf("expected orca-s1 to reflect newer external Orca running turn, got %+v", listAfter)
+	}
+	if _, rpcErr := mgr.SendPrompt(ctx, "agy", "orca-s1", "blocked by newer orca turn", nil, runtime.ConfigPatch{}); rpcErr == nil || rpcErr.Code != protocol.ErrSessionBusy {
+		t.Fatalf("expected SendPrompt blocked when Orca starts a newer turn, got %v", rpcErr)
+	}
+}
+
+func TestCodexRewindAndForkOrdinalWithMidTurnRequestUserInput(t *testing.T) {
+	// Direct unit checks on findUserTurnOrdinal:
+	msgs := []protocol.ContentMessage{
+		{Seq: 1, Role: "user", Markdown: "Build API", TurnID: "t-0"},
+		{Seq: 2, Role: "assistant", Markdown: "Which database?", TurnID: "t-0"},
+		{Seq: 3, Role: "user", Markdown: "PostgreSQL", TurnID: "t-0"}, // mid-turn request_user_input reply
+		{Seq: 4, Role: "user", Markdown: "Yes, enable TLS", TurnID: "t-0"},
+		{Seq: 5, Role: "assistant", Markdown: "API built.", TurnID: "t-0"},
+		{Seq: 6, Role: "user", Markdown: "Add tests", TurnID: "t-1"},
+		{Seq: 7, Role: "assistant", Markdown: "Tests added.", TurnID: "t-1"},
+		{Seq: 8, Role: "user", Markdown: "Deploy", TurnID: ""}, // turn without explicit TurnID
+	}
+	for _, tc := range []struct {
+		seq     int64
+		wantIdx int
+	}{
+		{1, 0},
+		{2, 0},
+		{3, 0},
+		{4, 0},
+		{5, 0},
+		{6, 1},
+		{7, 1},
+		{8, 2},
+	} {
+		msg, idx := findUserTurnOrdinal(msgs, tc.seq)
+		if msg == nil || idx != tc.wantIdx {
+			t.Fatalf("findUserTurnOrdinal(seq=%d) = (%v, %d), want idx=%d", tc.seq, msg, idx, tc.wantIdx)
+		}
+	}
+
+	// End-to-end Manager RewindSession & ForkSession check verifying exact userTurnIdx passed to Codex driver.
+	root := t.TempDir()
+	proj := filepath.Join(root, "codex-proj")
+	watchRoot := filepath.Join(root, "codex-sessions")
+	_ = os.MkdirAll(proj, 0o755)
+	_ = os.MkdirAll(watchRoot, 0o755)
+	c1File := filepath.Join(watchRoot, "c-ask.jsonl")
+	_ = os.WriteFile(c1File, []byte("stub"), 0o644)
+
+	st, err := store.Open(filepath.Join(root, "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		MachineID:    "m-cdx-ask",
+		AllowedRoots: []string{root},
+		EnabledCLIs:  []string{"codex"},
+	}
+	adp := &stubRewindAdapter{
+		name:       "codex",
+		watchRoots: []string{watchRoot},
+		records: map[string]adapters.SessionRecord{
+			c1File: {
+				AgentType:   "codex",
+				SessionID:   "c-ask",
+				Title:       "Build API",
+				ProjectPath: proj,
+				FilePath:    c1File,
+				Status:      "idle",
+				UpdatedAt:   1000,
+				Messages: []protocol.ContentMessage{
+					{Seq: 1, Role: "user", Markdown: "Build API", TurnID: "t-0", Timestamp: 100, Origin: "remote"},
+					{Seq: 2, Role: "user", Markdown: "PostgreSQL", TurnID: "t-0", Timestamp: 101, Origin: "local"},
+					{Seq: 3, Role: "assistant", Markdown: "API built.", TurnID: "t-0", Timestamp: 102, Origin: "local"},
+					{Seq: 4, Role: "user", Markdown: "Add tests", TurnID: "t-1", Timestamp: 103, Origin: "remote"},
+					{Seq: 5, Role: "assistant", Markdown: "Tests added.", TurnID: "t-1", Timestamp: 104, Origin: "local"},
+				},
+				LatestUserSeq:           4,
+				LatestAssistantSeq:      5,
+				LatestAssistantMarkdown: "Tests added.",
+			},
+		},
+	}
+
+	mgr := NewManager(cfg, st, nil, []adapters.AgentAdapter{adp}, nil)
+	var gotRevertIdx int = -1
+	baseDrv := &stubRewindDriver{
+		agentType:       "codex",
+		supportsRevert:  true,
+		supportsMidFork: true,
+		onRevertTruncateFn: func(_ string, userTurnIdx int) {
+			gotRevertIdx = userTurnIdx
+			adp.mu.Lock()
+			rec := adp.records[c1File]
+			rec.Messages = rec.Messages[:3]
+			rec.LatestUserSeq = 2
+			rec.LatestAssistantSeq = 3
+			rec.LatestAssistantMarkdown = "API built."
+			adp.records[c1File] = rec
+			adp.mu.Unlock()
+		},
+	}
+	codexDrv := &stubCodexRewindDriver{stubRewindDriver: baseDrv}
+	rtMgr := runtime.NewManager(cfg, st, []runtime.Driver{codexDrv}, runtime.ManagerCallbacks{})
+	defer rtMgr.Shutdown(context.Background())
+	mgr.SetRuntime(rtMgr)
+
+	ctx := context.Background()
+	mgr.InitBaseline(ctx)
+
+	// Rewind to Seq=4 ("Add tests", Turn 1) must resolve userTurnIdx=1 (NOT 2 despite mid-turn Seq=2 reply).
+	rw, rpcErr := mgr.RewindSession(ctx, protocol.RewindSessionPayload{
+		Agent:              "codex",
+		SessionID:          "c-ask",
+		TargetSeq:          4,
+		RewindConversation: true,
+	})
+	if rpcErr != nil || !rw.ConversationRewound || rw.RestoredPromptText != "Add tests" {
+		t.Fatalf("unexpected codex rewind response: %+v err=%v", rw, rpcErr)
+	}
+	if gotRevertIdx != 1 {
+		t.Fatalf("expected Codex revert userTurnIdx=1, got %d", gotRevertIdx)
+	}
+}
+
+func TestStripRebindContextEnvelopeUsesLastClosingTag(t *testing.T) {
+	// Prior conversation inside the rebind envelope quotes the closing tag literally.
+	quotedHistory := "User:\nExplain the tag `" + rebindContextEndTag + "` in rewind.go\n\nAssistant:\nIt marks the end of the context block."
+	wrapped := rebindContextStartTag + "\n" + quotedHistory + "\n" + rebindContextEndTag + "\n\nPlease fix the parser."
+
+	got := stripRebindContextEnvelope(wrapped)
+	if got != "Please fix the parser." {
+		t.Fatalf("expected actual user message after last closing tag, got %q", got)
+	}
+
+	// Missing closing tag must leave input untouched.
+	unclosed := rebindContextStartTag + "\nsome content without end tag"
+	if got := stripRebindContextEnvelope(unclosed); got != unclosed {
+		t.Fatalf("expected unclosed envelope unchanged, got %q", got)
+	}
+}
+
+func TestMatchPreTurnCheckpointPrefersTurnIDAndGuardsSeq(t *testing.T) {
+	cps := []store.SessionCheckpoint{
+		{ID: "cp-turn2", TurnID: "turn-2", UserMsgSeq: 5, TreeSHA: "sha-turn2"},
+		{ID: "cp-turn1", TurnID: "turn-1", UserMsgSeq: 3, TreeSHA: "sha-turn1"},
+		{ID: "cp-legacy", TurnID: "", UserMsgSeq: 7, TreeSHA: "sha-legacy"},
+		{ID: "cp-oor", TurnID: "", UserMsgSeq: 99, TreeSHA: "sha-oor"},
+		{ID: "cp-zero", TurnID: "", UserMsgSeq: 0, TreeSHA: "sha-zero"},
+	}
+
+	// 1. Exact turn_id match wins even when user_msg_seq shifted (msg.Seq=3 matches cp-turn2 by turn_id, NOT cp-turn1 by seq=3).
+	got := matchPreTurnCheckpointForMessage(protocol.ContentMessage{Seq: 3, Role: "user", TurnID: "turn-2"}, cps)
+	if got == nil || got.ID != "cp-turn2" {
+		t.Fatalf("expected turn_id match cp-turn2, got %+v", got)
+	}
+
+	// 2. When both message and checkpoint carry non-empty differing turn_ids, do NOT falsely match by seq.
+	got = matchPreTurnCheckpointForMessage(protocol.ContentMessage{Seq: 3, Role: "user", TurnID: "turn-unknown"}, cps)
+	if got != nil {
+		t.Fatalf("expected nil when turn_id differs from checkpoint turn_id at same seq, got %+v", got)
+	}
+
+	// 3. When turn_id is absent on checkpoint, fall back to user_msg_seq.
+	got = matchPreTurnCheckpointForMessage(protocol.ContentMessage{Seq: 7, Role: "user", TurnID: "turn-7"}, cps)
+	if got == nil || got.ID != "cp-legacy" {
+		t.Fatalf("expected legacy seq fallback cp-legacy, got %+v", got)
+	}
+
+	// 4. When turn_id is absent on message, fall back to user_msg_seq.
+	got = matchPreTurnCheckpointForMessage(protocol.ContentMessage{Seq: 3, Role: "user"}, cps)
+	if got == nil || got.ID != "cp-turn1" {
+		t.Fatalf("expected seq fallback cp-turn1 when msg turn_id is empty, got %+v", got)
+	}
+
+	// 5. Out-of-range / non-positive / assistant messages return nil cleanly.
+	if got := matchPreTurnCheckpointForMessage(protocol.ContentMessage{Seq: 0, Role: "user"}, cps); got != nil {
+		t.Fatalf("expected nil for seq=0, got %+v", got)
+	}
+	if got := matchPreTurnCheckpointForMessage(protocol.ContentMessage{Seq: 3, Role: "assistant", TurnID: "turn-1"}, cps); got != nil {
+		t.Fatalf("expected nil for assistant message, got %+v", got)
+	}
+}
+
+func TestWatcherParserVersionUpgradeSeqShrinkAndTurnCompleted(t *testing.T) {
+	projDir := t.TempDir()
+	watchRoot := t.TempDir()
+	wirePath := filepath.Join(watchRoot, "wire.jsonl")
+	if err := os.WriteFile(wirePath, []byte("{}\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// Pre-upgrade caught-up kimi-code row at parser_version=0 with higher seqs (19, 20).
+	if _, _, err := st.SyncSessionBaselineOrUpdate("kimi-code", "k-upg", 20, "Previous reply.", 19, true, 0); err != nil {
+		t.Fatalf("seed pre-upgrade row: %v", err)
+	}
+
+	adapter := &stubRewindAdapter{
+		name:       "kimi-code",
+		watchRoots: []string{watchRoot},
+		records: map[string]adapters.SessionRecord{
+			wirePath: {
+				AgentType:               "kimi-code",
+				SessionID:               "k-upg",
+				Title:                   "Kimi upgrade test",
+				ProjectPath:             projDir,
+				FilePath:                wirePath,
+				Status:                  "idle",
+				UpdatedAt:               time.Now().Unix(),
+				LatestUserSeq:           15,
+				LatestAssistantSeq:      16,
+				LatestAssistantMarkdown: "Previous reply.",
+			},
+		},
+	}
+
+	rec := &eventRecorder{}
+	cfg := &config.Config{
+		MachineID:    "m1",
+		EnabledCLIs:  []string{"kimi-code"},
+		AllowedRoots: []string{projDir},
+	}
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{adapter}, rec.emit)
+	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 600, true }
+
+	ctx := context.Background()
+	// Startup baseline upgrades parser_version 0 -> 1 and re-baselines (19,20) -> (15,16) without unread storm.
+	mgr.scanAll(ctx, true)
+
+	gotSt, err := st.Get("kimi-code", "k-upg")
+	if err != nil || gotSt == nil || gotSt.ParserVersion != 1 || gotSt.LastContentSeq != 16 || gotSt.LastReadSeq != 16 || gotSt.HasUnread() {
+		t.Fatalf("expected re-baselined caught-up kimi state after startup scan, got %+v err=%v", gotSt, err)
+	}
+	if rec.countAction("session.turn_completed") != 0 {
+		t.Fatalf("expected 0 turn_completed during upgrade baseline, got %d", rec.countAction("session.turn_completed"))
+	}
+
+	// Subsequent new assistant reply at seq=18 (still < pre-upgrade 20!) must trigger unread & session.turn_completed.
+	adapter.mu.Lock()
+	r := adapter.records[wirePath]
+	r.LatestUserSeq = 17
+	r.LatestAssistantSeq = 18
+	r.LatestAssistantMarkdown = "Fresh post-upgrade reply."
+	r.UpdatedAt = time.Now().Unix() + 1
+	adapter.records[wirePath] = r
+	adapter.mu.Unlock()
+
+	mgr.scanAll(ctx, false)
+	mgr.graceWG.Wait()
+
+	gotSt2, err := st.Get("kimi-code", "k-upg")
+	if err != nil || gotSt2 == nil || !gotSt2.HasUnread() || gotSt2.LastContentSeq != 18 || gotSt2.LastReadSeq != 16 {
+		t.Fatalf("expected unread after post-upgrade reply at seq=18, got %+v err=%v", gotSt2, err)
+	}
+	if rec.countAction("session.turn_completed") != 1 {
+		t.Fatalf("expected 1 session.turn_completed after post-upgrade reply, got %d", rec.countAction("session.turn_completed"))
 	}
 }

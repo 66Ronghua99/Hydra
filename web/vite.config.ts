@@ -23,6 +23,13 @@ function preserveGitkeep(targetDir: string): Plugin {
 
 export default defineConfig({
   plugins: [react(), tailwindcss(), preserveGitkeep(outDir)],
+  resolve: {
+    alias: {
+      "@hydra/protocol": path.resolve(__dirname, "../packages/protocol-ts/src/index.ts"),
+      // Deduplicate KaTeX (mermaid depends on katex@0.16 while web uses katex@0.19).
+      katex: path.resolve(__dirname, "node_modules/katex"),
+    },
+  },
   build: {
     outDir,
     emptyOutDir: true,

@@ -1,0 +1,67 @@
+name: Setup Desktop Companion Toolchain
+description: Install optional Linux Tauri apt dependencies, Go, Rust + Cargo cache, pnpm 10, and Node.js 22.
+
+inputs:
+  install-linux-deps:
+    description: Install Ubuntu Tauri WebKit/AppIndicator system packages
+    required: false
+    default: "false"
+  setup-go:
+    description: Set up Go from go.mod
+    required: false
+    default: "false"
+  setup-rust:
+    description: Set up Rust stable + clippy and Cargo cache
+    required: false
+    default: "true"
+  setup-node:
+    description: Set up pnpm 10 and Node.js 22
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Install Linux Tauri system dependencies
+      if: inputs.install-linux-deps == 'true'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          libwebkit2gtk-4.1-dev \
+          libayatana-appindicator3-dev \
+          librsvg2-dev \
+          libssl-dev \
+          patchelf
+
+    - name: Set up Go
+      if: inputs.setup-go == 'true'
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+        cache: true
+
+    - name: Set up Rust toolchain
+      if: inputs.setup-rust == 'true'
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+
+    - name: Cache Cargo registry and target
+      if: inputs.setup-rust == 'true'
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: desktop/src-tauri
+
+    - name: Set up pnpm
+      if: inputs.setup-node == 'true'
+      uses: pnpm/action-setup@v4
+      with:
+        version: 10
+
+    - name: Set up Node.js
+      if: inputs.setup-node == 'true'
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+        cache: pnpm

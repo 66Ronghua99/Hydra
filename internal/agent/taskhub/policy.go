@@ -4,9 +4,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 type EffectivePolicy struct {
@@ -17,7 +18,6 @@ type EffectivePolicy struct {
 	CLIPermission      string
 	WorkspaceMode      string
 	EmitTasks          bool
-	Network            bool
 	NotifyOwner        bool
 	ApprovalOnStart    bool
 	ApprovalOnComplete bool
@@ -30,10 +30,14 @@ func workspaceRank(mode string) (int, bool) {
 		return 0, true
 	case WorkspaceReadOnly:
 		return 1, true
-	case WorkspaceWorktree:
+	case WorkspaceInheritWorktree:
 		return 2, true
-	case WorkspaceDirect:
+	case WorkspaceWorktree:
 		return 3, true
+	case WorkspaceBranchWorktree:
+		return 4, true
+	case WorkspaceDirect:
+		return 5, true
 	default:
 		return -1, false
 	}
@@ -41,23 +45,16 @@ func workspaceRank(mode string) (int, bool) {
 
 func cliPermRank(perm string) (int, bool) {
 	switch perm {
-	case "default":
+	case CLIPermReadOnly:
 		return 0, true
-	case "workspace-write":
+	case CLIPermDefault:
 		return 1, true
-	case "full-access":
+	case CLIPermWorkspaceWrite:
 		return 2, true
+	case CLIPermFullAccess:
+		return 3, true
 	default:
 		return -1, false
-	}
-}
-
-func isValidEffort(effort string) bool {
-	switch strings.ToLower(strings.TrimSpace(effort)) {
-	case "", "low", "medium", "high", "xhigh":
-		return true
-	default:
-		return false
 	}
 }
 
@@ -74,7 +71,7 @@ func ResolveEffectivePolicy(
 	if cli == "" {
 		return EffectivePolicy{}, fmt.Errorf("bot %q has empty runtime.cli", bot.ID)
 	}
-	if cfg != nil && len(cfg.EnabledCLIs) > 0 {
+	if cfg != nil {
 		enabled := false
 		for _, c := range cfg.EnabledCLIs {
 			if strings.TrimSpace(c) == cli {
@@ -95,7 +92,6 @@ func ResolveEffectivePolicy(
 		CLIPermission:      strings.TrimSpace(bot.Permissions.CLIPermission),
 		WorkspaceMode:      strings.TrimSpace(bot.Workspace.Mode),
 		EmitTasks:          bot.Permissions.Actions.EmitTasks,
-		Network:            bot.Permissions.Actions.Network,
 		NotifyOwner:        bot.Permissions.Actions.NotifyOwner,
 		ApprovalOnStart:    bot.Permissions.Approval.OnStart,
 		ApprovalOnComplete: bot.Permissions.Approval.OnComplete,
@@ -147,12 +143,6 @@ func ResolveEffectivePolicy(
 			}
 			eff.EmitTasks = *grant.EmitTasks
 		}
-		if grant.Network != nil {
-			if *grant.Network && !eff.Network {
-				return EffectivePolicy{}, fmt.Errorf("task grant cannot enable network when bot disallows it")
-			}
-			eff.Network = *grant.Network
-		}
 		if grant.ApprovalOnStart != nil {
 			if !*grant.ApprovalOnStart && eff.ApprovalOnStart {
 				return EffectivePolicy{}, fmt.Errorf("task grant cannot disable bot approval.on_start")
@@ -167,20 +157,32 @@ func ResolveEffectivePolicy(
 		}
 	}
 
-	// Readonly/none workspaces never allow elevated write CLI permissions.
-	if (eff.WorkspaceMode == WorkspaceNone || eff.WorkspaceMode == WorkspaceReadOnly) && eff.CLIPermission != "default" {
-		eff.CLIPermission = "default"
+	// WorkspaceNone has no repository workspace and caps permissions at "default"
+	// (never elevating "read-only" to "default").
+	// WorkspaceReadOnly and WorkspaceInheritWorktree never permit "full-access".
+	if eff.WorkspaceMode == WorkspaceNone {
+		defaultRank, _ := cliPermRank(CLIPermDefault)
+		if curRank, ok := cliPermRank(eff.CLIPermission); ok && curRank > defaultRank {
+			eff.CLIPermission = CLIPermDefault
+		}
+	}
+	if (eff.WorkspaceMode == WorkspaceReadOnly || eff.WorkspaceMode == WorkspaceInheritWorktree) &&
+		eff.CLIPermission == CLIPermFullAccess {
+		eff.CLIPermission = CLIPermDefault
 	}
 
 	if override != nil {
 		if m := strings.TrimSpace(override.Model); m != "" {
+			if strings.ContainsAny(m, "\x00\r\n") || len(m) > 256 {
+				return EffectivePolicy{}, fmt.Errorf("invalid runtime override model identifier")
+			}
 			eff.Model = m
 		}
 		if e := strings.TrimSpace(override.Effort); e != "" {
-			if !isValidEffort(e) {
-				return EffectivePolicy{}, fmt.Errorf("invalid runtime override effort %q", e)
+			if rpcErr := guard.ValidateEffort(e); rpcErr != nil {
+				return EffectivePolicy{}, fmt.Errorf("invalid runtime override effort %q: %s", e, rpcErr.Message)
 			}
-			eff.Effort = strings.ToLower(e)
+			eff.Effort = e
 		}
 	}
 
@@ -189,7 +191,7 @@ func ResolveEffectivePolicy(
 		if eff.CLIPermission == "full-access" && !pol.AllowFullAccess {
 			return EffectivePolicy{}, fmt.Errorf("cli_permission=full-access forbidden by machine cli_policies[%q]", cli)
 		}
-		if eff.AgentMode != "" && guard.IsFullAccessAgentMode(eff.AgentMode) && !pol.AllowFullAccess {
+		if eff.AgentMode != "" && clidesc.IsPrivilegedAgentMode(cli, eff.AgentMode) && !pol.AllowFullAccess {
 			return EffectivePolicy{}, fmt.Errorf("agent_mode %q forbidden when allow_full_access=false", eff.AgentMode)
 		}
 		if eff.Model != "" && len(pol.AllowedModels) > 0 {

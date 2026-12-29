@@ -1,0 +1,790 @@
+name: Dev Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      core_unix:
+        description: "Core Unix (macOS/Linux) Go+Web release tarballs"
+        default: auto
+        type: choice
+        options:
+          - auto
+          - "true"
+          - "false"
+      desktop_darwin:
+        description: "macOS Desktop Companion (darwin-arm64)"
+        default: auto
+        type: choice
+        options:
+          - auto
+          - "true"
+          - "false"
+      desktop_linux:
+        description: "Linux Desktop Companion (linux-amd64)"
+        default: auto
+        type: choice
+        options:
+          - auto
+          - "true"
+          - "false"
+      desktop_windows:
+        description: "Windows self-contained Desktop (windows-amd64)"
+        default: auto
+        type: choice
+        options:
+          - auto
+          - "true"
+          - "false"
+      run_verification:
+        description: "Run Go & TypeScript verification before publishing (already gated on PR CI)"
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-build
+  cancel-in-progress: false
+
+jobs:
+  changes:
+    name: Detect Per-Platform Build Requirements
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      core_unix: ${{ steps.detect.outputs.core_unix }}
+      desktop_darwin: ${{ steps.detect.outputs.desktop_darwin }}
+      desktop_linux: ${{ steps.detect.outputs.desktop_linux }}
+      desktop_windows: ${{ steps.detect.outputs.desktop_windows }}
+      build_version: ${{ steps.detect.outputs.build_version }}
+      build_time: ${{ steps.detect.outputs.build_time }}
+      short_sha: ${{ steps.detect.outputs.short_sha }}
+      commit_sha: ${{ steps.detect.outputs.commit_sha }}
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine per-platform build plan
+        id: detect
+        env:
+          INPUT_CORE_UNIX: ${{ inputs.core_unix || 'auto' }}
+          INPUT_DESKTOP_DARWIN: ${{ inputs.desktop_darwin || 'auto' }}
+          INPUT_DESKTOP_LINUX: ${{ inputs.desktop_linux || 'auto' }}
+          INPUT_DESKTOP_WINDOWS: ${{ inputs.desktop_windows || 'auto' }}
+          REPO_SLUG: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          META_DIR="$(mktemp -d)"
+          trap 'rm -rf "${META_DIR}"' EXIT
+
+          ASSETS_FILE="${META_DIR}/existing-assets.txt"
+          MANIFEST_FILE="${META_DIR}/manifest.json"
+          BUILDS_FILE="${META_DIR}/desktop-builds.json"
+
+          gh release view dev-latest --repo "${REPO_SLUG}" --json assets --jq '.assets[].name' \
+            > "${ASSETS_FILE}" 2>/dev/null || : > "${ASSETS_FILE}"
+
+          if grep -Fxq "manifest.json" "${ASSETS_FILE}"; then
+            gh release download dev-latest --repo "${REPO_SLUG}" \
+              --pattern manifest.json --output "${MANIFEST_FILE}" 2>/dev/null || rm -f "${MANIFEST_FILE}"
+          fi
+          if grep -Fxq "desktop-builds.json" "${ASSETS_FILE}"; then
+            gh release download dev-latest --repo "${REPO_SLUG}" \
+              --pattern desktop-builds.json --output "${BUILDS_FILE}" 2>/dev/null || rm -f "${BUILDS_FILE}"
+          fi
+
+          EXISTING_ASSETS_FILE="${ASSETS_FILE}" \
+          MANIFEST_JSON_PATH="${MANIFEST_FILE}" \
+          DESKTOP_BUILDS_JSON_PATH="${BUILDS_FILE}" \
+            ./scripts/dev-build-detect-changes.sh
+
+  test:
+    name: Go & TypeScript Verification
+    needs: [changes]
+    if: inputs.run_verification == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go & Node workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Verify Go & TypeScript
+        uses: ./.github/actions/verify-go-ts
+
+  build-desktop-darwin:
+    name: Build Desktop Companion (darwin-arm64)
+    needs: [changes]
+    if: needs.changes.outputs.desktop_darwin == 'true'
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    outputs:
+      signed_core_darwin: ${{ steps.core_sign.outputs.signed_core_darwin }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup desktop toolchain
+        uses: ./.github/actions/setup-desktop-toolchain
+        with:
+          setup-go: "true"
+
+      - name: Install workspace dependencies & build embedded Web UI
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: Build bundled macOS sidecars (hydra-hub, hydra-agent-server, hydra)
+        uses: ./.github/actions/build-sidecars
+        with:
+          goos: darwin
+          goarch: arm64
+          triple: aarch64-apple-darwin
+          channel: dev
+          version: ${{ needs.changes.outputs.build_version }}
+          build-time: ${{ needs.changes.outputs.build_time }}
+
+      - name: Install desktop dependencies
+        run: pnpm --dir desktop install --frozen-lockfile
+
+      - name: Test desktop frontend
+        run: pnpm --dir desktop test
+
+      - name: Build desktop frontend
+        run: pnpm --dir desktop build
+
+      - name: Rust clippy (-D warnings)
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Package self-contained desktop companion (darwin-arm64)
+        env:
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+          SHORT_SHA: ${{ needs.changes.outputs.short_sha }}
+          VERSION: ${{ needs.changes.outputs.build_version }}
+          BUILT_AT: ${{ needs.changes.outputs.build_time }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          export HYDRA_COMPANION_VERSION="${VERSION}"
+          ./scripts/package-desktop.sh --binaries-from dist/sidecars --out dist/desktop
+          node -e 'console.log(JSON.stringify({ platform: "darwin-arm64", version: process.env.VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
+            > dist/desktop/build-meta-darwin-arm64.json
+
+      - name: Sign, notarize, and package signed Core darwin-arm64 OTA tarballs
+        id: core_sign
+        uses: ./.github/actions/sign-core-darwin
+        with:
+          apple-certificate: ${{ secrets.APPLE_CERTIFICATE }}
+          apple-certificate-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          apple-signing-identity: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          apple-api-key: ${{ secrets.APPLE_API_KEY }}
+          apple-api-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          apple-api-issuer: ${{ secrets.APPLE_API_ISSUER }}
+          apple-id: ${{ secrets.APPLE_ID }}
+          apple-password: ${{ secrets.APPLE_PASSWORD }}
+          apple-team-id: ${{ secrets.APPLE_TEAM_ID }}
+
+      - name: Upload macOS desktop companion artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-companion-darwin-arm64
+          path: dist/desktop/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload signed Core darwin-arm64 OTA artifact
+        if: steps.core_sign.outputs.signed_core_darwin == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-signed-darwin-arm64
+          path: dist/core-darwin/
+          if-no-files-found: error
+          retention-days: 1
+
+  build-desktop-linux:
+    name: Build Desktop Companion (linux-amd64)
+    needs: [changes]
+    if: needs.changes.outputs.desktop_linux == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup desktop toolchain
+        uses: ./.github/actions/setup-desktop-toolchain
+        with:
+          install-linux-deps: "true"
+          setup-go: "true"
+
+      - name: Install workspace dependencies & build embedded Web UI
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: Build bundled Linux sidecars (hydra-hub, hydra-agent-server, hydra)
+        uses: ./.github/actions/build-sidecars
+        with:
+          goos: linux
+          goarch: amd64
+          triple: x86_64-unknown-linux-gnu
+          channel: dev
+          version: ${{ needs.changes.outputs.build_version }}
+          build-time: ${{ needs.changes.outputs.build_time }}
+
+      - name: Install desktop dependencies
+        run: pnpm --dir desktop install --frozen-lockfile
+
+      - name: Test desktop frontend
+        run: pnpm --dir desktop test
+
+      - name: Build desktop frontend
+        run: pnpm --dir desktop build
+
+      - name: Rust clippy (-D warnings)
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Package self-contained desktop companion (linux-amd64)
+        env:
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+          SHORT_SHA: ${{ needs.changes.outputs.short_sha }}
+          VERSION: ${{ needs.changes.outputs.build_version }}
+          BUILT_AT: ${{ needs.changes.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          export HYDRA_COMPANION_VERSION="${VERSION}"
+          ./scripts/package-desktop.sh --binaries-from dist/sidecars --out dist/desktop
+          node -e 'console.log(JSON.stringify({ platform: "linux-amd64", version: process.env.VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
+            > dist/desktop/build-meta-linux-amd64.json
+
+      - name: Upload Linux desktop companion artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-companion-linux-amd64
+          path: dist/desktop/
+          if-no-files-found: error
+          retention-days: 1
+
+  build-desktop-windows:
+    name: Build Desktop Self-Contained (windows-amd64)
+    needs: [changes]
+    if: needs.changes.outputs.desktop_windows == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup desktop toolchain
+        uses: ./.github/actions/setup-desktop-toolchain
+        with:
+          setup-go: "true"
+
+      - name: Install workspace dependencies & build embedded Web UI
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: Native Windows Go security & runtime tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: |
+          set -euo pipefail
+          go test \
+            ./internal/fssec/... \
+            ./internal/hub/store/... \
+            ./internal/agent/store/... \
+            ./internal/agent/config/... \
+            ./internal/agent/guard/... \
+            ./internal/agent/procutil/... \
+            ./internal/agent/fspolicy/... \
+            ./internal/agent/files/... \
+            ./internal/agent/runtime \
+            ./internal/agent/adapters/... \
+            ./internal/agent/accounts/... \
+            ./internal/agent/skillsmgr/... \
+            ./internal/tailscale/... \
+            ./internal/agent/hubdial/... \
+            ./cmd/hub/...
+
+      - name: Build bundled Windows sidecars (hydra-hub & hydra-agent-server)
+        uses: ./.github/actions/build-sidecars
+        with:
+          goos: windows
+          goarch: amd64
+          triple: x86_64-pc-windows-msvc
+          channel: dev
+          version: ${{ needs.changes.outputs.build_version }}
+          build-time: ${{ needs.changes.outputs.build_time }}
+          out-dir: desktop/src-tauri/binaries
+          smoke-check: "false"
+
+      - name: Install, test & build desktop frontend
+        run: |
+          set -euo pipefail
+          pnpm --dir desktop install --frozen-lockfile
+          pnpm --dir desktop test
+          pnpm --dir desktop build
+
+      - name: Rust clippy (-D warnings)
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Package self-contained Windows NSIS installer
+        env:
+          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+          SHORT_SHA: ${{ needs.changes.outputs.short_sha }}
+          VERSION: ${{ needs.changes.outputs.build_version }}
+          BUILT_AT: ${{ needs.changes.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          export HYDRA_COMPANION_VERSION="${VERSION}"
+          ./scripts/package-desktop.sh --out dist/desktop
+          node -e 'console.log(JSON.stringify({ platform: "windows-amd64", version: process.env.VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
+            > dist/desktop/build-meta-windows-amd64.json
+
+      - name: Upload Windows desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-companion-windows-amd64
+          path: dist/desktop/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-dev:
+    name: Build & Publish dev-latest Pre-release (Core Unix)
+    needs: [changes, test, build-desktop-darwin]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.repository == '66Ronghua99/Hydra' &&
+      needs.changes.result == 'success' &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped') &&
+      needs.changes.outputs.core_unix == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: dev-build-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go & Node workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Build multi-platform dev artifacts
+        id: build
+        env:
+          REPO_SLUG: ${{ github.repository }}
+          VERSION: ${{ needs.changes.outputs.build_version }}
+          HYDRA_BUILD_TIME: ${{ needs.changes.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          ./scripts/build-release.sh \
+            --channel dev \
+            --version "${VERSION}" \
+            --tag dev-latest \
+            --repo "${REPO_SLUG}" \
+            --out dist/dev
+
+      - name: Download signed Core darwin-arm64 OTA artifact
+        if: needs.build-desktop-darwin.result == 'success' && needs.build-desktop-darwin.outputs.signed_core_darwin == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: core-signed-darwin-arm64
+          path: dist/core-darwin-in
+
+      - name: Overlay signed Core darwin-arm64 tarballs & recalculate checksums/manifest
+        if: needs.build-desktop-darwin.result == 'success' && needs.build-desktop-darwin.outputs.signed_core_darwin == 'true'
+        run: ./scripts/overlay-signed-core-darwin.sh dist/core-darwin-in dist/dev
+
+      - name: Upload core artifacts and update dev-latest Pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.build.outputs.version }}
+          TARGET_SHA: ${{ needs.changes.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$(mktemp)"
+          trap 'rm -f "${NOTES_FILE}"' EXIT
+          python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["notes"])' dist/dev/manifest.json > "${NOTES_FILE}"
+
+          if gh release view dev-latest >/dev/null 2>&1; then
+            # Two-phase upload: land all binary archives & scripts before metadata so
+            # clients never observe new checksums.txt/manifest.json paired with stale tarballs.
+            gh release upload dev-latest dist/dev/*.tar.gz dist/dev/uninstall.sh --clobber
+            gh release upload dev-latest dist/dev/checksums.txt dist/dev/manifest.json --clobber
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f dev-latest HEAD
+            git push origin refs/tags/dev-latest --force
+
+            gh release edit dev-latest \
+              --prerelease \
+              --title "Hydra Dev Build (${VERSION})" \
+              --notes-file "${NOTES_FILE}" \
+              --target "${TARGET_SHA}"
+          else
+            gh release create dev-latest \
+              dist/dev/*.tar.gz \
+              dist/dev/uninstall.sh \
+              --prerelease \
+              --title "Hydra Dev Build (${VERSION})" \
+              --notes-file "${NOTES_FILE}" \
+              --target "${TARGET_SHA}"
+            gh release upload dev-latest \
+              dist/dev/checksums.txt \
+              dist/dev/manifest.json \
+              --clobber
+          fi
+
+  publish-dev-desktop:
+    name: Publish dev-latest Desktop Companion (Per-Platform Safe Merge)
+    needs: [changes, test, publish-dev, build-desktop-darwin, build-desktop-linux, build-desktop-windows]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.repository == '66Ronghua99/Hydra' &&
+      needs.changes.result == 'success' &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped') &&
+      (needs.publish-dev.result == 'success' || needs.publish-dev.result == 'skipped') &&
+      (
+        needs.build-desktop-darwin.result == 'success' ||
+        needs.build-desktop-linux.result == 'success' ||
+        needs.build-desktop-windows.result == 'success'
+      )
+    runs-on: ubuntu-latest
+    concurrency:
+      group: dev-build-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS desktop artifact
+        if: needs.build-desktop-darwin.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-companion-darwin-arm64
+          path: dist/desktop-in/darwin-arm64
+
+      - name: Download Linux desktop artifact
+        if: needs.build-desktop-linux.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-companion-linux-amd64
+          path: dist/desktop-in/linux-amd64
+
+      - name: Download Windows desktop artifact
+        if: needs.build-desktop-windows.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: desktop-companion-windows-amd64
+          path: dist/desktop-in/windows-amd64
+
+      - name: Assemble, verify, and safely merge per-platform checksums & desktop-builds.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_SLUG: ${{ github.repository }}
+          BUILT_DARWIN: ${{ needs.build-desktop-darwin.result == 'success' }}
+          BUILT_LINUX: ${{ needs.build-desktop-linux.result == 'success' }}
+          BUILT_WINDOWS: ${{ needs.build-desktop-windows.result == 'success' }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/desktop-out dist/desktop-existing
+
+          EXISTING_ASSETS="$(gh release view dev-latest --repo "${REPO_SLUG}" --json assets --jq '.assets[].name')"
+
+          EXISTING_CHECKSUMS=""
+          EXISTING_BUILDS=""
+          if [[ "${BUILT_DARWIN}" != "true" || "${BUILT_LINUX}" != "true" || "${BUILT_WINDOWS}" != "true" ]]; then
+            gh release download dev-latest \
+              --repo "${REPO_SLUG}" \
+              --pattern hydra-companion-checksums.txt \
+              --output dist/desktop-existing/hydra-companion-checksums.txt
+            EXISTING_CHECKSUMS="dist/desktop-existing/hydra-companion-checksums.txt"
+
+            if printf '%s\n' "${EXISTING_ASSETS}" | grep -Fxq "desktop-builds.json"; then
+              gh release download dev-latest \
+                --repo "${REPO_SLUG}" \
+                --pattern desktop-builds.json \
+                --output dist/desktop-existing/desktop-builds.json
+              EXISTING_BUILDS="dist/desktop-existing/desktop-builds.json"
+            fi
+          fi
+
+          python3 - "${EXISTING_CHECKSUMS}" "${EXISTING_BUILDS}" <<'PYEOF'
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import sys
+
+          existing_checksums_path = sys.argv[1]
+          existing_builds_path = sys.argv[2]
+
+          in_root = "dist/desktop-in"
+          out_root = "dist/desktop-out"
+
+          PLATFORMS = {
+              "darwin-arm64": {
+                  "built": os.environ.get("BUILT_DARWIN") == "true",
+                  "assets": [
+                      "hydra-companion-darwin-arm64.dmg",
+                      "hydra-companion-darwin-arm64.app.tar.gz",
+                  ],
+                  "primary": "hydra-companion-darwin-arm64.app.tar.gz",
+                  "checksums": "checksums-darwin-arm64.sha256",
+                  "meta": "build-meta-darwin-arm64.json",
+              },
+              "linux-amd64": {
+                  "built": os.environ.get("BUILT_LINUX") == "true",
+                  "assets": [
+                      "hydra-companion-linux-amd64.deb",
+                  ],
+                  "primary": "hydra-companion-linux-amd64.deb",
+                  "checksums": "checksums-linux-amd64.sha256",
+                  "meta": "build-meta-linux-amd64.json",
+              },
+              "windows-amd64": {
+                  "built": os.environ.get("BUILT_WINDOWS") == "true",
+                  "assets": [
+                      "hydra-windows-amd64-setup.exe",
+                  ],
+                  "primary": "hydra-windows-amd64-setup.exe",
+                  "checksums": "checksums-windows-amd64.sha256",
+                  "meta": "build-meta-windows-amd64.json",
+              },
+          }
+
+          line_re = re.compile(r"^([0-9a-f]{64})  (\S+)$")
+          commit_re = re.compile(r"^[0-9a-f]{7,40}$")
+          version_re = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+
+          def load_checksums(path):
+              out = {}
+              with open(path, "r", encoding="utf-8") as fh:
+                  for raw in fh:
+                      s = raw.strip()
+                      if not s:
+                          continue
+                      m = line_re.match(s)
+                      if not m:
+                          raise SystemExit(f"Malformed checksum line in {path}: {s!r}")
+                      out[m.group(2)] = m.group(1)
+              return out
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as fh:
+                  while True:
+                      chunk = fh.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      h.update(chunk)
+              return h.hexdigest()
+
+          checksum_entries = {}
+          if existing_checksums_path:
+              checksum_entries.update(load_checksums(existing_checksums_path))
+
+          builds_platforms = {}
+          if existing_builds_path:
+              with open(existing_builds_path, "r", encoding="utf-8") as fh:
+                  existing_doc = json.load(fh)
+              if existing_doc.get("schema_version") != 1 or not isinstance(existing_doc.get("platforms"), dict):
+                  raise SystemExit("Existing desktop-builds.json has invalid schema")
+              for plat_key, entry in existing_doc["platforms"].items():
+                  if plat_key in PLATFORMS and isinstance(entry, dict):
+                      builds_platforms[plat_key] = entry
+
+          upload_files = []
+          built_count = 0
+
+          for plat_key, spec in PLATFORMS.items():
+              if not spec["built"]:
+                  for asset_name in spec["assets"]:
+                      if asset_name not in checksum_entries:
+                          raise SystemExit(
+                              f"Skipped platform '{plat_key}' missing existing checksum entry for '{asset_name}'"
+                          )
+                  continue
+
+              built_count += 1
+              plat_dir = os.path.join(in_root, plat_key)
+              frag_path = os.path.join(plat_dir, spec["checksums"])
+              meta_path = os.path.join(plat_dir, spec["meta"])
+
+              if not os.path.isfile(frag_path):
+                  raise SystemExit(f"Missing checksum fragment for built platform '{plat_key}': {frag_path}")
+              if not os.path.isfile(meta_path):
+                  raise SystemExit(f"Missing build metadata for built platform '{plat_key}': {meta_path}")
+
+              frag_entries = load_checksums(frag_path)
+              expected_asset_set = set(spec["assets"])
+              if set(frag_entries.keys()) != expected_asset_set:
+                  raise SystemExit(
+                      f"Checksum fragment mismatch for '{plat_key}': got {sorted(frag_entries.keys())}, expected {sorted(expected_asset_set)}"
+                  )
+
+              with open(meta_path, "r", encoding="utf-8") as fh:
+                  meta = json.load(fh)
+              version = str(meta.get("version", "")).strip()
+              commit = str(meta.get("commit", "")).strip().lower()
+              built_at = str(meta.get("built_at", "")).strip()
+              if meta.get("platform") != plat_key:
+                  raise SystemExit(f"Metadata platform mismatch in {meta_path}: {meta.get('platform')!r}")
+              if not version_re.match(version):
+                  raise SystemExit(f"Invalid version in {meta_path}: {version!r}")
+              if not commit_re.match(commit):
+                  raise SystemExit(f"Invalid commit in {meta_path}: {commit!r}")
+              if not built_at:
+                  raise SystemExit(f"Missing built_at in {meta_path}")
+
+              plat_asset_hashes = {}
+              for asset_name in spec["assets"]:
+                  src_bin = os.path.join(plat_dir, asset_name)
+                  if not os.path.isfile(src_bin) or os.path.getsize(src_bin) == 0:
+                      raise SystemExit(f"Missing or empty built asset '{src_bin}'")
+                  actual_sha = sha256_file(src_bin)
+                  if actual_sha != frag_entries[asset_name]:
+                      raise SystemExit(
+                          f"SHA-256 mismatch for '{asset_name}': file={actual_sha}, fragment={frag_entries[asset_name]}"
+                      )
+                  dst_bin = os.path.join(out_root, asset_name)
+                  shutil.copy2(src_bin, dst_bin)
+                  upload_files.append(dst_bin)
+                  checksum_entries[asset_name] = actual_sha
+                  plat_asset_hashes[asset_name] = actual_sha
+
+              builds_platforms[plat_key] = {
+                  "version": version,
+                  "commit": commit,
+                  "sha256": plat_asset_hashes[spec["primary"]],
+                  "asset": spec["primary"],
+                  "assets": plat_asset_hashes,
+                  "built_at": built_at,
+              }
+
+          if built_count == 0:
+              raise SystemExit("Refusing to publish: zero desktop platforms were built")
+
+          all_required_assets = [a for spec in PLATFORMS.values() for a in spec["assets"]]
+          missing = [a for a in all_required_assets if a not in checksum_entries]
+          if missing:
+              raise SystemExit(f"Merged hydra-companion-checksums.txt missing required entries: {missing}")
+
+          for plat_key, entry in list(builds_platforms.items()):
+              primary = entry.get("asset")
+              if primary not in checksum_entries or entry.get("sha256") != checksum_entries[primary]:
+                  raise SystemExit(
+                      f"desktop-builds.json invariant violation for '{plat_key}': sha256 does not match hydra-companion-checksums.txt"
+                  )
+
+          checksums_out = os.path.join(out_root, "hydra-companion-checksums.txt")
+          with open(checksums_out, "w", encoding="utf-8", newline="\n") as out:
+              for name in sorted(checksum_entries.keys()):
+                  out.write(f"{checksum_entries[name]}  {name}\n")
+
+          builds_out = os.path.join(out_root, "desktop-builds.json")
+          with open(builds_out, "w", encoding="utf-8", newline="\n") as out:
+              json.dump(
+                  {
+                      "schema_version": 1,
+                      "platforms": {k: builds_platforms[k] for k in sorted(builds_platforms.keys())},
+                  },
+                  out,
+                  indent=2,
+              )
+              out.write("\n")
+
+          upload_list_out = os.path.join(out_root, "upload-list.txt")
+          with open(upload_list_out, "w", encoding="utf-8", newline="\n") as out:
+              for path in upload_files:
+                  out.write(f"{path}\n")
+          PYEOF
+
+          echo "=== Merged hydra-companion-checksums.txt ==="
+          cat dist/desktop-out/hydra-companion-checksums.txt
+          echo "=== Merged desktop-builds.json ==="
+          cat dist/desktop-out/desktop-builds.json
+          echo "=== Verified binaries queued for upload ==="
+          cat dist/desktop-out/upload-list.txt
+
+      - name: Upload Desktop Companion installers & metadata to dev-latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mapfile -t UPLOAD_FILES < dist/desktop-out/upload-list.txt
+          if [[ "${#UPLOAD_FILES[@]}" -eq 0 ]]; then
+            echo "Error: upload-list.txt is empty" >&2
+            exit 1
+          fi
+          gh release upload dev-latest \
+            --repo "${REPO_SLUG}" \
+            "${UPLOAD_FILES[@]}" \
+            --clobber
+          gh release upload dev-latest \
+            --repo "${REPO_SLUG}" \
+            dist/desktop-out/hydra-companion-checksums.txt \
+            dist/desktop-out/desktop-builds.json \
+            --clobber

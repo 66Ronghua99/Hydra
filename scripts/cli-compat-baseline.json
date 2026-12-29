@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-27",
+  "skipped_proprietary_clis": {
+    "agy": {
+      "display_name": "AGY (Antigravity)",
+      "reason": "Proprietary installer (antigravity.google) with no public npm/PyPI registry; skipped by automated public sentinel."
+    }
+  },
+  "clis": {
+    "codex": {
+      "display_name": "Codex",
+      "registry": "npm",
+      "package": "@openai/codex",
+      "binary": "codex",
+      "baseline_version": "0.180.0",
+      "version_args": ["--version"],
+      "help_args": ["app-server", "--help"],
+      "required_help_flags": ["--stdio"],
+      "probe_type": "codex-app-server",
+      "probe_args": ["app-server", "--stdio"]
+    },
+    "omp": {
+      "display_name": "OMP",
+      "registry": "npm",
+      "package": "@oh-my-pi/pi-coding-agent",
+      "binary": "omp",
+      "baseline_version": "19.8.15",
+      "version_args": ["--version"],
+      "help_args": ["--help"],
+      "required_help_flags": ["acp"],
+      "probe_type": "acp",
+      "probe_args": ["acp"]
+    },
+    "kimi-code": {
+      "display_name": "Kimi Code",
+      "registry": "installer",
+      "package": "code.kimi.com/kimi-code",
+      "installer_unix": "https://code.kimi.com/kimi-code/install.sh",
+      "binary": "kimi",
+      "baseline_version": "2.10.0",
+      "version_args": ["--version"],
+      "help_args": ["--help"],
+      "required_help_flags": ["acp"],
+      "probe_type": "acp",
+      "probe_args": ["acp"]
+    },
+    "opencode": {
+      "display_name": "OpenCode",
+      "registry": "npm",
+      "package": "@opencode/cli",
+      "binary": "opencode",
+      "baseline_version": "2.6.7",
+      "version_args": ["--version"],
+      "help_args": ["--help"],
+      "required_help_flags": ["acp"],
+      "probe_type": "acp",
+      "probe_args": ["acp"]
+    },
+    "qwen-code": {
+      "display_name": "Qwen Code",
+      "registry": "npm",
+      "package": "@qwen-code/qwen-code",
+      "binary": "qwen",
+      "baseline_version": "0.32.0",
+      "version_args": ["--version"],
+      "help_args": ["--help"],
+      "required_help_flags": ["--acp"],
+      "probe_type": "acp",
+      "probe_args": ["--acp"]
+    },
+    "claude": {
+      "display_name": "Claude Code",
+      "registry": "npm",
+      "package": "@anthropic-ai/claude-code",
+      "binary": "claude",
+      "baseline_version": "2.1.358",
+      "version_args": ["--version"],
+      "help_args": ["--help"],
+      "required_help_flags": [
+        "--input-format",
+        "--output-format",
+        "--include-partial-messages",
+        "--permission-mode",
+        "--resume",
+        "--session-id",
+        "--effort",
+        "--add-dir",
+        "--model"
+      ],
+      "hidden_runtime_flags_verified_by_probe": [
+        "--permission-prompt-tool"
+      ],
+      "probe_type": "claude-stream-json",
+      "probe_args": [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio"
+      ]
+    }
+  }
+}

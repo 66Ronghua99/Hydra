@@ -1,12 +1,15 @@
 import React, { useState } from "react";
-import type { ACtrlsClient } from "@actrls/protocol";
+import { Languages } from "lucide-react";
+import type { HydraClient } from "@hydra/protocol";
+import { useTranslation } from "../i18n/index.js";
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   onLoggedIn: (meta: { vault_salt: string; owner_pubkey: string }) => void;
 }
 
 export function LoginView({ client, onLoggedIn }: Props) {
+  const { t, locale, toggleLocale } = useTranslation();
   const [password, setPassword] = useState("");
   const [totp, setTotp] = useState("");
   const [recovery, setRecovery] = useState("");
@@ -31,47 +34,60 @@ export function LoginView({ client, onLoggedIn }: Props) {
       setRecovery("");
       onLoggedIn({ vault_salt: res.vault_salt, owner_pubkey: res.owner_pubkey });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Login failed");
+      setError(err instanceof Error ? err.message : t("login.failed"));
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="min-h-dvh flex items-center justify-center p-4 bg-[#090A0D]">
+    <div className="min-h-dvh flex items-center justify-center p-4 bg-canvas">
       <form
         onSubmit={submit}
-        className="w-full max-w-sm rounded-2xl border border-white/[0.08] bg-[#111318] p-6 space-y-4 shadow-2xl"
+        className="w-full max-w-sm rounded-2xl border border-line bg-surface p-6 space-y-4 shadow-2xl"
       >
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight text-zinc-100">ACtrls</h1>
-          <p className="text-xs text-zinc-500 mt-0.5">Personal Coding Agent Control Plane</p>
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h1 className="text-lg font-semibold tracking-tight text-fg">Hydra</h1>
+            <p className="text-xs text-fg-muted mt-0.5">{t("login.tagline")}</p>
+          </div>
+          <button
+            type="button"
+            data-testid="login-locale-toggle"
+            onClick={toggleLocale}
+            aria-label={t("locale.toggleAria")}
+            title={t("locale.switchTo", { lang: locale === "zh-CN" ? "English" : "简体中文" })}
+            className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface-subtle hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg transition shrink-0"
+          >
+            <Languages className="h-3.5 w-3.5" />
+            <span>{locale === "zh-CN" ? "EN" : "中文"}</span>
+          </button>
         </div>
 
         {error && (
           <div
             role="alert"
-            className="rounded-lg bg-rose-950/40 border border-rose-500/30 px-3 py-2 text-xs text-rose-200"
+            className="rounded-lg bg-danger-subtle border border-danger-line px-3 py-2 text-xs text-danger"
           >
             {error}
           </div>
         )}
 
         <label className="block space-y-1.5">
-          <span className="text-[11px] font-medium text-zinc-400">Owner Password</span>
+          <span className="text-[11px] font-medium text-fg-muted">{t("login.ownerPassword")}</span>
           <input
             type="password"
             required
             autoComplete="current-password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm text-zinc-100 focus:border-white/25 focus:outline-none"
+            className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
           />
         </label>
 
         {!useRecovery ? (
           <label className="block space-y-1.5">
-            <span className="text-[11px] font-medium text-zinc-400">6-Digit TOTP Code</span>
+            <span className="text-[11px] font-medium text-fg-muted">{t("login.totpCode")}</span>
             <input
               type="text"
               inputMode="numeric"
@@ -81,12 +97,12 @@ export function LoginView({ client, onLoggedIn }: Props) {
               value={totp}
               onChange={(e) => setTotp(e.target.value)}
               placeholder="123456"
-              className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm tracking-widest tabular-nums text-zinc-100 focus:border-white/25 focus:outline-none"
+              className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm tracking-widest tabular-nums text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
             />
           </label>
         ) : (
           <label className="block space-y-1.5">
-            <span className="text-[11px] font-medium text-zinc-400">Single-Use Recovery Code</span>
+            <span className="text-[11px] font-medium text-fg-muted">{t("login.recoveryCode")}</span>
             <input
               type="text"
               required
@@ -94,27 +110,27 @@ export function LoginView({ client, onLoggedIn }: Props) {
               value={recovery}
               onChange={(e) => setRecovery(e.target.value)}
               placeholder="ABCDE-12345"
-              className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm font-mono text-zinc-100 focus:border-white/25 focus:outline-none"
+              className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm font-mono text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
             />
           </label>
         )}
 
         <label className="block space-y-1.5">
-          <span className="text-[11px] font-medium text-zinc-400">Device Name</span>
+          <span className="text-[11px] font-medium text-fg-muted">{t("login.deviceName")}</span>
           <input
             type="text"
             value={deviceLabel}
             onChange={(e) => setDeviceLabel(e.target.value)}
-            className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm text-zinc-100 focus:border-white/25 focus:outline-none"
+            className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
           />
         </label>
 
         <button
           type="submit"
           disabled={loading}
-          className="w-full rounded-lg bg-zinc-100 hover:bg-white disabled:opacity-40 py-2.5 text-sm font-semibold text-zinc-950 transition"
+          className="w-full rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 py-2.5 text-sm font-semibold text-accent-fg transition"
         >
-          {loading ? "Signing in..." : "Sign In"}
+          {loading ? t("login.signingIn") : t("login.signIn")}
         </button>
 
         <button
@@ -123,9 +139,9 @@ export function LoginView({ client, onLoggedIn }: Props) {
             setError("");
             setUseRecovery((v) => !v);
           }}
-          className="w-full text-center text-xs text-zinc-500 hover:text-zinc-200 transition"
+          className="w-full text-center text-xs text-fg-muted hover:text-fg transition"
         >
-          {useRecovery ? "Use Authenticator TOTP instead" : "Lost authenticator? Use recovery code"}
+          {useRecovery ? t("login.useTotpInstead") : t("login.useRecoveryInstead")}
         </button>
       </form>
     </div>

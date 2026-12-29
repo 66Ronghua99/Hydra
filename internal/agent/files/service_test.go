@@ -3,19 +3,21 @@ package files
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"unicode/utf8"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 func newTestService(t *testing.T, allowedRoots ...string) *Service {
@@ -222,11 +224,10 @@ func TestFileServiceSecurityAndRead(t *testing.T) {
 	}
 
 	// 14. FIFO (non-regular file) rejected without hanging
-	if runtime.GOOS != "windows" {
-		fifoPath := filepath.Join(proj, "pipe.fifo")
-		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
-			t.Fatalf("mkfifo: %v", err)
-		}
+	fifoPath := filepath.Join(proj, "pipe.fifo")
+	if supported, err := createTestFIFO(fifoPath); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	} else if supported {
 		if _, rpcErr := svc.ReadFile(proj, "pipe.fifo"); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
 			t.Fatalf("expected FIFO read rejected with ERR_BAD_REQUEST, got %v", rpcErr)
 		}
@@ -551,6 +552,7 @@ func TestListDirsSecurityAndMetadata(t *testing.T) {
 		"Alpha/.git",
 		".hidden-dir",
 		".ssh",
+		".hydra",
 		".actrl",
 		"credentials",
 		".envdir",
@@ -619,7 +621,7 @@ func TestListDirsSecurityAndMetadata(t *testing.T) {
 	if !names[".hidden-dir"] {
 		t.Fatalf("expected .hidden-dir visible when showHidden=true, got %+v", respHidden.Entries)
 	}
-	for _, forbidden := range []string{".ssh", ".actrl", ".envdir", "credentials", "escape-link", "ssh-link", "dangling-link", "plain.txt"} {
+	for _, forbidden := range []string{".ssh", ".hydra", ".actrl", ".envdir", "credentials", "escape-link", "ssh-link", "dangling-link", "plain.txt"} {
 		if names[forbidden] {
 			t.Fatalf("expected %q excluded from ListDirs, got %+v", forbidden, respHidden.Entries)
 		}
@@ -638,6 +640,7 @@ func TestListDirsSecurityAndMetadata(t *testing.T) {
 	for _, forbidden := range []string{
 		outside,
 		filepath.Join(root, ".ssh"),
+		filepath.Join(root, ".hydra"),
 		filepath.Join(root, ".actrl"),
 		filepath.Join(root, "credentials"),
 		filepath.Join(root, ".envdir"),
@@ -658,21 +661,31 @@ func TestListDirsSecurityAndMetadata(t *testing.T) {
 		t.Fatalf("expected ERR_NOT_FOUND for missing dir, got %v", rpcErr)
 	}
 
-	// 5. File viewer (ListTree, ReadFile, GitDiff) rejects "/" and relative project paths.
-	rootSvc := newTestService(t, "/")
-	if _, rpcErr := rootSvc.ListTree("/", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
-		t.Fatalf("expected ListTree('/') blocked with ERR_PATH_FORBIDDEN, got %v", rpcErr)
+	// 5. File viewer (ListTree, ReadFile, GitDiff) rejects filesystem root and relative project paths.
+	fsRoot := "/"
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(root)
+		if vol == "" {
+			vol = "C:"
+		}
+		fsRoot = vol + `\`
+	}
+	rootSvc := newTestService(t, fsRoot)
+	if _, rpcErr := rootSvc.ListTree(fsRoot, "", false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ListTree(%q) blocked with ERR_PATH_FORBIDDEN, got %v", fsRoot, rpcErr)
 	}
 	if _, rpcErr := rootSvc.ListTree("relative/proj", "", false); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
 		t.Fatalf("expected ListTree(relative) rejected with ERR_BAD_REQUEST, got %v", rpcErr)
 	}
-	// ListDirs('/') is allowed and omits sensitive system dirs (/etc, /dev, /proc, /sys).
-	if fsRootResp, rpcErr := rootSvc.ListDirs("/", false); rpcErr != nil {
-		t.Fatalf("expected ListDirs('/') allowed under '/', got %v", rpcErr)
-	} else {
-		for _, e := range fsRootResp.Entries {
-			if e.Name == "etc" || e.Name == "dev" || e.Name == "proc" || e.Name == "sys" {
-				t.Fatalf("ListDirs('/') leaked sensitive system dir %q", e.Name)
+	// ListDirs('/') is allowed on Unix and omits sensitive system dirs (/etc, /dev, /proc, /sys).
+	if runtime.GOOS != "windows" {
+		if fsRootResp, rpcErr := rootSvc.ListDirs("/", false); rpcErr != nil {
+			t.Fatalf("expected ListDirs('/') allowed under '/', got %v", rpcErr)
+		} else {
+			for _, e := range fsRootResp.Entries {
+				if e.Name == "etc" || e.Name == "dev" || e.Name == "proc" || e.Name == "sys" {
+					t.Fatalf("ListDirs('/') leaked sensitive system dir %q", e.Name)
+				}
 			}
 		}
 	}
@@ -698,6 +711,9 @@ func TestListDirsSecurityAndMetadata(t *testing.T) {
 		t.Fatalf("mkdir fakehome/.ssh: %v", err)
 	}
 	t.Setenv("HOME", fakeHome)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", fakeHome)
+	}
 	tildeResp, rpcErr := svc.ListDirs("~/work", false)
 	if rpcErr != nil || !strings.HasSuffix(tildeResp.CurrentPath, filepath.Join("fakehome", "work")) {
 		t.Fatalf("expected ListDirs('~/work') to resolve fakehome/work, got %+v err=%v", tildeResp, rpcErr)
@@ -859,6 +875,91 @@ func TestSearchFilesRankingAndSecurity(t *testing.T) {
 	}
 }
 
+func TestSearchFilesExactSuffixRankingAndSubdirSecrets(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "repo")
+
+	dirs := []string{
+		"episodes/ep01",
+		"episodes/ep02",
+		"episodes/credentials",
+		"episodes/.ssh",
+		"x/ep01",
+	}
+	for _, d := range dirs {
+		if err := os.MkdirAll(filepath.Join(proj, d), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	// Create exact targets and 60 shorter substring decoys (e.g. x/ep01/script-v1.md.00 .. .59)
+	// so naive substring ranking would evict the exact suffix match past limit=5.
+	for _, rel := range []string{
+		"script-v1.md",
+		"script-v1.md.bak",
+		"episodes/ep01/script-v1.md",
+		"episodes/ep02/script-v1.md",
+		"episodes/ep01/.env",
+		"episodes/ep01/.env.local",
+		"episodes/ep01/server.key",
+		"episodes/ep01/credentials.yaml",
+		"episodes/credentials/token.yaml",
+		"episodes/.ssh/id_rsa",
+	} {
+		if err := os.WriteFile(filepath.Join(proj, rel), []byte("body:"+rel), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	for i := 0; i < 60; i++ {
+		decoy := fmt.Sprintf("x/ep01/script-v1.md.%02d", i)
+		if err := os.WriteFile(filepath.Join(proj, decoy), []byte("decoy"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", decoy, err)
+		}
+	}
+
+	svc := newTestService(t, root)
+
+	// 1. Exact path-boundary suffix query ("ep01/script-v1.md") MUST rank episodes/ep01/script-v1.md
+	//    first even with 60 shorter substring decoys and tight limit=5.
+	suffixRes, rpcErr := svc.SearchFiles(proj, "ep01/script-v1.md", 5)
+	if rpcErr != nil {
+		t.Fatalf("SearchFiles suffix: %v", rpcErr)
+	}
+	if len(suffixRes.Entries) == 0 || suffixRes.Entries[0].Path != "episodes/ep01/script-v1.md" {
+		t.Fatalf("expected episodes/ep01/script-v1.md ranked #1, got %+v", suffixRes.Entries)
+	}
+
+	// 2. Bare basename query ("script-v1.md") ranks root exact match first, then both exact subdir matches,
+	//    strictly ahead of script-v1.md.bak and all 60 decoys.
+	bareRes, rpcErr := svc.SearchFiles(proj, "script-v1.md", 5)
+	if rpcErr != nil {
+		t.Fatalf("SearchFiles bare: %v", rpcErr)
+	}
+	if len(bareRes.Entries) < 3 {
+		t.Fatalf("expected at least 3 matches, got %+v", bareRes.Entries)
+	}
+	if bareRes.Entries[0].Path != "script-v1.md" ||
+		bareRes.Entries[1].Path != "episodes/ep01/script-v1.md" ||
+		bareRes.Entries[2].Path != "episodes/ep02/script-v1.md" {
+		t.Fatalf("unexpected bare basename ranking: %+v", bareRes.Entries)
+	}
+
+	// 3. Subdirectory sensitive files MUST NEVER be returned for direct or empty queries.
+	for _, secretQuery := range []string{".env", ".env.local", "server.key", "credentials.yaml", "token.yaml", "id_rsa", "ep01/.env", ""} {
+		res, err := svc.SearchFiles(proj, secretQuery, 50)
+		if err != nil {
+			t.Fatalf("SearchFiles(%q): %v", secretQuery, err)
+		}
+		for _, e := range res.Entries {
+			for _, forbidden := range []string{".env", "server.key", "credentials", "token.yaml", "id_rsa"} {
+				if strings.Contains(e.Path, forbidden) {
+					t.Fatalf("SearchFiles(%q) leaked sensitive file %q", secretQuery, e.Path)
+				}
+			}
+		}
+	}
+}
+
 func TestResolveContextFileHybridAndGuards(t *testing.T) {
 	root := t.TempDir()
 	proj := filepath.Join(root, "repo")
@@ -948,5 +1049,566 @@ func TestResolveContextFileHybridAndGuards(t *testing.T) {
 	}
 	if _, rpcErr := svc.ResolveContextFile(proj, "src/small.go", 4, 2, DefaultContextEmbedBytes); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
 		t.Fatalf("expected ERR_BAD_REQUEST for end_line < start_line, got %v", rpcErr)
+	}
+}
+
+func TestOpenRootStepByStepBlocksIntermediateSymlinkTOCTOU(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "repo")
+	outside := t.TempDir()
+
+	if err := os.MkdirAll(filepath.Join(proj, "sub", "deep"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "stolen.txt"), []byte("secret-outside\n"), 0o600); err != nil {
+		t.Fatalf("write outside: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, "sub", "deep", "ok.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatalf("write ok: %v", err)
+	}
+
+	projReal, err := filepath.EvalSymlinks(proj)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+
+	// Normal step-by-step open succeeds.
+	f, rpcErr := openFileStepByStep(projReal, filepath.Join("sub", "deep", "ok.txt"))
+	if rpcErr != nil {
+		t.Fatalf("expected normal openFileStepByStep to succeed, got %v", rpcErr)
+	}
+	_ = f.Close()
+
+	// Simulate TOCTOU swap: replace intermediate directory "sub" with a symlink to outside.
+	if err := os.RemoveAll(filepath.Join(projReal, "sub")); err != nil {
+		t.Fatalf("remove sub: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(projReal, "sub")); err != nil {
+		t.Fatalf("symlink sub: %v", err)
+	}
+
+	if _, rpcErr := openFileStepByStep(projReal, filepath.Join("sub", "stolen.txt")); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN on intermediate symlink swap in openFileStepByStep, got %v", rpcErr)
+	}
+	if dirRoot, rpcErr := openDirRootStepByStep(projReal, "sub"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		if dirRoot != nil {
+			_ = dirRoot.Close()
+		}
+		t.Fatalf("expected ERR_PATH_FORBIDDEN on intermediate symlink swap in openDirRootStepByStep, got %v", rpcErr)
+	}
+}
+
+func TestGitConfigBlockedEvenWithIncludeIgnored(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "repo")
+	if err := os.MkdirAll(filepath.Join(proj, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, ".git", "config"), []byte("[remote \"origin\"]\n\turl = https://token@example.com/repo.git\n"), 0o600); err != nil {
+		t.Fatalf("write .git/config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatalf("write .git/HEAD: %v", err)
+	}
+
+	svc := newTestService(t, root)
+
+	// Even with includeIgnored=true, .git/config must be omitted from ListTree.
+	entries, rpcErr := svc.ListTree(proj, ".git", true)
+	if rpcErr != nil {
+		t.Fatalf("ListTree(.git, includeIgnored=true): %v", rpcErr)
+	}
+	foundHead := false
+	for _, e := range entries {
+		if e.Name == "config" || e.Path == ".git/config" {
+			t.Fatalf(".git/config must never appear in ListTree even with includeIgnored=true: %+v", entries)
+		}
+		if e.Name == "HEAD" {
+			foundHead = true
+		}
+	}
+	if !foundHead {
+		t.Fatalf("expected .git/HEAD to be listed when includeIgnored=true, got %+v", entries)
+	}
+
+	// Direct ReadFile and ResolveContextFile on .git/config must be blocked.
+	if _, rpcErr := svc.ReadFile(proj, ".git/config"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for ReadFile(.git/config), got %v", rpcErr)
+	}
+	if _, rpcErr := svc.ResolveContextFile(proj, ".git/config", 0, 0, DefaultContextEmbedBytes); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for ResolveContextFile(.git/config), got %v", rpcErr)
+	}
+}
+
+func TestGitDiffRejectsExternalGitDir(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+	root := t.TempDir()
+	proj := filepath.Join(root, "repo")
+	outside := t.TempDir()
+	extGitDir := filepath.Join(outside, "evil-gitdir")
+
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatalf("mkdir proj: %v", err)
+	}
+	if err := os.MkdirAll(extGitDir, 0o755); err != nil {
+		t.Fatalf("mkdir extGitDir: %v", err)
+	}
+	cmd := exec.Command("git", "init", "--bare", extGitDir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare: %v (%s)", err, string(out))
+	}
+	if err := os.WriteFile(filepath.Join(proj, ".git"), []byte("gitdir: "+extGitDir+"\n"), 0o644); err != nil {
+		t.Fatalf("write .git file: %v", err)
+	}
+
+	svc := newTestService(t, root)
+	if _, rpcErr := svc.GitDiff(context.Background(), proj); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ERR_PATH_FORBIDDEN for external gitdir:, got %v", rpcErr)
+	}
+}
+
+func TestListDirsUnrestrictedRootWarningAndAdditiveGlobs(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatalf("mkdir proj: %v", err)
+	}
+
+	// Scoped root: UnrestrictedRootWarning must be false.
+	scopedSvc := newTestService(t, root)
+	resp, rpcErr := scopedSvc.ListDirs(root, false)
+	if rpcErr != nil {
+		t.Fatalf("ListDirs(scoped): %v", rpcErr)
+	}
+	if resp.UnrestrictedRootWarning {
+		t.Fatalf("expected UnrestrictedRootWarning=false for scoped root, got true")
+	}
+
+	// Filesystem root in allowed_roots:
+	// - Unix: UnrestrictedRootWarning must be true.
+	// - Windows ([W-FS-1]): drive roots (C:\) are rejected fail-closed with ERR_PATH_FORBIDDEN.
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(root)
+		if vol == "" {
+			vol = "C:"
+		}
+		driveSvc := newTestService(t, vol+`\`)
+		if _, rpcErr := driveSvc.ListDirs(root, false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected ListDirs under rejected Windows drive root to fail with ERR_PATH_FORBIDDEN, got %v", rpcErr)
+		}
+	} else {
+		unrestrictedSvc := newTestService(t, string(filepath.Separator))
+		uResp, rpcErr := unrestrictedSvc.ListDirs(root, false)
+		if rpcErr != nil {
+			t.Fatalf("ListDirs(unrestricted): %v", rpcErr)
+		}
+		if !uResp.UnrestrictedRootWarning {
+			t.Fatalf("expected UnrestrictedRootWarning=true when filesystem root is allowed")
+		}
+	}
+
+	// Additive secretGlobs must not replace built-in rules, and nil guard fails closed.
+	if err := os.WriteFile(filepath.Join(proj, ".env"), []byte("SECRET=1\n"), 0o600); err != nil {
+		t.Fatalf("write .env: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, "app.secret"), []byte("CUSTOM=1\n"), 0o600); err != nil {
+		t.Fatalf("write app.secret: %v", err)
+	}
+	pub, _, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	g, err := guard.New(&config.Config{
+		MachineID:    "m1",
+		OwnerPubKey:  crypto.EncodePublicKey(pub),
+		Mode:         config.ModeControl,
+		AllowedRoots: []string{root},
+		EnabledCLIs:  []string{"codex"},
+	}, "")
+	if err != nil {
+		t.Fatalf("guard.New: %v", err)
+	}
+	extraSvc := NewService(g, []string{"*.secret"})
+	if _, rpcErr := extraSvc.ReadFile(proj, ".env"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected built-in .env still blocked with extra secretGlobs, got %v", rpcErr)
+	}
+	if _, rpcErr := extraSvc.ReadFile(proj, "app.secret"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected extra *.secret blocked, got %v", rpcErr)
+	}
+
+	nilSvc := NewService(nil, nil)
+	if _, rpcErr := nilSvc.ReadFile(proj, "app.secret"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected nil guard to fail closed on ReadFile, got %v", rpcErr)
+	}
+	if _, rpcErr := nilSvc.ListDirs(root, false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected nil guard to fail closed on ListDirs, got %v", rpcErr)
+	}
+}
+
+func makeAVIFBox(major string, compat ...string) []byte {
+	boxSize := uint32(16 + len(compat)*4)
+	buf := make([]byte, boxSize)
+	binary.BigEndian.PutUint32(buf[0:4], boxSize)
+	copy(buf[4:8], "ftyp")
+	copy(buf[8:12], major)
+	// minor version = 0 at bytes 12..16
+	for i, c := range compat {
+		copy(buf[16+i*4:20+i*4], c)
+	}
+	// Append dummy binary mdat payload
+	return append(buf, 0x00, 0x00, 0x00, 0x08, 'm', 'd', 'a', 't', 0x00, 0xff)
+}
+
+func TestReadFileSafeBinaryMediaAndSVG(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "repo")
+	outside := t.TempDir()
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatalf("mkdir proj: %v", err)
+	}
+
+	validMedia := []struct {
+		name     string
+		data     []byte
+		wantMIME string
+	}{
+		{
+			name:     "sample.png",
+			data:     append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, 0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R', 0xff),
+			wantMIME: "image/png",
+		},
+		{
+			name:     "photo.jpg",
+			data:     []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01},
+			wantMIME: "image/jpeg",
+		},
+		{
+			name:     "anim87.gif",
+			data:     []byte{'G', 'I', 'F', '8', '7', 'a', 0x01, 0x00, 0x01, 0x00, 0x00},
+			wantMIME: "image/gif",
+		},
+		{
+			name:     "anim89.gif",
+			data:     []byte{'G', 'I', 'F', '8', '9', 'a', 0x01, 0x00, 0x01, 0x00, 0x80},
+			wantMIME: "image/gif",
+		},
+		{
+			name:     "pic.webp",
+			data:     []byte{'R', 'I', 'F', 'F', 0x10, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' ', 0x00},
+			wantMIME: "image/webp",
+		},
+		{
+			name:     "bitmap.bmp",
+			data:     []byte{'B', 'M', 0x1e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1a, 0x00},
+			wantMIME: "image/bmp",
+		},
+		{
+			name:     "UPPER.BMP",
+			data:     []byte{'B', 'M', 0x00, 0x00, 0x01, 0x02},
+			wantMIME: "image/bmp",
+		},
+		{
+			name:     "favicon.ico",
+			data:     []byte{0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x10, 0x10, 0x00, 0x00},
+			wantMIME: "image/x-icon",
+		},
+		{
+			name:     "major.avif",
+			data:     makeAVIFBox("avif", "mif1"),
+			wantMIME: "image/avif",
+		},
+		{
+			name:     "seq.avif",
+			data:     makeAVIFBox("avis", "mif1"),
+			wantMIME: "image/avif",
+		},
+		{
+			name:     "compat.avif",
+			data:     makeAVIFBox("mif1", "miaf", "avif"),
+			wantMIME: "image/avif",
+		},
+		{
+			name:     "doc.pdf",
+			data:     append([]byte("%PDF-1.7\n%"), 0xe2, 0xe3, 0xcf, 0xd3, '\n', 0x00, '%', '%', 'E', 'O', 'F'),
+			wantMIME: "application/pdf",
+		},
+		{
+			// > 1 MiB (text limit) but <= 10 MiB (binary media limit)
+			name:     "medium.png",
+			data:     append([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}, bytes.Repeat([]byte{0x00, 0xab}, (MaxFileReadBytes/2)+1024)...),
+			wantMIME: "image/png",
+		},
+	}
+
+	for _, tc := range validMedia {
+		if err := os.WriteFile(filepath.Join(proj, tc.name), tc.data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", tc.name, err)
+		}
+	}
+
+	svc := newTestService(t, root)
+
+	// 1. All allowlisted binary media formats decode cleanly with canonical MIME and base64 encoding.
+	for _, tc := range validMedia {
+		res, rpcErr := svc.ReadFile(proj, tc.name)
+		if rpcErr != nil {
+			t.Fatalf("ReadFile(%s) failed: %v", tc.name, rpcErr)
+		}
+		if res.Encoding != "base64" {
+			t.Fatalf("ReadFile(%s) encoding=%q, want base64", tc.name, res.Encoding)
+		}
+		if res.MIMEType != tc.wantMIME {
+			t.Fatalf("ReadFile(%s) mime_type=%q, want %q", tc.name, res.MIMEType, tc.wantMIME)
+		}
+		if res.Truncated {
+			t.Fatalf("ReadFile(%s) unexpectedly truncated", tc.name)
+		}
+		if res.Size != int64(len(tc.data)) {
+			t.Fatalf("ReadFile(%s) size=%d, want %d", tc.name, res.Size, len(tc.data))
+		}
+		decoded, err := base64.StdEncoding.DecodeString(res.Content)
+		if err != nil {
+			t.Fatalf("ReadFile(%s) invalid base64: %v", tc.name, err)
+		}
+		if !bytes.Equal(decoded, tc.data) {
+			t.Fatalf("ReadFile(%s) decoded bytes mismatch (got %d bytes, want %d bytes)", tc.name, len(decoded), len(tc.data))
+		}
+	}
+
+	// 2. Plain text starting with "BM" without .bmp extension is treated as UTF-8 text, not BMP.
+	bmText := "BM: Benchmark notes\nline 2\n"
+	if err := os.WriteFile(filepath.Join(proj, "bm_notes.txt"), []byte(bmText), 0o644); err != nil {
+		t.Fatalf("write bm_notes.txt: %v", err)
+	}
+	bmRes, rpcErr := svc.ReadFile(proj, "bm_notes.txt")
+	if rpcErr != nil {
+		t.Fatalf("ReadFile(bm_notes.txt): %v", rpcErr)
+	}
+	if bmRes.Encoding != "" || bmRes.MIMEType != "" || bmRes.Content != bmText || bmRes.Truncated {
+		t.Fatalf("expected bm_notes.txt as plain text, got %+v", bmRes)
+	}
+
+	// 3. Spoofed extensions and non-allowlisted binary files are rejected with ERR_BAD_REQUEST.
+	mp4WithAvifMdat := make([]byte, 20)
+	binary.BigEndian.PutUint32(mp4WithAvifMdat[0:4], 20)
+	copy(mp4WithAvifMdat[4:8], "ftyp")
+	copy(mp4WithAvifMdat[8:12], "isom")
+	copy(mp4WithAvifMdat[16:20], "mp41")
+	mp4WithAvifMdat = append(mp4WithAvifMdat, 0x00, 0x00, 0x00, 0x0c, 'm', 'd', 'a', 't', 'a', 'v', 'i', 'f', 0x00)
+
+	rejectedBinaries := map[string][]byte{
+		"fake.png":        {0x00, 0x01, 0x02, 0x03, 0xff, 0xfe},
+		"zip_as.png":      {'P', 'K', 0x03, 0x04, 0x14, 0x00, 0x00, 0x00},
+		"elf_as.png":      {0x7f, 'E', 'L', 'F', 0x02, 0x01, 0x01, 0x00},
+		"fake.pdf":        {0x00, '%', 'P', 'D', 'F', '-', 0xff},
+		"fake.avif":       mp4WithAvifMdat,
+		"archive.zip":     {'P', 'K', 0x03, 0x04, 0x00, 0x00},
+		"state.db":        append([]byte("SQLite format 3"), 0x00, 0x10, 0x00),
+		"random.bin":      {0xde, 0xad, 0xbe, 0xef, 0x00, 0xff},
+		"invalid_utf8.md": []byte("hello \xff\xfe"),
+	}
+	for name, data := range rejectedBinaries {
+		if err := os.WriteFile(filepath.Join(proj, name), data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		if res, rpcErr := svc.ReadFile(proj, name); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("expected %s rejected with ERR_BAD_REQUEST, got res=%+v err=%v", name, res, rpcErr)
+		}
+	}
+
+	// 4. Exact 10 MiB allowlisted binary succeeds, while > 10 MiB returns ERR_BAD_REQUEST without truncation.
+	exactPNG := make([]byte, MaxBinaryFileReadBytes)
+	copy(exactPNG, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	if err := os.WriteFile(filepath.Join(proj, "exact_10m.png"), exactPNG, 0o644); err != nil {
+		t.Fatalf("write exact_10m.png: %v", err)
+	}
+	exactRes, rpcErr := svc.ReadFile(proj, "exact_10m.png")
+	if rpcErr != nil {
+		t.Fatalf("ReadFile(exact_10m.png) failed: %v", rpcErr)
+	}
+	if exactRes.Encoding != "base64" || exactRes.MIMEType != "image/png" || exactRes.Truncated || exactRes.Size != MaxBinaryFileReadBytes {
+		t.Fatalf("unexpected exact 10 MiB response: encoding=%q mime=%q truncated=%v size=%d", exactRes.Encoding, exactRes.MIMEType, exactRes.Truncated, exactRes.Size)
+	}
+	if len(exactRes.Content) != base64.StdEncoding.EncodedLen(MaxBinaryFileReadBytes) {
+		t.Fatalf("unexpected exact 10 MiB base64 length: got %d, want %d", len(exactRes.Content), base64.StdEncoding.EncodedLen(MaxBinaryFileReadBytes))
+	}
+
+	oversizedPNG := make([]byte, MaxBinaryFileReadBytes+1)
+	copy(oversizedPNG, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	if err := os.WriteFile(filepath.Join(proj, "huge.png"), oversizedPNG, 0o644); err != nil {
+		t.Fatalf("write huge.png: %v", err)
+	}
+	if res, rpcErr := svc.ReadFile(proj, "huge.png"); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected huge.png (>10 MiB) rejected with ERR_BAD_REQUEST, got res=%+v err=%v", res, rpcErr)
+	}
+
+	// 5. SVG returns UTF-8 text with mime_type image/svg+xml (and binary .svg is still rejected).
+	svgBody := `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="6"/></svg>`
+	if err := os.WriteFile(filepath.Join(proj, "icon.svg"), []byte(svgBody), 0o644); err != nil {
+		t.Fatalf("write icon.svg: %v", err)
+	}
+	svgRes, rpcErr := svc.ReadFile(proj, "icon.svg")
+	if rpcErr != nil {
+		t.Fatalf("ReadFile(icon.svg): %v", rpcErr)
+	}
+	if svgRes.Encoding != "" || svgRes.MIMEType != "image/svg+xml" || svgRes.Content != svgBody || svgRes.Truncated {
+		t.Fatalf("unexpected SVG response: %+v", svgRes)
+	}
+
+	if err := os.WriteFile(filepath.Join(proj, "not_really.svg"), []byte("just plain text"), 0o644); err != nil {
+		t.Fatalf("write not_really.svg: %v", err)
+	}
+	plainSvgRes, rpcErr := svc.ReadFile(proj, "not_really.svg")
+	if rpcErr != nil {
+		t.Fatalf("ReadFile(not_really.svg): %v", rpcErr)
+	}
+	if plainSvgRes.MIMEType != "" || plainSvgRes.Encoding != "" {
+		t.Fatalf("expected non-SVG .svg text file to omit image/svg+xml, got %+v", plainSvgRes)
+	}
+
+	// 6. Secret binary files and symlinks escaping project remain blocked with ERR_PATH_FORBIDDEN.
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x01}
+	for _, secretName := range []string{".env.png", "secret.key"} {
+		if err := os.WriteFile(filepath.Join(proj, secretName), pngBytes, 0o600); err != nil {
+			t.Fatalf("write %s: %v", secretName, err)
+		}
+		if _, rpcErr := svc.ReadFile(proj, secretName); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected secret binary %s blocked with ERR_PATH_FORBIDDEN, got %v", secretName, rpcErr)
+		}
+	}
+	outsidePNG := filepath.Join(outside, "leak.png")
+	if err := os.WriteFile(outsidePNG, pngBytes, 0o600); err != nil {
+		t.Fatalf("write outside leak.png: %v", err)
+	}
+	if err := os.Symlink(outsidePNG, filepath.Join(proj, "escape.png")); err != nil {
+		t.Fatalf("symlink escape.png: %v", err)
+	}
+	if _, rpcErr := svc.ReadFile(proj, "escape.png"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected symlink escape.png blocked with ERR_PATH_FORBIDDEN, got %v", rpcErr)
+	}
+
+	// 7. ResolveContextFile still rejects binary PNG and PDF files (unchanged behavior).
+	for _, mediaFile := range []string{"sample.png", "doc.pdf"} {
+		if _, rpcErr := svc.ResolveContextFile(proj, mediaFile, 0, 0, DefaultContextEmbedBytes); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("expected ResolveContextFile(%s) rejected with ERR_BAD_REQUEST, got %v", mediaFile, rpcErr)
+		}
+	}
+}
+
+func TestFileServiceBlocksAccountsVault(t *testing.T) {
+	home := t.TempDir()
+	proj := filepath.Join(home, "repo")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	svc := newTestService(t, home)
+
+	for _, dirName := range []string{".hydra", ".actrl"} {
+		credDir := filepath.Join(home, dirName, "accounts", "codex", "acc-1")
+		if err := os.MkdirAll(credDir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", credDir, err)
+		}
+		credPath := filepath.Join(credDir, "credential.dat")
+		if err := os.WriteFile(credPath, []byte(`{"tokens":{"refresh_token":"super-secret"}}`), 0o600); err != nil {
+			t.Fatalf("write %s: %v", credPath, err)
+		}
+
+		// Direct read via home root must be rejected with ERR_PATH_FORBIDDEN.
+		if _, rpcErr := svc.ReadFile(home, filepath.Join(dirName, "accounts", "codex", "acc-1", "credential.dat")); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected direct read of %s/accounts blocked with ERR_PATH_FORBIDDEN, got %v", dirName, rpcErr)
+		}
+
+		// Direct read treating the vault dir itself as project root must also be rejected.
+		if _, rpcErr := svc.ReadFile(filepath.Join(home, dirName, "accounts"), filepath.Join("codex", "acc-1", "credential.dat")); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected vault-rooted read of %s/accounts blocked with ERR_PATH_FORBIDDEN, got %v", dirName, rpcErr)
+		}
+
+		// Symlink from inside allowed project pointing into vault must be rejected.
+		linkName := "leak_" + strings.TrimPrefix(dirName, ".") + ".json"
+		if err := os.Symlink(credPath, filepath.Join(proj, linkName)); err != nil {
+			t.Fatalf("symlink %s: %v", linkName, err)
+		}
+		if _, rpcErr := svc.ReadFile(proj, linkName); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+			t.Fatalf("expected symlink read of %s/accounts blocked with ERR_PATH_FORBIDDEN, got %v", dirName, rpcErr)
+		}
+	}
+}
+
+func TestSearchFilesOSRootDeterministicOrderAndSymlinkGuards(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink test requires unix")
+	}
+	base := t.TempDir()
+	proj := filepath.Join(base, "proj")
+	outside := filepath.Join(base, "outside")
+	for _, dir := range []string{
+		filepath.Join(proj, "z_dir"),
+		filepath.Join(proj, "a_dir"),
+		filepath.Join(proj, "m_dir"),
+		filepath.Join(proj, ".ssh"),
+		outside,
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	writeFile := func(p, body string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	writeFile(filepath.Join(proj, "a_dir", "alpha.txt"), "a")
+	writeFile(filepath.Join(proj, "m_dir", "middle.txt"), "m")
+	writeFile(filepath.Join(proj, "z_dir", "zeta.txt"), "z")
+	writeFile(filepath.Join(proj, ".env"), "SECRET=1")
+	writeFile(filepath.Join(proj, ".ssh", "id_rsa"), "KEY")
+	writeFile(filepath.Join(outside, "escaped.txt"), "outside")
+
+	// Symlinked directory pointing inside or outside MUST NOT be traversed via OpenRoot.
+	if err := os.Symlink(outside, filepath.Join(proj, "link_outside_dir")); err != nil {
+		t.Fatalf("symlink outside dir: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(proj, "a_dir"), filepath.Join(proj, "link_inside_dir")); err != nil {
+		t.Fatalf("symlink inside dir: %v", err)
+	}
+	// Symlinked regular file inside project IS searchable; symlink to .env or outside is blocked.
+	if err := os.Symlink(filepath.Join(proj, "a_dir", "alpha.txt"), filepath.Join(proj, "alias_alpha.txt")); err != nil {
+		t.Fatalf("symlink alias_alpha: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(proj, ".env"), filepath.Join(proj, "alias_secret.txt")); err != nil {
+		t.Fatalf("symlink alias_secret: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "escaped.txt"), filepath.Join(proj, "alias_escaped.txt")); err != nil {
+		t.Fatalf("symlink alias_escaped: %v", err)
+	}
+
+	svc := newTestService(t, base)
+	resp, rpcErr := svc.SearchFiles(proj, "", 50)
+	if rpcErr != nil {
+		t.Fatalf("SearchFiles: %+v", rpcErr)
+	}
+	got := make(map[string]bool, len(resp.Entries))
+	for _, e := range resp.Entries {
+		got[e.Path] = true
+	}
+	for _, want := range []string{"a_dir/alpha.txt", "m_dir/middle.txt", "z_dir/zeta.txt", "alias_alpha.txt"} {
+		if !got[want] {
+			t.Fatalf("expected %q in SearchFiles results, got %+v", want, resp.Entries)
+		}
+	}
+	for _, forbidden := range []string{
+		".env",
+		".ssh/id_rsa",
+		"alias_secret.txt",
+		"alias_escaped.txt",
+		"link_outside_dir/escaped.txt",
+		"link_inside_dir/alpha.txt",
+	} {
+		if got[forbidden] {
+			t.Fatalf("forbidden path %q leaked into SearchFiles results: %+v", forbidden, resp.Entries)
+		}
 	}
 }

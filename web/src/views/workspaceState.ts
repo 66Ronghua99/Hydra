@@ -1,8 +1,8 @@
-import type { SessionSummary } from "@actrls/protocol";
+import type { MachineInfo, SessionSummary } from "@hydra/protocol";
 import { sessionCompositeKey } from "./sorting.js";
 
-export type MainSection = "inbox" | "workspace" | "tasks";
-export type ReturnTarget = "inbox" | "workspace" | "project" | "tasks";
+export type MainSection = "inbox" | "workspace" | "tasks" | "coworkers";
+export type ReturnTarget = "inbox" | "workspace" | "project" | "tasks" | "coworkers";
 
 export interface FocusedProject {
   machineId: string;
@@ -71,6 +71,13 @@ export function closeSessionNav(prev: WorkspaceNavState): WorkspaceNavState {
       activeSessionKey: null,
     };
   }
+  if (prev.returnTo === "coworkers") {
+    return {
+      ...prev,
+      section: "coworkers",
+      activeSessionKey: null,
+    };
+  }
   if (prev.returnTo === "project" && prev.focusedProject) {
     return {
       ...prev,
@@ -112,6 +119,39 @@ export function closeProjectNav(prev: WorkspaceNavState): WorkspaceNavState {
     section: "workspace",
     focusedProject: null,
     activeSessionKey: null,
+  };
+}
+
+export function computeNextNavAfterMachineRevoked(
+  prev: WorkspaceNavState,
+  remainingMachines: ReadonlyArray<Pick<MachineInfo, "machine_id" | "online">>,
+  revokedMachineId: string
+): WorkspaceNavState {
+  const nextSelectedMachineId =
+    prev.selectedMachineId === revokedMachineId
+      ? (remainingMachines.find((m) => m.online) ?? remainingMachines[0])?.machine_id ?? null
+      : prev.selectedMachineId;
+
+  const prefix = `${revokedMachineId}:`;
+  const nextExpanded: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(prev.expandedProjectIds)) {
+    if (!k.startsWith(prefix)) {
+      nextExpanded[k] = v;
+    }
+  }
+
+  return {
+    ...prev,
+    selectedMachineId: nextSelectedMachineId,
+    expandedProjectIds: nextExpanded,
+    focusedProject:
+      prev.focusedProject && prev.focusedProject.machineId === revokedMachineId
+        ? null
+        : prev.focusedProject,
+    activeSessionKey:
+      prev.activeSessionKey && prev.activeSessionKey.startsWith(prefix)
+        ? null
+        : prev.activeSessionKey,
   };
 }
 
@@ -157,9 +197,13 @@ export function parseNavFromHash(hash: string): WorkspaceNavState {
     base.section = "tasks";
     return base;
   }
+  if (trimmed === "coworkers") {
+    base.section = "coworkers";
+    return base;
+  }
   const params = new URLSearchParams(trimmed);
   const s = params.get("s");
-  if (s === "inbox" || s === "workspace" || s === "tasks") {
+  if (s === "inbox" || s === "workspace" || s === "tasks" || s === "coworkers") {
     base.section = s;
   }
   const m = params.get("m");
@@ -176,7 +220,13 @@ export function parseNavFromHash(hash: string): WorkspaceNavState {
   const chat = params.get("chat");
   if (chat) base.activeSessionKey = chat;
   const ret = params.get("ret");
-  if (ret === "inbox" || ret === "workspace" || ret === "project" || ret === "tasks") {
+  if (
+    ret === "inbox" ||
+    ret === "workspace" ||
+    ret === "project" ||
+    ret === "tasks" ||
+    ret === "coworkers"
+  ) {
     base.returnTo = ret;
   }
   return base;

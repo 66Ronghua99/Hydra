@@ -8,14 +8,15 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 func TestNewValidation(t *testing.T) {
@@ -558,10 +559,16 @@ func TestGuardRootFilesystemBlocksSensitiveDirectories(t *testing.T) {
 	}
 
 	base := t.TempDir()
+	t.Setenv("HOME", base)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", base)
+	}
 	projDir := filepath.Join(base, "work", "repo")
+	repoHydraBots := filepath.Join(projDir, ".hydra", "bots")
 	sshDir := filepath.Join(base, ".ssh")
+	hydraDir := filepath.Join(base, ".hydra")
 	actrlDir := filepath.Join(base, ".actrl")
-	for _, d := range []string{projDir, sshDir, actrlDir} {
+	for _, d := range []string{projDir, repoHydraBots, sshDir, hydraDir, actrlDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
@@ -571,27 +578,70 @@ func TestGuardRootFilesystemBlocksSensitiveDirectories(t *testing.T) {
 		t.Fatalf("symlink to .ssh: %v", err)
 	}
 
+	sysBlocked := "/etc"
+	if runtime.GOOS == "windows" {
+		sysBlocked = os.Getenv("SystemRoot")
+		if sysBlocked == "" {
+			sysBlocked = `C:\Windows`
+		}
+		vol := filepath.VolumeName(base)
+		if vol == "" {
+			vol = "C:"
+		}
+		// [W-FS-1]: Windows drive roots (e.g. C:\) are rejected fail-closed and never become unrestricted roots.
+		gDrive, err := New(&config.Config{
+			MachineID:    "m_root_drive",
+			OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
+			Mode:         config.ModeControl,
+			AllowedRoots: []string{vol + `\`},
+			EnabledCLIs:  []string{"codex"},
+		}, "")
+		if err != nil {
+			t.Fatalf("New drive-root guard: %v", err)
+		}
+		if gDrive.FSPolicy().HasUnrestrictedRoot() {
+			t.Fatalf("expected FSPolicy().HasUnrestrictedRoot() == false on Windows drive root")
+		}
+		if gDrive.IsPathAllowed(sysBlocked) || gDrive.IsPathAllowed(sshDir) {
+			t.Fatalf("expected sensitive paths blocked under rejected Windows drive root")
+		}
+	}
+
+	roots := config.DefaultAllowedRoots()
+	if runtime.GOOS == "windows" {
+		roots = []string{base}
+	}
 	g, err := New(&config.Config{
 		MachineID:    "m_root",
 		OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
 		Mode:         config.ModeControl,
-		AllowedRoots: config.DefaultAllowedRoots(),
+		AllowedRoots: roots,
 		EnabledCLIs:  []string{"codex"},
 	}, "")
 	if err != nil {
 		t.Fatalf("New guard: %v", err)
 	}
 
+	if g.FSPolicy() == nil {
+		t.Fatalf("expected Guard.FSPolicy() to be non-nil")
+	}
+	if runtime.GOOS != "windows" && !g.FSPolicy().HasUnrestrictedRoot() {
+		t.Fatalf("expected FSPolicy().HasUnrestrictedRoot() == true under '/'")
+	}
+
 	if !g.IsPathAllowed(projDir) {
-		t.Fatalf("expected normal directory %s allowed under '/'", projDir)
+		t.Fatalf("expected normal directory %s allowed", projDir)
+	}
+	if !g.IsPathAllowed(repoHydraBots) {
+		t.Fatalf("expected repo .hydra/bots directory %s allowed", repoHydraBots)
 	}
 	if rpcErr := g.ValidateCLIAndPath("codex", projDir); rpcErr != nil {
 		t.Fatalf("expected ValidateCLIAndPath to allow %s, got %v", projDir, rpcErr)
 	}
 
-	for _, blocked := range []string{sshDir, actrlDir, linkToSSH, "/etc"} {
+	for _, blocked := range []string{sshDir, hydraDir, actrlDir, linkToSSH, sysBlocked} {
 		if g.IsPathAllowed(blocked) {
-			t.Fatalf("expected sensitive path %q to be blocked under '/'", blocked)
+			t.Fatalf("expected host sensitive path %q to be blocked under '/'", blocked)
 		}
 		if rpcErr := g.ValidateCLIAndPath("codex", blocked); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
 			t.Fatalf("expected ERR_PATH_FORBIDDEN for %q, got %v", blocked, rpcErr)
@@ -640,7 +690,361 @@ func TestValidateModelPolicy(t *testing.T) {
 	if rpcErr := g.ValidateAgentMode("agy", "plan"); rpcErr != nil {
 		t.Fatalf("expected agent_mode=plan allowed, got %v", rpcErr)
 	}
+	if rpcErr := g.ValidateAgentMode("agy", "unknown_future_mode"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected clidesc fail-closed ERR_PATH_FORBIDDEN for unknown agent_mode when allow_full_access=false, got %v", rpcErr)
+	}
 	if rpcErr := g.ValidateAgentMode("codex", "auto"); rpcErr != nil {
 		t.Fatalf("expected agent_mode=auto allowed when allow_full_access=true, got %v", rpcErr)
+	}
+
+	// Empty enabled_clis must fail closed in ValidateCLIAndPath.
+	emptyGuard, err := New(&config.Config{
+		MachineID:   "m_empty_cli",
+		OwnerPubKey: crypto.EncodePublicKey(ownerPub),
+		Mode:        config.ModeControl,
+		EnabledCLIs: nil,
+	}, "")
+	if err != nil {
+		t.Fatalf("New emptyGuard: %v", err)
+	}
+	if rpcErr := emptyGuard.ValidateCLIAndPath("agy", ""); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected empty enabled_clis to fail closed with ERR_PATH_FORBIDDEN, got %v", rpcErr)
+	}
+}
+
+func TestValidateEffort(t *testing.T) {
+	ownerPub, _, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	g, err := New(&config.Config{
+		MachineID:   "m_effort",
+		OwnerPubKey: crypto.EncodePublicKey(ownerPub),
+		Mode:        config.ModeControl,
+	}, "")
+	if err != nil {
+		t.Fatalf("New guard: %v", err)
+	}
+
+	valid := []string{
+		"",
+		"none",
+		"minimal",
+		"low",
+		"medium",
+		"high",
+		"xhigh",
+		"max",
+		"ultra",
+		"auto",
+		"tier_2.5-beta",
+		strings.Repeat("a", 64),
+	}
+	for _, eff := range valid {
+		if rpcErr := ValidateEffort(eff); rpcErr != nil {
+			t.Fatalf("ValidateEffort(%q) unexpected error: %+v", eff, rpcErr)
+		}
+		if rpcErr := g.ValidateEffort(eff); rpcErr != nil {
+			t.Fatalf("Guard.ValidateEffort(%q) unexpected error: %+v", eff, rpcErr)
+		}
+	}
+
+	invalid := []string{
+		" ",
+		" high",
+		"high ",
+		"high low",
+		"high\n",
+		"high\r",
+		"high\x00",
+		"high\t",
+		"high;id",
+		"high|cat",
+		"high$(whoami)",
+		"high`id`",
+		"'high'",
+		"\"high\"",
+		"../high",
+		"a/b",
+		"a\\b",
+		".hidden",
+		"-flag",
+		strings.Repeat("a", 65),
+	}
+	for _, eff := range invalid {
+		if rpcErr := ValidateEffort(eff); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("ValidateEffort(%q) = %+v, want ERR_BAD_REQUEST", eff, rpcErr)
+		}
+		if rpcErr := g.ValidateEffort(eff); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("Guard.ValidateEffort(%q) = %+v, want ERR_BAD_REQUEST", eff, rpcErr)
+		}
+	}
+}
+
+func TestControlGuardSelfUpdateVerificationAndAudit(t *testing.T) {
+	ownerPub, ownerPriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	_, wrongPriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair wrong: %v", err)
+	}
+
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	g, err := New(&config.Config{
+		MachineID:   "m_upd",
+		OwnerPubKey: crypto.EncodePublicKey(ownerPub),
+		Mode:        config.ModeControl,
+	}, auditPath)
+	if err != nil {
+		t.Fatalf("New guard: %v", err)
+	}
+
+	now := time.Unix(1796220000, 0)
+	payload, _ := json.Marshal(protocol.SelfUpdateRequest{
+		Channel:  "release",
+		Version:  "v0.3.0",
+		Commit:   "1234567abcdef",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.3.0/hydra-agent.tar.gz",
+		SHA256:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	})
+	sign := func(priv []byte, nonce string) protocol.SignedWriteEnvelope {
+		env := protocol.SignedWriteEnvelope{
+			ReqID:     "req-" + nonce,
+			MachineID: "m_upd",
+			Action:    protocol.ActionSelfUpdate,
+			IssuedAt:  now.Unix(),
+			Nonce:     nonce,
+			Payload:   payload,
+		}
+		canon, err := protocol.CanonicalWriteBytes(env)
+		if err != nil {
+			t.Fatalf("CanonicalWriteBytes: %v", err)
+		}
+		env.OwnerSig = crypto.SignBytes(priv, canon)
+		return env
+	}
+
+	if !protocol.IsControlWriteAction(protocol.ActionSelfUpdate) {
+		t.Fatalf("expected ActionSelfUpdate to be a control write action")
+	}
+
+	// Wrong signature fails.
+	if rpcErr := g.VerifyWrite(sign(wrongPriv, "n-wrong"), now); rpcErr == nil || rpcErr.Code != protocol.ErrInvalidSignature {
+		t.Fatalf("expected ERR_INVALID_SIGNATURE, got %v", rpcErr)
+	}
+
+	// Valid signature succeeds in control mode.
+	good := sign(ownerPriv, "n-ok")
+	if rpcErr := g.VerifyWrite(good, now); rpcErr != nil {
+		t.Fatalf("expected valid self_update accepted, got %v", rpcErr)
+	}
+
+	// Replay fails.
+	if rpcErr := g.VerifyWrite(good, now); rpcErr == nil || rpcErr.Code != protocol.ErrReplayNonce {
+		t.Fatalf("expected ERR_REPLAY_NONCE, got %v", rpcErr)
+	}
+
+	// Read-only mode blocks self_update.
+	if err := g.SetMode(config.ModeReadOnly); err != nil {
+		t.Fatalf("SetMode readonly: %v", err)
+	}
+	if rpcErr := g.VerifyWrite(sign(ownerPriv, "n-ro"), now); rpcErr == nil || rpcErr.Code != protocol.ErrMachineReadOnly {
+		t.Fatalf("expected ERR_MACHINE_READONLY in readonly mode, got %v", rpcErr)
+	}
+
+	rawAudit, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit.jsonl: %v", err)
+	}
+	auditText := string(rawAudit)
+	for _, want := range []string{
+		`"action":"self_update"`,
+		`version=v0.3.0`,
+		`commit=1234567abcdef`,
+		`sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`,
+		`machine_readonly`,
+		`replay_nonce`,
+	} {
+		if !strings.Contains(auditText, want) {
+			t.Fatalf("expected audit log to contain %q, got:\n%s", want, auditText)
+		}
+	}
+}
+
+func TestCLIAccountWriteActionsVerifyAndRedactedAudit(t *testing.T) {
+	ownerPub, ownerPriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	_, wrongPriv, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair wrong: %v", err)
+	}
+
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	g, err := New(&config.Config{
+		MachineID:   "m_acc",
+		OwnerPubKey: crypto.EncodePublicKey(ownerPub),
+		Mode:        config.ModeControl,
+	}, auditPath)
+	if err != nil {
+		t.Fatalf("New guard: %v", err)
+	}
+
+	now := time.Unix(1796220500, 0)
+	secretCode := "4/0A-SUPER-SECRET-OAUTH-CODE-XYZ987654"
+	cases := []struct {
+		action  string
+		payload any
+	}{
+		{protocol.ActionStartCLILogin, protocol.StartCLILoginRequest{CLI: "agy", Label: "work"}},
+		{protocol.ActionSubmitCLILoginCode, protocol.SubmitCLILoginCodeRequest{FlowID: "flow-1", Code: secretCode}},
+		{protocol.ActionCancelCLILogin, protocol.CancelCLILoginRequest{FlowID: "flow-1"}},
+		{protocol.ActionSwitchCLIAccount, protocol.SwitchCLIAccountRequest{CLI: "codex", AccountID: "acc-1"}},
+		{protocol.ActionRefreshCLIAccount, protocol.RefreshCLIAccountRequest{CLI: "codex", AccountID: "acc-1"}},
+		{protocol.ActionUpdateCLIAccount, protocol.UpdateCLIAccountRequest{CLI: "codex", AccountID: "acc-1"}},
+		{protocol.ActionDeleteCLIAccount, protocol.DeleteCLIAccountRequest{CLI: "codex", AccountID: "acc-1"}},
+	}
+
+	sign := func(priv []byte, action, nonce string, issuedAt int64, raw json.RawMessage) protocol.SignedWriteEnvelope {
+		env := protocol.SignedWriteEnvelope{
+			ReqID:     "req-" + nonce,
+			MachineID: "m_acc",
+			Action:    action,
+			IssuedAt:  issuedAt,
+			Nonce:     nonce,
+			Payload:   raw,
+		}
+		canon, err := protocol.CanonicalWriteBytes(env)
+		if err != nil {
+			t.Fatalf("CanonicalWriteBytes(%s): %v", action, err)
+		}
+		env.OwnerSig = crypto.SignBytes(priv, canon)
+		return env
+	}
+
+	for i, tc := range cases {
+		if !protocol.IsControlWriteAction(tc.action) {
+			t.Fatalf("expected %q to be a control write action", tc.action)
+		}
+		raw, err := json.Marshal(tc.payload)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", tc.action, err)
+		}
+
+		// Wrong signature rejected.
+		badSig := sign(wrongPriv, tc.action, fmt.Sprintf("bad-%d", i), now.Unix(), raw)
+		if rpcErr := g.VerifyWrite(badSig, now); rpcErr == nil || rpcErr.Code != protocol.ErrInvalidSignature {
+			t.Fatalf("%s: expected ERR_INVALID_SIGNATURE, got %v", tc.action, rpcErr)
+		}
+
+		// Clock skew rejected.
+		stale := sign(ownerPriv, tc.action, fmt.Sprintf("stale-%d", i), now.Add(-65*time.Second).Unix(), raw)
+		if rpcErr := g.VerifyWrite(stale, now); rpcErr == nil || rpcErr.Code != protocol.ErrClockSkew {
+			t.Fatalf("%s: expected ERR_CLOCK_SKEW, got %v", tc.action, rpcErr)
+		}
+
+		// Valid signature accepted in control mode.
+		good := sign(ownerPriv, tc.action, fmt.Sprintf("ok-%d", i), now.Unix(), raw)
+		if rpcErr := g.VerifyWrite(good, now); rpcErr != nil {
+			t.Fatalf("%s: expected valid write accepted, got %v", tc.action, rpcErr)
+		}
+
+		// Replay rejected.
+		if rpcErr := g.VerifyWrite(good, now); rpcErr == nil || rpcErr.Code != protocol.ErrReplayNonce {
+			t.Fatalf("%s: expected ERR_REPLAY_NONCE, got %v", tc.action, rpcErr)
+		}
+	}
+
+	// Read-only kill switch blocks all 7 account write actions.
+	if err := g.SetMode(config.ModeReadOnly); err != nil {
+		t.Fatalf("SetMode readonly: %v", err)
+	}
+	for i, tc := range cases {
+		raw, _ := json.Marshal(tc.payload)
+		ro := sign(ownerPriv, tc.action, fmt.Sprintf("ro-%d", i), now.Unix(), raw)
+		if rpcErr := g.VerifyWrite(ro, now); rpcErr == nil || rpcErr.Code != protocol.ErrMachineReadOnly {
+			t.Fatalf("%s: expected ERR_MACHINE_READONLY in readonly mode, got %v", tc.action, rpcErr)
+		}
+	}
+
+	// Audit log must record req_id for submit_cli_login_code and MUST NEVER leak the auth code.
+	rawAudit, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit.jsonl: %v", err)
+	}
+	auditText := string(rawAudit)
+	if strings.Contains(auditText, secretCode) {
+		t.Fatalf("audit log leaked submit_cli_login_code secret code:\n%s", auditText)
+	}
+	if !strings.Contains(auditText, `"action":"submit_cli_login_code"`) || !strings.Contains(auditText, `"detail":"req_id=req-ok-1"`) {
+		t.Fatalf("expected redacted req_id audit entry for submit_cli_login_code, got:\n%s", auditText)
+	}
+}
+
+func TestValidatePromptPolicyAndConfig(t *testing.T) {
+	ownerPub, _, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	root := t.TempDir()
+	strPtr := func(s string) *string { return &s }
+
+	g, err := New(&config.Config{
+		MachineID:    "m-prompt-policy",
+		OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
+		Mode:         config.ModeControl,
+		EnabledCLIs:  []string{"codex"},
+		AllowedRoots: []string{root},
+		CLIPolicies: map[string]config.CLIPolicy{
+			"codex": {
+				AllowFullAccess: false,
+				AllowedModels:   []string{"gpt-6.2-sol"},
+			},
+		},
+	}, "")
+	if err != nil {
+		t.Fatalf("New guard: %v", err)
+	}
+
+	if rpcErr := g.ValidatePromptPolicy("codex", root, PromptConfig{
+		PermissionMode: strPtr(protocol.PermissionModeWorkspaceWrite),
+		Model:          strPtr("gpt-6.2-sol"),
+		Effort:         strPtr("high"),
+		AgentMode:      strPtr("plan"),
+	}); rpcErr != nil {
+		t.Fatalf("expected valid prompt config allowed, got %+v", rpcErr)
+	}
+	if rpcErr := g.ValidatePromptPolicy("codex", root, PromptConfig{PermissionMode: strPtr("bogus")}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ErrBadRequest for invalid permission_mode, got %+v", rpcErr)
+	}
+	if rpcErr := g.ValidatePromptPolicy("codex", root, PromptConfig{PermissionMode: strPtr(protocol.PermissionModeFullAccess)}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ErrPathForbidden for full-access when disallowed, got %+v", rpcErr)
+	}
+	if rpcErr := g.ValidatePromptPolicy("codex", root, PromptConfig{Model: strPtr("other-model")}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ErrPathForbidden for disallowed model, got %+v", rpcErr)
+	}
+	if rpcErr := g.ValidatePromptPolicy("codex", root, PromptConfig{Effort: strPtr("bad effort!")}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ErrBadRequest for invalid effort, got %+v", rpcErr)
+	}
+	if rpcErr := g.ValidatePromptPolicy("codex", root, PromptConfig{
+		PermissionMode: strPtr(protocol.PermissionModeReadOnly),
+		AgentMode:      strPtr("auto"),
+	}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ErrBadRequest for privileged agent_mode with read-only, got %+v", rpcErr)
+	}
+	if rpcErr := g.ValidatePromptPolicy("agy", root, PromptConfig{}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ErrPathForbidden for disabled CLI, got %+v", rpcErr)
+	}
+	if rpcErr := g.ValidatePromptPolicy("codex", "/outside/root", PromptConfig{}); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected ErrPathForbidden for outside path, got %+v", rpcErr)
+	}
+	if err := g.SetMode(config.ModeReadOnly); err != nil {
+		t.Fatalf("SetMode: %v", err)
+	}
+	if rpcErr := g.ValidatePromptPolicy("codex", root, PromptConfig{}); rpcErr == nil || rpcErr.Code != protocol.ErrMachineReadOnly {
+		t.Fatalf("expected ErrMachineReadOnly in read-only mode, got %+v", rpcErr)
 	}
 }

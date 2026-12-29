@@ -2,84 +2,48 @@ package watcher
 
 import (
 	"context"
-	"encoding/base64"
-	"errors"
-	"fmt"
-	"io/fs"
-	"net/http"
-	"os"
 	"os/exec"
-	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/adapters"
-	"github.com/cory/actrls/internal/agent/checkpoint"
-	"github.com/cory/actrls/internal/agent/client"
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/files"
-	"github.com/cory/actrls/internal/agent/presence"
-	"github.com/cory/actrls/internal/agent/runtime"
-	"github.com/cory/actrls/internal/agent/store"
-	"github.com/cory/actrls/internal/agent/tmux"
-	"github.com/cory/actrls/internal/protocol"
-	"github.com/fsnotify/fsnotify"
-	"github.com/google/uuid"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/agent/checkpoint"
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/promptinput"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
+	"github.com/66Ronghua99/Hydra/internal/agent/store"
+	"github.com/66Ronghua99/Hydra/internal/agent/tmux"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 const (
-	maxWatchDepth          = 6
-	maxWatchedDirs         = 2048
 	fsDebounceInterval     = 250 * time.Millisecond
-	fallbackScanInterval   = 5 * time.Second
+	fallbackScanInterval   = 30 * time.Second
+	watchTreeSyncInterval  = 45 * time.Second
 	pendingCreateExitGrace = 2 * time.Minute
-
-	maxPromptImages         = 4
-	maxSingleImageBytes     = 2 << 20
-	maxTotalImageBytes      = 6 << 20
-	maxPromptFiles          = 10
-	maxSingleFileEmbedBytes = files.DefaultContextEmbedBytes
-	maxTotalFileEmbedBytes  = 256 << 10
 )
 
 // ContextFileResolver validates and prepares project files for prompt context injection.
-type ContextFileResolver interface {
-	ResolveContextFile(projectPath, relPath string, startLine, endLine int, maxEmbedBytes int) (*files.ContextFile, *protocol.RPCError)
-}
-
-var (
-	_ client.SessionProvider = (*Manager)(nil)
-	_ TmuxBridge             = (*tmux.Bridge)(nil)
-)
-
-// EventSink forwards real-time session events (session.updated, session.turn_completed,
-// session.interaction_requested, session.interaction_resolved, session.live_update)
-// to the Hub over the outbound tunnel.
-type EventSink func(ctx context.Context, action string, payload any) error
-
-// TmuxBridge abstracts local tmux inspection and bounded prompt/key injection
-// (implemented by *tmux.Bridge).
-type TmuxBridge interface {
-	Available() bool
-	ListPanes(ctx context.Context) ([]tmux.PaneInfo, error)
-	SendPrompt(ctx context.Context, paneID, text string) error
-	SendQuickKey(ctx context.Context, paneID, key string) error
-	CaptureTail(ctx context.Context, paneID string, lines int) (string, error)
-}
+type ContextFileResolver = promptinput.ContextFileResolver
 
 type cachedSession struct {
-	rec                adapters.SessionRecord
-	paneID             string
-	pane               *tmux.PaneInfo
-	mode               string // "native" | "managed" | "local_tmux" | "local_readonly"
-	hasUnread          bool
-	effectiveAutomated bool
-	createdRemotely    bool
-	evaluatedSeq       int64
-	evaluatedHash      string
-	contentHash        string
+	rec                 adapters.SessionRecord
+	rawAdapterStatus    string
+	rawAdapterUpdatedAt int64
+	paneID              string
+	pane                *tmux.PaneInfo
+	mode                string // "native" | "managed" | "local_tmux" | "local_readonly"
+	hasUnread           bool
+	isBot               bool
+	effectiveAutomated  bool
+	createdRemotely     bool
+	evaluatedSeq        int64
+	evaluatedHash       string
+	contentHash         string
+	pendingTurnEval     bool
 }
 
 type activeGrace struct {
@@ -104,38 +68,72 @@ type staleRunningSuppression struct {
 	status    string // "idle" | "error"
 }
 
+type nativeSessionError struct {
+	message           string
+	occurredAt        int64
+	baselineUpdatedAt int64
+	baselineSeq       int64
+	baselineUserSeq   int64
+}
+
+type pendingUserMessage struct {
+	id            string
+	markdown      string
+	timestamp     int64
+	createdAt     time.Time
+	baseUserCount int
+	expectedSeq   int64
+	nonNative     bool
+}
+
 // Manager discovers CLI agent sessions, watches transcript roots, correlates local tmux panes,
 // tracks server-aware unread/presence state, and coordinates native interactive & fallback runs.
 type Manager struct {
-	cfg      *config.Config
-	state    *store.StateStore
-	tmux     TmuxBridge
-	runs     *adapters.RunManager
-	adapters    map[string]adapters.AgentAdapter
-	rt          *runtime.Manager
-	files       ContextFileResolver
-	checkpoints *checkpoint.Manager
-	emit        EventSink
+	cfg            *config.Config
+	cfgAtomic      atomic.Pointer[config.Config]
+	state          *store.StateStore
+	tmux           TmuxBridge
+	runs           *adapters.RunManager
+	allAdapters    map[string]adapters.AgentAdapter
+	adapters       map[string]adapters.AgentAdapter
+	adaptersAtomic atomic.Pointer[map[string]adapters.AgentAdapter]
+	rt             RuntimeCoordinator
+	files          ContextFileResolver
+	policy         PromptPolicyChecker
+	checkpoints    *checkpoint.Manager
+	emit           EventSink
 
-	sampleDesktopIdle func(ctx context.Context) (int64, bool)
-	auditFn           func(action, status, detail string)
-	nowFunc           func() time.Time
-	botSessionLookup  func(agentType, sessionID string) bool
-	debounceInterval  time.Duration
-	fallbackInterval  time.Duration
+	sampleDesktopIdle     func(ctx context.Context) (int64, bool)
+	auditFn               func(action, status, detail string)
+	nowFunc               func() time.Time
+	botSessionLookup      func(agentType, sessionID string) bool
+	internalPathLookup    func(projectPath string) bool
+	botSessionResolver    func(agentType, sessionID string) (workDir, projectRoot string, ok bool)
+	managedWorktreeDir    string
+	extraManagedWorktrees []string
+	debounceInterval      time.Duration
+	fallbackInterval      time.Duration
+	watchTreeSyncPeriod   time.Duration
 
 	tmuxOpsMu     sync.Mutex
 	tmuxBusy      map[string]bool
 	sessionOpsMu  sync.Mutex
 	sessionOpBusy map[string]bool
-	scanMu        sync.Mutex
-	baselined bool
 
-	mu                 sync.RWMutex
-	sessions           map[string]cachedSession // key: agent:sessionID
-	staleRunning       map[string]staleRunningSuppression
-	childAutomated     map[string]bool      // key: agent:sessionID spawned under an active managed runtime turn
-	recentRuntimePaths map[string]time.Time // clean projectPath -> last time a native/managed session was running there
+	scanInitOnce sync.Once
+	scanSem      chan struct{}
+	baselined    atomic.Bool
+	baselineOnce sync.Once
+	baselineDone chan struct{}
+
+	mu                    sync.RWMutex
+	sessions              map[string]cachedSession // key: agent:sessionID
+	staleRunning          map[string]staleRunningSuppression
+	nativeErrors          map[string]nativeSessionError
+	childAutomated        map[string]bool      // key: agent:sessionID spawned under an active managed runtime turn
+	recentRuntimePaths    map[string]time.Time // clean projectPath -> last time a native/managed session was running there
+	pendingUserMsgs       map[string][]pendingUserMessage
+	lastNativeTurnEndedAt map[string]int64 // key: agent:sessionID -> unix timestamp of last native turn completion
 
 	pendingMu      sync.Mutex
 	pendingCreates []*pendingCreate
@@ -143,16 +141,21 @@ type Manager struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
-	lifeMu   sync.Mutex
-	started  bool
-	stopping bool
-	startCtx context.Context
-	bgWG     sync.WaitGroup
+	lifeMu          sync.Mutex
+	started         bool
+	stopping        bool
+	startCtx        context.Context
+	bgIdleListeners []func(agentType, sessionID string)
+	bgWG            sync.WaitGroup
 
 	graceMu       sync.Mutex
 	graceStopping bool
 	graces        map[string]*activeGrace
 	graceWG       sync.WaitGroup
+
+	queueMu               sync.Mutex
+	promptQueues          map[string]*sessionPromptQueue // key: agent:sessionID
+	totalQueuedImageBytes int64
 }
 
 func NewManager(
@@ -172,141 +175,238 @@ func NewManager(
 			enabled[c] = true
 		}
 	}
+	allMap := make(map[string]adapters.AgentAdapter, len(list))
 	amap := make(map[string]adapters.AgentAdapter)
+	agentBins := make([]string, 0, len(list))
 	for _, a := range list {
 		if a == nil {
 			continue
 		}
-		if len(enabled) == 0 || enabled[a.Name()] {
+		allMap[a.Name()] = a
+		if enabled[a.Name()] {
 			amap[a.Name()] = a
+			if bin := strings.TrimSpace(a.BinaryName()); bin != "" {
+				agentBins = append(agentBins, bin)
+			}
 		}
+	}
+	if cfgTB, ok := tb.(AgentBinaryConfigurableTmuxBridge); ok && len(agentBins) > 0 {
+		cfgTB.SetAgentBinaries(agentBins)
 	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Manager{
-		cfg:               cfg,
-		state:             st,
-		tmux:              tb,
-		runs:              adapters.NewRunManager(),
-		adapters:          amap,
-		emit:              emit,
-		sampleDesktopIdle: presence.SampleDesktopIdleSec,
-		debounceInterval:  fsDebounceInterval,
-		fallbackInterval:  fallbackScanInterval,
-		tmuxBusy:          make(map[string]bool),
-		sessionOpBusy:     make(map[string]bool),
-		sessions:           make(map[string]cachedSession),
-		staleRunning:       make(map[string]staleRunningSuppression),
-		childAutomated:     make(map[string]bool),
-		recentRuntimePaths: make(map[string]time.Time),
-		baseCtx:            baseCtx,
-		baseCancel:        baseCancel,
-		graces:            make(map[string]*activeGrace),
+		cfg:                   cfg,
+		state:                 st,
+		tmux:                  tb,
+		runs:                  adapters.NewRunManager(),
+		allAdapters:           allMap,
+		adapters:              amap,
+		emit:                  emit,
+		debounceInterval:      fsDebounceInterval,
+		fallbackInterval:      fallbackScanInterval,
+		watchTreeSyncPeriod:   watchTreeSyncInterval,
+		tmuxBusy:              make(map[string]bool),
+		sessionOpBusy:         make(map[string]bool),
+		scanSem:               make(chan struct{}, 1),
+		baselineDone:          make(chan struct{}),
+		sessions:              make(map[string]cachedSession),
+		staleRunning:          make(map[string]staleRunningSuppression),
+		nativeErrors:          make(map[string]nativeSessionError),
+		childAutomated:        make(map[string]bool),
+		recentRuntimePaths:    make(map[string]time.Time),
+		pendingUserMsgs:       make(map[string][]pendingUserMessage),
+		lastNativeTurnEndedAt: make(map[string]int64),
+		baseCtx:               baseCtx,
+		baseCancel:            baseCancel,
+		graces:                make(map[string]*activeGrace),
+		promptQueues:          make(map[string]*sessionPromptQueue),
 	}
 }
 
-// SetRuntime attaches the native interactive runtime Manager to this watcher Manager.
-func (m *Manager) SetRuntime(rt *runtime.Manager) {
+func (m *Manager) currentConfig() *config.Config {
+	if m == nil {
+		return nil
+	}
+	if p := m.cfgAtomic.Load(); p != nil {
+		return p
+	}
+	return m.cfg
+}
+
+func (m *Manager) enabledAdapters() map[string]adapters.AgentAdapter {
+	if m == nil {
+		return nil
+	}
+	if p := m.adaptersAtomic.Load(); p != nil {
+		return *p
+	}
+	return m.adapters
+}
+
+// UpdateConfig hot-reloads allowed_roots, enabled_clis, cli_policies, and machine_name
+// atomically, purges cached non-bot sessions that are no longer permitted, and triggers
+// an asynchronous rescan so newly added roots/CLIs appear without restarting agent-server.
+func (m *Manager) UpdateConfig(next *config.Config) {
+	if m == nil || next == nil {
+		return
+	}
+	cloned := config.Clone(next)
+	enabled := make(map[string]bool, len(cloned.EnabledCLIs))
+	for _, c := range cloned.EnabledCLIs {
+		c = strings.TrimSpace(c)
+		if c != "" {
+			enabled[c] = true
+		}
+	}
+	nextAdapters := make(map[string]adapters.AgentAdapter, len(enabled))
+	agentBins := make([]string, 0, len(enabled))
+	for name, a := range m.allAdapters {
+		if a == nil || !enabled[name] {
+			continue
+		}
+		nextAdapters[name] = a
+		if bin := strings.TrimSpace(a.BinaryName()); bin != "" {
+			agentBins = append(agentBins, bin)
+		}
+	}
+	if cfgTB, ok := m.tmux.(AgentBinaryConfigurableTmuxBridge); ok && len(agentBins) > 0 {
+		cfgTB.SetAgentBinaries(agentBins)
+	}
+	m.adaptersAtomic.Store(&nextAdapters)
+	m.cfgAtomic.Store(cloned)
+
+	// Purge cached sessions whose adapter was disabled or whose project root is
+	// no longer permitted under the updated allowed_roots (preserving bot/coworker sessions).
+	m.mu.Lock()
+	for k, cs := range m.sessions {
+		if _, ok := nextAdapters[cs.rec.AgentType]; !ok {
+			delete(m.sessions, k)
+			continue
+		}
+		if cs.isBot {
+			continue
+		}
+		if strings.TrimSpace(cs.rec.ProjectPath) != "" && !adapters.IsProjectPathAllowed(cs.rec.ProjectPath, cloned.AllowedRoots) {
+			delete(m.sessions, k)
+		}
+	}
+	m.mu.Unlock()
+
+	if m.state != nil {
+		m.lifeMu.Lock()
+		if !m.stopping && m.baseCtx != nil && m.baseCtx.Err() == nil {
+			ctx := m.baseCtx
+			m.bgWG.Add(1)
+			go func() {
+				defer m.bgWG.Done()
+				m.TriggerScan(ctx)
+			}()
+		}
+		m.lifeMu.Unlock()
+	}
+}
+
+// SetCoordinator attaches a RuntimeCoordinator implementation to this watcher Manager.
+func (m *Manager) SetCoordinator(rt RuntimeCoordinator) {
 	m.lifeMu.Lock()
 	m.rt = rt
 	m.lifeMu.Unlock()
 }
 
-// SetBotSessionLookup attaches a predicate identifying autonomous Task Hub Bot sessions.
-// Bot sessions are always treated as automated so they stay out of the human Inbox.
-func (m *Manager) SetBotSessionLookup(fn func(agentType, sessionID string) bool) {
-	m.lifeMu.Lock()
-	m.botSessionLookup = fn
-	m.lifeMu.Unlock()
+// SetRuntime attaches the native interactive runtime Manager to this watcher Manager
+// and registers this watcher's TurnStateHooks back onto rt.
+func (m *Manager) SetRuntime(rt *runtime.Manager) {
+	if rt == nil {
+		m.SetCoordinator(nil)
+		return
+	}
+	m.SetCoordinator(rt)
+	rt.SetTurnStateHooks(m)
 }
 
-func (m *Manager) isBotSession(agentType, sessionID string) bool {
-	m.lifeMu.Lock()
-	fn := m.botSessionLookup
-	m.lifeMu.Unlock()
+// AddBackgroundIdleListener registers a callback invoked whenever an adapter with
+// out-of-band background execution (e.g. agy) transitions out of its background RUNNING state.
+func (m *Manager) AddBackgroundIdleListener(fn func(agentType, sessionID string)) {
 	if fn == nil {
+		return
+	}
+	m.lifeMu.Lock()
+	m.bgIdleListeners = append(m.bgIdleListeners, fn)
+	m.lifeMu.Unlock()
+}
+
+func (m *Manager) isBackgroundRunningFreshLocked(key string, rawUpdatedAt, turnStartedAt int64) bool {
+	if rawUpdatedAt == 0 {
+		return true
+	}
+	baseline := turnStartedAt
+	if baseline == 0 {
+		baseline = m.lastNativeTurnEndedAt[key]
+	}
+	return baseline == 0 || rawUpdatedAt >= baseline-2
+}
+
+func (m *Manager) isBackgroundRunningFresh(key string, rawUpdatedAt, turnStartedAt int64) bool {
+	m.mu.RLock()
+	fresh := m.isBackgroundRunningFreshLocked(key, rawUpdatedAt, turnStartedAt)
+	m.mu.RUnlock()
+	return fresh
+}
+
+// IsAdapterBackgroundRunning reports whether agentType exposes out-of-band background
+// run state (e.g. agy conversation_summaries.db CASCADE_RUN_STATUS_RUNNING) and the
+// latest adapter scan shows the session is still freshly running on disk.
+func (m *Manager) IsAdapterBackgroundRunning(agentType, sessionID string) bool {
+	if m == nil || !clidesc.HasBackgroundRunState(agentType) {
 		return false
 	}
-	return fn(agentType, sessionID)
-}
-
-func (m *Manager) isChildAutomated(key string) bool {
-	m.mu.RLock()
-	v := m.childAutomated[key]
-	m.mu.RUnlock()
-	return v
-}
-
-const childAutomatedGraceWindow = 15 * time.Second
-
-func (m *Manager) collectActiveRuntimePaths() []string {
-	now := m.now()
-	activeSet := make(map[string]struct{})
-	addPath := func(p string) {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			return
-		}
-		activeSet[filepath.Clean(p)] = struct{}{}
-	}
+	var turnStartedAt int64
 	if rt := m.runtimeMgr(); rt != nil {
-		for _, p := range rt.RunningProjectPaths() {
-			addPath(p)
+		if ov, ok := rt.OverlaySummary(agentType, sessionID); ok {
+			turnStartedAt = ov.LastTurnStartedAt
 		}
 	}
-	type sessRef struct {
-		agentType   string
-		sessionID   string
-		projectPath string
-	}
+	key := m.runs.Key(agentType, sessionID)
 	m.mu.RLock()
-	refs := make([]sessRef, 0, len(m.sessions))
-	for _, cs := range m.sessions {
-		if cs.rec.ProjectPath != "" {
-			refs = append(refs, sessRef{
-				agentType:   cs.rec.AgentType,
-				sessionID:   cs.rec.SessionID,
-				projectPath: cs.rec.ProjectPath,
-			})
-		}
-	}
-	m.mu.RUnlock()
-	for _, ref := range refs {
-		if m.isSessionRunning(ref.agentType, ref.sessionID) {
-			addPath(ref.projectPath)
-		}
-	}
-	m.mu.Lock()
-	for p := range activeSet {
-		m.recentRuntimePaths[p] = now
-	}
-	for p, ts := range m.recentRuntimePaths {
-		if now.Sub(ts) <= childAutomatedGraceWindow {
-			activeSet[p] = struct{}{}
-		} else {
-			delete(m.recentRuntimePaths, p)
-		}
-	}
-	m.mu.Unlock()
-	if len(activeSet) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(activeSet))
-	for p := range activeSet {
-		out = append(out, p)
-	}
-	return out
-}
-
-func matchesAnyActiveRuntimePath(activePaths []string, candidate string) bool {
-	if len(activePaths) == 0 || strings.TrimSpace(candidate) == "" {
+	cs, ok := m.sessions[key]
+	if !ok || cs.rawAdapterStatus != "running" {
+		m.mu.RUnlock()
 		return false
 	}
-	for _, ap := range activePaths {
-		if sameOrSubPath(ap, candidate) {
-			return true
+	fresh := m.isBackgroundRunningFreshLocked(key, cs.rawAdapterUpdatedAt, turnStartedAt)
+	m.mu.RUnlock()
+	return fresh
+}
+
+func (m *Manager) onAdapterBackgroundIdle(ctx context.Context, agentType, sessionID string) {
+	if rt := m.runtimeMgr(); rt != nil {
+		rt.FinishBackgroundWakeup(agentType, sessionID)
+	}
+	m.lifeMu.Lock()
+	listeners := make([]func(string, string), len(m.bgIdleListeners))
+	copy(listeners, m.bgIdleListeners)
+	m.lifeMu.Unlock()
+	for _, fn := range listeners {
+		fn(agentType, sessionID)
+	}
+
+	key := m.runs.Key(agentType, sessionID)
+	shouldDispatch := false
+	m.queueMu.Lock()
+	if q := m.promptQueues[key]; q != nil && q.waitingBackgroundIdle {
+		q.waitingBackgroundIdle = false
+		if !q.paused && !q.draining && len(q.items) > 0 {
+			shouldDispatch = true
 		}
 	}
-	return false
+	m.queueMu.Unlock()
+	if shouldDispatch && !m.isStopping() {
+		rt := m.runtimeMgr()
+		if rt == nil || !rt.IsSessionBusy(agentType, sessionID) {
+			m.tryStartFIFOOrTargetDispatch(agentType, sessionID, "")
+		}
+	}
+	_ = ctx
 }
 
 // SetFileResolver attaches the read-only ContextFileResolver used to validate project file attachments.
@@ -323,7 +423,7 @@ func (m *Manager) fileResolver() ContextFileResolver {
 	return r
 }
 
-func (m *Manager) runtimeMgr() *runtime.Manager {
+func (m *Manager) runtimeMgr() RuntimeCoordinator {
 	m.lifeMu.Lock()
 	rt := m.rt
 	m.lifeMu.Unlock()
@@ -342,60 +442,85 @@ func (m *Manager) LookupSessionMeta(agentType, sessionID string) (string, string
 	return projectName(cs.rec.ProjectPath), cs.rec.Title
 }
 
-func (m *Manager) suppressStaleRunningLocked(key string, updatedAt int64, status string) {
-	if m.staleRunning == nil {
-		m.staleRunning = make(map[string]staleRunningSuppression)
-	}
-	until := m.now().Unix()
-	if updatedAt > until {
-		until = updatedAt
-	}
-	if status == "" {
-		status = "idle"
-	}
-	m.staleRunning[key] = staleRunningSuppression{
-		untilUnix: until,
-		status:    status,
-	}
-}
-
-func (m *Manager) clearStaleRunning(key string) {
-	m.mu.Lock()
-	delete(m.staleRunning, key)
-	m.mu.Unlock()
-}
-
-// MarkNativeTurnFailed resets a cached session's status to "error" when a native turn/process fails
-// before the transcript on disk reflects completion.
-func (m *Manager) MarkNativeTurnFailed(ctx context.Context, agentType, sessionID string) {
+// LookupSessionAppDataDir returns any isolated CLI app-data directory associated with a session
+// (e.g. Orca's ~/Library/Application Support/orca/agy-sessions/<hash>), or "" for the default dir.
+func (m *Manager) LookupSessionAppDataDir(agentType, sessionID string) string {
 	key := m.runs.Key(agentType, sessionID)
-	var emitCS cachedSession
-	var found bool
-	m.mu.Lock()
-	var updatedAt int64
-	if cur, ok := m.sessions[key]; ok {
-		updatedAt = cur.rec.UpdatedAt
-		cur.rec.Status = "error"
-		m.sessions[key] = cur
-		emitCS = cur
-		found = true
+	m.mu.RLock()
+	cs, ok := m.sessions[key]
+	m.mu.RUnlock()
+	if !ok {
+		return ""
 	}
-	m.suppressStaleRunningLocked(key, updatedAt, "error")
-	m.mu.Unlock()
-	if found {
-		m.emitSessionUpdated(ctx, emitCS, nil)
-	}
+	return cs.rec.AppDataDir
 }
 
-// TriggerScan runs a non-baseline discovery scan (e.g. immediately after a native turn completes).
-func (m *Manager) TriggerScan(ctx context.Context) {
-	if m.isStopping() {
-		return
+// LookupSessionSeqWatermark returns the latest persisted assistant and user display sequence
+// watermarks known to watcher for (agentType, sessionID), including any rebind history prefix offset.
+// Used by runtime.Manager to lock turnBaseSeq when a native turn starts and to verify whether
+// partial output landed on disk when a turn ends.
+func (m *Manager) LookupSessionSeqWatermark(agentType, sessionID string) (assistantSeq int64, userSeq int64) {
+	key := m.runs.Key(agentType, sessionID)
+	m.mu.RLock()
+	cs, ok := m.sessions[key]
+	m.mu.RUnlock()
+
+	var prefixLen, prefixAssistantSeq, prefixUserSeq int64
+	var st *store.SessionState
+	if m.state != nil {
+		if s, err := m.state.Get(agentType, sessionID); err == nil && s != nil {
+			st = s
+			if s.HistoryPrefixJSON != "" {
+				prefix := parseHistoryPrefix(s.HistoryPrefixJSON)
+				prefixLen = int64(len(prefix))
+				for i, msg := range prefix {
+					seq := msg.Seq
+					if seq <= 0 {
+						seq = int64(i + 1)
+					}
+					switch msg.Role {
+					case "assistant":
+						if seq > prefixAssistantSeq {
+							prefixAssistantSeq = seq
+						}
+					case "user":
+						if seq > prefixUserSeq {
+							prefixUserSeq = seq
+						}
+					}
+				}
+			}
+		}
 	}
-	if ctx == nil || ctx.Err() != nil {
-		ctx = m.baseCtx
+
+	addPrefix := false
+	if ok {
+		assistantSeq = cs.rec.LatestAssistantSeq
+		userSeq = cs.rec.LatestUserSeq
+		// Synthetic cached sessions (FilePath == "") already store watermarks in
+		// display-seq space from HistoryPrefixJSON; only disk-backed records hold
+		// raw disk seqs that require adding prefixLen.
+		if strings.TrimSpace(cs.rec.FilePath) != "" {
+			addPrefix = true
+		}
+	} else if st != nil {
+		assistantSeq = st.LastContentSeq
+		userSeq = st.LastUserSeq
+		addPrefix = true
 	}
-	m.scanAll(ctx, false)
+	if addPrefix && prefixLen > 0 {
+		if assistantSeq > 0 {
+			assistantSeq += prefixLen
+		} else {
+			assistantSeq = prefixAssistantSeq
+		}
+		if userSeq > 0 {
+			userSeq += prefixLen
+		} else {
+			userSeq = prefixUserSeq
+		}
+	}
+	return assistantSeq, userSeq
 }
 
 func (m *Manager) tryAcquireSessionOp(key string) bool {
@@ -489,6 +614,7 @@ func (m *Manager) Start(ctx context.Context) error {
 		m.lifeMu.Unlock()
 
 		runCancel()
+		m.clearAllPromptQueues()
 		m.stopAllGraceTimers()
 		// Abort all managed runs gracefully via -pgid (SIGINT -> SIGTERM -> SIGKILL)
 		// BEFORE cancelling m.baseCtx so exec.CommandContext does not preempt with SIGKILL.
@@ -498,908 +624,52 @@ func (m *Manager) Start(ctx context.Context) error {
 		m.bgWG.Wait()
 	}()
 
-	// 1. Initial baseline scan so existing sessions never flood unread badges.
-	m.scanAllOrBaseline(runCtx)
-
-	roots := m.collectWatchRoots()
-	extraFiles := m.collectExtraWatchFiles()
-	extraParentNames := buildExtraParentFilters(extraFiles)
-	watched := make(map[string]struct{})
-	watchedExtra := make(map[string]struct{})
-
-	fw, err := fsnotify.NewWatcher()
-	if err == nil {
-		defer fw.Close()
-		for _, root := range roots {
-			m.addWatchTree(fw, root, roots, watched)
-		}
-		syncExtraWatchFiles(fw, extraFiles, watched, watchedExtra)
-	}
-
-	debounceInterval := m.debounceInterval
-	if debounceInterval <= 0 {
-		debounceInterval = fsDebounceInterval
-	}
-	fallbackInterval := m.fallbackInterval
-	if fallbackInterval <= 0 {
-		fallbackInterval = fallbackScanInterval
-	}
-
-	ticker := time.NewTicker(fallbackInterval)
-	defer ticker.Stop()
-
-	var debounceTimer *time.Timer
-	var debounceC <-chan time.Time
-	defer func() {
-		if debounceTimer != nil {
-			debounceTimer.Stop()
-		}
-	}()
-	triggerDebounce := func() {
-		if debounceTimer == nil {
-			debounceTimer = time.NewTimer(debounceInterval)
-			debounceC = debounceTimer.C
+	return m.runWatchLoop(runCtx, m.debounceInterval, func(scanCtx context.Context, baseline bool, dirtyPaths []string) {
+		if baseline {
+			m.scanAllOrBaseline(scanCtx)
+		} else if len(dirtyPaths) > 0 {
+			m.scanDirty(scanCtx, dirtyPaths)
 		} else {
-			debounceTimer.Reset(debounceInterval)
+			m.scanAll(scanCtx, false)
 		}
-	}
-
-	var eventsCh chan fsnotify.Event
-	var errorsCh chan error
-	if fw != nil {
-		eventsCh = fw.Events
-		errorsCh = fw.Errors
-	}
-
-	for {
-		select {
-		case <-runCtx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-			if fw != nil {
-				m.syncWatchTrees(fw, roots, watched)
-				syncExtraWatchFiles(fw, extraFiles, watched, watchedExtra)
-			}
-			m.scanAll(runCtx, false)
-		case <-debounceC:
-			debounceTimer = nil
-			debounceC = nil
-			m.scanAll(runCtx, false)
-		case ev, ok := <-eventsCh:
-			if !ok {
-				eventsCh = nil
-				continue
-			}
-			cleanName := filepath.Clean(ev.Name)
-			_, underNormalRoot := minDepthUnderRoots(cleanName, roots)
-			if !underNormalRoot {
-				if !matchesExtraWatchEvent(cleanName, extraParentNames) {
-					continue
-				}
-				if ev.Has(fsnotify.Create) {
-					if info, statErr := os.Lstat(cleanName); statErr == nil && !info.IsDir() {
-						if _, exists := watchedExtra[cleanName]; !exists {
-							if addErr := fw.Add(cleanName); addErr == nil {
-								watchedExtra[cleanName] = struct{}{}
-							}
-						}
-					}
-				}
-				if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
-					if _, exists := watchedExtra[cleanName]; exists {
-						_ = fw.Remove(cleanName)
-						delete(watchedExtra, cleanName)
-					}
-				}
-				if ev.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename) != 0 {
-					triggerDebounce()
-				}
-				continue
-			}
-			if ev.Has(fsnotify.Create) {
-				if info, statErr := os.Lstat(cleanName); statErr == nil && info.IsDir() {
-					m.addWatchTree(fw, cleanName, roots, watched)
-				}
-			}
-			if ev.Has(fsnotify.Remove) || ev.Has(fsnotify.Rename) {
-				pruneWatchedDir(fw, cleanName, watched)
-			}
-			if ev.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename) != 0 {
-				triggerDebounce()
-			}
-		case _, ok := <-errorsCh:
-			if !ok {
-				errorsCh = nil
-				continue
-			}
-			if fw != nil {
-				m.resyncWatchTrees(fw, roots, watched)
-				resyncExtraWatchFiles(fw, extraFiles, watched, watchedExtra)
-			}
-			triggerDebounce()
-		}
-	}
-}
-
-func (m *Manager) collectWatchRoots() []string {
-	seen := make(map[string]struct{})
-	var roots []string
-	for _, a := range m.adapters {
-		for _, r := range a.WatchRoots() {
-			r = strings.TrimSpace(r)
-			if r == "" {
-				continue
-			}
-			clean := filepath.Clean(r)
-			if _, ok := seen[clean]; ok {
-				continue
-			}
-			seen[clean] = struct{}{}
-			roots = append(roots, clean)
-		}
-	}
-	sort.Strings(roots)
-	return roots
-}
-
-func (m *Manager) collectExtraWatchFiles() []string {
-	seen := make(map[string]struct{})
-	var files []string
-	for _, a := range m.adapters {
-		provider, ok := a.(adapters.ExtraWatchFilesProvider)
-		if !ok {
-			continue
-		}
-		for _, f := range provider.ExtraWatchFiles() {
-			f = strings.TrimSpace(f)
-			if f == "" {
-				continue
-			}
-			clean := filepath.Clean(f)
-			if _, exists := seen[clean]; exists {
-				continue
-			}
-			seen[clean] = struct{}{}
-			files = append(files, clean)
-		}
-	}
-	sort.Strings(files)
-	return files
-}
-
-func buildExtraParentFilters(extraFiles []string) map[string]map[string]struct{} {
-	filters := make(map[string]map[string]struct{})
-	for _, f := range extraFiles {
-		parent := filepath.Dir(f)
-		base := filepath.Base(f)
-		if filters[parent] == nil {
-			filters[parent] = make(map[string]struct{})
-		}
-		filters[parent][base] = struct{}{}
-		if strings.HasSuffix(base, ".db") {
-			filters[parent][base+"-wal"] = struct{}{}
-			filters[parent][base+"-shm"] = struct{}{}
-			filters[parent][base+"-journal"] = struct{}{}
-		}
-	}
-	return filters
-}
-
-func matchesExtraWatchEvent(cleanPath string, parentFilters map[string]map[string]struct{}) bool {
-	if len(parentFilters) == 0 {
-		return false
-	}
-	parent := filepath.Dir(cleanPath)
-	allowed, ok := parentFilters[parent]
-	if !ok {
-		return false
-	}
-	_, match := allowed[filepath.Base(cleanPath)]
-	return match
-}
-
-func syncExtraWatchFiles(fw *fsnotify.Watcher, extraFiles []string, watchedDirs, watchedExtra map[string]struct{}) {
-	if fw == nil || len(extraFiles) == 0 {
-		return
-	}
-	for p := range watchedExtra {
-		if _, err := os.Stat(p); err != nil {
-			_ = fw.Remove(p)
-			delete(watchedExtra, p)
-		}
-	}
-	for _, f := range extraFiles {
-		parent := filepath.Dir(f)
-		if info, err := os.Stat(parent); err == nil && info.IsDir() {
-			_, inDirs := watchedDirs[parent]
-			_, inExtra := watchedExtra[parent]
-			if !inDirs && !inExtra {
-				if addErr := fw.Add(parent); addErr == nil {
-					watchedExtra[parent] = struct{}{}
-				}
-			}
-		}
-		if info, err := os.Stat(f); err == nil && !info.IsDir() {
-			if _, exists := watchedExtra[f]; !exists {
-				if addErr := fw.Add(f); addErr == nil {
-					watchedExtra[f] = struct{}{}
-				}
-			}
-		}
-	}
-}
-
-func resyncExtraWatchFiles(fw *fsnotify.Watcher, extraFiles []string, watchedDirs, watchedExtra map[string]struct{}) {
-	if fw == nil {
-		return
-	}
-	for p := range watchedExtra {
-		_ = fw.Remove(p)
-		delete(watchedExtra, p)
-	}
-	syncExtraWatchFiles(fw, extraFiles, watchedDirs, watchedExtra)
-}
-
-func (m *Manager) shouldWatchDir(cleanDir string) bool {
-	matchedAny := false
-	for _, a := range m.adapters {
-		for _, rawRoot := range a.WatchRoots() {
-			root := filepath.Clean(strings.TrimSpace(rawRoot))
-			if root == "" {
-				continue
-			}
-			rel, err := filepath.Rel(root, cleanDir)
-			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				continue
-			}
-			matchedAny = true
-			filter, ok := a.(adapters.WatchDirFilter)
-			if !ok || filter.ShouldWatchDir(root, cleanDir) {
-				return true
-			}
-		}
-	}
-	return !matchedAny
-}
-
-func minDepthUnderRoots(dir string, roots []string) (int, bool) {
-	cleanDir := filepath.Clean(dir)
-	best := -1
-	for _, root := range roots {
-		rel, err := filepath.Rel(root, cleanDir)
-		if err != nil {
-			continue
-		}
-		if rel == "." {
-			return 0, true
-		}
-		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			continue
-		}
-		depth := strings.Count(rel, string(filepath.Separator)) + 1
-		if best == -1 || depth < best {
-			best = depth
-		}
-	}
-	if best < 0 {
-		return 0, false
-	}
-	return best, true
-}
-
-func (m *Manager) addWatchTree(fw *fsnotify.Watcher, startDir string, roots []string, watched map[string]struct{}) {
-	addWatchTreeWithFilter(fw, startDir, roots, watched, m.shouldWatchDir)
-}
-
-func addWatchTree(fw *fsnotify.Watcher, startDir string, roots []string, watched map[string]struct{}) {
-	addWatchTreeWithFilter(fw, startDir, roots, watched, nil)
-}
-
-func addWatchTreeWithFilter(fw *fsnotify.Watcher, startDir string, roots []string, watched map[string]struct{}, allowDir func(string) bool) {
-	if fw == nil || len(watched) >= maxWatchedDirs {
-		return
-	}
-	cleanStart := filepath.Clean(startDir)
-	info, err := os.Lstat(cleanStart)
-	if err != nil || !info.IsDir() {
-		return
-	}
-	_ = filepath.WalkDir(cleanStart, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d == nil {
-			return nil
-		}
-		if !d.IsDir() {
-			return nil
-		}
-		cleanPath := filepath.Clean(path)
-		depth, under := minDepthUnderRoots(cleanPath, roots)
-		if !under || depth > maxWatchDepth {
-			return filepath.SkipDir
-		}
-		if allowDir != nil && !allowDir(cleanPath) {
-			return filepath.SkipDir
-		}
-		if _, exists := watched[cleanPath]; exists {
-			return nil
-		}
-		if len(watched) >= maxWatchedDirs {
-			return fs.SkipAll
-		}
-		if addErr := fw.Add(cleanPath); addErr == nil {
-			watched[cleanPath] = struct{}{}
-		}
-		return nil
 	})
 }
 
-func pruneWatchedDir(fw *fsnotify.Watcher, path string, watched map[string]struct{}) {
-	clean := filepath.Clean(path)
-	prefix := clean + string(filepath.Separator)
-	for p := range watched {
-		if p == clean || strings.HasPrefix(p, prefix) {
-			_ = fw.Remove(p)
-			delete(watched, p)
-		}
+func (m *Manager) listTmuxPanesFresh(ctx context.Context) ([]tmux.PaneInfo, error) {
+	if m.tmux == nil {
+		return nil, nil
 	}
+	if fb, ok := m.tmux.(FreshTmuxBridge); ok {
+		return fb.ListPanesFresh(ctx)
+	}
+	return m.tmux.ListPanes(ctx)
 }
 
-func pruneMissingWatched(fw *fsnotify.Watcher, watched map[string]struct{}) {
-	if fw == nil {
+func (m *Manager) invalidateTmuxCache() {
+	if m == nil || m.tmux == nil {
 		return
 	}
-	for p := range watched {
-		info, err := os.Stat(p)
-		if err != nil || !info.IsDir() {
-			_ = fw.Remove(p)
-			delete(watched, p)
-		}
+	if fb, ok := m.tmux.(FreshTmuxBridge); ok {
+		fb.InvalidateCache()
 	}
 }
 
-func (m *Manager) syncWatchTrees(fw *fsnotify.Watcher, roots []string, watched map[string]struct{}) {
-	syncWatchTreesWithFilter(fw, roots, watched, m.shouldWatchDir)
-}
-
-func syncWatchTrees(fw *fsnotify.Watcher, roots []string, watched map[string]struct{}) {
-	syncWatchTreesWithFilter(fw, roots, watched, nil)
-}
-
-func syncWatchTreesWithFilter(fw *fsnotify.Watcher, roots []string, watched map[string]struct{}, allowDir func(string) bool) {
-	if fw == nil {
+func (m *Manager) invalidateAdapterCaches() {
+	if m == nil {
 		return
 	}
-	pruneMissingWatched(fw, watched)
-	for _, root := range roots {
-		addWatchTreeWithFilter(fw, root, roots, watched, allowDir)
+	for _, a := range m.enabledAdapters() {
+		if inv, ok := a.(adapters.CacheInvalidator); ok {
+			inv.InvalidateCaches()
+		}
 	}
 }
 
-func (m *Manager) resyncWatchTrees(fw *fsnotify.Watcher, roots []string, watched map[string]struct{}) {
-	resyncWatchTreesWithFilter(fw, roots, watched, m.shouldWatchDir)
-}
-
-func resyncWatchTrees(fw *fsnotify.Watcher, roots []string, watched map[string]struct{}) {
-	resyncWatchTreesWithFilter(fw, roots, watched, nil)
-}
-
-func resyncWatchTreesWithFilter(fw *fsnotify.Watcher, roots []string, watched map[string]struct{}, allowDir func(string) bool) {
-	if fw == nil {
-		return
-	}
-	for p := range watched {
-		_ = fw.Remove(p)
-		delete(watched, p)
-	}
-	for _, root := range roots {
-		addWatchTreeWithFilter(fw, root, roots, watched, allowDir)
-	}
-}
-
-func (m *Manager) scanAllOrBaseline(ctx context.Context) {
-	if ctx.Err() != nil {
-		return
-	}
-	m.scanMu.Lock()
-	defer m.scanMu.Unlock()
-	if ctx.Err() != nil {
-		return
-	}
-	initial := !m.baselined
-	m.scanAllLocked(ctx, initial)
-	if initial && ctx.Err() == nil {
-		m.baselined = true
-	}
-}
-
-func (m *Manager) scanAll(ctx context.Context, initialBaseline bool) {
-	if ctx.Err() != nil {
-		return
-	}
-	m.scanMu.Lock()
-	defer m.scanMu.Unlock()
-	if ctx.Err() != nil {
-		return
-	}
-	m.scanAllLocked(ctx, initialBaseline)
-	if initialBaseline && ctx.Err() == nil {
-		m.baselined = true
-	}
-}
-
-func (m *Manager) scanAllLocked(ctx context.Context, initialBaseline bool) {
-
-	var panes []tmux.PaneInfo
-	if m.tmux != nil {
-		panes, _ = m.tmux.ListPanes(ctx)
-	}
-
-	seen := make(map[string]struct{})
-	succeededAdapters := make(map[string]bool, len(m.adapters))
-	activeRuntimePaths := m.collectActiveRuntimePaths()
-
-	for _, a := range m.adapters {
-		if ctx.Err() != nil {
-			return
-		}
-		recs, err := a.Discover(ctx, m.cfg.AllowedRoots)
-		if err != nil {
-			continue
-		}
-		succeededAdapters[a.Name()] = true
-
-		type preparedRec struct {
-			rec                  adapters.SessionRecord
-			key                  string
-			hadPrevBefore        bool
-			hasOverlay           bool
-			isRunning            bool
-			isBot                bool
-			everRemote           bool
-			createdRemotely      bool
-			nativeTakeoverPaneID string
-			effectiveAutomated   bool
-		}
-
-		prepared := make([]preparedRec, 0, len(recs))
-		for _, rec := range recs {
-			if ctx.Err() != nil {
-				return
-			}
-			key := m.runs.Key(rec.AgentType, rec.SessionID)
-			seen[key] = struct{}{}
-
-			m.mu.RLock()
-			_, hadPrevBefore := m.sessions[key]
-			wasChildAuto := m.childAutomated[key]
-			m.mu.RUnlock()
-
-			if !initialBaseline && !hadPrevBefore {
-				if matched := m.correlatePendingCreate(rec); matched {
-					if m.state != nil {
-						_ = m.state.MarkCreatedRemotely(rec.AgentType, rec.SessionID)
-					}
-				}
-			}
-
-			var everRemote, createdRemotely bool
-			var takeoverPaneID string
-			if m.state != nil {
-				if existingSt, getErr := m.state.Get(rec.AgentType, rec.SessionID); getErr == nil && existingSt != nil {
-					everRemote = existingSt.EverRemote
-					createdRemotely = existingSt.CreatedRemotely
-					takeoverPaneID = existingSt.NativeTakeoverPaneID
-				}
-			}
-			isBot := m.isBotSession(rec.AgentType, rec.SessionID)
-			effectiveAutomated := (rec.IsAutomated || wasChildAuto) && !everRemote
-			var ov runtime.SessionOverlay
-			var hasOverlay bool
-			if rt := m.runtimeMgr(); rt != nil {
-				ov, hasOverlay = rt.OverlaySummary(rec.AgentType, rec.SessionID)
-			}
-			isRunning := m.isSessionRunning(rec.AgentType, rec.SessionID)
-			switch {
-			case hasOverlay:
-				if ov.Status != "" {
-					rec.Status = ov.Status
-				}
-				if ov.Status == "running" || ov.Status == "waiting_input" {
-					effectiveAutomated = false
-					m.clearStaleRunning(key)
-				}
-			case isRunning:
-				rec.Status = "running"
-				effectiveAutomated = false
-				m.clearStaleRunning(key)
-			default:
-				m.mu.Lock()
-				if sup, suppressed := m.staleRunning[key]; suppressed {
-					if rec.Status != "running" || rec.UpdatedAt > sup.untilUnix {
-						delete(m.staleRunning, key)
-					} else {
-						rec.Status = sup.status
-					}
-				}
-				m.mu.Unlock()
-			}
-			if isBot {
-				effectiveAutomated = true
-			}
-			prepared = append(prepared, preparedRec{
-				rec:                  rec,
-				key:                  key,
-				hadPrevBefore:        hadPrevBefore,
-				hasOverlay:           hasOverlay,
-				isRunning:            isRunning,
-				isBot:                isBot,
-				everRemote:           everRemote,
-				createdRemotely:      createdRemotely,
-				nativeTakeoverPaneID: takeoverPaneID,
-				effectiveAutomated:   effectiveAutomated,
-			})
-		}
-
-		// Exclusive 1-to-1 local_tmux pane binding for this adapter:
-		// Sessions explicitly taken over by the native runtime skip re-binding to the taken-over pane.
-		paneBySession := make(map[string]*tmux.PaneInfo)
-		usedPane := make(map[string]bool)
-		isTakenOver := func(item preparedRec, paneID string) bool {
-			return item.nativeTakeoverPaneID != "" && (item.nativeTakeoverPaneID == "*" || item.nativeTakeoverPaneID == paneID)
-		}
-
-		for i := range panes {
-			p := &panes[i]
-			if usedPane[p.PaneID] ||
-				p.CurrentCommand != a.BinaryName() ||
-				strings.TrimSpace(p.CurrentPath) == "" ||
-				!adapters.IsProjectPathAllowed(p.CurrentPath, m.cfg.AllowedRoots) {
-				continue
-			}
-			if p.BoundSessionID != "" {
-				usedPane[p.PaneID] = true
-				for _, item := range prepared {
-					if _, alreadyBound := paneBySession[item.key]; alreadyBound {
-						continue
-					}
-					if isTakenOver(item, p.PaneID) {
-						continue
-					}
-					if item.rec.SessionID == p.BoundSessionID &&
-						item.rec.ProjectPath != "" &&
-						samePath(p.CurrentPath, item.rec.ProjectPath) {
-						paneCopy := *p
-						paneBySession[item.key] = &paneCopy
-						break
-					}
-				}
-			}
-		}
-		for i := range panes {
-			p := &panes[i]
-			if usedPane[p.PaneID] ||
-				p.BoundSessionID != "" ||
-				p.CurrentCommand != a.BinaryName() ||
-				strings.TrimSpace(p.CurrentPath) == "" ||
-				!adapters.IsProjectPathAllowed(p.CurrentPath, m.cfg.AllowedRoots) {
-				continue
-			}
-			bestIdx := -1
-			for idx, item := range prepared {
-				if _, alreadyBound := paneBySession[item.key]; alreadyBound {
-					continue
-				}
-				if isTakenOver(item, p.PaneID) {
-					continue
-				}
-				if item.effectiveAutomated || item.createdRemotely || m.isSessionRunning(item.rec.AgentType, item.rec.SessionID) {
-					continue
-				}
-				if item.rec.ProjectPath == "" || !samePath(p.CurrentPath, item.rec.ProjectPath) {
-					continue
-				}
-				if bestIdx < 0 || item.rec.UpdatedAt > prepared[bestIdx].rec.UpdatedAt {
-					bestIdx = idx
-				}
-			}
-			if bestIdx >= 0 {
-				usedPane[p.PaneID] = true
-				paneCopy := *p
-				paneBySession[prepared[bestIdx].key] = &paneCopy
-			}
-		}
-
-		rt := m.runtimeMgr()
-		defaultMode := "managed"
-		if rt != nil && rt.HasNativeDriver(a.Name()) {
-			defaultMode = "native"
-		}
-
-		for _, item := range prepared {
-			if ctx.Err() != nil {
-				return
-			}
-			rec := item.rec
-			key := item.key
-			effectiveAutomated := item.effectiveAutomated
-			matchedPane := paneBySession[key]
-			if !initialBaseline && !item.hadPrevBefore && !item.isBot && !item.everRemote && !item.createdRemotely && !item.hasOverlay && !item.isRunning && matchedPane == nil {
-				if matchesAnyActiveRuntimePath(activeRuntimePaths, rec.ProjectPath) {
-					m.mu.Lock()
-					m.childAutomated[key] = true
-					m.mu.Unlock()
-					effectiveAutomated = true
-				}
-			}
-			mode := defaultMode
-			if matchedPane != nil {
-				mode = "local_tmux"
-			}
-
-			suppressUnread := initialBaseline || effectiveAutomated
-			st, hasNewContent, err := m.state.SyncSessionBaselineOrUpdate(
-				rec.AgentType, rec.SessionID,
-				rec.LatestAssistantSeq, rec.LatestAssistantMarkdown,
-				rec.LatestUserSeq, suppressUnread,
-			)
-			if err != nil {
-				continue
-			}
-
-			hasUnread := st.HasUnread() && !effectiveAutomated
-			if !hasUnread {
-				m.cancelGraceTimer(key)
-			}
-
-			m.mu.Lock()
-			prev, hadPrev := m.sessions[key]
-			evaluatedSeq := prev.evaluatedSeq
-			evaluatedHash := prev.evaluatedHash
-			if initialBaseline || effectiveAutomated {
-				evaluatedSeq = st.LastContentSeq
-				evaluatedHash = st.LastContentHash
-			}
-			turnProgressed := st.LastContentSeq > evaluatedSeq ||
-				(st.LastContentSeq > 0 && st.LastContentSeq == evaluatedSeq && st.LastContentHash != evaluatedHash)
-			shouldEvaluateTurn := !initialBaseline &&
-				!effectiveAutomated &&
-				rec.Status == "idle" &&
-				hasUnread &&
-				(hasNewContent || (hadPrev && prev.rec.Status == "running")) &&
-				turnProgressed
-			if shouldEvaluateTurn {
-				evaluatedSeq = st.LastContentSeq
-				evaluatedHash = st.LastContentHash
-			}
-
-			cs := cachedSession{
-				rec:                rec,
-				mode:               mode,
-				pane:               matchedPane,
-				hasUnread:          hasUnread,
-				effectiveAutomated: effectiveAutomated,
-				createdRemotely:    item.createdRemotely,
-				evaluatedSeq:       evaluatedSeq,
-				evaluatedHash:      evaluatedHash,
-				contentHash:        st.LastContentHash,
-			}
-			if matchedPane != nil {
-				cs.paneID = matchedPane.PaneID
-			}
-			m.sessions[key] = cs
-			m.mu.Unlock()
-
-			if !initialBaseline {
-				statusChanged := !hadPrev || prev.rec.Status != rec.Status
-				unreadChanged := hadPrev && prev.hasUnread != hasUnread
-				modeChanged := hadPrev && (prev.mode != mode || prev.paneID != cs.paneID)
-				userChanged := hadPrev && prev.rec.LatestUserSeq != rec.LatestUserSeq
-				hashChanged := hadPrev && prev.contentHash != st.LastContentHash
-				if hasNewContent || statusChanged || unreadChanged || modeChanged || userChanged || hashChanged {
-					m.emitSessionUpdated(ctx, cs, &st)
-				}
-				if shouldEvaluateTurn {
-					m.handleTurnCompleted(ctx, cs, st)
-				}
-			}
-		}
-	}
-
-	// Prune sessions that disappeared from disk (unless currently running in RunManager).
-	var prunedKeys []string
-	m.mu.Lock()
-	for key, cs := range m.sessions {
-		if !succeededAdapters[cs.rec.AgentType] {
-			continue
-		}
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		if m.isSessionRunning(cs.rec.AgentType, cs.rec.SessionID) {
-			continue
-		}
-		delete(m.sessions, key)
-		delete(m.staleRunning, key)
-		delete(m.childAutomated, key)
-		prunedKeys = append(prunedKeys, key)
-	}
-	m.mu.Unlock()
-
-	for _, key := range prunedKeys {
-		m.cancelGraceTimer(key)
-	}
-	m.prunePendingCreates()
-}
-
-func (m *Manager) handleTurnCompleted(ctx context.Context, cs cachedSession, st store.SessionState) {
-	if st.Hidden {
-		return
-	}
-	rec := cs.rec
-	key := m.runs.Key(rec.AgentType, rec.SessionID)
-	snap := m.samplePresence(ctx, cs.paneID)
-	decision := presence.EvaluateTurnCompletion(st.LastOrigin, st.Watched, snap, int64(m.cfg.IdleThresholdSec))
-	if decision == presence.DecisionNotifyNow {
-		m.cancelGraceTimer(key)
-		m.emitTurnCompleted(ctx, rec, true)
-		_ = m.state.MarkRemoteOrigin(rec.AgentType, rec.SessionID, false)
-		return
-	}
-	if decision == presence.DecisionWaitGrace {
-		targetSeq := st.LastContentSeq
-		if targetSeq <= 0 {
-			return
-		}
-		grace := time.Duration(m.cfg.GraceWindowSec) * time.Second
-		if grace <= 0 {
-			grace = 25 * time.Second
-		}
-		parentCtx := m.graceParentCtx(ctx)
-		if parentCtx.Err() != nil {
-			return
-		}
-		m.startGraceTimer(parentCtx, key, cs, targetSeq, st.LastContentHash, snap, grace)
-	}
-}
-
-func (m *Manager) startGraceTimer(
-	parentCtx context.Context,
-	key string,
-	cs cachedSession,
-	targetSeq int64,
-	targetHash string,
-	beforeSnap presence.ActivitySnapshot,
-	grace time.Duration,
-) {
-	rec := cs.rec
-
-	m.graceMu.Lock()
-	if m.graceStopping {
-		m.graceMu.Unlock()
-		return
-	}
-	if existing, ok := m.graces[key]; ok {
-		if existing.seq > targetSeq || (existing.seq == targetSeq && existing.hash == targetHash) {
-			m.graceMu.Unlock()
-			return
-		}
-		existing.cancel()
-	}
-	graceCtx, cancel := context.WithCancel(parentCtx)
-	entry := &activeGrace{
-		seq:    targetSeq,
-		hash:   targetHash,
-		cancel: cancel,
-	}
-	m.graces[key] = entry
-	m.graceWG.Add(1)
-	m.graceMu.Unlock()
-
-	go func() {
-		defer m.graceWG.Done()
-		defer cancel()
-		defer func() {
-			m.graceMu.Lock()
-			if m.graces[key] == entry {
-				delete(m.graces, key)
-			}
-			m.graceMu.Unlock()
-		}()
-
-		timer := time.NewTimer(grace)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-graceCtx.Done():
-			return
-		}
-
-		// Re-check current session cache and persisted cursors before sampling presence.
-		curCS, ok := m.getCachedSession(key)
-		if !ok || curCS.rec.Status == "running" || m.isSessionRunning(rec.AgentType, rec.SessionID) {
-			return
-		}
-		curSt, err := m.state.Get(rec.AgentType, rec.SessionID)
-		if err != nil || curSt == nil || curSt.LastReadSeq >= targetSeq || curSt.LastContentSeq > targetSeq || (curSt.LastContentSeq == targetSeq && curSt.LastContentHash != targetHash) {
-			return
-		}
-
-		afterSnap := m.samplePresence(graceCtx, curCS.paneID)
-		if graceCtx.Err() != nil {
-			return
-		}
-		if presence.EvaluateAfterGrace(beforeSnap, afterSnap) == presence.DecisionAutoRead {
-			_ = m.state.MarkRead(rec.AgentType, rec.SessionID, targetSeq)
-			if updatedSt, getErr := m.state.Get(rec.AgentType, rec.SessionID); getErr == nil && updatedSt != nil {
-				var emitCS cachedSession
-				var found bool
-				m.mu.Lock()
-				if cur, ok := m.sessions[key]; ok {
-					cur.hasUnread = updatedSt.HasUnread()
-					m.sessions[key] = cur
-					emitCS = cur
-					found = true
-				}
-				m.mu.Unlock()
-				if found {
-					m.emitSessionUpdated(graceCtx, emitCS, updatedSt)
-				}
-			}
-			return
-		}
-
-		// Re-verify fresh session cache and state right before emitting notification.
-		curCS, ok = m.getCachedSession(key)
-		if !ok || curCS.rec.Status == "running" || m.isSessionRunning(rec.AgentType, rec.SessionID) {
-			return
-		}
-		curSt, err = m.state.Get(rec.AgentType, rec.SessionID)
-		if err != nil || curSt == nil || curSt.LastReadSeq >= targetSeq || curSt.LastContentSeq > targetSeq || (curSt.LastContentSeq == targetSeq && curSt.LastContentHash != targetHash) {
-			return
-		}
-		if graceCtx.Err() != nil {
-			return
-		}
-		m.emitSessionUpdated(graceCtx, curCS, curSt)
-		m.emitTurnCompleted(graceCtx, curCS.rec, true)
-	}()
-}
-
-func (m *Manager) cancelGraceTimer(key string) {
-	m.graceMu.Lock()
-	entry, ok := m.graces[key]
-	if ok {
-		delete(m.graces, key)
-	}
-	m.graceMu.Unlock()
-	if ok && entry != nil {
-		entry.cancel()
-	}
-}
-
-func (m *Manager) stopAllGraceTimers() {
-	m.graceMu.Lock()
-	m.graceStopping = true
-	entries := make([]*activeGrace, 0, len(m.graces))
-	for k, e := range m.graces {
-		entries = append(entries, e)
-		delete(m.graces, k)
-	}
-	m.graceMu.Unlock()
-	for _, e := range entries {
-		e.cancel()
-	}
-}
-
-func (m *Manager) graceParentCtx(fallback context.Context) context.Context {
-	m.lifeMu.Lock()
-	defer m.lifeMu.Unlock()
-	if m.startCtx != nil {
-		return m.startCtx
-	}
-	if fallback != nil {
-		return fallback
-	}
-	return m.baseCtx
+// InvalidateCaches clears both tmux and adapter in-memory caches (e.g. when
+// AllowedRoots, managedWorktreeDirs, or EnabledCLIs are updated per [W2-3]).
+func (m *Manager) InvalidateCaches() {
+	m.invalidateTmuxCache()
+	m.invalidateAdapterCaches()
 }
 
 func (m *Manager) managedRunContext() (context.Context, bool) {
@@ -1416,6 +686,25 @@ func (m *Manager) isStopping() bool {
 	stopping := m.stopping
 	m.lifeMu.Unlock()
 	return stopping
+}
+
+// Stop marks the watcher manager as stopping, drops in-memory pending prompt queues,
+// aborts active managed runs, cancels background contexts, and waits for background
+// goroutines to finish cleanly.
+func (m *Manager) Stop() {
+	m.lifeMu.Lock()
+	m.stopping = true
+	m.startCtx = nil
+	m.lifeMu.Unlock()
+
+	m.clearAllPromptQueues()
+	m.stopAllGraceTimers()
+	m.runs.AbortAll()
+	if m.baseCancel != nil {
+		m.baseCancel()
+	}
+	m.graceWG.Wait()
+	m.bgWG.Wait()
 }
 
 func (m *Manager) startManagedRun(key string, cmd *exec.Cmd, onExit func(error)) *protocol.RPCError {
@@ -1445,132 +734,6 @@ func (m *Manager) getCachedSession(key string) (cachedSession, bool) {
 	return cs, ok
 }
 
-func (m *Manager) clearStaleTmuxPane(key, paneID string) {
-	rt := m.runtimeMgr()
-	m.mu.Lock()
-	if cur, ok := m.sessions[key]; ok && cur.paneID == paneID {
-		cur.paneID = ""
-		cur.pane = nil
-		if rt != nil && rt.HasNativeDriver(cur.rec.AgentType) {
-			cur.mode = "native"
-		} else {
-			cur.mode = "managed"
-		}
-		m.sessions[key] = cur
-	}
-	m.mu.Unlock()
-}
-
-func (m *Manager) verifyLiveTmuxPane(ctx context.Context, adapter adapters.AgentAdapter, cs cachedSession) (matched bool, pathForbidden bool) {
-	if m.tmux == nil || adapter == nil || strings.TrimSpace(cs.paneID) == "" {
-		return false, false
-	}
-	panes, err := m.tmux.ListPanes(ctx)
-	if err != nil {
-		return false, false
-	}
-	for _, p := range panes {
-		if p.PaneID != cs.paneID {
-			continue
-		}
-		if p.CurrentCommand != adapter.BinaryName() {
-			return false, false
-		}
-		if strings.TrimSpace(p.CurrentPath) == "" || !adapters.IsProjectPathAllowed(p.CurrentPath, m.cfg.AllowedRoots) {
-			return false, true
-		}
-		if !samePath(p.CurrentPath, cs.rec.ProjectPath) {
-			return false, false
-		}
-		if p.BoundSessionID != "" && p.BoundSessionID != cs.rec.SessionID {
-			return false, false
-		}
-		// local_tmux: never allow an unbound personal pane to hijack a remotely created session.
-		if p.BoundSessionID == "" && cs.createdRemotely {
-			return false, false
-		}
-		return true, false
-	}
-	return false, false
-}
-
-func (m *Manager) registerPendingCreate(pc *pendingCreate) {
-	m.pendingMu.Lock()
-	m.pendingCreates = append(m.pendingCreates, pc)
-	m.pendingMu.Unlock()
-}
-
-func (m *Manager) removePendingCreate(target *pendingCreate) {
-	m.pendingMu.Lock()
-	for i, pc := range m.pendingCreates {
-		if pc == target {
-			m.pendingCreates = append(m.pendingCreates[:i], m.pendingCreates[i+1:]...)
-			break
-		}
-	}
-	m.pendingMu.Unlock()
-}
-
-func (m *Manager) markPendingCreateExited(target *pendingCreate) {
-	m.pendingMu.Lock()
-	target.exitedAt = time.Now()
-	m.pendingMu.Unlock()
-}
-
-func (m *Manager) correlatePendingCreate(rec adapters.SessionRecord) bool {
-	now := m.now()
-	m.pendingMu.Lock()
-	defer m.pendingMu.Unlock()
-	for _, pc := range m.pendingCreates {
-		if pc.claimedSessionID != "" {
-			continue
-		}
-		if pc.agentType != rec.AgentType {
-			continue
-		}
-		if !samePath(pc.projectPath, rec.ProjectPath) {
-			continue
-		}
-		if _, known := pc.knownIDs[rec.SessionID]; known {
-			continue
-		}
-		if !pc.exitedAt.IsZero() && now.Sub(pc.exitedAt) > pendingCreateExitGrace {
-			continue
-		}
-		pc.claimedSessionID = rec.SessionID
-		return true
-	}
-	return false
-}
-
-func (m *Manager) prunePendingCreates() {
-	now := m.now()
-	m.pendingMu.Lock()
-	kept := m.pendingCreates[:0]
-	for _, pc := range m.pendingCreates {
-		if pc.exitedAt.IsZero() {
-			kept = append(kept, pc)
-			continue
-		}
-		if pc.claimedSessionID == "" && now.Sub(pc.exitedAt) <= pendingCreateExitGrace {
-			kept = append(kept, pc)
-		}
-	}
-	m.pendingCreates = kept
-	m.pendingMu.Unlock()
-}
-
-func (m *Manager) pendingRunKeyForSession(agentType, sessionID string) string {
-	m.pendingMu.Lock()
-	defer m.pendingMu.Unlock()
-	for _, pc := range m.pendingCreates {
-		if pc.agentType == agentType && (pc.pendingID == sessionID || pc.claimedSessionID == sessionID) {
-			return pc.runKey
-		}
-	}
-	return ""
-}
-
 func (m *Manager) isSessionRunning(agentType, sessionID string) bool {
 	if rt := m.runtimeMgr(); rt != nil && rt.IsSessionBusy(agentType, sessionID) {
 		return true
@@ -1582,1036 +745,4 @@ func (m *Manager) isSessionRunning(agentType, sessionID string) bool {
 		return m.runs.IsRunning(pendingKey)
 	}
 	return false
-}
-
-// samplePresence queries live tmux pane state for paneID (when present) so
-// EvaluateAfterGrace compares fresh post-grace activity against pre-grace activity.
-func (m *Manager) samplePresence(ctx context.Context, paneID string) presence.ActivitySnapshot {
-	snap := presence.ActivitySnapshot{}
-	if paneID != "" && m.tmux != nil {
-		if panes, err := m.tmux.ListPanes(ctx); err == nil {
-			for _, p := range panes {
-				if p.PaneID == paneID {
-					snap.HasTmux = true
-					snap.TmuxAttached = p.Attached
-					snap.TmuxIdleSec = p.ClientIdleSec
-					return snap
-				}
-			}
-		}
-	}
-	if m.sampleDesktopIdle != nil {
-		if idle, ok := m.sampleDesktopIdle(ctx); ok {
-			snap.HasDesktopHID = true
-			snap.DesktopIdleSec = idle
-		}
-	}
-	return snap
-}
-
-func (m *Manager) buildSummary(cs cachedSession, st *store.SessionState) protocol.SessionSummary {
-	if st == nil && m.state != nil {
-		st, _ = m.state.Get(cs.rec.AgentType, cs.rec.SessionID)
-	}
-	var lastRead, lastContent, lastUser int64
-	var contentHash string
-	var hasUnread, watched, pinned, everRemote bool
-	var permMode, model, effort, agentMode string
-	if st != nil {
-		lastRead = st.LastReadSeq
-		lastContent = st.LastContentSeq
-		lastUser = st.LastUserSeq
-		if len(st.LastContentHash) > 16 {
-			contentHash = st.LastContentHash[:16]
-		} else {
-			contentHash = st.LastContentHash
-		}
-		hasUnread = st.HasUnread()
-		watched = st.Watched
-		pinned = st.Pinned
-		everRemote = st.EverRemote
-		permMode = st.PermissionMode
-		model = st.Model
-		effort = st.Effort
-		agentMode = st.AgentMode
-	}
-	key := m.runs.Key(cs.rec.AgentType, cs.rec.SessionID)
-	isBot := m.isBotSession(cs.rec.AgentType, cs.rec.SessionID)
-	effectiveAutomated := (cs.rec.IsAutomated || m.isChildAutomated(key)) && !everRemote
-	status := cs.rec.Status
-	controlMode := cs.mode
-	var pendingInteractionCount int
-	if rt := m.runtimeMgr(); rt != nil {
-		if ov, ok := rt.OverlaySummary(cs.rec.AgentType, cs.rec.SessionID); ok {
-			if ov.Status != "" {
-				status = ov.Status
-				if ov.Status == "running" || ov.Status == "waiting_input" {
-					effectiveAutomated = false
-				}
-			}
-			if ov.PermissionMode != "" {
-				permMode = ov.PermissionMode
-			}
-			if ov.Model != "" {
-				model = ov.Model
-			}
-			if ov.Effort != "" {
-				effort = ov.Effort
-			}
-			if ov.AgentMode != "" {
-				agentMode = ov.AgentMode
-			}
-			pendingInteractionCount = ov.PendingInteractionCount
-			if controlMode != "local_tmux" {
-				controlMode = "native"
-			}
-		} else if controlMode == "managed" && rt.HasNativeDriver(cs.rec.AgentType) {
-			controlMode = "native"
-		}
-	}
-	if status != "waiting_input" && m.isSessionRunning(cs.rec.AgentType, cs.rec.SessionID) {
-		status = "running"
-		effectiveAutomated = false
-	}
-	if isBot {
-		effectiveAutomated = true
-	}
-	if effectiveAutomated {
-		hasUnread = false
-	}
-	var runningSince int64
-	if status == "running" || status == "waiting_input" {
-		runningSince = cs.rec.UpdatedAt
-	}
-	title := cs.rec.Title
-	if st != nil && strings.TrimSpace(st.SeededTitle) != "" {
-		if strings.TrimSpace(title) == "" || strings.HasPrefix(strings.TrimSpace(title), rebindContextStartTag) || strings.HasPrefix(strings.TrimSpace(st.SeededTitle), "Fork: ") {
-			title = strings.TrimSpace(st.SeededTitle)
-		}
-	} else if strings.HasPrefix(strings.TrimSpace(title), rebindContextStartTag) {
-		title = adapters.TruncatePreview(stripRebindContextEnvelope(title), 60)
-	}
-	return protocol.SessionSummary{
-		MachineID:               m.cfg.MachineID,
-		AgentType:               cs.rec.AgentType,
-		ProjectID:               projectID(cs.rec.ProjectPath),
-		ProjectName:             projectName(cs.rec.ProjectPath),
-		ProjectPath:             cs.rec.ProjectPath,
-		IsGitRepo:               isGitRepo(cs.rec.ProjectPath),
-		SessionID:               cs.rec.SessionID,
-		Title:                   title,
-		Status:                  status,
-		ControlMode:             controlMode,
-		PaneID:                  cs.paneID,
-		PermissionMode:          permMode,
-		Model:                   model,
-		Effort:                  effort,
-		AgentMode:               agentMode,
-		PendingInteractionCount: pendingInteractionCount,
-		LastContentSeq:          lastContent,
-		LastReadSeq:             lastRead,
-		LastUserSeq:             lastUser,
-		ContentHash:             contentHash,
-		HasUnread:               hasUnread,
-		Watched:                 watched,
-		Pinned:                  pinned,
-		IsAutomated:             effectiveAutomated,
-		LastCompletedAt:         cs.rec.UpdatedAt,
-		RunningSince:            runningSince,
-		Preview:                 adapters.TruncatePreview(cs.rec.LatestAssistantMarkdown, 160),
-	}
-}
-
-// NotifySessionStateChanged synchronizes the in-memory session cache after an RPC
-// or runtime state mutation (mark_read, set_watch, set_pin, set_session_config,
-// waiting_input), cancels any obsolete grace timer, and emits a full session.updated summary.
-func (m *Manager) NotifySessionStateChanged(ctx context.Context, agentType, sessionID string) bool {
-	var st *store.SessionState
-	if m.state != nil {
-		st, _ = m.state.Get(agentType, sessionID)
-	}
-	key := m.runs.Key(agentType, sessionID)
-	if st != nil && !st.HasUnread() {
-		m.cancelGraceTimer(key)
-	}
-	var overlay runtime.SessionOverlay
-	var hasOverlay bool
-	if rt := m.runtimeMgr(); rt != nil {
-		overlay, hasOverlay = rt.OverlaySummary(agentType, sessionID)
-	}
-	var emitCS cachedSession
-	var found bool
-	isBot := m.isBotSession(agentType, sessionID)
-	m.mu.Lock()
-	if cur, ok := m.sessions[key]; ok {
-		if isBot {
-			cur.effectiveAutomated = true
-		}
-		if st != nil {
-			cur.hasUnread = st.HasUnread() && !cur.effectiveAutomated
-		}
-		if hasOverlay && overlay.Status != "" {
-			cur.rec.Status = overlay.Status
-			if (overlay.Status == "running" || overlay.Status == "waiting_input") && cur.rec.ProjectPath != "" {
-				m.recentRuntimePaths[filepath.Clean(cur.rec.ProjectPath)] = m.now()
-			}
-		}
-		m.sessions[key] = cur
-		emitCS = cur
-		found = true
-	}
-	m.mu.Unlock()
-	if found {
-		m.emitSessionUpdated(ctx, emitCS, st)
-	}
-	return found
-}
-
-func (m *Manager) emitSessionUpdated(ctx context.Context, cs cachedSession, st *store.SessionState) {
-	if m.emit == nil {
-		return
-	}
-	if st == nil && m.state != nil {
-		st, _ = m.state.Get(cs.rec.AgentType, cs.rec.SessionID)
-	}
-	if st != nil && st.Hidden {
-		return
-	}
-	summary := m.buildSummary(cs, st)
-	_ = m.emit(ctx, "session.updated", summary)
-}
-
-func (m *Manager) emitTurnCompleted(ctx context.Context, rec adapters.SessionRecord, notify bool) {
-	if m.emit == nil {
-		return
-	}
-	_ = m.emit(ctx, "session.turn_completed", protocol.TurnCompletedEvent{
-		MachineID:   m.cfg.MachineID,
-		MachineName: m.cfg.MachineName,
-		AgentType:   rec.AgentType,
-		ProjectName: projectName(rec.ProjectPath),
-		SessionID:   rec.SessionID,
-		Title:       rec.Title,
-		Status:      rec.Status,
-		Preview:     adapters.TruncatePreview(rec.LatestAssistantMarkdown, 160),
-		CompletedAt: time.Now().Unix(),
-		Notify:      notify,
-	})
-}
-
-func (m *Manager) ListSessions(ctx context.Context) ([]protocol.SessionSummary, error) {
-	m.scanAllOrBaseline(ctx)
-
-	m.mu.RLock()
-	snaps := make([]cachedSession, 0, len(m.sessions))
-	seen := make(map[string]bool, len(m.sessions))
-	for k, cs := range m.sessions {
-		snaps = append(snaps, cs)
-		seen[k] = true
-	}
-	m.mu.RUnlock()
-
-	if m.state != nil {
-		if seeded, err := m.state.ListSeededSessions(); err == nil {
-			for _, st := range seeded {
-				k := m.runs.Key(st.AgentType, st.SessionID)
-				if seen[k] || strings.TrimSpace(st.SeededProjectPath) == "" {
-					continue
-				}
-				if _, ok := m.adapters[st.AgentType]; !ok {
-					continue
-				}
-				if !adapters.IsProjectPathAllowed(st.SeededProjectPath, m.cfg.AllowedRoots) {
-					continue
-				}
-				snaps = append(snaps, m.syntheticCachedSession(st))
-				seen[k] = true
-			}
-		}
-	}
-
-	out := make([]protocol.SessionSummary, 0, len(snaps))
-	for _, cs := range snaps {
-		var st *store.SessionState
-		if m.state != nil {
-			st, _ = m.state.Get(cs.rec.AgentType, cs.rec.SessionID)
-			if st != nil && st.Hidden {
-				continue
-			}
-		}
-		out = append(out, m.buildSummary(cs, st))
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].LastCompletedAt != out[j].LastCompletedAt {
-			return out[i].LastCompletedAt > out[j].LastCompletedAt
-		}
-		if out[i].AgentType != out[j].AgentType {
-			return out[i].AgentType < out[j].AgentType
-		}
-		return out[i].SessionID < out[j].SessionID
-	})
-	return out, nil
-}
-
-func (m *Manager) ReadMessages(ctx context.Context, agentType, sessionID string, beforeSeq int64, limit int) ([]protocol.ContentMessage, error) {
-	cs, st, rpcErr := m.lookupSessionForAction(agentType, sessionID)
-	if rpcErr != nil {
-		if rpcErr.Code == protocol.ErrNotFound {
-			return []protocol.ContentMessage{}, nil
-		}
-		return nil, fmt.Errorf("%s", rpcErr.Message)
-	}
-	if strings.TrimSpace(cs.rec.FilePath) != "" {
-		adapter := m.adapters[agentType]
-		if !adapters.IsUnderAnyRoot(cs.rec.FilePath, adapter.WatchRoots()) {
-			return nil, fmt.Errorf("session transcript path outside watch roots")
-		}
-	}
-	msgs, err := m.readFullDisplayMessages(agentType, sessionID, cs, st, true)
-	if err != nil {
-		return nil, err
-	}
-	if beforeSeq > 0 {
-		filtered := make([]protocol.ContentMessage, 0, len(msgs))
-		for _, msg := range msgs {
-			if msg.Seq < beforeSeq {
-				filtered = append(filtered, msg)
-			}
-		}
-		msgs = filtered
-	}
-	if limit > 0 && len(msgs) > limit {
-		msgs = msgs[len(msgs)-limit:]
-	}
-	if len(msgs) == 0 {
-		return []protocol.ContentMessage{}, nil
-	}
-	out := make([]protocol.ContentMessage, len(msgs))
-	copy(out, msgs)
-	return out, nil
-}
-
-func (m *Manager) GetCLICatalog(ctx context.Context, agentType, projectPath string) (*protocol.CLICatalog, *protocol.RPCError) {
-	if _, ok := m.adapters[agentType]; !ok {
-		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
-	}
-	rt := m.runtimeMgr()
-	if rt == nil {
-		policy := m.cfg.CLIPolicies[agentType]
-		return &protocol.CLICatalog{
-			AgentType:         agentType,
-			NativeSupported:   false,
-			AllowFullAccess:   policy.AllowFullAccess,
-			DefaultPermission: "default",
-			Models:            []protocol.ModelOption{},
-		}, nil
-	}
-	return rt.ListCatalog(ctx, agentType, projectPath)
-}
-
-func (m *Manager) GetSessionLiveState(ctx context.Context, agentType, sessionID string) (*protocol.SessionLiveState, *protocol.RPCError) {
-	cs, st, rpcErr := m.lookupSessionForAction(agentType, sessionID)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	attachPendingRewind := func(live *protocol.SessionLiveState) *protocol.SessionLiveState {
-		if live != nil && st != nil && st.PendingRewindBeforeSeq > 0 {
-			live.PendingRewindBeforeSeq = st.PendingRewindBeforeSeq
-			live.PendingRewindPrompt = st.PendingRewindPrompt
-		}
-		return live
-	}
-	rt := m.runtimeMgr()
-	if rt == nil {
-		policy := m.cfg.CLIPolicies[agentType]
-		return attachPendingRewind(&protocol.SessionLiveState{
-			AgentType: agentType,
-			SessionID: sessionID,
-			Status:    cs.rec.Status,
-			Config: protocol.SessionConfigState{
-				PermissionMode:  "default",
-				AllowFullAccess: policy.AllowFullAccess,
-				AvailableModels: []protocol.ModelOption{},
-			},
-			PendingInteractions: []protocol.PendingInteraction{},
-		}), nil
-	}
-	openIfInactive := cs.mode != "local_tmux"
-	live, rpcErr := rt.GetSessionLiveState(ctx, agentType, sessionID, cs.rec.ProjectPath, openIfInactive)
-	if rpcErr == nil && live != nil && live.Config.RuntimeActive && live.Status != "" && live.Status != cs.rec.Status {
-		m.NotifySessionStateChanged(ctx, agentType, sessionID)
-	}
-	return attachPendingRewind(live), rpcErr
-}
-
-func (m *Manager) SetSessionConfig(ctx context.Context, agentType, sessionID, projectPath string, patch runtime.ConfigPatch) (*protocol.SessionConfigState, *protocol.RPCError) {
-	if _, ok := m.adapters[agentType]; !ok {
-		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
-	}
-	key := m.runs.Key(agentType, sessionID)
-	m.mu.RLock()
-	cs, ok := m.sessions[key]
-	m.mu.RUnlock()
-	if !ok {
-		return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "session not found"}
-	}
-	if cs.mode == "local_tmux" {
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "session is controlled by local tmux; switch to native takeover first"}
-	}
-	effectivePath := cs.rec.ProjectPath
-	if effectivePath == "" {
-		effectivePath = projectPath
-	}
-	if strings.TrimSpace(effectivePath) == "" || !adapters.IsProjectPathAllowed(effectivePath, m.cfg.AllowedRoots) {
-		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "session project path outside allowed_roots"}
-	}
-	rt := m.runtimeMgr()
-	if rt == nil {
-		if m.state != nil {
-			_ = m.state.SetSessionConfig(agentType, sessionID, patch.PermissionMode, patch.Model, patch.Effort, patch.AgentMode)
-		}
-		m.NotifySessionStateChanged(ctx, agentType, sessionID)
-		live, err := m.GetSessionLiveState(ctx, agentType, sessionID)
-		if err != nil {
-			return nil, err
-		}
-		return &live.Config, nil
-	}
-	return rt.SetSessionConfig(ctx, agentType, sessionID, effectivePath, patch)
-}
-
-func (m *Manager) RespondInteraction(ctx context.Context, agentType, sessionID string, resp runtime.InteractionResponse) *protocol.RPCError {
-	if _, ok := m.adapters[agentType]; !ok {
-		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
-	}
-	rt := m.runtimeMgr()
-	if rt == nil {
-		return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "native interactive runtime not configured"}
-	}
-	return rt.RespondInteraction(ctx, agentType, sessionID, resp)
-}
-
-func (m *Manager) TakeoverNative(ctx context.Context, agentType, sessionID, projectPath string) (*protocol.SessionSummary, *protocol.RPCError) {
-	if _, ok := m.adapters[agentType]; !ok {
-		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
-	}
-	rt := m.runtimeMgr()
-	if rt == nil || !rt.HasNativeDriver(agentType) {
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "native interactive runtime unavailable for " + agentType}
-	}
-	key := m.runs.Key(agentType, sessionID)
-	m.mu.RLock()
-	cs, ok := m.sessions[key]
-	m.mu.RUnlock()
-	if !ok {
-		return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "session not found"}
-	}
-	effectivePath := cs.rec.ProjectPath
-	if effectivePath == "" {
-		effectivePath = projectPath
-	}
-	if strings.TrimSpace(effectivePath) == "" || !adapters.IsProjectPathAllowed(effectivePath, m.cfg.AllowedRoots) {
-		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "session project path outside allowed_roots"}
-	}
-
-	paneToOverride := cs.paneID
-	// Verify native session open/resume succeeds BEFORE persisting takeover state.
-	if _, rpcErr := rt.EnsureSession(ctx, agentType, sessionID, effectivePath); rpcErr != nil {
-		return nil, rpcErr
-	}
-	if m.state != nil {
-		if err := m.state.SetNativeTakeover(agentType, sessionID, paneToOverride); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
-		}
-	}
-
-	var updatedCS cachedSession
-	var found bool
-	m.mu.Lock()
-	if cur, exists := m.sessions[key]; exists {
-		cur.mode = "native"
-		cur.paneID = ""
-		cur.pane = nil
-		m.sessions[key] = cur
-		updatedCS = cur
-		found = true
-	}
-	m.mu.Unlock()
-	if !found {
-		return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "session not found"}
-	}
-
-	summary := m.buildSummary(updatedCS, nil)
-	m.emitSessionUpdated(ctx, updatedCS, nil)
-	m.recordAudit("takeover_native", "ok", fmt.Sprintf("agent=%s session=%s prev_pane=%s", agentType, sessionID, paneToOverride))
-	return &summary, nil
-}
-
-var allowedImageMIMEs = map[string]bool{
-	"image/png":  true,
-	"image/jpeg": true,
-	"image/webp": true,
-	"image/gif":  true,
-}
-
-func (m *Manager) resolvePromptInput(projectPath, text string, attachments []protocol.PromptAttachment) (runtime.PromptInput, *protocol.RPCError) {
-	input := runtime.PromptInput{Text: text}
-	if strings.TrimSpace(text) == "" && len(attachments) == 0 {
-		return input, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "prompt text or attachments required"}
-	}
-	if len(attachments) == 0 {
-		return input, nil
-	}
-
-	resolver := m.fileResolver()
-	imgCount := 0
-	totalImgBytes := 0
-	fileCount := 0
-	remainingEmbed := maxTotalFileEmbedBytes
-
-	for _, att := range attachments {
-		switch strings.ToLower(strings.TrimSpace(att.Type)) {
-		case "image":
-			imgCount++
-			if imgCount > maxPromptImages {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: fmt.Sprintf("too many image attachments (max %d)", maxPromptImages),
-				}
-			}
-			mime := strings.ToLower(strings.TrimSpace(att.MIMEType))
-			if !allowedImageMIMEs[mime] {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: fmt.Sprintf("unsupported image mime_type %q", att.MIMEType),
-				}
-			}
-			b64 := strings.TrimSpace(att.DataBase64)
-			if b64 == "" {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: "image attachment data_base64 is required",
-				}
-			}
-			if strings.ContainsAny(b64, "\r\n\t ") {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: "image attachment data_base64 must not contain whitespace or newlines",
-				}
-			}
-			if base64.StdEncoding.DecodedLen(len(b64)) > maxSingleImageBytes+2 {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: fmt.Sprintf("image attachment exceeds %d bytes limit", maxSingleImageBytes),
-				}
-			}
-			decoded, err := base64.StdEncoding.DecodeString(b64)
-			if err != nil || len(decoded) == 0 {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: "image attachment contains invalid base64 data",
-				}
-			}
-			if len(decoded) > maxSingleImageBytes {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: fmt.Sprintf("image attachment exceeds %d bytes limit", maxSingleImageBytes),
-				}
-			}
-			totalImgBytes += len(decoded)
-			if totalImgBytes > maxTotalImageBytes {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: fmt.Sprintf("total image attachments exceed %d bytes limit", maxTotalImageBytes),
-				}
-			}
-			detected := http.DetectContentType(decoded)
-			if detected != mime {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: fmt.Sprintf("image content type mismatch: declared %q, detected %q", mime, detected),
-				}
-			}
-			input.Images = append(input.Images, runtime.ResolvedImage{
-				MIMEType:   mime,
-				DataBase64: base64.StdEncoding.EncodeToString(decoded),
-				Name:       strings.TrimSpace(att.Name),
-				SizeBytes:  len(decoded),
-			})
-
-		case "project_file":
-			fileCount++
-			if fileCount > maxPromptFiles {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrBadRequest,
-					Message: fmt.Sprintf("too many project file attachments (max %d)", maxPromptFiles),
-				}
-			}
-			if resolver == nil {
-				return runtime.PromptInput{}, &protocol.RPCError{
-					Code:    protocol.ErrInternal,
-					Message: "file context resolver not configured",
-				}
-			}
-			budget := maxSingleFileEmbedBytes
-			if remainingEmbed < budget {
-				budget = remainingEmbed
-			}
-			cf, rpcErr := resolver.ResolveContextFile(projectPath, att.Path, att.StartLine, att.EndLine, budget)
-			if rpcErr != nil {
-				return runtime.PromptInput{}, rpcErr
-			}
-			if cf.Mode == "embedded" {
-				remainingEmbed -= len(cf.Content)
-				if remainingEmbed < 0 {
-					remainingEmbed = 0
-				}
-			}
-			input.Files = append(input.Files, runtime.ResolvedFile{
-				RelPath:   cf.RelPath,
-				AbsPath:   cf.AbsPath,
-				URI:       cf.URI,
-				MIMEType:  cf.MIMEType,
-				StartLine: cf.StartLine,
-				EndLine:   cf.EndLine,
-				Mode:      cf.Mode,
-				Content:   cf.Content,
-				SizeBytes: cf.SizeBytes,
-			})
-
-		default:
-			return runtime.PromptInput{}, &protocol.RPCError{
-				Code:    protocol.ErrBadRequest,
-				Message: fmt.Sprintf("unsupported attachment type %q", att.Type),
-			}
-		}
-	}
-	return input, nil
-}
-
-func derivePromptTitle(input runtime.PromptInput) string {
-	if strings.TrimSpace(input.Text) != "" {
-		return adapters.TruncatePreview(input.Text, 60)
-	}
-	if len(input.Images) == 1 && len(input.Files) == 0 {
-		return "[Image]"
-	}
-	if len(input.Images) > 1 && len(input.Files) == 0 {
-		return fmt.Sprintf("[%d images]", len(input.Images))
-	}
-	if len(input.Files) > 0 {
-		return adapters.TruncatePreview("@"+input.Files[0].RelPath, 60)
-	}
-	return "New Session"
-}
-
-func (m *Manager) SendPrompt(ctx context.Context, agentType, sessionID, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SendPromptResponse, *protocol.RPCError) {
-	key := m.runs.Key(agentType, sessionID)
-	if !m.tryAcquireSessionOp(key) {
-		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "another session mutation is already in progress"}
-	}
-	defer m.releaseSessionOp(key)
-
-	cs, st, rpcErr := m.lookupSessionForAction(agentType, sessionID)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	adapter := m.adapters[agentType]
-	if busyErr := m.checkSessionIdle(agentType, sessionID, cs); busyErr != nil {
-		return nil, busyErr
-	}
-
-	// ACP lazy in-place rebind: user clicked Back earlier and is now sending the revised message.
-	if st != nil && st.PendingRewindBeforeSeq > 0 {
-		return m.executeACPRebindSend(ctx, agentType, sessionID, cs, st, text, attachments, patch)
-	}
-
-	// Compute next user message seq for pre-turn workspace checkpoint anchoring.
-	var nextUserSeq int64 = 1
-	if curMsgs, err := m.readFullDisplayMessages(agentType, sessionID, cs, st, true); err == nil && len(curMsgs) > 0 {
-		nextUserSeq = curMsgs[len(curMsgs)-1].Seq + 1
-	}
-
-	if cs.mode == "local_tmux" && cs.paneID != "" && m.tmux != nil {
-		if !m.tryAcquireTmuxOp(key) {
-			return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session tmux operation already in progress"}
-		}
-		defer m.releaseTmuxOp(key)
-
-		m.mu.RLock()
-		if latest, okLatest := m.sessions[key]; okLatest {
-			cs = latest
-		}
-		m.mu.RUnlock()
-
-		if cs.mode == "local_tmux" && cs.paneID != "" {
-			matched, forbidden := m.verifyLiveTmuxPane(ctx, adapter, cs)
-			if forbidden {
-				m.clearStaleTmuxPane(key, cs.paneID)
-				return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "tmux pane working directory outside allowed_roots"}
-			}
-			if matched {
-				if len(attachments) > 0 {
-					return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "attachments require native interactive runtime; switch to Native Takeover first"}
-				}
-				m.capturePreTurnCheckpoint(ctx, agentType, sessionID, cs.rec.ProjectPath, nextUserSeq)
-				m.cancelGraceTimer(key)
-				if err := m.tmux.SendPrompt(ctx, cs.paneID, text); err != nil {
-					return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
-				}
-				m.clearStaleRunning(key)
-				return &protocol.SendPromptResponse{OK: true}, nil
-			}
-			m.clearStaleTmuxPane(key, cs.paneID)
-		}
-	}
-
-	// Primary path: persistent native interactive runtime (ACP / Codex app-server).
-	if rt := m.runtimeMgr(); rt != nil && rt.HasNativeDriver(agentType) {
-		input, rpcErr := m.resolvePromptInput(cs.rec.ProjectPath, text, attachments)
-		if rpcErr != nil {
-			return nil, rpcErr
-		}
-		// If this is the first prompt on a mid-history ACP fork, inject its seeded context once.
-		clearSeed := false
-		if st != nil && st.PendingContextSeed {
-			if envelope := buildRebindContextEnvelope(parseHistoryPrefix(st.HistoryPrefixJSON)); envelope != "" {
-				if strings.TrimSpace(input.Text) != "" {
-					input.Text = envelope + "\n\n" + input.Text
-				} else {
-					input.Text = envelope
-				}
-				clearSeed = true
-			}
-		}
-		cpID := m.capturePreTurnCheckpoint(ctx, agentType, sessionID, cs.rec.ProjectPath, nextUserSeq)
-		m.cancelGraceTimer(key)
-		if rpcErr := rt.SendPrompt(ctx, agentType, sessionID, cs.rec.ProjectPath, input, patch); rpcErr != nil {
-			if cpID != "" && m.state != nil {
-				if pruned, _ := m.state.PruneCheckpointsFromSeq(agentType, sessionID, nextUserSeq); len(pruned) > 0 {
-					if cpMgr := m.checkpointMgr(); cpMgr != nil {
-						cpMgr.DeleteRefs(ctx, cs.rec.ProjectPath, pruned)
-					}
-				}
-			}
-			return nil, rpcErr
-		}
-		if clearSeed && m.state != nil {
-			_ = m.state.ClearPendingContextSeed(agentType, sessionID)
-		}
-		if len(input.Images) > 0 || len(input.Files) > 0 {
-			m.recordAudit("send_prompt_attachments", "ok", fmt.Sprintf("agent=%s session=%s images=%d files=%d", agentType, sessionID, len(input.Images), len(input.Files)))
-		}
-		m.clearStaleRunning(key)
-		return &protocol.SendPromptResponse{OK: true}, nil
-	}
-
-	if len(attachments) > 0 {
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "attachments require native interactive runtime"}
-	}
-
-	// Fallback path: legacy one-shot CLI execution when native runtime is unavailable/disabled.
-	runCtx, ok := m.managedRunContext()
-	if !ok {
-		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session watcher is shutting down"}
-	}
-	permMode := ""
-	if patch.PermissionMode != nil {
-		permMode = strings.TrimSpace(*patch.PermissionMode)
-	}
-	cmd, err := adapter.RunFollowUp(runCtx, cs.rec, text, adapters.PromptOptions{
-		PermissionMode: permMode,
-		Policy:         m.cfg.CLIPolicies[agentType],
-	})
-	if err != nil {
-		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
-	}
-	m.capturePreTurnCheckpoint(ctx, agentType, sessionID, cs.rec.ProjectPath, nextUserSeq)
-	m.cancelGraceTimer(key)
-	if rpcErr := m.startManagedRun(key, cmd, func(_ error) {
-		if m.isStopping() || runCtx.Err() != nil {
-			return
-		}
-		m.scanAll(runCtx, false)
-	}); rpcErr != nil {
-		return nil, rpcErr
-	}
-
-	m.clearStaleRunning(key)
-	m.markSessionRunning(runCtx, key)
-	return &protocol.SendPromptResponse{OK: true}, nil
-}
-
-func (m *Manager) markSessionRunning(ctx context.Context, key string) {
-	var cs cachedSession
-	var updated bool
-	m.mu.Lock()
-	if cur, ok := m.sessions[key]; ok && m.isSessionRunning(cur.rec.AgentType, cur.rec.SessionID) {
-		cur.rec.Status = "running"
-		m.sessions[key] = cur
-		cs = cur
-		updated = true
-	}
-	m.mu.Unlock()
-	if updated {
-		m.emitSessionUpdated(ctx, cs, nil)
-	}
-}
-
-func (m *Manager) CreateSession(ctx context.Context, agentType, projectPath, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SessionSummary, *protocol.RPCError) {
-	adapter, ok := m.adapters[agentType]
-	if !ok {
-		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
-	}
-	projectPath = strings.TrimSpace(projectPath)
-	if projectPath == "" {
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path is required"}
-	}
-	if !filepath.IsAbs(projectPath) {
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path must be absolute"}
-	}
-	if !adapters.IsProjectPathAllowed(projectPath, m.cfg.AllowedRoots) {
-		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project path outside allowed_roots"}
-	}
-	canonicalPath, evalErr := filepath.EvalSymlinks(filepath.Clean(projectPath))
-	if evalErr != nil {
-		if errors.Is(evalErr, os.ErrNotExist) {
-			return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "project directory not found"}
-		}
-		if errors.Is(evalErr, os.ErrPermission) {
-			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project directory permission denied"}
-		}
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: evalErr.Error()}
-	}
-	canonicalPath = filepath.Clean(canonicalPath)
-	if !adapters.IsProjectPathAllowed(canonicalPath, m.cfg.AllowedRoots) {
-		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project path outside allowed_roots"}
-	}
-	info, statErr := os.Stat(canonicalPath)
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			return nil, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "project directory not found"}
-		}
-		if errors.Is(statErr, os.ErrPermission) {
-			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project directory permission denied"}
-		}
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: statErr.Error()}
-	}
-	if !info.IsDir() {
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path must be a directory"}
-	}
-
-	// Primary path: native interactive runtime creates the session directly with real sessionID.
-	if rt := m.runtimeMgr(); rt != nil && rt.HasNativeDriver(agentType) {
-		input, rpcErr := m.resolvePromptInput(canonicalPath, text, attachments)
-		if rpcErr != nil {
-			return nil, rpcErr
-		}
-		sessionID, cfgState, rpcErr := rt.CreateSession(ctx, agentType, canonicalPath, input, patch)
-		if rpcErr != nil {
-			return nil, rpcErr
-		}
-		if len(input.Images) > 0 || len(input.Files) > 0 {
-			m.recordAudit("create_session_attachments", "ok", fmt.Sprintf("agent=%s session=%s images=%d files=%d", agentType, sessionID, len(input.Images), len(input.Files)))
-		}
-		if m.state != nil {
-			_ = m.state.MarkCreatedRemotely(agentType, sessionID)
-		}
-		nowUnix := m.now().Unix()
-		rec := adapters.SessionRecord{
-			AgentType:   agentType,
-			SessionID:   sessionID,
-			Title:       derivePromptTitle(input),
-			ProjectPath: canonicalPath,
-			Status:      "running",
-			UpdatedAt:   nowUnix,
-		}
-		cs := cachedSession{
-			rec:             rec,
-			mode:            "native",
-			createdRemotely: true,
-		}
-		key := m.runs.Key(agentType, sessionID)
-		m.mu.Lock()
-		m.sessions[key] = cs
-		m.mu.Unlock()
-
-		summary := m.buildSummary(cs, nil)
-		if cfgState != nil {
-			summary.PermissionMode = cfgState.PermissionMode
-			summary.Model = cfgState.CurrentModel
-			summary.Effort = cfgState.CurrentEffort
-			summary.AgentMode = cfgState.CurrentAgentMode
-		}
-		m.emitSessionUpdated(ctx, cs, nil)
-		return &summary, nil
-	}
-
-	if len(attachments) > 0 {
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "attachments require native interactive runtime"}
-	}
-
-	// Fallback path: legacy one-shot CLI execution.
-	runCtx, ok := m.managedRunContext()
-	if !ok {
-		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session watcher is shutting down"}
-	}
-	permMode := ""
-	if patch.PermissionMode != nil {
-		permMode = strings.TrimSpace(*patch.PermissionMode)
-	}
-	cmd, err := adapter.RunNewSession(runCtx, canonicalPath, text, adapters.PromptOptions{
-		PermissionMode: permMode,
-		Policy:         m.cfg.CLIPolicies[agentType],
-	})
-	if err != nil {
-		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
-	}
-
-	knownIDs := make(map[string]struct{})
-	m.mu.RLock()
-	for _, cs := range m.sessions {
-		if cs.rec.AgentType == agentType {
-			knownIDs[cs.rec.SessionID] = struct{}{}
-		}
-	}
-	m.mu.RUnlock()
-
-	pendingID := "pending-" + uuid.NewString()
-	runKey := m.runs.Key(agentType, pendingID)
-	now := time.Now()
-	pc := &pendingCreate{
-		agentType:   agentType,
-		projectPath: canonicalPath,
-		pendingID:   pendingID,
-		runKey:      runKey,
-		createdAt:   now,
-		knownIDs:    knownIDs,
-	}
-	m.registerPendingCreate(pc)
-
-	if rpcErr := m.startManagedRun(runKey, cmd, func(_ error) {
-		m.markPendingCreateExited(pc)
-		if m.isStopping() || runCtx.Err() != nil {
-			return
-		}
-		m.scanAll(runCtx, false)
-	}); rpcErr != nil {
-		m.removePendingCreate(pc)
-		return nil, rpcErr
-	}
-	return &protocol.SessionSummary{
-		MachineID:    m.cfg.MachineID,
-		AgentType:    agentType,
-		ProjectID:    projectID(canonicalPath),
-		ProjectName:  projectName(canonicalPath),
-		ProjectPath:  canonicalPath,
-		IsGitRepo:    isGitRepo(canonicalPath),
-		SessionID:    pendingID,
-		Title:        adapters.TruncatePreview(text, 60),
-		Status:       "running",
-		ControlMode:  "managed",
-		RunningSince: now.Unix(),
-	}, nil
-}
-
-func (m *Manager) AbortSession(ctx context.Context, agentType, sessionID string) *protocol.RPCError {
-	if rt := m.runtimeMgr(); rt != nil && rt.IsSessionBusy(agentType, sessionID) {
-		return rt.CancelTurn(ctx, agentType, sessionID)
-	}
-	key := m.runs.Key(agentType, sessionID)
-	if m.runs.IsRunning(key) {
-		return m.runs.Abort(key)
-	}
-	if pendingKey := m.pendingRunKeyForSession(agentType, sessionID); pendingKey != "" && m.runs.IsRunning(pendingKey) {
-		return m.runs.Abort(pendingKey)
-	}
-	m.mu.RLock()
-	cs, ok := m.sessions[key]
-	m.mu.RUnlock()
-	if ok && cs.mode == "local_tmux" && cs.paneID != "" && m.tmux != nil {
-		adapter := m.adapters[agentType]
-		matched, _ := m.verifyLiveTmuxPane(ctx, adapter, cs)
-		if matched {
-			if err := m.tmux.SendQuickKey(ctx, cs.paneID, "C-c"); err != nil {
-				return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
-			}
-			return nil
-		}
-		m.clearStaleTmuxPane(key, cs.paneID)
-	}
-	if ok && cs.rec.Status == "running" {
-		var emitCS cachedSession
-		var cleared bool
-		m.mu.Lock()
-		if cur, exists := m.sessions[key]; exists && cur.rec.Status == "running" {
-			m.suppressStaleRunningLocked(key, cur.rec.UpdatedAt, "idle")
-			cur.rec.Status = "idle"
-			m.sessions[key] = cur
-			emitCS = cur
-			cleared = true
-		}
-		m.mu.Unlock()
-		if cleared {
-			m.emitSessionUpdated(ctx, emitCS, nil)
-			m.recordAudit("abort_stale_running", "ok", fmt.Sprintf("agent=%s session=%s", agentType, sessionID))
-			return nil
-		}
-	}
-	return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "no running task to abort"}
-}
-
-func samePath(a, b string) bool {
-	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
-		return false
-	}
-	ca, cb := filepath.Clean(a), filepath.Clean(b)
-	if ca == cb {
-		return true
-	}
-	ra, errA := filepath.EvalSymlinks(ca)
-	rb, errB := filepath.EvalSymlinks(cb)
-	return errA == nil && errB == nil && filepath.Clean(ra) == filepath.Clean(rb)
-}
-
-func sameOrSubPath(parent, child string) bool {
-	if samePath(parent, child) {
-		return true
-	}
-	cp, cc := filepath.Clean(parent), filepath.Clean(child)
-	if rp, err := filepath.EvalSymlinks(cp); err == nil {
-		cp = filepath.Clean(rp)
-	}
-	if rc, err := filepath.EvalSymlinks(cc); err == nil {
-		cc = filepath.Clean(rc)
-	}
-	if cp == cc {
-		return true
-	}
-	return strings.HasPrefix(cc, cp+string(filepath.Separator))
-}
-
-func projectName(projectPath string) string {
-	trimmed := strings.TrimSpace(projectPath)
-	if trimmed == "" {
-		return ""
-	}
-	return filepath.Base(filepath.Clean(trimmed))
-}
-
-func projectID(projectPath string) string {
-	trimmed := strings.TrimSpace(projectPath)
-	if trimmed == "" {
-		return ""
-	}
-	return adapters.ProjectID(trimmed)
-}
-
-func isGitRepo(projectPath string) bool {
-	trimmed := strings.TrimSpace(projectPath)
-	if trimmed == "" {
-		return false
-	}
-	_, err := os.Stat(filepath.Join(trimmed, ".git"))
-	return err == nil
 }

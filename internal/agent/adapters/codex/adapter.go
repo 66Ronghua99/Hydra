@@ -1,35 +1,45 @@
 package codex
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/adapters"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 )
 
-const (
-	readBufSize        = 64 * 1024
-	runningStaleWindow = 5 * time.Minute
-)
+const runningStaleWindow = 5 * time.Minute
 
-var _ adapters.AgentAdapter = (*Adapter)(nil)
+var (
+	_ adapters.AgentAdapter     = (*Adapter)(nil)
+	_ adapters.MetadataParser   = (*Adapter)(nil)
+	_ adapters.CacheInvalidator = (*Adapter)(nil)
+)
 
 type Adapter struct {
-	sessionsRoot string
-	binary       string
-	nowFunc      func() time.Time
+	sessionsRoot   string
+	binary         string
+	nowFunc        func() time.Time
+	cache          adapters.FileParseCache[*cachedSession]
+	parseCount     atomic.Int64
+	fullParseCount atomic.Int64
+	tailParseCount atomic.Int64
+}
+
+// InvalidateCaches drops all cached parsed Codex session entries.
+func (a *Adapter) InvalidateCaches() {
+	if a == nil {
+		return
+	}
+	a.cache.Clear()
 }
 
 func New(sessionsRoot, binary string) *Adapter {
@@ -53,24 +63,49 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 		return nil, err
 	}
 	if _, err := os.Stat(a.sessionsRoot); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			a.cache.Clear()
+		}
 		return nil, nil
 	}
+	seenPaths := make(map[string]struct{})
+	pathMatcher := adapters.NewAllowedPathMatcher(ctx, allowedRoots)
+	walkIncomplete := false
 	var out []adapters.SessionRecord
 	walkErr := filepath.WalkDir(a.sessionsRoot, func(path string, d fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		if err != nil || d == nil || d.IsDir() || !strings.HasSuffix(path, ".jsonl") {
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				walkIncomplete = true
+			}
 			return nil
 		}
-		if !adapters.IsUnderAnyRoot(path, []string{a.sessionsRoot}) {
+		if d == nil || d.IsDir() || !strings.HasSuffix(path, ".jsonl") {
 			return nil
 		}
-		rec, parseErr := a.ParseSessionFile(path)
+		if d.Type()&os.ModeSymlink != 0 {
+			if !adapters.IsUnderAnyRoot(path, []string{a.sessionsRoot}) {
+				a.cache.Delete(filepath.Clean(path))
+				return nil
+			}
+		} else if !d.Type().IsRegular() {
+			a.cache.Delete(filepath.Clean(path))
+			return nil
+		}
+		var statInfo os.FileInfo
+		if d.Type()&os.ModeSymlink == 0 {
+			statInfo, _ = d.Info()
+		}
+		rec, parseErr := a.parseSessionFileWithStat(path, statInfo, false)
+		if !errors.Is(parseErr, os.ErrNotExist) && !errors.Is(parseErr, os.ErrPermission) {
+			seenPaths[filepath.Clean(path)] = struct{}{}
+		}
 		if parseErr != nil || rec == nil || rec.SessionID == "" {
 			return nil
 		}
-		if strings.TrimSpace(rec.ProjectPath) == "" || !adapters.IsProjectPathAllowed(rec.ProjectPath, allowedRoots) {
+		if strings.TrimSpace(rec.ProjectPath) == "" || !pathMatcher.Allowed(rec.ProjectPath) {
 			return nil
 		}
 		out = append(out, *rec)
@@ -79,226 +114,35 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 	if walkErr != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	if ctx.Err() == nil && walkErr == nil && !walkIncomplete {
+		a.cache.Prune(seenPaths)
+	}
 	return out, nil
 }
 
-func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, error) {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	info, _ := f.Stat()
-	rec := &adapters.SessionRecord{
-		AgentType: "codex",
-		FilePath:  filePath,
-		Status:    "idle",
-	}
-	if info != nil {
-		rec.UpdatedAt = info.ModTime().Unix()
-	}
-
-	reader := bufio.NewReaderSize(f, readBufSize)
-	var seq int64
-	hasOpenTask := false
-	currentTurnID := ""
-	for {
-		rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
-		if !oversized && len(rawLine) > 0 {
-			line := bytes.TrimSpace(rawLine)
-			if len(line) > 0 {
-				var env struct {
-					Type      string          `json:"type"`
-					Timestamp string          `json:"timestamp"`
-					Payload   json.RawMessage `json:"payload"`
-				}
-				if json.Unmarshal(line, &env) == nil {
-					ts := parseISOOrNow(env.Timestamp, rec.UpdatedAt)
-					switch env.Type {
-					case "session_meta":
-						var meta struct {
-							ID         string          `json:"id"`
-							SessionID  string          `json:"session_id"`
-							CWD        string          `json:"cwd"`
-							Originator string          `json:"originator"`
-							Source     json.RawMessage `json:"source"`
-						}
-						if json.Unmarshal(env.Payload, &meta) == nil {
-							if s := strings.TrimSpace(meta.SessionID); s != "" {
-								rec.SessionID = s
-							} else if s := strings.TrimSpace(meta.ID); s != "" {
-								rec.SessionID = s
-							}
-							if cwd := strings.TrimSpace(meta.CWD); cwd != "" {
-								rec.ProjectPath = cwd
-							}
-							if isAutomatedCodexMeta(meta.Originator, meta.Source) {
-								rec.IsAutomated = true
-							}
-						}
-					case "turn_context":
-						var tc struct {
-							TurnID string `json:"turn_id"`
-							ID     string `json:"id"`
-						}
-						if json.Unmarshal(env.Payload, &tc) == nil {
-							if tid := strings.TrimSpace(tc.TurnID); tid != "" {
-								currentTurnID = tid
-							} else if tid := strings.TrimSpace(tc.ID); tid != "" {
-								currentTurnID = tid
-							}
-						}
-					case "event_msg":
-						var ev struct {
-							Type   string `json:"type"`
-							TurnID string `json:"turn_id"`
-							ID     string `json:"id"`
-						}
-						if json.Unmarshal(env.Payload, &ev) == nil {
-							switch ev.Type {
-							case "task_started":
-								hasOpenTask = true
-								if tid := strings.TrimSpace(ev.TurnID); tid != "" {
-									currentTurnID = tid
-								} else if tid := strings.TrimSpace(ev.ID); tid != "" {
-									currentTurnID = tid
-								}
-							case "task_complete", "turn_complete", "turn_aborted":
-								hasOpenTask = false
-							}
-						}
-					case "response_item":
-						var item struct {
-							Type    string `json:"type"`
-							Role    string `json:"role"`
-							Content []struct {
-								Type string `json:"type"`
-								Text string `json:"text"`
-							} `json:"content"`
-						}
-						if json.Unmarshal(env.Payload, &item) == nil && item.Type == "message" &&
-							(item.Role == "user" || item.Role == "assistant") {
-							var parts []string
-							imageCount := 0
-							for _, blk := range item.Content {
-								if item.Role == "user" {
-									switch blk.Type {
-									case "input_text":
-										t := strings.TrimSpace(blk.Text)
-										if t != "" && !isInjectedCodexUserBlock(t) {
-											parts = append(parts, t)
-										}
-									case "input_image", "image":
-										imageCount++
-									}
-								} else if item.Role == "assistant" && blk.Type == "output_text" {
-									if t := strings.TrimSpace(blk.Text); t != "" {
-										parts = append(parts, t)
-									}
-								}
-							}
-							joined := strings.TrimSpace(strings.Join(parts, "\n\n"))
-							if item.Role == "user" {
-								joined = adapters.AppendImageMarker(joined, imageCount)
-							}
-							if joined != "" {
-								seq++
-								rec.Messages = append(rec.Messages, protocol.ContentMessage{
-									Seq:       seq,
-									Role:      item.Role,
-									Markdown:  joined,
-									Timestamp: ts,
-									Origin:    "local",
-									TurnID:    currentTurnID,
-								})
-								if item.Role == "user" {
-									rec.LatestUserSeq = seq
-									if rec.Title == "" {
-										rec.Title = adapters.TruncatePreview(joined, 60)
-									}
-								} else {
-									rec.LatestAssistantSeq = seq
-									rec.LatestAssistantMarkdown = joined
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return nil, readErr
-		}
-	}
+func (a *Adapter) applyStatus(rec *adapters.SessionRecord, entry *cachedSession) {
+	rec.Status = "idle"
+	rec.LastError = ""
+	rec.LastErrorAt = 0
 
 	now := time.Now()
 	if a.nowFunc != nil {
 		now = a.nowFunc()
 	}
-	if hasOpenTask && !rec.IsAutomated && info != nil && now.Sub(info.ModTime()) <= runningStaleWindow {
+	if entry.hasOpenTask && !rec.IsAutomated && entry.hasModTime && now.Sub(entry.modTime) <= runningStaleWindow {
 		rec.Status = "running"
-	} else {
-		rec.Status = "idle"
+	} else if entry.hasUnrecoveredErr {
+		rec.Status = "error"
+		rec.LastError = entry.lastErr
+		rec.LastErrorAt = entry.lastErrAt
 	}
-	return rec, nil
-}
-
-func isAutomatedCodexMeta(originator string, rawSource json.RawMessage) bool {
-	if strings.EqualFold(strings.TrimSpace(originator), "codex_exec") {
-		return true
-	}
-	trimmed := bytes.TrimSpace(rawSource)
-	if len(trimmed) == 0 {
-		return false
-	}
-	if trimmed[0] == '{' {
-		// Any structured source object (e.g. {"subagent": "review"} or {"subagent": {"thread_spawn": ...}})
-		return true
-	}
-	var src string
-	if json.Unmarshal(trimmed, &src) == nil {
-		if strings.EqualFold(strings.TrimSpace(src), "exec") {
-			return true
-		}
-	}
-	return false
-}
-
-var injectedCodexUserPrefixes = []string{
-	"# AGENTS.md instructions",
-	"<environment_context>",
-	"<user_action>",
-	"<INSTRUCTIONS>",
-	"<permissions instructions>",
-	"<skills_instructions>",
-	"<collaboration_mode>",
-	"<turn_aborted>",
-	"<subagent_notification>",
-	"<system-reminder>",
-	"<multi_agent_role>",
-	"<multi_agent_mode>",
-	"<tools>",
-}
-
-func isInjectedCodexUserBlock(text string) bool {
-	trimmed := strings.TrimSpace(text)
-	for _, prefix := range injectedCodexUserPrefixes {
-		if strings.HasPrefix(trimmed, prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 func (a *Adapter) buildExecArgs(opts adapters.PromptOptions) []string {
 	args := []string{"exec"}
-	perm := opts.PermissionMode
+	perm := strings.ToLower(strings.TrimSpace(opts.PermissionMode))
 	if perm == "" {
-		perm = opts.Policy.DefaultPermission
+		perm = strings.ToLower(strings.TrimSpace(opts.Policy.DefaultPermission))
 	}
 	switch perm {
 	case "full-access":
@@ -330,7 +174,13 @@ func (a *Adapter) RunFollowUp(ctx context.Context, rec adapters.SessionRecord, p
 		bin = p
 	}
 	args := append(a.buildExecArgs(opts), "resume", "--", rec.SessionID, prompt)
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd, err := procutil.PrepareCommandContext(ctx, bin, args, procutil.LaunchOptions{
+		AgentType:        a.Name(),
+		AllowCmdFallback: false,
+	})
+	if err != nil {
+		return nil, err
+	}
 	if prompt == "-" {
 		cmd.Stdin = strings.NewReader(prompt)
 	}
@@ -350,7 +200,13 @@ func (a *Adapter) RunNewSession(ctx context.Context, projectPath, prompt string,
 		bin = p
 	}
 	args := append(a.buildExecArgs(opts), "--", prompt)
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd, err := procutil.PrepareCommandContext(ctx, bin, args, procutil.LaunchOptions{
+		AgentType:        a.Name(),
+		AllowCmdFallback: false,
+	})
+	if err != nil {
+		return nil, err
+	}
 	if prompt == "-" {
 		cmd.Stdin = strings.NewReader(prompt)
 	}
@@ -374,14 +230,4 @@ func validateSessionID(id string) error {
 		}
 	}
 	return nil
-}
-
-func parseISOOrNow(raw string, fallback int64) int64 {
-	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-		return t.Unix()
-	}
-	if fallback > 0 {
-		return fallback
-	}
-	return time.Now().Unix()
 }

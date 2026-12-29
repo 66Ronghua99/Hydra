@@ -1,3 +1,33 @@
+import type * as Gen from "./generated/protocol.gen.js";
+import type {
+  PromptImageAttachment,
+  PromptProjectFileAttachment,
+  SelfUpdateRequest,
+  SessionSummary,
+  TaskHubDraftModeBot,
+  TaskHubDraftModeTask,
+  TaskHubDraftModeWorkflow,
+  TaskHubDraftPhaseApplied,
+  TaskHubDraftPhaseApplying,
+  TaskHubDraftPhaseCancelled,
+  TaskHubDraftPhaseFailed,
+  TaskHubDraftPhaseGenerating,
+  TaskHubDraftPhaseInitializing,
+  TaskHubDraftPhaseQueued,
+  TaskHubDraftPhaseReady,
+  TaskHubDraftPhaseValidating,
+  TaskHubDraftStatusCancelled,
+  TaskHubDraftStatusCompleted,
+  TaskHubDraftStatusFailed,
+  TaskHubDraftStatusQueued,
+  TaskHubDraftStatusRunning,
+} from "./generated/protocol.gen.js";
+
+// Re-export all Go-derived wire constants and DTOs from the tygo-generated single source of truth.
+export * from "./generated/protocol.gen.js";
+
+// ---- Narrowed Generic / Union Overrides ----
+
 export type ErrorCode =
   | "ERR_INVALID_SIGNATURE"
   | "ERR_CLOCK_SKEW"
@@ -9,11 +39,116 @@ export type ErrorCode =
   | "ERR_UNAUTHORIZED"
   | "ERR_BAD_REQUEST"
   | "ERR_NOT_FOUND"
-  | "ERR_INTERNAL";
+  | "ERR_CONFLICT"
+  | "ERR_NOT_SUPPORTED"
+  | "ERR_UNSUPPORTED_MEDIA"
+  | "ERR_PAYLOAD_TOO_LARGE"
+  | "ERR_INTERNAL"
+  | "ERR_UPDATE_IN_PROGRESS"
+  | "ERR_UPDATE_NOT_SUPPORTED";
+
+export const ErrInvalidSignature = "ERR_INVALID_SIGNATURE" as const satisfies ErrorCode;
+export const ErrClockSkew = "ERR_CLOCK_SKEW" as const satisfies ErrorCode;
+export const ErrReplayNonce = "ERR_REPLAY_NONCE" as const satisfies ErrorCode;
+export const ErrMachineReadOnly = "ERR_MACHINE_READONLY" as const satisfies ErrorCode;
+export const ErrMachineOffline = "ERR_MACHINE_OFFLINE" as const satisfies ErrorCode;
+export const ErrPathForbidden = "ERR_PATH_FORBIDDEN" as const satisfies ErrorCode;
+export const ErrSessionBusy = "ERR_SESSION_BUSY" as const satisfies ErrorCode;
+export const ErrUnauthorized = "ERR_UNAUTHORIZED" as const satisfies ErrorCode;
+export const ErrBadRequest = "ERR_BAD_REQUEST" as const satisfies ErrorCode;
+export const ErrNotFound = "ERR_NOT_FOUND" as const satisfies ErrorCode;
+export const ErrConflict = "ERR_CONFLICT" as const satisfies ErrorCode;
+export const ErrNotSupported = "ERR_NOT_SUPPORTED" as const satisfies ErrorCode;
+export const ErrUnsupportedMedia = "ERR_UNSUPPORTED_MEDIA" as const satisfies ErrorCode;
+export const ErrPayloadTooLarge = "ERR_PAYLOAD_TOO_LARGE" as const satisfies ErrorCode;
+export const ErrInternal = "ERR_INTERNAL" as const satisfies ErrorCode;
+export const ErrUpdateInProgress = "ERR_UPDATE_IN_PROGRESS" as const satisfies ErrorCode;
+export const ErrUpdateNotSupported = "ERR_UPDATE_NOT_SUPPORTED" as const satisfies ErrorCode;
 
 export interface RPCError {
   code: ErrorCode;
   message: string;
+}
+
+export interface MachineInfo extends Gen.MachineInfo {
+  tmux_available?: boolean;
+}
+
+export interface FleetMachineCommand {
+  machine_id: string;
+  command: SignedWriteEnvelope<SelfUpdateRequest>;
+}
+
+export interface FleetUpdateRequest
+  extends Omit<Gen.FleetUpdateRequest, "hub_command" | "machine_commands"> {
+  hub_command?: SignedWriteEnvelope<SelfUpdateRequest>;
+  machine_commands?: FleetMachineCommand[];
+}
+
+export interface WorkroomMember extends Omit<Gen.WorkroomMember, "title" | "unread_count"> {
+  title?: string;
+  unread_count?: number;
+}
+
+export type WorkroomPauseReason =
+  | ""
+  | "owner_paused"
+  | "hard_fuse"
+  | "needs_owner"
+  | "readonly_mode";
+
+export interface WorkroomSummary
+  extends Omit<
+    Gen.WorkroomSummary,
+    "pause_reason" | "turn_stall_warn_sec" | "turn_stall_hard_sec" | "members"
+  > {
+  pause_reason?: WorkroomPauseReason;
+  turn_stall_warn_sec?: number;
+  turn_stall_hard_sec?: number;
+  members: WorkroomMember[];
+}
+
+export interface CreateWorkroomRequest extends Omit<Gen.CreateWorkroomRequest, "workspaces"> {
+  workspaces?: Gen.WorkroomWorkspaceMount[];
+}
+
+export interface WorkroomUpdatedEvent
+  extends Omit<Gen.WorkroomUpdatedEvent, "workroom" | "needs_boss_count"> {
+  workroom: WorkroomSummary;
+  needs_boss_count?: number;
+}
+
+export interface GetWorkroomResponse extends Omit<Gen.GetWorkroomResponse, "workroom"> {
+  machine_id?: string;
+  workroom: WorkroomSummary;
+}
+
+export interface ListWorkroomsResponse extends Omit<Gen.ListWorkroomsResponse, "workrooms"> {
+  workrooms: WorkroomSummary[];
+}
+
+export interface CreateWorkroomResponse extends Omit<Gen.CreateWorkroomResponse, "workroom"> {
+  workroom: WorkroomSummary;
+  initial_message?: Gen.WorkroomMessage;
+}
+
+export interface UpdateWorkroomResponse extends Omit<Gen.UpdateWorkroomResponse, "workroom"> {
+  workroom: WorkroomSummary;
+}
+
+export interface EditWorkroomMessageResponse
+  extends Omit<Gen.EditWorkroomMessageResponse, "workroom"> {
+  workroom?: WorkroomSummary;
+}
+
+export interface WithdrawWorkroomMessageResponse
+  extends Omit<Gen.WithdrawWorkroomMessageResponse, "workroom"> {
+  workroom?: WorkroomSummary;
+}
+
+export interface WorkroomMemberStatusEvent
+  extends Omit<Gen.WorkroomMemberStatusEvent, "member"> {
+  member: WorkroomMember;
 }
 
 export interface WireFrame<T = unknown> {
@@ -41,319 +176,78 @@ export interface SignedWriteEnvelope<P = unknown> {
   owner_sig: string;
 }
 
-export interface MachineInfo {
-  machine_id: string;
-  name: string;
-  os: string;
-  mode?: "control" | "readonly";
-  online: boolean;
-  last_seen_at: number;
-  tmux_available?: boolean;
-}
+export const PERMISSION_MODES = [
+  "read-only",
+  "default",
+  "workspace-write",
+  "full-access",
+] as const;
 
-export interface SessionSummary {
-  machine_id: string;
-  agent_type: "agy" | "omp" | "kimi-code" | "codex" | string;
-  project_id: string;
-  project_name: string;
-  project_path: string;
-  is_git_repo: boolean;
-  session_id: string;
-  title: string;
-  status: "idle" | "running" | "waiting_input" | "error";
-  control_mode: "native" | "managed" | "local_tmux" | "local_readonly";
-  pane_id?: string;
-  permission_mode?: "default" | "full-access" | string;
-  model?: string;
-  effort?: string;
-  agent_mode?: string;
-  pending_interaction_count?: number;
-  last_content_seq: number;
-  last_read_seq: number;
-  last_user_seq?: number;
-  content_hash?: string;
-  has_unread: boolean;
-  watched: boolean;
-  pinned?: boolean;
-  is_automated?: boolean;
-  last_completed_at?: number;
-  running_since?: number;
-  preview?: string;
-}
-
-export interface ModelOption {
-  id: string;
-  name: string;
-  supported_efforts?: string[];
-  default_effort?: string;
-  is_default?: boolean;
-}
-
-export interface ModeOption {
-  id: string;
-  name: string;
-  description?: string;
-}
-
-export interface SlashCommand {
-  name: string;
-  description?: string;
-  input_hint?: string;
-  kind: "command" | "skill";
-}
-
-export interface PromptCapabilities {
-  image: boolean;
-  embedded_context: boolean;
-}
-
-export interface PromptImageAttachment {
-  type: "image";
-  mime_type: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
-  data_base64: string;
-  name?: string;
-}
-
-export interface PromptProjectFileAttachment {
-  type: "project_file";
-  path: string;
-  start_line?: number;
-  end_line?: number;
-}
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
 export type PromptAttachment = PromptImageAttachment | PromptProjectFileAttachment;
 
-export interface CLICatalog {
-  agent_type: string;
-  native_supported: boolean;
-  allow_full_access: boolean;
-  default_permission: "default" | "full-access" | string;
-  default_model?: string;
-  default_effort?: string;
-  models: ModelOption[];
-  efforts?: string[];
-  modes?: ModeOption[];
-  commands?: SlashCommand[];
-  prompt_capabilities?: PromptCapabilities;
-  diagnostic?: string;
-}
+// ---- Client-Only & Convenience Union Types ----
 
-export interface SessionConfigState {
-  permission_mode: "default" | "full-access" | string;
-  allow_full_access: boolean;
-  current_model?: string;
-  available_models: ModelOption[];
-  current_effort?: string;
-  available_efforts?: string[];
-  current_agent_mode?: string;
-  available_agent_modes?: ModeOption[];
-  prompt_capabilities?: PromptCapabilities;
-  runtime_active: boolean;
-}
+export type InteractionOptionScope = "once" | "session" | "reject";
+export type TurnOutcomeState = "completed" | "cancelled" | "error" | "interrupted" | "truncated";
+export type QueuedPromptState = "queued" | "dispatching" | "paused";
 
-export interface InteractionOption {
-  id: string;
-  label: string;
-  description?: string;
-  style?: "primary" | "secondary" | "danger";
-}
-
-export interface InteractionQuestion {
-  id: string;
-  header?: string;
-  prompt: string;
-  multi_select?: boolean;
-  allow_custom_text?: boolean;
-  options: InteractionOption[];
-}
-
-export interface PendingInteraction {
-  interaction_id: string;
-  machine_id: string;
-  agent_type: string;
-  session_id: string;
-  kind: "approval" | "question";
-  title: string;
-  summary?: string;
-  detail?: string;
-  options?: InteractionOption[];
-  questions?: InteractionQuestion[];
-  created_at: number;
-}
-
-export interface LiveActivity {
-  phase: "thinking" | "tool" | "streaming" | "waiting_input" | "idle";
-  label: string;
-  updated_at: number;
-}
-
-export interface SessionLiveState {
-  agent_type: string;
-  session_id: string;
-  status: "idle" | "running" | "waiting_input" | "error";
-  config: SessionConfigState;
-  activity?: LiveActivity;
-  streaming_markdown?: string;
-  pending_interactions: PendingInteraction[];
-  available_commands?: SlashCommand[];
-  pending_rewind_before_seq?: number;
-  pending_rewind_prompt?: string;
-}
-
-export interface InteractionRequestedEvent extends PendingInteraction {
-  machine_name?: string;
-  project_name?: string;
-  session_title?: string;
-  notify?: boolean;
-}
-
-export interface InteractionResolvedEvent {
-  machine_id: string;
-  agent_type: string;
-  session_id: string;
-  interaction_id: string;
-}
-
-export interface SessionLiveUpdateEvent {
-  machine_id: string;
-  agent_type: string;
-  session_id: string;
-  activity?: LiveActivity;
-  streaming_markdown?: string;
-  reset_stream?: boolean;
-  available_commands?: SlashCommand[];
-}
-
-export interface ContentMessage {
-  seq: number;
-  role: "user" | "assistant";
-  markdown: string;
-  timestamp: number;
-  origin: "local" | "remote";
-  turn_id?: string;
-  has_checkpoint?: boolean;
-}
-
-export interface CheckpointFileChange {
-  path: string;
-  status: "added" | "modified" | "deleted";
-}
-
-export interface CheckpointDiffResponse {
-  available: boolean;
-  reason?: string;
-  files: CheckpointFileChange[];
-  diff: string;
-  truncated?: boolean;
-}
-
-export interface RewindSessionPayload {
+export interface DismissErrorPayload {
   agent: string;
   session_id: string;
-  target_seq?: number;
-  rewind_conversation?: boolean;
-  restore_workspace?: boolean;
-  cancel_pending_rewind?: boolean;
-  restore_checkpoint_id?: string;
 }
 
-export interface RewindSessionResponse {
+export interface DismissErrorResponse {
   ok: boolean;
-  session_id: string;
-  conversation_rewound: boolean;
-  pending_rebind?: boolean;
-  restored_prompt_text?: string;
-  workspace_restored: boolean;
-  pre_restore_checkpoint_id?: string;
-  summary?: SessionSummary;
 }
 
-export interface ForkSessionPayload {
-  agent: string;
-  session_id: string;
-  at_seq?: number;
+export type RawMediaFileResult =
+  | {
+      status: "ok";
+      blob: Blob;
+      mimeType: string;
+      size: number;
+      path: string;
+      etag?: string;
+    }
+  | {
+      status: "not_modified";
+      etag?: string;
+    }
+  | {
+      status: "fallback";
+      httpStatus: 501 | 415;
+      error: RPCError;
+    }
+  | {
+      status: "error";
+      httpStatus: number;
+      error: RPCError;
+    };
+
+export interface MediaStreamTicketResponse {
+  ticket: string;
+  expires_at: number;
 }
 
-export interface ForkSessionResponse {
-  ok: boolean;
-  native: boolean;
-  summary: SessionSummary;
-}
-
-export interface SendPromptResponse {
-  ok: boolean;
-  rebound_session_id?: string;
-  summary?: SessionSummary;
-}
-
-export interface SessionReboundEvent {
-  machine_id: string;
-  agent_type: string;
-  old_session_id: string;
-  new_session_id: string;
-  summary: SessionSummary;
-}
-
-export interface TurnCompletedEvent {
-  machine_id: string;
-  machine_name: string;
-  agent_type: string;
-  project_name: string;
-  session_id: string;
-  title: string;
-  status: string;
-  preview: string;
-  completed_at: number;
-  notify: boolean;
-}
-
-export interface FileTreeEntry {
-  name: string;
-  path: string;
-  is_dir: boolean;
-  size?: number;
-}
-
-export interface FileSearchResponse {
-  entries: FileTreeEntry[];
-  truncated?: boolean;
-}
-
-export interface DirEntry {
-  name: string;
-  path: string;
-  is_git_repo: boolean;
-}
-
-export interface DirListResponse {
-  current_path: string;
-  parent_path: string;
-  home_path: string;
-  allowed_roots: string[];
-  entries: DirEntry[];
-  truncated?: boolean;
-}
-
-export interface FileContentResponse {
-  path: string;
-  content: string;
-  truncated: boolean;
-  size: number;
-}
-
-export interface GitDiffResponse {
-  status_short: string;
-  diff_stat: string;
-  unified_diff: string;
-}
+export type MediaStreamTicketResult =
+  | {
+      status: "ok";
+      ticket: string;
+      expiresAt: number;
+    }
+  | {
+      status: "error";
+      httpStatus: number;
+      error: RPCError;
+    };
 
 export interface CachedSnapshot {
   updated_at: number;
   machines: MachineInfo[];
   sessions_by_machine: Record<string, SessionSummary[]>;
 }
-
-// ---- Autonomous Bots & Typed Task Hub ----
 
 export type TaskStatus =
   | "staged"
@@ -366,313 +260,76 @@ export type TaskStatus =
   | "failed"
   | "cancelled";
 
-export interface TaskFieldSchema {
-  type: "string" | "number" | "boolean" | "enum" | "path" | "string[]";
-  required?: boolean;
-  default?: unknown;
-  values?: string[];
-  description?: string;
-}
+export type BotWorkspaceMode =
+  | "none"
+  | "readonly"
+  | "inherit_worktree"
+  | "worktree"
+  | "branch_worktree"
+  | "direct";
 
-export interface TaskTypeSummary {
-  name: string;
-  scope_root: string;
-  description?: string;
-  fields?: Record<string, TaskFieldSchema>;
-}
+export type BotCLIPermission = PermissionMode;
 
-export interface BotRuntimeSummary {
-  cli: string;
-  model?: string;
-  effort?: string;
-  agent_mode?: string;
-  timeout_sec?: number;
-}
+export type TaskGroupStatus =
+  | "draft"
+  | "pending_approval"
+  | "active"
+  | "paused"
+  | "archived";
 
-export interface BotWorkspaceSummary {
-  mode: "none" | "readonly" | "worktree" | "direct";
-  shared_paths?: string[];
-  retain_hours?: number;
-}
+export type TaskHubDraftMode =
+  | typeof TaskHubDraftModeTask
+  | typeof TaskHubDraftModeBot
+  | typeof TaskHubDraftModeWorkflow;
 
-export interface BotPermissionsSummary {
-  cli_permission: string;
-  emit_tasks: boolean;
-  network: boolean;
-  notify_owner: boolean;
-  approval_on_start: boolean;
-  approval_on_complete: boolean;
-}
+export type TaskHubDraftStatus =
+  | typeof TaskHubDraftStatusQueued
+  | typeof TaskHubDraftStatusRunning
+  | typeof TaskHubDraftStatusCompleted
+  | typeof TaskHubDraftStatusFailed
+  | typeof TaskHubDraftStatusCancelled;
 
-export interface BotCronSummary {
-  id: string;
-  schedule: string;
-  task_type: string;
-  title: string;
-  timezone?: string;
-  skip_if_running: boolean;
-  last_fired_at?: number;
-}
+export type TaskHubDraftPhase =
+  | typeof TaskHubDraftPhaseQueued
+  | typeof TaskHubDraftPhaseInitializing
+  | typeof TaskHubDraftPhaseGenerating
+  | typeof TaskHubDraftPhaseValidating
+  | typeof TaskHubDraftPhaseReady
+  | typeof TaskHubDraftPhaseApplying
+  | typeof TaskHubDraftPhaseApplied
+  | typeof TaskHubDraftPhaseFailed
+  | typeof TaskHubDraftPhaseCancelled;
 
-export interface BotSummary {
-  id: string;
-  scope_root: string;
-  project_name?: string;
-  name: string;
-  description?: string;
-  enabled: boolean;
-  trust_status: "trusted" | "untrusted" | "modified";
-  config_hash: string;
-  accepts: string[];
-  emits: string[];
-  group_id: string;
-  runtime: BotRuntimeSummary;
-  workspace: BotWorkspaceSummary;
-  permissions: BotPermissionsSummary;
-  gate_commands?: string[];
-  triggers?: BotCronSummary[];
-  max_concurrency: number;
-  max_retries: number;
-  max_hops: number;
-  active_runs: number;
-  validation_error?: string;
-}
+export type UpdateChannel = "release" | "dev" | "local";
+export type NetworkAccelMode = "direct" | "proxy" | "mirror";
+export type NetworkAccelSource = "config" | "store" | "flag" | "env" | "default";
 
-export interface BotGroupEdge {
-  from_bot_id?: string;
-  task_type: string;
-  to_bot_id?: string;
-}
+export type CLIBinaryCandidateSource =
+  | "path"
+  | "homebrew"
+  | "usr_local"
+  | "local_bin"
+  | "npm_global"
+  | "nvm"
+  | "fnm"
+  | "volta"
+  | "asdf"
+  | "mise"
+  | "cargo"
+  | "windows_appdata"
+  | "program_files"
+  | "configured"
+  | (string & {});
 
-export interface BotGroupSummary {
-  id: string;
-  scope_root: string;
-  name: string;
-  entry_types: string[];
-  bot_ids: string[];
-  edges: BotGroupEdge[];
-  has_cycle?: boolean;
-}
+export type MachineCLIInstallStrategy = "auto_package" | "guided_copy";
+export type MachineCLIPackageManager = "npm" | "uv" | "";
+export type CLIUpdateBumpKind = "patch" | "minor" | "major" | "none" | "unknown";
+export type CLIUpdateCheckStatus = "ok" | "unsupported" | "error" | "unchecked";
+export type CLIInstallJobAction = "install" | "update";
+export type CLIInstallJobStatus = "running" | "succeeded" | "failed" | "cancelled";
+export type AgentRestartStrategy = "launchd" | "systemd" | "unsupported";
+export type CLIAuthMode = "oauth" | "api_key" | (string & {});
+export type MachineAPIKeySource = "hydra_secret" | "host_env" | "unset";
+export type ClaudeProviderAuthMode = "auth_token" | "api_key";
 
-export interface ProjectScopeSummary {
-  scope_root: string;
-  name: string;
-  is_git_repo: boolean;
-  bot_count: number;
-  running_tasks: number;
-  needs_you_count: number;
-}
-
-export interface ListBotsResponse {
-  machine_id: string;
-  scopes: ProjectScopeSummary[];
-  bots: BotSummary[];
-  groups: BotGroupSummary[];
-  task_types: TaskTypeSummary[];
-  validation_issues?: string[];
-}
-
-export interface TaskPermissionGrant {
-  workspace_mode?: "none" | "readonly" | "worktree" | "direct";
-  cli_permission?: string;
-  emit_tasks?: boolean;
-  network?: boolean;
-  approval_on_start?: boolean;
-  approval_on_complete?: boolean;
-}
-
-export interface TaskRuntimeOverride {
-  model?: string;
-  effort?: string;
-}
-
-export interface TaskSummary {
-  id: string;
-  root_id: string;
-  parent_id?: string;
-  hop_count: number;
-  type: string;
-  title: string;
-  project_root: string;
-  project_name?: string;
-  group_id?: string;
-  target_bot_id?: string;
-  assigned_bot_id?: string;
-  assigned_cli?: string;
-  status: TaskStatus;
-  active_run_id?: string;
-  active_session_id?: string;
-  branch_name?: string;
-  result_summary?: string;
-  deliverables?: Record<string, string>;
-  depends_on?: string[];
-  open_ask_count?: number;
-  created_by: string;
-  archived?: boolean;
-  created_at: number;
-  updated_at: number;
-  runtime_override?: TaskRuntimeOverride;
-}
-
-export interface TaskRunSummary {
-  id: string;
-  task_id: string;
-  bot_id: string;
-  attempt: number;
-  agent_type: string;
-  session_id?: string;
-  worktree_path?: string;
-  branch_name?: string;
-  status: string;
-  error_msg?: string;
-  started_at: number;
-  finished_at?: number;
-}
-
-export interface TaskEventItem {
-  id: number;
-  task_id: string;
-  run_id?: string;
-  seq: number;
-  kind: string;
-  summary: string;
-  detail?: Record<string, unknown>;
-  created_at: number;
-}
-
-export interface TaskAskItem {
-  id: string;
-  task_id: string;
-  run_id?: string;
-  kind: "approval_start" | "approval_complete" | "bot_question" | "gate_exhausted" | "bot_untrusted" | "human_finish";
-  prompt: string;
-  options?: string[];
-  context?: Record<string, unknown>;
-  status: "open" | "resolved" | "expired";
-  resolution?: Record<string, unknown>;
-  resolved_by?: string;
-  created_at: number;
-  resolved_at?: number;
-}
-
-export interface ListTasksRequest {
-  scope?: "all" | "global" | "project";
-  project_root?: string;
-  group_id?: string;
-  bot_id?: string;
-  status?: string;
-  root_id?: string;
-  include_archived?: boolean;
-  limit?: number;
-}
-
-export interface ListTasksResponse {
-  machine_id: string;
-  tasks: TaskSummary[];
-  open_asks: TaskAskItem[];
-}
-
-export interface TaskDetailResponse {
-  machine_id: string;
-  task: TaskSummary;
-  fields?: Record<string, unknown>;
-  body_md: string;
-  permission_grant?: TaskPermissionGrant;
-  runs: TaskRunSummary[];
-  events: TaskEventItem[];
-  asks: TaskAskItem[];
-  children?: TaskSummary[];
-}
-
-export interface CreateTaskRequest {
-  type: string;
-  title: string;
-  project_root?: string;
-  target_bot_id?: string;
-  fields?: Record<string, unknown>;
-  body_md?: string;
-  depends_on?: string[];
-  permission_grant?: TaskPermissionGrant;
-  runtime_override?: TaskRuntimeOverride;
-}
-
-export interface ResumeTaskRequest {
-  task_id: string;
-  note?: string;
-}
-
-export interface ResolveTaskAskRequest {
-  ask_id: string;
-  decision: "approve" | "reject" | "cancel" | "reply" | "retry" | "acknowledge";
-  note?: string;
-}
-
-export interface TrustBotRequest {
-  scope_root?: string;
-  bot_id: string;
-  config_hash?: string;
-  enabled?: boolean;
-}
-
-export interface SetBotEnabledRequest {
-  scope_root?: string;
-  bot_id: string;
-  enabled: boolean;
-}
-
-export interface InitBotPackRequest {
-  scope_root?: string;
-  pack: "solo" | "dev-pr-flow" | "cron-ops" | "pr-ci-hardened";
-  auto_trust?: boolean;
-}
-
-export interface WorktreeInfo {
-  task_id: string;
-  task_title?: string;
-  task_status?: string;
-  bot_id?: string;
-  project_root: string;
-  worktree_path: string;
-  branch_name: string;
-  exists_on_disk: boolean;
-  created_at: number;
-  retain_until?: number;
-}
-
-export interface ListWorktreesResponse {
-  machine_id: string;
-  worktrees: WorktreeInfo[];
-}
-
-export interface BotMemoryResponse {
-  scope_root: string;
-  bot_id: string;
-  path: string;
-  content: string;
-  updated_at?: number;
-}
-
-export interface TaskMetricsResponse {
-  machine_id: string;
-  project_root?: string;
-  total_tasks: number;
-  completed_tasks: number;
-  failed_tasks: number;
-  cancelled_tasks: number;
-  running_tasks: number;
-  queued_tasks: number;
-  needs_you_tasks: number;
-  success_rate_pct: number;
-  avg_duration_sec: number;
-  gate_runs: number;
-  gate_failures: number;
-  gate_block_pct: number;
-  by_bot?: Record<string, number>;
-  by_status?: Record<string, number>;
-  archived_count: number;
-}
-
-export interface ArchiveTasksResponse {
-  archived: number;
-  purged: number;
-}
+export * from "./accounts.js";

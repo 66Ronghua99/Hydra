@@ -11,14 +11,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 const (
@@ -35,12 +37,17 @@ type SessionRecord struct {
 	ProjectPath             string
 	FilePath                string
 	Status                  string // "idle" | "running" | "waiting_input" | "error"
+	AppDataDir              string // optional isolated CLI app-data dir (e.g. Orca agy-sessions/<hash>) for in-place runtime routing
+	ExternalSource          string // e.g. "orca" for external isolated sessions
 	IsAutomated             bool
 	UpdatedAt               int64
 	Messages                []protocol.ContentMessage
+	UserMessageCount        int
 	LatestUserSeq           int64
 	LatestAssistantSeq      int64
 	LatestAssistantMarkdown string
+	LastError               string
+	LastErrorAt             int64
 }
 
 type PromptOptions struct {
@@ -71,8 +78,21 @@ type ExtraWatchFilesProvider interface {
 	ExtraWatchFiles() []string
 }
 
+// MetadataParser is optionally implemented by adapters to parse or fetch cached
+// session metadata for a single file without cloning the full Messages slice.
+type MetadataParser interface {
+	ParseSessionMetadata(filePath string) (*SessionRecord, error)
+}
+
+// CacheInvalidator is optionally implemented by adapters to drop all in-memory
+// parse/index/summary caches when AllowedRoots, managedWorktreeDirs, or EnabledCLIs change.
+type CacheInvalidator interface {
+	InvalidateCaches()
+}
+
 type activeRun struct {
 	cmd       *exec.Cmd
+	pg        *procutil.ProcessGroup
 	pid       int
 	startedAt time.Time
 	done      chan struct{}
@@ -122,41 +142,37 @@ func (rm *RunManager) Start(key string, cmd *exec.Cmd, onExit func(error)) *prot
 		rm.mu.Unlock()
 		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session already has a running task; abort first"}
 	}
-	if cmd.SysProcAttr == nil {
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	} else {
-		attr := *cmd.SysProcAttr
-		attr.Setpgid = true
-		cmd.SysProcAttr = &attr
-	}
 	sigtermGrace := rm.sigtermGrace
 	if sigtermGrace <= 0 {
 		sigtermGrace = defaultSIGTERMGrace
 	}
 	var ctxCanceled atomic.Bool
+	var pgPtr atomic.Pointer[procutil.ProcessGroup]
 	if cmd.Cancel != nil {
 		cmd.Cancel = func() error {
 			ctxCanceled.Store(true)
+			if pg := pgPtr.Load(); pg != nil {
+				return pg.Terminate()
+			}
 			if cmd.Process == nil || cmd.Process.Pid <= 0 {
 				return os.ErrProcessDone
 			}
-			err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-			if errors.Is(err, syscall.ESRCH) {
-				return os.ErrProcessDone
-			}
-			return err
+			return procutil.SendGroupSignal(cmd.Process.Pid, procutil.SignalTerminate)
 		}
 		if cmd.WaitDelay == 0 {
 			cmd.WaitDelay = sigtermGrace
 		}
 	}
-	if err := cmd.Start(); err != nil {
+	pg, err := procutil.StartProcessGroup(cmd)
+	if err != nil {
 		rm.mu.Unlock()
 		return &protocol.RPCError{Code: protocol.ErrInternal, Message: "failed to start cli: " + err.Error()}
 	}
+	pgPtr.Store(pg)
 	run := &activeRun{
 		cmd:       cmd,
-		pid:       cmd.Process.Pid,
+		pg:        pg,
+		pid:       pg.PID(),
 		startedAt: time.Now(),
 		done:      make(chan struct{}),
 		abortDone: make(chan struct{}),
@@ -166,10 +182,11 @@ func (rm *RunManager) Start(key string, cmd *exec.Cmd, onExit func(error)) *prot
 
 	go func() {
 		err := cmd.Wait()
-		if ctxCanceled.Load() && pgidAlive(run.pid) {
-			_ = syscall.Kill(-run.pid, syscall.SIGTERM)
-			waitForPGIDExitOrKill(run.pid, sigtermGrace)
+		if ctxCanceled.Load() && run.pg.Alive() {
+			_ = run.pg.Terminate()
+			waitForPGExitOrKill(run.pg, sigtermGrace)
 		}
+		_ = run.pg.Close()
 		rm.mu.Lock()
 		if cur, ok := rm.runs[key]; ok && cur == run {
 			delete(rm.runs, key)
@@ -228,19 +245,19 @@ func (rm *RunManager) abortRun(run *activeRun) {
 	run.abortOnce.Do(func() {
 		select {
 		case <-run.done:
-			if !pgidAlive(run.pid) {
+			if !run.pg.Alive() {
 				close(run.abortDone)
 				return
 			}
 			go func() {
 				defer close(run.abortDone)
-				_ = syscall.Kill(-run.pid, syscall.SIGTERM)
-				waitForPGIDExitOrKill(run.pid, sigtermGrace)
+				_ = run.pg.Terminate()
+				waitForPGExitOrKill(run.pg, sigtermGrace)
 			}()
 			return
 		default:
 		}
-		_ = syscall.Kill(-run.pid, syscall.SIGINT)
+		_ = run.pg.Interrupt()
 
 		go func() {
 			defer close(run.abortDone)
@@ -249,16 +266,16 @@ func (rm *RunManager) abortRun(run *activeRun) {
 			select {
 			case <-run.done:
 				sigintTimer.Stop()
-				if pgidAlive(run.pid) {
-					_ = syscall.Kill(-run.pid, syscall.SIGTERM)
-					waitForPGIDExitOrKill(run.pid, sigtermGrace)
+				if run.pg.Alive() {
+					_ = run.pg.Terminate()
+					waitForPGExitOrKill(run.pg, sigtermGrace)
 				}
 				return
 			case <-sigintTimer.C:
 			}
 
-			if pgidAlive(run.pid) {
-				_ = syscall.Kill(-run.pid, syscall.SIGTERM)
+			if run.pg.Alive() {
+				_ = run.pg.Terminate()
 			}
 			sigtermDeadline := time.Now().Add(sigtermGrace)
 
@@ -266,24 +283,20 @@ func (rm *RunManager) abortRun(run *activeRun) {
 			select {
 			case <-run.done:
 				sigtermTimer.Stop()
-				waitForPGIDExitOrKill(run.pid, time.Until(sigtermDeadline))
+				waitForPGExitOrKill(run.pg, time.Until(sigtermDeadline))
 				return
 			case <-sigtermTimer.C:
 			}
 
-			if pgidAlive(run.pid) {
-				_ = syscall.Kill(-run.pid, syscall.SIGKILL)
+			if run.pg.Alive() {
+				_ = run.pg.Kill()
 			}
 		}()
 	})
 }
 
-func pgidAlive(pid int) bool {
-	return pid > 0 && syscall.Kill(-pid, 0) == nil
-}
-
-func waitForPGIDExitOrKill(pid int, grace time.Duration) {
-	if !pgidAlive(pid) {
+func waitForPGExitOrKill(pg *procutil.ProcessGroup, grace time.Duration) {
+	if pg == nil || !pg.Alive() {
 		return
 	}
 	if grace > 0 {
@@ -291,14 +304,14 @@ func waitForPGIDExitOrKill(pid int, grace time.Duration) {
 		ticker := time.NewTicker(20 * time.Millisecond)
 		defer ticker.Stop()
 		for time.Now().Before(deadline) {
-			if !pgidAlive(pid) {
+			if !pg.Alive() {
 				return
 			}
 			<-ticker.C
 		}
 	}
-	if pgidAlive(pid) {
-		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	if pg.Alive() {
+		_ = pg.Kill()
 	}
 }
 
@@ -322,6 +335,68 @@ func TruncatePreview(s string, maxRunes int) string {
 	return string(runes[:maxRunes]) + "..."
 }
 
+type managedWorktreeDirsKey struct{}
+
+// WithManagedWorktreeDir attaches a single canonical managed worktree base
+// directory to ctx so adapter discovery can recognize Bot/Workroom worktree sessions
+// without relaxing global sensitive-directory protections on ~/.hydra.
+func WithManagedWorktreeDir(ctx context.Context, dir string) context.Context {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" {
+		if ctx == nil {
+			return context.Background()
+		}
+		return ctx
+	}
+	return WithManagedWorktreeDirs(ctx, []string{trimmed})
+}
+
+// WithManagedWorktreeDirs attaches one or more canonical managed worktree/scratch
+// base directories to ctx for adapter discovery.
+func WithManagedWorktreeDirs(ctx context.Context, dirs []string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleaned := make([]string, 0, len(dirs))
+	seen := make(map[string]struct{}, len(dirs))
+	for _, d := range dirs {
+		t := strings.TrimSpace(d)
+		if t == "" {
+			continue
+		}
+		c := filepath.Clean(t)
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		cleaned = append(cleaned, c)
+	}
+	if len(cleaned) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, managedWorktreeDirsKey{}, cleaned)
+}
+
+// ManagedWorktreeDirsFromContext returns all managed worktree base directories
+// attached to ctx.
+func ManagedWorktreeDirsFromContext(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	v, _ := ctx.Value(managedWorktreeDirsKey{}).([]string)
+	return v
+}
+
+// ManagedWorktreeDirFromContext returns the primary managed worktree base directory
+// attached to ctx, or "" if none was set.
+func ManagedWorktreeDirFromContext(ctx context.Context) string {
+	dirs := ManagedWorktreeDirsFromContext(ctx)
+	if len(dirs) == 0 {
+		return ""
+	}
+	return dirs[0]
+}
+
 // IsProjectPathAllowed reports whether path is an absolute path inside at least
 // one allowed root and does not traverse any built-in sensitive system or
 // credential directory.
@@ -333,7 +408,30 @@ func IsProjectPathAllowed(path string, roots []string) bool {
 	if !IsUnderAnyRoot(trimmed, roots) {
 		return false
 	}
-	return !config.IsSensitivePath(trimmed)
+	return !fspolicy.IsSensitivePath(trimmed)
+}
+
+// IsProjectPathAllowedInContext reports whether path is allowed under roots
+// (with full sensitive-path checks) or is a valid managed Bot/Workroom worktree path
+// beneath one of the daemon-supplied managed base directories attached to ctx.
+func IsProjectPathAllowedInContext(ctx context.Context, path string, roots []string) bool {
+	if IsProjectPathAllowed(path, roots) {
+		return true
+	}
+	for _, wtDir := range ManagedWorktreeDirsFromContext(ctx) {
+		if wtDir != "" && IsManagedWorktreePath(path, wtDir) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsManagedWorktreePath reports whether path is a valid managed Bot worktree
+// directory (<worktreeDir>/<repoKey>/<taskSlug>[/...]) without symlink escape,
+// dangling symlinks, or sensitive subdirectories inside the worktree. It delegates
+// directly to fspolicy.IsWorktreePathAllowed.
+func IsManagedWorktreePath(path, worktreeDir string) bool {
+	return fspolicy.IsWorktreePathAllowed(path, worktreeDir)
 }
 
 func IsUnderAnyRoot(path string, roots []string) bool {
@@ -354,6 +452,104 @@ func IsUnderAnyRoot(path string, roots []string) bool {
 		}
 	}
 	return false
+}
+
+// AllowedPathMatcher pre-resolves allowedRoots and managedWorktreeDirs once for
+// the duration of a single Discover() call (never cached across calls or config
+// changes per [W2-1]) so checking hundreds of sessions avoids redundant EvalSymlinks.
+type AllowedPathMatcher struct {
+	rawRoots       []string
+	resolvedRoots  []string
+	managedWTDirs  []string
+	decisionByPath map[string]bool
+}
+
+// NewAllowedPathMatcher builds a single-scan path allowlist matcher.
+func NewAllowedPathMatcher(ctx context.Context, allowedRoots []string) *AllowedPathMatcher {
+	m := &AllowedPathMatcher{
+		rawRoots:       allowedRoots,
+		resolvedRoots:  make([]string, 0, len(allowedRoots)),
+		managedWTDirs:  ManagedWorktreeDirsFromContext(ctx),
+		decisionByPath: make(map[string]bool, 16),
+	}
+	for _, r := range allowedRoots {
+		if resolved, ok := resolvePathWithSymlinks(r); ok {
+			m.resolvedRoots = append(m.resolvedRoots, resolved)
+		}
+	}
+	return m
+}
+
+// Allowed reports whether projectPath is permitted under allowedRoots (with real-time
+// symlink & sensitive-directory checks) or a managed worktree directory in ctx.
+func (m *AllowedPathMatcher) Allowed(projectPath string) bool {
+	trimmed := strings.TrimSpace(projectPath)
+	if trimmed == "" || !filepath.IsAbs(trimmed) {
+		return false
+	}
+	if cached, ok := m.decisionByPath[trimmed]; ok {
+		return cached
+	}
+	allowed := m.evaluate(trimmed)
+	m.decisionByPath[trimmed] = allowed
+	return allowed
+}
+
+func (m *AllowedPathMatcher) evaluate(trimmed string) bool {
+	if len(m.resolvedRoots) > 0 {
+		if resolvedPath, ok := resolvePathWithSymlinks(trimmed); ok {
+			under := false
+			for _, resolvedRoot := range m.resolvedRoots {
+				if isSameOrUnder(resolvedPath, resolvedRoot) {
+					under = true
+					break
+				}
+			}
+			if under && !fspolicy.IsSensitivePath(trimmed) {
+				return true
+			}
+		}
+	}
+	for _, wtDir := range m.managedWTDirs {
+		if wtDir != "" && IsManagedWorktreePath(trimmed, wtDir) {
+			return true
+		}
+	}
+	return false
+}
+
+// ReadLineCappedCount reads a single newline-delimited line from r like ReadLineCapped,
+// and also returns the exact number of bytes consumed from r plus whether the line
+// ended with a '\n' terminator (for safe byte-offset incremental tailing).
+func ReadLineCappedCount(r *bufio.Reader, maxBytes int) ([]byte, int64, bool, bool, error) {
+	if maxBytes <= 0 {
+		maxBytes = MaxJSONLLineBytes
+	}
+	var buf []byte
+	var consumed int64
+	oversized := false
+	for {
+		chunk, err := r.ReadSlice('\n')
+		consumed += int64(len(chunk))
+		if !oversized {
+			if len(buf)+len(chunk) > maxBytes {
+				oversized = true
+				buf = nil
+			} else if len(chunk) > 0 {
+				buf = append(buf, chunk...)
+			}
+		}
+		if err == nil {
+			return buf, consumed, true, oversized, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return buf, consumed, false, oversized, io.EOF
+		}
+		return nil, consumed, false, oversized, err
+	}
 }
 
 // ReadLineCapped reads a single newline-delimited line from r without allowing
@@ -426,13 +622,91 @@ func resolvePathWithSymlinks(raw string) (string, bool) {
 }
 
 func isSameOrUnder(path, root string) bool {
-	if path == root {
+	return isSameOrUnderForOS(path, root, runtime.GOOS)
+}
+
+func cleanWindowsPathForCompare(raw string) string {
+	s := strings.ReplaceAll(raw, "/", `\`)
+	hasDrive := len(s) >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':'
+	prefix := ""
+	rest := s
+	rooted := false
+	if hasDrive {
+		prefix = strings.ToLower(s[:2])
+		rest = s[2:]
+		if strings.HasPrefix(rest, `\`) {
+			rooted = true
+		}
+	} else if strings.HasPrefix(s, `\`) {
+		rooted = true
+	}
+
+	var stack []string
+	for _, seg := range strings.Split(rest, `\`) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if len(stack) > 0 && stack[len(stack)-1] != ".." {
+				stack = stack[:len(stack)-1]
+			} else if !rooted {
+				stack = append(stack, "..")
+			}
+			continue
+		}
+		stack = append(stack, strings.ToLower(seg))
+	}
+
+	if hasDrive {
+		if rooted {
+			if len(stack) == 0 {
+				return prefix + `\`
+			}
+			return prefix + `\` + strings.Join(stack, `\`)
+		}
+		if len(stack) == 0 {
+			return prefix
+		}
+		return prefix + strings.Join(stack, `\`)
+	}
+	if rooted {
+		return `\` + strings.Join(stack, `\`)
+	}
+	return strings.Join(stack, `\`)
+}
+
+func isSameOrUnderForOS(path, root, goos string) bool {
+	if goos == "windows" {
+		p := cleanWindowsPathForCompare(path)
+		r := cleanWindowsPathForCompare(root)
+		if p == "" || r == "" {
+			return false
+		}
+		if len(p) >= 2 && p[1] == ':' && len(r) >= 2 && r[1] == ':' && p[0] != r[0] {
+			return false
+		}
+		if p == r {
+			return true
+		}
+		if strings.HasSuffix(r, `\`) {
+			return strings.HasPrefix(p, r)
+		}
+		return strings.HasPrefix(p, r+`\`)
+	}
+	c := filepath.Clean(path)
+	r := filepath.Clean(root)
+	if goos == "darwin" {
+		c = strings.ToLower(c)
+		r = strings.ToLower(r)
+	}
+	if c == r {
 		return true
 	}
-	if root == string(filepath.Separator) {
-		return strings.HasPrefix(path, root)
+	sep := string(filepath.Separator)
+	if r == sep || filepath.Dir(r) == r {
+		return strings.HasPrefix(c, r)
 	}
-	return strings.HasPrefix(path, root+string(filepath.Separator))
+	return strings.HasPrefix(c, r+sep)
 }
 
 // AppendImageMarker appends a lightweight placeholder marker ("[Image]" or "[N images]")

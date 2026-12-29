@@ -4,149 +4,279 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/files"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/hubdial"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/version"
 	"github.com/coder/websocket"
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/files"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/agent/runtime"
-	"github.com/cory/actrls/internal/agent/store"
-	"github.com/cory/actrls/internal/agent/taskhub"
-	"github.com/cory/actrls/internal/agent/tmux"
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/protocol"
 )
 
 const (
-	maxConcurrentRPCs = 32
-	dialTimeout       = 15 * time.Second
-	handshakeTimeout  = 10 * time.Second
-	writeTimeout      = 10 * time.Second
-	rpcTimeout        = 25 * time.Second
-	pingInterval      = 25 * time.Second
-	pingTimeout       = 10 * time.Second
-	agentReadLimit    = 16 << 20
-	initialBackoff    = time.Second
-	maxBackoff        = 30 * time.Second
+	maxConcurrentRPCs      = 32
+	dialTimeout            = 25 * time.Second
+	handshakeTimeout       = 20 * time.Second
+	writeTimeout           = 45 * time.Second
+	rpcTimeout             = 25 * time.Second
+	fileTreeRPCTimeout     = 45 * time.Second
+	fileReadRPCTimeout     = 60 * time.Second
+	rawFileRPCTimeout      = 90 * time.Second
+	refreshAccountTimeout  = 60 * time.Second
+	aiDraftCoworkerTimeout = 120 * time.Second
+	selfUpdateRPCTimeout   = 6 * time.Minute
+	pingInterval           = 25 * time.Second
+	pingTimeout            = 20 * time.Second
+	maxMissedPings         = 3
+	rpcDrainTimeout        = 100 * time.Millisecond
+	agentReadLimit         = 16 << 20
+	initialBackoff         = time.Second
+	maxBackoff             = 10 * time.Second
 )
 
-// TmuxController abstracts tmux pane inspection and bounded key injection (implemented by *tmux.Bridge).
-type TmuxController interface {
-	Available() bool
-	ListPanes(ctx context.Context) ([]tmux.PaneInfo, error)
-	CaptureTail(ctx context.Context, paneID string, lines int) (string, error)
-	SendQuickKey(ctx context.Context, paneID, key string) error
+// connRPCTracker tracks in-flight RPC goroutines for a single connection and
+// supports a bounded, zero-goroutine drain wait on disconnect.
+type connRPCTracker struct {
+	mu       sync.Mutex
+	inFlight int
+	draining bool
+	drained  chan struct{}
 }
 
-// SessionProvider abstracts CLI adapter & native runtime session operations (implemented by watcher.Manager).
-type SessionProvider interface {
-	ListSessions(ctx context.Context) ([]protocol.SessionSummary, error)
-	ReadMessages(ctx context.Context, agentType, sessionID string, beforeSeq int64, limit int) ([]protocol.ContentMessage, error)
-	GetCLICatalog(ctx context.Context, agentType, projectPath string) (*protocol.CLICatalog, *protocol.RPCError)
-	GetSessionLiveState(ctx context.Context, agentType, sessionID string) (*protocol.SessionLiveState, *protocol.RPCError)
-	CheckpointDiff(ctx context.Context, agentType, sessionID string, targetSeq int64) (*protocol.CheckpointDiffResponse, *protocol.RPCError)
-	SendPrompt(ctx context.Context, agentType, sessionID, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SendPromptResponse, *protocol.RPCError)
-	CreateSession(ctx context.Context, agentType, projectPath, text string, attachments []protocol.PromptAttachment, patch runtime.ConfigPatch) (*protocol.SessionSummary, *protocol.RPCError)
-	SetSessionConfig(ctx context.Context, agentType, sessionID, projectPath string, patch runtime.ConfigPatch) (*protocol.SessionConfigState, *protocol.RPCError)
-	RespondInteraction(ctx context.Context, agentType, sessionID string, resp runtime.InteractionResponse) *protocol.RPCError
-	TakeoverNative(ctx context.Context, agentType, sessionID, projectPath string) (*protocol.SessionSummary, *protocol.RPCError)
-	RewindSession(ctx context.Context, req protocol.RewindSessionPayload) (*protocol.RewindSessionResponse, *protocol.RPCError)
-	ForkSession(ctx context.Context, req protocol.ForkSessionPayload) (*protocol.ForkSessionResponse, *protocol.RPCError)
-	AbortSession(ctx context.Context, agentType, sessionID string) *protocol.RPCError
+func (t *connRPCTracker) add() {
+	t.mu.Lock()
+	t.inFlight++
+	t.mu.Unlock()
 }
 
-type stateChangeNotifier interface {
-	NotifySessionStateChanged(ctx context.Context, agentType, sessionID string) bool
+func (t *connRPCTracker) done() {
+	t.mu.Lock()
+	t.inFlight--
+	if t.inFlight == 0 && t.draining && t.drained != nil {
+		close(t.drained)
+		t.drained = nil
+	}
+	t.mu.Unlock()
 }
 
-type activeConn struct {
-	conn    *websocket.Conn
-	ctx     context.Context
-	writeMu sync.Mutex
+func (t *connRPCTracker) waitBounded(timeout time.Duration) {
+	t.mu.Lock()
+	if t.inFlight == 0 {
+		t.mu.Unlock()
+		return
+	}
+	t.draining = true
+	ch := make(chan struct{})
+	t.drained = ch
+	t.mu.Unlock()
+
+	if timeout <= 0 {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
+	}
 }
 
-// TunnelClient maintains the outbound authenticated WSS tunnel from agent-server to the Hub
-// and dispatches incoming RPC requests with local ControlGuard verification.
+// TunnelClient maintains the outbound authenticated WSS tunnel from agent-server
+// to the Hub, streams binary media transfers, and dispatches incoming RPC
+// requests through its modular RPCHandlerRegistry with local ControlGuard checks.
 type TunnelClient struct {
-	cfg     *config.Config
-	privKey ed25519.PrivateKey
-	guard   *guard.Guard
-	state   *store.StateStore
-	tmux    TmuxController
-	files   *files.Service
+	cfg      *config.Config
+	privKey  ed25519.PrivateKey
+	guard    *guard.Guard
+	files    *files.Service
+	registry *RPCHandlerRegistry
 
-	spMu     sync.RWMutex
-	sessions SessionProvider
-	tasks    *taskhub.Manager
+	nameMu      sync.RWMutex
+	machineName string
+
+	hubClientOnce sync.Once
+	hubClient     *http.Client
+	hubClientErr  error
+	hubTLSConfig  *tls.Config
 
 	mu     sync.Mutex
 	active *activeConn
+	rpcSem chan struct{}
+
+	streamMu      sync.Mutex
+	streamSem     chan struct{}
+	activeStreams map[string]*activeFileStream
+
+	// Optional test timing overrides (zero means package defaults).
+	rpcTimeoutOverride      time.Duration
+	writeTimeoutOverride    time.Duration
+	pingIntervalOverride    time.Duration
+	pingTimeoutOverride     time.Duration
+	maxMissedPingsOverride  int
+	rpcDrainTimeoutOverride time.Duration
+	initialBackoffOverride  time.Duration
 }
 
+// NewTunnelClient constructs a pure-transport TunnelClient with an empty
+// RPCHandlerRegistry. Domain packages register handlers via RegisterRead /
+// RegisterSignedWrite (typically via rpcwiring.RegisterAll).
 func NewTunnelClient(
 	cfg *config.Config,
 	privKey ed25519.PrivateKey,
 	g *guard.Guard,
-	st *store.StateStore,
-	tb TmuxController,
 	fs *files.Service,
-	sp SessionProvider,
 ) *TunnelClient {
+	machineName := ""
+	if cfg != nil {
+		machineName = cfg.MachineName
+	}
 	return &TunnelClient{
-		cfg:      cfg,
-		privKey:  privKey,
-		guard:    g,
-		state:    st,
-		tmux:     tb,
-		files:    fs,
-		sessions: sp,
+		cfg:         cfg,
+		privKey:     privKey,
+		guard:       g,
+		files:       fs,
+		registry:    NewRPCHandlerRegistry(),
+		machineName: machineName,
+		rpcSem:      make(chan struct{}, maxConcurrentRPCs),
 	}
 }
 
-// SetSessionProvider binds or replaces the SessionProvider safely at runtime.
-func (tc *TunnelClient) SetSessionProvider(sp SessionProvider) {
-	tc.spMu.Lock()
-	tc.sessions = sp
-	tc.spMu.Unlock()
+// RegisterRead registers a read-only RPC handler on the TunnelClient's registry.
+func (tc *TunnelClient) RegisterRead(action string, timeout time.Duration, fn ReadHandler) {
+	tc.ensureRegistry().RegisterRead(action, timeout, fn)
 }
 
-// SetTaskHub binds or replaces the local Task Hub manager safely at runtime.
-func (tc *TunnelClient) SetTaskHub(th *taskhub.Manager) {
-	tc.spMu.Lock()
-	tc.tasks = th
-	tc.spMu.Unlock()
+// RegisterSignedWrite registers a ControlGuard-verified signed write RPC handler.
+func (tc *TunnelClient) RegisterSignedWrite(action string, timeout time.Duration, fn WriteHandler) {
+	tc.ensureRegistry().RegisterSignedWrite(action, timeout, fn)
 }
 
-func (tc *TunnelClient) taskHub() *taskhub.Manager {
-	tc.spMu.RLock()
-	th := tc.tasks
-	tc.spMu.RUnlock()
-	return th
+// Capabilities derives the AuthResponse.Capabilities advertised at handshake.
+func (tc *TunnelClient) Capabilities() *protocol.AgentCapabilities {
+	return tc.ensureRegistry().Capabilities()
 }
 
-func toRPCError(err error) *protocol.RPCError {
-	if err == nil {
-		return nil
+// Dispatch invokes the registered read or signed-write handler for action.
+func (tc *TunnelClient) Dispatch(ctx context.Context, action string, rawPayload json.RawMessage) (any, *protocol.RPCError) {
+	return tc.ensureRegistry().Dispatch(ctx, tc.guard, action, rawPayload)
+}
+
+// SetHubTLSConfig configures a custom TLS configuration for dialing the Hub (tests).
+func (tc *TunnelClient) SetHubTLSConfig(cfg *tls.Config) {
+	tc.hubTLSConfig = cfg
+}
+
+// HubHTTPClientForTest returns the Hub HTTP client constructed for dialing the Hub (tests).
+func (tc *TunnelClient) HubHTTPClientForTest() (*http.Client, error) {
+	return tc.hubHTTPClient()
+}
+
+func (tc *TunnelClient) ensureRegistry() *RPCHandlerRegistry {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.registry == nil {
+		tc.registry = NewRPCHandlerRegistry()
 	}
-	var rpcErr *protocol.RPCError
-	if errors.As(err, &rpcErr) {
-		return rpcErr
-	}
-	return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
+	return tc.registry
 }
 
-func (tc *TunnelClient) sessionProvider() SessionProvider {
-	tc.spMu.RLock()
-	sp := tc.sessions
-	tc.spMu.RUnlock()
-	return sp
+func (tc *TunnelClient) getRPCSem() chan struct{} {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.rpcSem == nil {
+		tc.rpcSem = make(chan struct{}, maxConcurrentRPCs)
+	}
+	return tc.rpcSem
+}
+
+func (tc *TunnelClient) effectiveWriteTimeout() time.Duration {
+	if tc.writeTimeoutOverride > 0 {
+		return tc.writeTimeoutOverride
+	}
+	return writeTimeout
+}
+
+func (tc *TunnelClient) effectivePingInterval() time.Duration {
+	if tc.pingIntervalOverride > 0 {
+		return tc.pingIntervalOverride
+	}
+	return pingInterval
+}
+
+func (tc *TunnelClient) effectivePingTimeout() time.Duration {
+	if tc.pingTimeoutOverride > 0 {
+		return tc.pingTimeoutOverride
+	}
+	return pingTimeout
+}
+
+func (tc *TunnelClient) effectiveMaxMissedPings() int {
+	if tc.maxMissedPingsOverride > 0 {
+		return tc.maxMissedPingsOverride
+	}
+	return maxMissedPings
+}
+
+func (tc *TunnelClient) effectiveRPCDrainTimeout() time.Duration {
+	if tc.rpcDrainTimeoutOverride > 0 {
+		return tc.rpcDrainTimeoutOverride
+	}
+	return rpcDrainTimeout
+}
+
+func (tc *TunnelClient) effectiveInitialBackoff() time.Duration {
+	if tc.initialBackoffOverride > 0 {
+		return tc.initialBackoffOverride
+	}
+	return initialBackoff
+}
+
+// SetMachineName hot-updates the live machine display name cached on TunnelClient.
+func (tc *TunnelClient) SetMachineName(name string) {
+	tc.nameMu.Lock()
+	tc.machineName = strings.TrimSpace(name)
+	tc.nameMu.Unlock()
+}
+
+// MachineName returns the current machine display name safely.
+func (tc *TunnelClient) MachineName() string {
+	tc.nameMu.RLock()
+	n := tc.machineName
+	tc.nameMu.RUnlock()
+	if n != "" {
+		return n
+	}
+	if tc.cfg != nil {
+		return tc.cfg.MachineName
+	}
+	return ""
+}
+
+func (tc *TunnelClient) hubHTTPClient() (*http.Client, error) {
+	tc.hubClientOnce.Do(func() {
+		hc, err := hubdial.NewHTTPClient(tc.cfg.HubURL, tc.cfg.HubTransport, hubdial.Options{
+			DialTimeout: dialTimeout,
+			TLSConfig:   tc.hubTLSConfig,
+		})
+		if err != nil {
+			tc.hubClientErr = err
+			return
+		}
+		tc.hubClient = hc
+	})
+	return tc.hubClient, tc.hubClientErr
 }
 
 func (tc *TunnelClient) wsURL() string {
@@ -163,19 +293,22 @@ func (tc *TunnelClient) wsURL() string {
 	}
 }
 
-// Run maintains the outbound tunnel with exponential backoff until ctx is cancelled.
+// Run maintains the outbound tunnel with bounded jittered exponential backoff until ctx is cancelled.
 func (tc *TunnelClient) Run(ctx context.Context) error {
-	backoff := initialBackoff
+	initBackoff := tc.effectiveInitialBackoff()
+	applyJitter := tc.initialBackoffOverride <= 0
+	backoff := initBackoff
 	for {
 		connected, err := tc.connectAndServe(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if connected {
-			backoff = initialBackoff
+			backoff = initBackoff
 		}
-		log.Printf("agent-server disconnected (%v); reconnecting in %s", err, backoff)
-		timer := time.NewTimer(backoff)
+		sleep := jitteredBackoff(backoff, applyJitter)
+		log.Printf("agent-server disconnected (%v); reconnecting in %s", err, formatReconnectDelay(sleep))
+		timer := time.NewTimer(sleep)
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
@@ -189,7 +322,35 @@ func (tc *TunnelClient) Run(ctx context.Context) error {
 	}
 }
 
-// EmitEvent pushes a real-time event frame to the Hub over the active tunnel.
+func jitteredBackoff(base time.Duration, applyJitter bool) time.Duration {
+	if !applyJitter || base <= 0 {
+		return base
+	}
+	jittered := time.Duration(float64(base) * (0.8 + rand.Float64()*0.4))
+	if jittered <= 0 {
+		return time.Nanosecond
+	}
+	return jittered
+}
+
+func formatReconnectDelay(d time.Duration) time.Duration {
+	if d >= 100*time.Millisecond {
+		return d.Round(10 * time.Millisecond)
+	}
+	return d
+}
+
+func isRecoverablePingTimeout(err error) bool {
+	if !errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "failed to wait for pong") ||
+		strings.Contains(msg, "failed to acquire lock")
+}
+
+// EmitEvent pushes a real-time event frame to the Hub over the active tunnel,
+// attaching agent-formatted offline PushNotificationMeta for notifying events.
 func (tc *TunnelClient) EmitEvent(ctx context.Context, action string, payload any) error {
 	if strings.TrimSpace(action) == "" {
 		return fmt.Errorf("event action is required")
@@ -198,53 +359,34 @@ func (tc *TunnelClient) EmitEvent(ctx context.Context, action string, payload an
 	if err != nil {
 		return err
 	}
+	notif := formatEventNotification(tc.cfg.MachineID, tc.MachineName(), action, raw)
 	return tc.writeFrame(ctx, protocol.WireFrame{
-		Type:      protocol.FrameTypeEvent,
-		Action:    action,
-		MachineID: tc.cfg.MachineID,
-		Payload:   raw,
+		Type:         protocol.FrameTypeEvent,
+		Action:       action,
+		MachineID:    tc.cfg.MachineID,
+		Payload:      raw,
+		Notification: notif,
 	})
 }
 
-func (tc *TunnelClient) writeFrame(ctx context.Context, f protocol.WireFrame) error {
-	tc.mu.Lock()
-	ac := tc.active
-	tc.mu.Unlock()
-	if ac == nil {
-		return fmt.Errorf("tunnel not connected")
-	}
-	return tc.writeFrameTo(ctx, ac, f)
-}
-
-func (tc *TunnelClient) writeFrameTo(ctx context.Context, ac *activeConn, f protocol.WireFrame) error {
-	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
-	}
-	b, err := marshalNoEscape(f)
-	if err != nil {
-		return err
-	}
-	ac.writeMu.Lock()
-	defer ac.writeMu.Unlock()
-	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
-	}
-
-	wctx, cancel := context.WithTimeout(ac.ctx, writeTimeout)
-	defer cancel()
-	return ac.conn.Write(wctx, websocket.MessageText, b)
-}
-
 func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
+	hc, err := tc.hubHTTPClient()
+	if err != nil {
+		return false, err
+	}
 	dialCtx, dialCancel := context.WithTimeout(ctx, dialTimeout)
-	conn, _, err := websocket.Dial(dialCtx, tc.wsURL(), nil)
+	conn, _, err := websocket.Dial(dialCtx, tc.wsURL(), &websocket.DialOptions{
+		HTTPClient:      hc,
+		CompressionMode: websocket.CompressionNoContextTakeover,
+	})
 	dialCancel()
 	if err != nil {
 		return false, err
 	}
 	conn.SetReadLimit(agentReadLimit)
 
-	var wg sync.WaitGroup
+	var heartbeatWG sync.WaitGroup
+	var rpcTracker connRPCTracker
 	var ac *activeConn
 	connCtx, connCancel := context.WithCancel(ctx)
 	defer func() {
@@ -257,7 +399,11 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 		}
 		connCancel()
 		_ = conn.CloseNow()
-		wg.Wait()
+		heartbeatWG.Wait()
+		if ac != nil {
+			<-ac.writerDone
+		}
+		rpcTracker.waitBounded(tc.effectiveRPCDrainTimeout())
 	}()
 
 	// Ed25519 challenge-response handshake
@@ -278,11 +424,23 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 	}
 
 	sig := crypto.SignBytes(tc.privKey, crypto.ChallengeMessage(tc.cfg.MachineID, chal.Nonce, chal.Timestamp))
+	verInfo := version.Current()
+	mode := ""
+	if tc.guard != nil {
+		mode = tc.guard.Mode()
+	}
 	arPayload, err := json.Marshal(protocol.AuthResponse{
-		MachineID: tc.cfg.MachineID,
-		Nonce:     chal.Nonce,
-		Timestamp: chal.Timestamp,
-		Signature: sig,
+		MachineID:    tc.cfg.MachineID,
+		Nonce:        chal.Nonce,
+		Timestamp:    chal.Timestamp,
+		Signature:    sig,
+		Version:      verInfo.Version,
+		Channel:      verInfo.Channel,
+		Commit:       verInfo.Commit,
+		OS:           verInfo.OS,
+		Arch:         verInfo.Arch,
+		Mode:         mode,
+		Capabilities: tc.Capabilities(),
 	})
 	if err != nil {
 		return false, err
@@ -307,44 +465,28 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("auth rejected")
 	}
 
-	ac = &activeConn{
-		conn: conn,
-		ctx:  connCtx,
-	}
+	ac = newActiveConn(conn, connCtx, tc.effectiveWriteTimeout())
 	tc.mu.Lock()
 	tc.active = ac
 	tc.mu.Unlock()
 
-	// Periodic WebSocket heartbeat so half-open TCP drops recover promptly.
-	wg.Add(1)
+	heartbeatWG.Add(1)
 	go func() {
-		defer wg.Done()
-		ticker := time.NewTicker(pingInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-connCtx.Done():
-				return
-			case <-ticker.C:
-				pctx, pcancel := context.WithTimeout(connCtx, pingTimeout)
-				err := conn.Ping(pctx)
-				pcancel()
-				if err != nil {
-					if connCtx.Err() == nil {
-						_ = conn.CloseNow()
-					}
-					return
-				}
-			}
-		}
+		defer heartbeatWG.Done()
+		tc.runHeartbeatLoop(connCtx, ac, conn)
 	}()
 
-	sem := make(chan struct{}, maxConcurrentRPCs)
+	sem := tc.getRPCSem()
+	streamSem := tc.getStreamSem()
 	for {
 		_, msg, err := conn.Read(connCtx)
 		if err != nil {
+			if reason := ac.getCloseReason(); reason != "" {
+				return true, errors.New(reason)
+			}
 			return true, err
 		}
+		ac.lastRecvNano.Store(time.Now().UnixNano())
 		var frame protocol.WireFrame
 		if err := json.Unmarshal(msg, &frame); err != nil {
 			continue
@@ -352,12 +494,50 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 		if frame.Type != protocol.FrameTypeRPCRequest {
 			continue
 		}
+		switch frame.Action {
+		case protocol.ActionFileStreamAck:
+			tc.handleFileStreamAck(frame.Payload)
+			continue
+		case protocol.ActionFileStreamCancel:
+			tc.handleFileStreamCancel(frame.Payload)
+			continue
+		case protocol.ActionFileStreamRange:
+			select {
+			case streamSem <- struct{}{}:
+				sCtx, sCancel := context.WithTimeout(connCtx, tc.rpcTimeoutForAction(protocol.ActionFileStreamRange))
+				st := tc.registerActiveStream(frame.ID, sCancel, protocol.MediaStreamInitialCredits)
+				rpcTracker.add()
+				go func(req protocol.WireFrame, streamCtx context.Context, streamCancel context.CancelFunc, activeStream *activeFileStream) {
+					defer func() {
+						streamCancel()
+						tc.unregisterActiveStream(req.ID)
+						<-streamSem
+						rpcTracker.done()
+					}()
+					tc.handleFileStreamRangeRPC(streamCtx, connCtx, ac, req, activeStream)
+				}(frame, sCtx, sCancel, st)
+			default:
+				_ = tc.writeFrameTo(connCtx, ac, protocol.WireFrame{
+					Type:      protocol.FrameTypeRPCResponse,
+					ID:        frame.ID,
+					Action:    frame.Action,
+					MachineID: tc.cfg.MachineID,
+					Error: &protocol.RPCError{
+						Code:    protocol.ErrInternal,
+						Message: "too many concurrent media streams",
+					},
+				})
+			}
+			continue
+		}
 		select {
 		case sem <- struct{}{}:
-			wg.Add(1)
+			rpcTracker.add()
 			go func(req protocol.WireFrame) {
-				defer wg.Done()
-				defer func() { <-sem }()
+				defer func() {
+					<-sem
+					rpcTracker.done()
+				}()
 				tc.handleRPC(connCtx, ac, req)
 			}(frame)
 		default:
@@ -375,11 +555,113 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 	}
 }
 
+func (tc *TunnelClient) runHeartbeatLoop(connCtx context.Context, ac *activeConn, conn *websocket.Conn) {
+	interval := tc.effectivePingInterval()
+	timeout := tc.effectivePingTimeout()
+	maxMissed := tc.effectiveMaxMissedPings()
+	missedPings := 0
+	var lastSeenRecv int64
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-connCtx.Done():
+			return
+		case <-ticker.C:
+			recvBefore := ac.lastRecvNano.Load()
+			if recvBefore > 0 {
+				if recvBefore > lastSeenRecv {
+					missedPings = 0
+					lastSeenRecv = recvBefore
+				}
+				if time.Since(time.Unix(0, recvBefore)) < interval {
+					missedPings = 0
+					continue
+				}
+			}
+
+			pctx, pcancel := context.WithTimeout(connCtx, timeout)
+			err := conn.Ping(pctx)
+			pcancel()
+			if err == nil {
+				missedPings = 0
+				lastSeenRecv = ac.lastRecvNano.Load()
+				continue
+			}
+			if connCtx.Err() != nil {
+				return
+			}
+			if isRecoverablePingTimeout(err) {
+				if after := ac.lastRecvNano.Load(); after > recvBefore {
+					missedPings = 0
+					lastSeenRecv = after
+					continue
+				}
+				missedPings++
+				if missedPings < maxMissed {
+					log.Printf("agent-server heartbeat pong timeout (%d/%d); keeping tunnel alive", missedPings, maxMissed)
+					continue
+				}
+				ac.setCloseReason(fmt.Sprintf("heartbeat timeout after %d missed pings", missedPings))
+				_ = conn.CloseNow()
+				return
+			}
+			ac.setCloseReason(fmt.Sprintf("heartbeat error: %v", err))
+			_ = conn.CloseNow()
+			return
+		}
+	}
+}
+
+func (tc *TunnelClient) rpcTimeoutForAction(action string) time.Duration {
+	if action == protocol.ActionSelfUpdate {
+		return selfUpdateRPCTimeout
+	}
+	if tc.rpcTimeoutOverride > 0 {
+		return tc.rpcTimeoutOverride
+	}
+	switch action {
+	case protocol.ActionFileStreamRange:
+		return fileStreamRPCTimeout
+	case protocol.ActionFileReadRaw:
+		return rawFileRPCTimeout
+	}
+	if regTimeout := tc.ensureRegistry().TimeoutFor(action, 0); regTimeout > 0 {
+		return regTimeout
+	}
+	switch action {
+	case protocol.ActionFileRead:
+		return fileReadRPCTimeout
+	case protocol.ActionFileTree, protocol.ActionFileDelete:
+		return fileTreeRPCTimeout
+	case protocol.ActionRefreshCLIAccount:
+		return refreshAccountTimeout
+	case protocol.ActionAIDraftCoworker:
+		return aiDraftCoworkerTimeout
+	default:
+		return rpcTimeout
+	}
+}
+
 func (tc *TunnelClient) handleRPC(connCtx context.Context, ac *activeConn, req protocol.WireFrame) {
-	rpcCtx, rpcCancel := context.WithTimeout(connCtx, rpcTimeout)
+	timeout := tc.rpcTimeoutForAction(req.Action)
+	rpcCtx, rpcCancel := context.WithTimeout(connCtx, timeout)
 	defer rpcCancel()
 
-	payload, rpcErr := tc.dispatch(rpcCtx, req.Action, req.Payload)
+	if req.Action == protocol.ActionFileReadRaw {
+		tc.handleFileReadRawRPC(rpcCtx, connCtx, ac, req)
+		return
+	}
+	if req.Action == protocol.ActionFileStreamRange {
+		tc.handleFileStreamRangeRPC(rpcCtx, connCtx, ac, req, nil)
+		return
+	}
+
+	payload, rpcErr := tc.Dispatch(rpcCtx, req.Action, req.Payload)
+	if rpcCtx.Err() != nil || connCtx.Err() != nil {
+		return
+	}
 	resp := protocol.WireFrame{
 		Type:      protocol.FrameTypeRPCResponse,
 		ID:        req.ID,
@@ -395,979 +677,7 @@ func (tc *TunnelClient) handleRPC(connCtx context.Context, ac *activeConn, req p
 			resp.Payload = raw
 		}
 	}
-	_ = tc.writeFrameTo(connCtx, ac, resp)
-}
-
-func (tc *TunnelClient) dispatch(ctx context.Context, action string, rawPayload json.RawMessage) (any, *protocol.RPCError) {
-	if protocol.IsControlWriteAction(action) {
-		if tc.guard == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "control guard not configured"}
-		}
-		strictEnvBytes, err := protocol.CanonicalPayloadBytes(rawPayload)
-		if err != nil || len(strictEnvBytes) == 0 || strictEnvBytes[0] != '{' {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid signed write envelope"}
-		}
-		var env protocol.SignedWriteEnvelope
-		if err := json.Unmarshal(strictEnvBytes, &env); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid signed write envelope"}
-		}
-		if env.Action != action {
-			return nil, &protocol.RPCError{Code: protocol.ErrInvalidSignature, Message: "envelope action mismatch"}
-		}
-		if rpcErr := tc.guard.VerifyWrite(env, time.Now()); rpcErr != nil {
-			return nil, rpcErr
-		}
-		canonPayload, err := protocol.CanonicalPayloadBytes(env.Payload)
-		if err != nil || len(canonPayload) == 0 || canonPayload[0] != '{' {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "signed write payload must be a JSON object"}
-		}
-		env.Payload = json.RawMessage(canonPayload)
-		return tc.dispatchSignedWrite(ctx, env)
-	}
-
-	switch action {
-	case protocol.ActionListSessions:
-		mode := config.ModeControl
-		if tc.guard != nil {
-			mode = tc.guard.Mode()
-		}
-		tmuxAvailable := tc.tmux != nil && tc.tmux.Available()
-		sp := tc.sessionProvider()
-		if sp == nil {
-			return map[string]any{
-				"mode":           mode,
-				"sessions":       []protocol.SessionSummary{},
-				"tmux_available": tmuxAvailable,
-			}, nil
-		}
-		list, err := sp.ListSessions(ctx)
-		if err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
-		}
-		if list == nil {
-			list = []protocol.SessionSummary{}
-		}
-		return map[string]any{
-			"mode":           mode,
-			"sessions":       list,
-			"tmux_available": tmuxAvailable,
-		}, nil
-
-	case protocol.ActionGetCLICatalog:
-		if tc.guard == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "control guard not configured"}
-		}
-		var p struct {
-			Agent       string `json:"agent"`
-			ProjectPath string `json:"project_path"`
-		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid get_cli_catalog"}
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.Agent == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent is required"}
-		}
-		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
-			return nil, rpcErr
-		}
-		sp := tc.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
-		}
-		return sp.GetCLICatalog(ctx, p.Agent, p.ProjectPath)
-
-	case protocol.ActionGetSessionLiveState:
-		if tc.guard == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "control guard not configured"}
-		}
-		var p struct {
-			Agent     string `json:"agent"`
-			SessionID string `json:"session_id"`
-		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid get_session_live_state"}
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
-		}
-		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
-			return nil, rpcErr
-		}
-		sp := tc.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
-		}
-		return sp.GetSessionLiveState(ctx, p.Agent, p.SessionID)
-
-	case protocol.ActionReadMessages:
-		var p struct {
-			Agent     string `json:"agent"`
-			SessionID string `json:"session_id"`
-			BeforeSeq int64  `json:"before_seq"`
-			Limit     int    `json:"limit"`
-		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid read_messages request"}
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
-		}
-		sp := tc.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
-		}
-		msgs, err := sp.ReadMessages(ctx, p.Agent, p.SessionID, p.BeforeSeq, p.Limit)
-		if err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
-		}
-		if msgs == nil {
-			msgs = []protocol.ContentMessage{}
-		}
-		return map[string]any{"messages": msgs}, nil
-
-	case protocol.ActionMarkRead:
-		var p struct {
-			Agent     string `json:"agent"`
-			SessionID string `json:"session_id"`
-			Seq       int64  `json:"seq"`
-		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid mark_read"}
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
-		}
-		if tc.state == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "state store not configured"}
-		}
-		if err := tc.state.MarkRead(p.Agent, p.SessionID, p.Seq); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
-		}
-		if notifier, ok := tc.sessionProvider().(stateChangeNotifier); ok {
-			notifier.NotifySessionStateChanged(ctx, p.Agent, p.SessionID)
-		}
-		return map[string]any{"ok": true}, nil
-
-	case protocol.ActionSetWatch:
-		var p struct {
-			Agent     string `json:"agent"`
-			SessionID string `json:"session_id"`
-			Watched   bool   `json:"watched"`
-		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid set_watch"}
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
-		}
-		if tc.state == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "state store not configured"}
-		}
-		if err := tc.state.SetWatched(p.Agent, p.SessionID, p.Watched); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
-		}
-		if notifier, ok := tc.sessionProvider().(stateChangeNotifier); ok {
-			notifier.NotifySessionStateChanged(ctx, p.Agent, p.SessionID)
-		}
-		return map[string]any{"ok": true}, nil
-
-	case protocol.ActionSetPin:
-		var p struct {
-			Agent     string `json:"agent"`
-			SessionID string `json:"session_id"`
-			Pinned    bool   `json:"pinned"`
-		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid set_pin"}
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
-		}
-		if tc.state == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "state store not configured"}
-		}
-		if err := tc.state.SetPinned(p.Agent, p.SessionID, p.Pinned); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
-		}
-		emitted := false
-		if notifier, ok := tc.sessionProvider().(stateChangeNotifier); ok {
-			emitted = notifier.NotifySessionStateChanged(ctx, p.Agent, p.SessionID)
-		}
-		if !emitted {
-			_ = tc.EmitEvent(ctx, "session.updated", map[string]any{
-				"agent_type": p.Agent,
-				"session_id": p.SessionID,
-				"pinned":     p.Pinned,
-			})
-		}
-		return map[string]any{"ok": true}, nil
-
-	case protocol.ActionFileTree:
-		var p struct {
-			ProjectPath    string `json:"project_path"`
-			RelDir         string `json:"rel_dir"`
-			IncludeIgnored bool   `json:"include_ignored"`
-		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid file_tree"}
-		}
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.ProjectPath == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path is required"}
-		}
-		if tc.files == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "files service not configured"}
-		}
-		entries, rpcErr := tc.files.ListTree(p.ProjectPath, p.RelDir, p.IncludeIgnored)
-		if rpcErr != nil {
-			return nil, rpcErr
-		}
-		if entries == nil {
-			entries = []protocol.FileTreeEntry{}
-		}
-		return map[string]any{"entries": entries}, nil
-
-	case protocol.ActionFileRead:
-		var p struct {
-			ProjectPath string `json:"project_path"`
-			Path        string `json:"path"`
-		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid file_read"}
-		}
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.ProjectPath == "" || strings.TrimSpace(p.Path) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path and path are required"}
-		}
-		if tc.files == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "files service not configured"}
-		}
-		return tc.files.ReadFile(p.ProjectPath, p.Path)
-
-	case protocol.ActionFileSearch:
-		var p struct {
-			ProjectPath string `json:"project_path"`
-			Query       string `json:"query"`
-			Limit       int    `json:"limit"`
-		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid file_search"}
-		}
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.ProjectPath == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path is required"}
-		}
-		if tc.files == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "files service not configured"}
-		}
-		return tc.files.SearchFiles(p.ProjectPath, p.Query, p.Limit)
-
-	case protocol.ActionListDirs:
-		var p struct {
-			Path       string `json:"path"`
-			ShowHidden bool   `json:"show_hidden"`
-		}
-		if len(bytes.TrimSpace(rawPayload)) > 0 {
-			if err := json.Unmarshal(rawPayload, &p); err != nil {
-				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid list_dirs"}
-			}
-		}
-		if tc.files == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "files service not configured"}
-		}
-		return tc.files.ListDirs(p.Path, p.ShowHidden)
-
-	case protocol.ActionGitDiff:
-		var p struct {
-			ProjectPath string `json:"project_path"`
-		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid git_diff"}
-		}
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.ProjectPath == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path is required"}
-		}
-		if tc.files == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "files service not configured"}
-		}
-		return tc.files.GitDiff(ctx, p.ProjectPath)
-
-	case protocol.ActionCheckpointDiff:
-		var p struct {
-			Agent     string `json:"agent"`
-			AgentType string `json:"agent_type"`
-			SessionID string `json:"session_id"`
-			TargetSeq int64  `json:"target_seq"`
-		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid checkpoint_diff"}
-		}
-		agent := strings.TrimSpace(p.AgentType)
-		if agent == "" {
-			agent = strings.TrimSpace(p.Agent)
-		}
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if agent == "" || p.SessionID == "" || p.TargetSeq <= 0 {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent_type, session_id, and target_seq are required"}
-		}
-		sp := tc.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
-		}
-		return sp.CheckpointDiff(ctx, agent, p.SessionID, p.TargetSeq)
-
-	case protocol.ActionTmuxTail:
-		var p struct {
-			PaneID string `json:"pane_id"`
-			Lines  int    `json:"lines"`
-		}
-		if err := json.Unmarshal(rawPayload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid tmux_tail"}
-		}
-		p.PaneID = strings.TrimSpace(p.PaneID)
-		if err := tmux.ValidatePaneID(p.PaneID); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
-		}
-		if rpcErr := tc.verifyTmuxPaneAllowed(ctx, p.PaneID); rpcErr != nil {
-			return nil, rpcErr
-		}
-		txt, err := tc.tmux.CaptureTail(ctx, p.PaneID, p.Lines)
-		if err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
-		}
-		return map[string]any{"output": txt}, nil
-
-	case protocol.ActionListBots:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var p struct {
-			ProjectRoot string `json:"project_root"`
-		}
-		_ = json.Unmarshal(rawPayload, &p)
-		resp, err := th.ListBots(ctx, p.ProjectRoot)
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return resp, nil
-
-	case protocol.ActionListTasks:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var req protocol.ListTasksRequest
-		if len(rawPayload) > 0 {
-			if err := json.Unmarshal(rawPayload, &req); err != nil {
-				return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid list_tasks payload"}
-			}
-		}
-		resp, err := th.ListTasks(ctx, req)
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return resp, nil
-
-	case protocol.ActionGetTaskDetail:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var req protocol.GetTaskDetailRequest
-		if err := json.Unmarshal(rawPayload, &req); err != nil || strings.TrimSpace(req.TaskID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_id is required"}
-		}
-		resp, err := th.GetTaskDetail(ctx, strings.TrimSpace(req.TaskID))
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return resp, nil
-
-	case protocol.ActionListWorktrees:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var req protocol.ListWorktreesRequest
-		_ = json.Unmarshal(rawPayload, &req)
-		resp, err := th.ListWorktrees(ctx, req.ProjectRoot)
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return resp, nil
-
-	case protocol.ActionGetBotMemory:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var req protocol.GetBotMemoryRequest
-		if err := json.Unmarshal(rawPayload, &req); err != nil || strings.TrimSpace(req.BotID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "bot_id is required"}
-		}
-		resp, err := th.GetBotMemory(ctx, req.ScopeRoot, strings.TrimSpace(req.BotID))
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return resp, nil
-
-	case protocol.ActionGetTaskMetrics:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var req protocol.GetTaskMetricsRequest
-		_ = json.Unmarshal(rawPayload, &req)
-		resp, err := th.GetTaskMetrics(ctx, req)
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return resp, nil
-
-	default:
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "unknown action: " + action}
-	}
-}
-
-func (tc *TunnelClient) verifyTmuxPaneAllowed(ctx context.Context, paneID string) *protocol.RPCError {
-	if tc.tmux == nil {
-		return &protocol.RPCError{Code: protocol.ErrInternal, Message: "tmux bridge not configured"}
-	}
-	if tc.guard == nil {
-		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "control guard not configured"}
-	}
-	panes, err := tc.tmux.ListPanes(ctx)
-	if err != nil {
-		return &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
-	}
-	for _, pane := range panes {
-		if pane.PaneID == paneID {
-			if strings.TrimSpace(pane.CurrentPath) == "" || !tc.guard.IsPathAllowed(pane.CurrentPath) {
-				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "tmux pane working directory outside allowed_roots"}
-			}
-			return nil
-		}
-	}
-	return &protocol.RPCError{Code: protocol.ErrNotFound, Message: "tmux pane not found"}
-}
-
-func (tc *TunnelClient) dispatchSignedWrite(ctx context.Context, env protocol.SignedWriteEnvelope) (any, *protocol.RPCError) {
-	switch env.Action {
-	case protocol.ActionSetMachineMode:
-		var p struct {
-			Mode string `json:"mode"`
-		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid mode payload"}
-		}
-		p.Mode = strings.TrimSpace(p.Mode)
-		if p.Mode == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "mode is required"}
-		}
-		if err := tc.guard.SetMode(p.Mode); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
-		}
-		mode := tc.guard.Mode()
-		if mode == config.ModeReadOnly {
-			if th := tc.taskHub(); th != nil {
-				th.AbortAllActiveRuns(ctx, "machine switched to read-only kill-switch mode")
-			}
-		}
-		_ = tc.EmitEvent(ctx, "machine.status", map[string]any{
-			"machine_id": tc.cfg.MachineID,
-			"online":     true,
-			"mode":       mode,
-		})
-		return map[string]any{"mode": mode}, nil
-
-	case protocol.ActionTmuxSendKeys:
-		var p struct {
-			PaneID string `json:"pane_id"`
-			Key    string `json:"key"`
-		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid tmux_send_keys"}
-		}
-		p.PaneID = strings.TrimSpace(p.PaneID)
-		p.Key = strings.TrimSpace(p.Key)
-		if p.PaneID == "" || p.Key == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "pane_id and key are required"}
-		}
-		if err := tmux.ValidatePaneID(p.PaneID); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
-		}
-		if rpcErr := tc.verifyTmuxPaneAllowed(ctx, p.PaneID); rpcErr != nil {
-			return nil, rpcErr
-		}
-		if err := tc.tmux.SendQuickKey(ctx, p.PaneID, p.Key); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
-		}
-		return map[string]any{"ok": true}, nil
-
-	case protocol.ActionSetSessionConfig:
-		var p struct {
-			Agent          string  `json:"agent"`
-			SessionID      string  `json:"session_id"`
-			ProjectPath    string  `json:"project_path"`
-			PermissionMode *string `json:"permission_mode,omitempty"`
-			Model          *string `json:"model,omitempty"`
-			Effort         *string `json:"effort,omitempty"`
-			AgentMode      *string `json:"agent_mode,omitempty"`
-		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid set_session_config"}
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
-		}
-		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
-			return nil, rpcErr
-		}
-		if p.PermissionMode != nil && strings.EqualFold(strings.TrimSpace(*p.PermissionMode), "full-access") && !tc.guard.AllowFullAccess(p.Agent) {
-			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
-		}
-		if p.Model != nil {
-			if rpcErr := tc.guard.ValidateModel(p.Agent, *p.Model); rpcErr != nil {
-				return nil, rpcErr
-			}
-		}
-		if p.AgentMode != nil {
-			if rpcErr := tc.guard.ValidateAgentMode(p.Agent, *p.AgentMode); rpcErr != nil {
-				return nil, rpcErr
-			}
-		}
-		sp := tc.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
-		}
-		return sp.SetSessionConfig(ctx, p.Agent, p.SessionID, p.ProjectPath, runtime.ConfigPatch{
-			PermissionMode: p.PermissionMode,
-			Model:          p.Model,
-			Effort:         p.Effort,
-			AgentMode:      p.AgentMode,
-		})
-
-	case protocol.ActionRespondInteraction:
-		var p struct {
-			Agent         string              `json:"agent"`
-			SessionID     string              `json:"session_id"`
-			InteractionID string              `json:"interaction_id"`
-			Decision      string              `json:"decision,omitempty"`
-			Answers       map[string][]string `json:"answers,omitempty"`
-			CustomTexts   map[string]string   `json:"custom_texts,omitempty"`
-		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid respond_interaction"}
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		p.InteractionID = strings.TrimSpace(p.InteractionID)
-		if p.Agent == "" || p.SessionID == "" || p.InteractionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and interaction_id are required"}
-		}
-		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
-			return nil, rpcErr
-		}
-		sp := tc.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
-		}
-		if rpcErr := sp.RespondInteraction(ctx, p.Agent, p.SessionID, runtime.InteractionResponse{
-			InteractionID: p.InteractionID,
-			Decision:      p.Decision,
-			Answers:       p.Answers,
-			CustomTexts:   p.CustomTexts,
-		}); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return map[string]any{"ok": true}, nil
-
-	case protocol.ActionTakeoverNative:
-		var p struct {
-			Agent       string `json:"agent"`
-			SessionID   string `json:"session_id"`
-			ProjectPath string `json:"project_path"`
-		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid takeover_native"}
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
-		}
-		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
-			return nil, rpcErr
-		}
-		sp := tc.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
-		}
-		return sp.TakeoverNative(ctx, p.Agent, p.SessionID, p.ProjectPath)
-
-	case protocol.ActionRewindSession:
-		var p protocol.RewindSessionPayload
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid rewind_session"}
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		p.RestoreCheckpointID = strings.TrimSpace(p.RestoreCheckpointID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
-		}
-		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
-			return nil, rpcErr
-		}
-		sp := tc.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
-		}
-		return sp.RewindSession(ctx, p)
-
-	case protocol.ActionForkSession:
-		var p protocol.ForkSessionPayload
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid fork_session"}
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
-		}
-		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
-			return nil, rpcErr
-		}
-		sp := tc.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
-		}
-		return sp.ForkSession(ctx, p)
-
-	case protocol.ActionSendPrompt:
-		var p struct {
-			Agent          string                      `json:"agent"`
-			SessionID      string                      `json:"session_id"`
-			ProjectPath    string                      `json:"project_path"`
-			Text           string                      `json:"text"`
-			Attachments    []protocol.PromptAttachment `json:"attachments,omitempty"`
-			PermissionMode *string                     `json:"permission_mode,omitempty"`
-			Model          *string                     `json:"model,omitempty"`
-			Effort         *string                     `json:"effort,omitempty"`
-			AgentMode      *string                     `json:"agent_mode,omitempty"`
-		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid send_prompt"}
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.Agent == "" || p.SessionID == "" || (strings.TrimSpace(p.Text) == "" && len(p.Attachments) == 0) {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, session_id, and text or attachments are required"}
-		}
-		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
-			return nil, rpcErr
-		}
-		if p.PermissionMode != nil && strings.EqualFold(strings.TrimSpace(*p.PermissionMode), "full-access") && !tc.guard.AllowFullAccess(p.Agent) {
-			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
-		}
-		if p.Model != nil {
-			if rpcErr := tc.guard.ValidateModel(p.Agent, *p.Model); rpcErr != nil {
-				return nil, rpcErr
-			}
-		}
-		if p.AgentMode != nil {
-			if rpcErr := tc.guard.ValidateAgentMode(p.Agent, *p.AgentMode); rpcErr != nil {
-				return nil, rpcErr
-			}
-		}
-		sp := tc.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
-		}
-		resp, rpcErr := sp.SendPrompt(ctx, p.Agent, p.SessionID, p.Text, p.Attachments, runtime.ConfigPatch{
-			PermissionMode: p.PermissionMode,
-			Model:          p.Model,
-			Effort:         p.Effort,
-			AgentMode:      p.AgentMode,
-		})
-		if rpcErr != nil {
-			return nil, rpcErr
-		}
-		targetID := p.SessionID
-		if resp != nil && strings.TrimSpace(resp.ReboundSessionID) != "" {
-			targetID = strings.TrimSpace(resp.ReboundSessionID)
-		}
-		if tc.state != nil {
-			_ = tc.state.MarkRemoteOrigin(p.Agent, targetID, true)
-		}
-		if resp == nil {
-			resp = &protocol.SendPromptResponse{OK: true}
-		}
-		return resp, nil
-
-	case protocol.ActionCreateSession:
-		var p struct {
-			Agent          string                      `json:"agent"`
-			ProjectPath    string                      `json:"project_path"`
-			Text           string                      `json:"text"`
-			Attachments    []protocol.PromptAttachment `json:"attachments,omitempty"`
-			PermissionMode *string                     `json:"permission_mode,omitempty"`
-			Model          *string                     `json:"model,omitempty"`
-			Effort         *string                     `json:"effort,omitempty"`
-			AgentMode      *string                     `json:"agent_mode,omitempty"`
-		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid create_session"}
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.ProjectPath = strings.TrimSpace(p.ProjectPath)
-		if p.Agent == "" || p.ProjectPath == "" || (strings.TrimSpace(p.Text) == "" && len(p.Attachments) == 0) {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent, project_path, and text or attachments are required"}
-		}
-		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, p.ProjectPath); rpcErr != nil {
-			return nil, rpcErr
-		}
-		if p.PermissionMode != nil && strings.EqualFold(strings.TrimSpace(*p.PermissionMode), "full-access") && !tc.guard.AllowFullAccess(p.Agent) {
-			return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
-		}
-		if p.Model != nil {
-			if rpcErr := tc.guard.ValidateModel(p.Agent, *p.Model); rpcErr != nil {
-				return nil, rpcErr
-			}
-		}
-		if p.AgentMode != nil {
-			if rpcErr := tc.guard.ValidateAgentMode(p.Agent, *p.AgentMode); rpcErr != nil {
-				return nil, rpcErr
-			}
-		}
-		sp := tc.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
-		}
-		sess, rpcErr := sp.CreateSession(ctx, p.Agent, p.ProjectPath, p.Text, p.Attachments, runtime.ConfigPatch{
-			PermissionMode: p.PermissionMode,
-			Model:          p.Model,
-			Effort:         p.Effort,
-			AgentMode:      p.AgentMode,
-		})
-		if rpcErr != nil {
-			return nil, rpcErr
-		}
-		if tc.state != nil && sess != nil && sess.SessionID != "" {
-			_ = tc.state.MarkRemoteOrigin(p.Agent, sess.SessionID, true)
-		}
-		return sess, nil
-
-	case protocol.ActionAbortSession:
-		var p struct {
-			Agent     string `json:"agent"`
-			SessionID string `json:"session_id"`
-		}
-		if err := json.Unmarshal(env.Payload, &p); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid abort_session"}
-		}
-		p.Agent = strings.TrimSpace(p.Agent)
-		p.SessionID = strings.TrimSpace(p.SessionID)
-		if p.Agent == "" || p.SessionID == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "agent and session_id are required"}
-		}
-		if rpcErr := tc.guard.ValidateCLIAndPath(p.Agent, ""); rpcErr != nil {
-			return nil, rpcErr
-		}
-		sp := tc.sessionProvider()
-		if sp == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "session provider not configured"}
-		}
-		if rpcErr := sp.AbortSession(ctx, p.Agent, p.SessionID); rpcErr != nil {
-			return nil, rpcErr
-		}
-		return map[string]any{"ok": true}, nil
-
-	case protocol.ActionCreateTask:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var req protocol.CreateTaskRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid create_task payload"}
-		}
-		t, err := th.CreateTask(ctx, req, "owner")
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return t, nil
-
-	case protocol.ActionCancelTask:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var req protocol.CancelTaskRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.TaskID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_id is required"}
-		}
-		t, err := th.CancelTask(ctx, strings.TrimSpace(req.TaskID), req.Reason)
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return t, nil
-
-	case protocol.ActionRetryTask:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var req protocol.RetryTaskRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.TaskID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_id is required"}
-		}
-		t, err := th.RetryTask(ctx, strings.TrimSpace(req.TaskID))
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return t, nil
-
-	case protocol.ActionResumeTask:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var req protocol.ResumeTaskRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.TaskID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "task_id is required"}
-		}
-		t, err := th.ResumeTask(ctx, strings.TrimSpace(req.TaskID), req.Note)
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return t, nil
-
-	case protocol.ActionResolveTaskAsk:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var req protocol.ResolveTaskAskRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.AskID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "ask_id is required"}
-		}
-		t, err := th.ResolveAsk(ctx, req, "owner")
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return t, nil
-
-	case protocol.ActionTrustBot:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var req protocol.TrustBotRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.BotID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "bot_id is required"}
-		}
-		summary, err := th.TrustBot(ctx, req, "owner")
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return summary, nil
-
-	case protocol.ActionSetBotEnabled:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var req protocol.SetBotEnabledRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.BotID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "bot_id is required"}
-		}
-		if err := th.SetBotEnabled(ctx, req); err != nil {
-			return nil, toRPCError(err)
-		}
-		return map[string]any{"ok": true}, nil
-
-	case protocol.ActionInitBotPack:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var req protocol.InitBotPackRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.Pack) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "pack is required"}
-		}
-		resp, err := th.InitPack(ctx, req, "owner")
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return resp, nil
-
-	case protocol.ActionCleanupWorktree:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var req protocol.CleanupWorktreeRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.WorktreePath) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "worktree_path is required"}
-		}
-		if err := th.CleanupWorktree(ctx, req); err != nil {
-			return nil, toRPCError(err)
-		}
-		return map[string]any{"ok": true}, nil
-
-	case protocol.ActionSaveBotMemory:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var req protocol.SaveBotMemoryRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil || strings.TrimSpace(req.BotID) == "" {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "bot_id is required"}
-		}
-		resp, err := th.SaveBotMemory(ctx, req)
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return resp, nil
-
-	case protocol.ActionArchiveTasks:
-		th := tc.taskHub()
-		if th == nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: "task hub not configured"}
-		}
-		var req protocol.ArchiveTasksRequest
-		if err := json.Unmarshal(env.Payload, &req); err != nil {
-			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid archive_tasks payload"}
-		}
-		resp, err := th.ArchiveTasks(ctx, req)
-		if err != nil {
-			return nil, toRPCError(err)
-		}
-		return resp, nil
-
-	default:
-		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "unsupported write action"}
-	}
+	_ = tc.writeFrameTo(rpcCtx, ac, resp)
 }
 
 func marshalNoEscape(v any) ([]byte, error) {

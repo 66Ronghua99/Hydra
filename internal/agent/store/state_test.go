@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -25,16 +26,20 @@ func TestOpenPermissionsAndMemory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat db dir: %v", err)
 	}
-	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
-		t.Fatalf("expected dir perm 0700, got %o", perm)
+	if runtime.GOOS != "windows" {
+		if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("expected dir perm 0700, got %o", perm)
+		}
 	}
 
 	fileInfo, err := os.Stat(dbPath)
 	if err != nil {
 		t.Fatalf("stat db file: %v", err)
 	}
-	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected file perm 0600, got %o", perm)
+	if runtime.GOOS != "windows" {
+		if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected file perm 0600, got %o", perm)
+		}
 	}
 
 	// :memory: DB opens cleanly without creating files.
@@ -58,39 +63,39 @@ func TestBaselineContentStabilityAndRule1AutoClear(t *testing.T) {
 	defer st.Close()
 
 	// 1. Initial baseline must NOT trigger unread.
-	s1, changed, err := st.SyncSessionBaselineOrUpdate("codex", "sess-1", 4, "old reply", 3, true)
+	s1, changed, err := st.SyncSessionBaselineOrUpdate("codex", "sess-1", 4, "old reply", 3, true, 0)
 	if err != nil || changed || s1.HasUnread() {
 		t.Fatalf("baseline should not mark unread: s=%+v changed=%v err=%v", s1, changed, err)
 	}
 
 	// 2. Identical content (even with higher seq) or whitespace-only content must NOT trigger unread or advance cursor.
-	s2, changed, err := st.SyncSessionBaselineOrUpdate("codex", "sess-1", 5, "old reply", 3, false)
+	s2, changed, err := st.SyncSessionBaselineOrUpdate("codex", "sess-1", 5, "old reply", 3, false, 0)
 	if err != nil || changed || s2.HasUnread() || s2.LastContentSeq != 4 {
 		t.Fatalf("duplicate content must not advance or trigger unread: s=%+v changed=%v err=%v", s2, changed, err)
 	}
-	s2b, changed, err := st.SyncSessionBaselineOrUpdate("codex", "sess-1", 6, "   \n\t ", 3, false)
+	s2b, changed, err := st.SyncSessionBaselineOrUpdate("codex", "sess-1", 6, "   \n\t ", 3, false, 0)
 	if err != nil || changed || s2b.HasUnread() || s2b.LastContentSeq != 4 {
 		t.Fatalf("whitespace content must not advance or trigger unread: s=%+v changed=%v err=%v", s2b, changed, err)
 	}
 
 	// 3. New assistant reply triggers unread.
-	s3, changed, err := st.SyncSessionBaselineOrUpdate("codex", "sess-1", 6, "brand new reply", 3, false)
+	s3, changed, err := st.SyncSessionBaselineOrUpdate("codex", "sess-1", 6, "brand new reply", 3, false, 0)
 	if err != nil || !changed || !s3.HasUnread() || s3.LastContentSeq != 6 || s3.LastReadSeq != 4 {
 		t.Fatalf("new assistant content must trigger unread: s=%+v changed=%v err=%v", s3, changed, err)
 	}
 
 	// 4. Rule 1: User sends follow-up turn locally -> clears previous unread automatically.
-	s4, changed, err := st.SyncSessionBaselineOrUpdate("codex", "sess-1", 6, "brand new reply", 7, false)
+	s4, changed, err := st.SyncSessionBaselineOrUpdate("codex", "sess-1", 6, "brand new reply", 7, false, 0)
 	if err != nil || changed || s4.HasUnread() || s4.LastReadSeq != 6 || s4.LastUserSeq != 7 {
 		t.Fatalf("new user prompt must auto-clear prior unread: s=%+v changed=%v err=%v", s4, changed, err)
 	}
 
 	// 5. New user prompt AND new assistant reply in same poll: prior content read, new reply unread.
-	s5, changed, err := st.SyncSessionBaselineOrUpdate("codex", "sess-1", 8, "turn 2 reply", 7, false)
+	s5, changed, err := st.SyncSessionBaselineOrUpdate("codex", "sess-1", 8, "turn 2 reply", 7, false, 0)
 	if err != nil || !changed || !s5.HasUnread() {
 		t.Fatalf("expected turn 2 unread: s=%+v changed=%v err=%v", s5, changed, err)
 	}
-	s6, changed, err := st.SyncSessionBaselineOrUpdate("codex", "sess-1", 10, "turn 3 reply", 9, false)
+	s6, changed, err := st.SyncSessionBaselineOrUpdate("codex", "sess-1", 10, "turn 3 reply", 9, false, 0)
 	if err != nil || !changed || !s6.HasUnread() || s6.LastReadSeq != 8 || s6.LastContentSeq != 10 || s6.LastUserSeq != 9 {
 		t.Fatalf("expected Rule 1 to advance read to 8 and content to 10: s=%+v changed=%v err=%v", s6, changed, err)
 	}
@@ -104,13 +109,13 @@ func TestNewSessionNonBaselineAndWhitespaceOnly(t *testing.T) {
 	defer st.Close()
 
 	// Brand new session discovered after startup with empty assistant content must not be unread.
-	sEmpty, changed, err := st.SyncSessionBaselineOrUpdate("omp", "s-empty", 2, "   ", 1, false)
+	sEmpty, changed, err := st.SyncSessionBaselineOrUpdate("omp", "s-empty", 2, "   ", 1, false, 0)
 	if err != nil || changed || sEmpty.HasUnread() || sEmpty.LastContentSeq != 0 {
 		t.Fatalf("empty new session should not be unread: s=%+v changed=%v err=%v", sEmpty, changed, err)
 	}
 
 	// Brand new session discovered after startup with real assistant reply is unread.
-	sReal, changed, err := st.SyncSessionBaselineOrUpdate("omp", "s-real", 2, "hello world", 1, false)
+	sReal, changed, err := st.SyncSessionBaselineOrUpdate("omp", "s-real", 2, "hello world", 1, false, 0)
 	if err != nil || !changed || !sReal.HasUnread() || sReal.LastContentSeq != 2 || sReal.LastReadSeq != 0 {
 		t.Fatalf("real new session should be unread: s=%+v changed=%v err=%v", sReal, changed, err)
 	}
@@ -137,7 +142,7 @@ func TestUpsertsAndMutations(t *testing.T) {
 	if err != nil || got == nil || got.LastOrigin != "remote" {
 		t.Fatalf("expected remote origin row, got %+v err=%v", got, err)
 	}
-	sSynced, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-remote", 2, "remote reply", 1, false)
+	sSynced, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-remote", 2, "remote reply", 1, false, 0)
 	if err != nil || !changed || sSynced.LastOrigin != "remote" || !sSynced.HasUnread() {
 		t.Fatalf("expected remote origin preserved on sync: s=%+v changed=%v err=%v", sSynced, changed, err)
 	}
@@ -202,7 +207,7 @@ func TestConcurrentSyncAtomicity(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_, _, err := st.SyncSessionBaselineOrUpdate("codex", "concurrent", int64(i*2), fmt.Sprintf("reply-%d", i), int64(i*2-1), false)
+			_, _, err := st.SyncSessionBaselineOrUpdate("codex", "concurrent", int64(i*2), fmt.Sprintf("reply-%d", i), int64(i*2-1), false, 0)
 			if err != nil {
 				errs <- err
 			}
@@ -237,53 +242,53 @@ func TestRule1OrderingRepeatedReplyAndRestartBaseline(t *testing.T) {
 	defer st.Close()
 
 	// (a) New session discovered after startup where latestUserSeq > latestAssistantSeq -> not unread.
-	sNew, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-user-ahead", 2, "initial reply", 3, false)
+	sNew, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-user-ahead", 2, "initial reply", 3, false, 0)
 	if err != nil || changed || sNew.HasUnread() || sNew.LastReadSeq != 2 || sNew.LastContentSeq != 2 || sNew.LastUserSeq != 3 {
 		t.Fatalf("(a) new session with user ahead should not be unread: s=%+v changed=%v err=%v", sNew, changed, err)
 	}
 
 	// (b) Existing session where assistant reply + user follow-up arrive in the SAME poll -> not unread, hasNewAssistant == false.
-	sBase, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-same-poll", 4, "turn 1 reply", 3, true)
+	sBase, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-same-poll", 4, "turn 1 reply", 3, true, 0)
 	if err != nil || changed || sBase.HasUnread() {
 		t.Fatalf("(b) baseline setup failed: s=%+v changed=%v err=%v", sBase, changed, err)
 	}
-	sBoth, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-same-poll", 6, "turn 2 reply", 7, false)
+	sBoth, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-same-poll", 6, "turn 2 reply", 7, false, 0)
 	if err != nil || changed || sBoth.HasUnread() || sBoth.LastReadSeq != 6 || sBoth.LastContentSeq != 6 || sBoth.LastUserSeq != 7 {
 		t.Fatalf("(b) assistant reply + user follow-up in same poll must not be unread: s=%+v changed=%v err=%v", sBoth, changed, err)
 	}
 
 	// (c) Repeated identical reply text "Done." on a NEW user turn -> hasNewAssistant == true and unread.
-	sRep0, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-repeat", 4, "Done.", 3, true)
+	sRep0, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-repeat", 4, "Done.", 3, true, 0)
 	if err != nil || changed || sRep0.HasUnread() {
 		t.Fatalf("(c) baseline setup failed: s=%+v changed=%v err=%v", sRep0, changed, err)
 	}
 	// Same-turn duplicate "Done." with no new user prompt is still suppressed.
-	sRepDup, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-repeat", 5, "Done.", 3, false)
+	sRepDup, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-repeat", 5, "Done.", 3, false, 0)
 	if err != nil || changed || sRepDup.HasUnread() || sRepDup.LastContentSeq != 4 {
 		t.Fatalf("(c) same-turn duplicate should stay suppressed: s=%+v changed=%v err=%v", sRepDup, changed, err)
 	}
 	// New user turn + identical "Done." reply arriving together triggers unread.
-	sRep1, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-repeat", 6, "Done.", 5, false)
+	sRep1, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-repeat", 6, "Done.", 5, false, 0)
 	if err != nil || !changed || !sRep1.HasUnread() || sRep1.LastContentSeq != 6 || sRep1.LastReadSeq != 4 || sRep1.LastUserSeq != 5 {
 		t.Fatalf("(c) repeated 'Done.' on new user turn must be unread: s=%+v changed=%v err=%v", sRep1, changed, err)
 	}
 	// Two-poll variant: user prompt arrives first, then identical "Done." reply arrives in the next poll.
-	sRep2a, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-repeat", 6, "Done.", 7, false)
+	sRep2a, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-repeat", 6, "Done.", 7, false, 0)
 	if err != nil || changed || sRep2a.HasUnread() || sRep2a.LastReadSeq != 6 || sRep2a.LastUserSeq != 7 {
 		t.Fatalf("(c) follow-up prompt before reply should clear prior unread: s=%+v changed=%v err=%v", sRep2a, changed, err)
 	}
-	sRep2b, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-repeat", 8, "Done.", 7, false)
+	sRep2b, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-repeat", 8, "Done.", 7, false, 0)
 	if err != nil || !changed || !sRep2b.HasUnread() || sRep2b.LastContentSeq != 8 || sRep2b.LastReadSeq != 6 {
 		t.Fatalf("(c) two-poll repeated 'Done.' after new user turn must be unread: s=%+v changed=%v err=%v", sRep2b, changed, err)
 	}
 
 	// (d) initialBaseline == true on an existing persisted row with LastReadSeq > 0 that progressed while daemon was stopped.
-	sRestart0, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-restart", 4, "before stop", 3, true)
+	sRestart0, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-restart", 4, "before stop", 3, true, 0)
 	if err != nil || changed || sRestart0.LastReadSeq != 4 {
 		t.Fatalf("(d) initial setup failed: s=%+v changed=%v err=%v", sRestart0, changed, err)
 	}
 	// Session advances while daemon is stopped; on restart initialBaseline == true suppresses notification spam.
-	sRestart1, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-restart", 10, "progressed while stopped", 9, true)
+	sRestart1, changed, err := st.SyncSessionBaselineOrUpdate("codex", "s-restart", 10, "progressed while stopped", 9, true, 0)
 	if err != nil || changed || sRestart1.HasUnread() || sRestart1.LastContentSeq != 10 || sRestart1.LastReadSeq != 10 || sRestart1.LastUserSeq != 9 {
 		t.Fatalf("(d) restart baseline must suppress unread/notification on progressed row: s=%+v changed=%v err=%v", sRestart1, changed, err)
 	}
@@ -333,7 +338,7 @@ VALUES ('codex', 'legacy-remote', 4, 4, 1, 'remote', 100),
 		t.Fatalf("legacy remote row migration mismatch: %+v err=%v", rem, err)
 	}
 	loc, err := st.Get("codex", "legacy-local")
-	if err != nil || loc == nil || loc.EverRemote || loc.Pinned {
+	if err != nil || loc == nil || loc.EverRemote || loc.Pinned || loc.DismissedErrorAt != 0 {
 		t.Fatalf("legacy local row migration mismatch: %+v err=%v", loc, err)
 	}
 
@@ -374,7 +379,7 @@ func TestSameSeqContentGrowthReMarksUnread(t *testing.T) {
 	defer st.Close()
 
 	// Initial assistant chunk at seq=2 arrives and user reads it.
-	s1, changed, err := st.SyncSessionBaselineOrUpdate("kimi-code", "k1", 2, "First paragraph.", 1, false)
+	s1, changed, err := st.SyncSessionBaselineOrUpdate("kimi-code", "k1", 2, "First paragraph.", 1, false, 0)
 	if err != nil || !changed || !s1.HasUnread() || s1.LastContentSeq != 2 {
 		t.Fatalf("initial chunk unexpected: s=%+v changed=%v err=%v", s1, changed, err)
 	}
@@ -383,13 +388,13 @@ func TestSameSeqContentGrowthReMarksUnread(t *testing.T) {
 	}
 
 	// Identical text at seq=2 must NOT re-trigger unread.
-	sDup, changed, err := st.SyncSessionBaselineOrUpdate("kimi-code", "k1", 2, "First paragraph.", 1, false)
+	sDup, changed, err := st.SyncSessionBaselineOrUpdate("kimi-code", "k1", 2, "First paragraph.", 1, false, 0)
 	if err != nil || changed || sDup.HasUnread() {
 		t.Fatalf("identical content at same seq must not re-mark unread: s=%+v changed=%v err=%v", sDup, changed, err)
 	}
 
 	// Coalesced final paragraph appended to the same seq=2 mutates contentHash -> must emit update and mark unread.
-	s2, changed, err := st.SyncSessionBaselineOrUpdate("kimi-code", "k1", 2, "First paragraph.\n\nFinal summary.", 1, false)
+	s2, changed, err := st.SyncSessionBaselineOrUpdate("kimi-code", "k1", 2, "First paragraph.\n\nFinal summary.", 1, false, 0)
 	if err != nil || !changed || !s2.HasUnread() || s2.LastContentSeq != 2 || s2.LastContentHash == s1.LastContentHash {
 		t.Fatalf("same-seq content growth must trigger update and unread: s=%+v changed=%v err=%v", s2, changed, err)
 	}
@@ -496,7 +501,7 @@ func TestRewindLineageAndCheckpoints(t *testing.T) {
 	}
 
 	// ResetCursorsAfterRewind moves cursors backward cleanly.
-	_, _, _ = st.SyncSessionBaselineOrUpdate("codex", "c1", 6, "turn 3", 5, false)
+	_, _, _ = st.SyncSessionBaselineOrUpdate("codex", "c1", 6, "turn 3", 5, false, 0)
 	if err := st.ResetCursorsAfterRewind("codex", "c1", 2, "turn 1", 1); err != nil {
 		t.Fatalf("ResetCursorsAfterRewind: %v", err)
 	}
@@ -563,5 +568,170 @@ func TestRewindLineageAndCheckpoints(t *testing.T) {
 	prunedOld, err := st.PruneOldCheckpoints("agy", "s1", 1)
 	if err != nil || len(prunedOld) != 1 || prunedOld[0] != "cp-1" {
 		t.Fatalf("PruneOldCheckpoints(1): %+v err=%v", prunedOld, err)
+	}
+}
+
+func TestDismissErrorMonotonicityAndPersistence(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Upsert on a brand-new row works cleanly.
+	if err := st.DismissError("codex", "s-dismiss", 1700000100); err != nil {
+		t.Fatalf("DismissError upsert: %v", err)
+	}
+	got, err := st.Get("codex", "s-dismiss")
+	if err != nil || got == nil || got.DismissedErrorAt != 1700000100 {
+		t.Fatalf("expected DismissedErrorAt=1700000100, got %+v err=%v", got, err)
+	}
+
+	// Monotonic: smaller timestamp must NOT regress watermark.
+	if err := st.DismissError("codex", "s-dismiss", 1700000050); err != nil {
+		t.Fatalf("DismissError older: %v", err)
+	}
+	got, _ = st.Get("codex", "s-dismiss")
+	if got.DismissedErrorAt != 1700000100 {
+		t.Fatalf("DismissError regressed: %+v", got)
+	}
+
+	// Advancing watermark preserves existing cursors and flags.
+	if _, _, err := st.SyncSessionBaselineOrUpdate("codex", "s-dismiss", 4, "hello", 3, false, 0); err != nil {
+		t.Fatalf("SyncSessionBaselineOrUpdate: %v", err)
+	}
+	if err := st.SetPinned("codex", "s-dismiss", true); err != nil {
+		t.Fatalf("SetPinned: %v", err)
+	}
+	if err := st.DismissError("codex", "s-dismiss", 1700000200); err != nil {
+		t.Fatalf("DismissError advance: %v", err)
+	}
+	got, _ = st.Get("codex", "s-dismiss")
+	if got.DismissedErrorAt != 1700000200 || got.LastContentSeq != 4 || !got.Pinned {
+		t.Fatalf("DismissError clobbered row fields: %+v", got)
+	}
+
+	// Survives DB reopen (simulating agent-server restart).
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	st2, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer st2.Close()
+
+	got2, err := st2.Get("codex", "s-dismiss")
+	if err != nil || got2 == nil || got2.DismissedErrorAt != 1700000200 || got2.LastContentSeq != 4 || !got2.Pinned {
+		t.Fatalf("DismissedErrorAt did not persist across reopen: %+v err=%v", got2, err)
+	}
+}
+
+func TestSetCustomTitleAndLegacyDBMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-state.db")
+
+	// 1. Seed a legacy session_state table WITHOUT custom_title column to verify idempotent ALTER TABLE migration.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy: %v", err)
+	}
+	_, err = rawDB.Exec(`
+CREATE TABLE session_state (
+	agent_type TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	last_content_seq INTEGER NOT NULL DEFAULT 0,
+	last_content_hash TEXT NOT NULL DEFAULT '',
+	last_user_seq INTEGER NOT NULL DEFAULT 0,
+	last_read_seq INTEGER NOT NULL DEFAULT 0,
+	watched INTEGER NOT NULL DEFAULT 0,
+	pinned INTEGER NOT NULL DEFAULT 0,
+	last_origin TEXT NOT NULL DEFAULT 'local',
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (agent_type, session_id)
+);
+INSERT INTO session_state (agent_type, session_id, last_content_seq, last_read_seq, watched, pinned, updated_at)
+VALUES ('agy', 'legacy-sess', 7, 5, 1, 1, 1700000000);
+`)
+	if err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy table: %v", err)
+	}
+	_ = rawDB.Close()
+
+	// 2. Open with StateStore: must migrate custom_title cleanly and preserve all existing row data.
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open migrated db: %v", err)
+	}
+	defer st.Close()
+
+	got, err := st.Get("agy", "legacy-sess")
+	if err != nil || got == nil {
+		t.Fatalf("Get legacy row after migration: got=%+v err=%v", got, err)
+	}
+	if got.LastContentSeq != 7 || got.LastReadSeq != 5 || !got.Watched || !got.Pinned || got.CustomTitle != "" {
+		t.Fatalf("migration corrupted existing columns: %+v", got)
+	}
+
+	// 3. SetCustomTitle updates custom_title without clobbering pinned, watched, or cursors.
+	if err := st.SetCustomTitle("agy", "legacy-sess", "Auth Refactor Sprint"); err != nil {
+		t.Fatalf("SetCustomTitle(set): %v", err)
+	}
+	got, err = st.Get("agy", "legacy-sess")
+	if err != nil || got == nil {
+		t.Fatalf("Get after SetCustomTitle: %v", err)
+	}
+	if got.CustomTitle != "Auth Refactor Sprint" || !got.Pinned || !got.Watched || got.LastReadSeq != 5 || got.LastContentSeq != 7 {
+		t.Fatalf("SetCustomTitle clobbered fields: %+v", got)
+	}
+
+	// 4. Upsert on a brand-new row + clear back to empty string.
+	if err := st.SetCustomTitle("codex", "brand-new", "Initial Title"); err != nil {
+		t.Fatalf("SetCustomTitle(upsert): %v", err)
+	}
+	if err := st.SetCustomTitle("codex", "brand-new", ""); err != nil {
+		t.Fatalf("SetCustomTitle(clear): %v", err)
+	}
+	cleared, err := st.Get("codex", "brand-new")
+	if err != nil || cleared == nil || cleared.CustomTitle != "" {
+		t.Fatalf("expected cleared custom_title, got %+v err=%v", cleared, err)
+	}
+}
+
+func TestOpenRejectsSymlinkSidecarsAndRestrictsWAL(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink sidecar test uses Unix os.Symlink")
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		t.Run("rejects_symlink_"+suffix, func(t *testing.T) {
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "state.db")
+			decoy := filepath.Join(dir, "decoy.txt")
+			if err := os.WriteFile(decoy, []byte("x"), 0o600); err != nil {
+				t.Fatalf("WriteFile decoy: %v", err)
+			}
+			if err := os.Symlink(decoy, dbPath+suffix); err != nil {
+				t.Fatalf("Symlink %s: %v", suffix, err)
+			}
+			if st, err := Open(dbPath); err == nil {
+				_ = st.Close()
+				t.Fatalf("expected Open to reject symlink sidecar %s", suffix)
+			}
+		})
+	}
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "state.db")
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if info, err := os.Stat(dbPath + suffix); err == nil {
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Fatalf("expected %s mode 0600, got %04o", suffix, perm)
+			}
+		}
 	}
 }

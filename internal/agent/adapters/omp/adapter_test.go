@@ -5,11 +5,15 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
-	"github.com/cory/actrls/internal/agent/adapters"
-	"github.com/cory/actrls/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
 )
 
 func TestOMPStripsThinkingToolCallAndBash(t *testing.T) {
@@ -167,10 +171,10 @@ func TestOMPDiscoverFiltersAllowedRootsAndSymlinkEscape(t *testing.T) {
 		t.Fatalf("MkdirAll: %v", err)
 	}
 	writeFile(t, filepath.Join(allowedSub, "ok.jsonl"),
-		`{"type":"session","id":"ok-1","cwd":"`+allowedProj+`"}`+"\n"+
+		`{"type":"session","id":"ok-1","cwd":`+strconv.Quote(allowedProj)+`}`+"\n"+
 			`{"type":"message","message":{"role":"user","content":"in root"}}`+"\n")
 	writeFile(t, filepath.Join(allowedSub, "blocked.jsonl"),
-		`{"type":"session","id":"blocked-1","cwd":"`+disallowedProj+`"}`+"\n"+
+		`{"type":"session","id":"blocked-1","cwd":`+strconv.Quote(disallowedProj)+`}`+"\n"+
 			`{"type":"message","message":{"role":"user","content":"outside root"}}`+"\n")
 	writeFile(t, filepath.Join(allowedSub, "empty-cwd.jsonl"),
 		`{"type":"session","id":"empty-1","cwd":""}`+"\n"+
@@ -178,7 +182,7 @@ func TestOMPDiscoverFiltersAllowedRootsAndSymlinkEscape(t *testing.T) {
 
 	outsideSession := filepath.Join(outsideDir, "escape.jsonl")
 	writeFile(t, outsideSession,
-		`{"type":"session","id":"escape-1","cwd":"`+allowedProj+`"}`+"\n"+
+		`{"type":"session","id":"escape-1","cwd":`+strconv.Quote(allowedProj)+`}`+"\n"+
 			`{"type":"message","message":{"role":"user","content":"via symlink"}}`+"\n")
 	if err := os.Symlink(outsideSession, filepath.Join(allowedSub, "escape.jsonl")); err != nil {
 		t.Fatalf("Symlink: %v", err)
@@ -247,6 +251,19 @@ func TestOMPRunFollowUpAndNewSessionSecurity(t *testing.T) {
 	}
 
 	// AllowFullAccess=false must NEVER emit --approval-mode=yolo.
+	defaultBin := "omp"
+	customBin := "/usr/local/bin/omp-custom"
+	if runtime.GOOS == "windows" {
+		stubDir := t.TempDir()
+		defaultBin = filepath.Join(stubDir, "omp.exe")
+		customBin = filepath.Join(stubDir, "omp-custom.exe")
+		for _, p := range []string{defaultBin, customBin} {
+			if err := os.WriteFile(p, []byte("stub"), 0o755); err != nil {
+				t.Fatalf("write stub %s: %v", p, err)
+			}
+		}
+		t.Setenv("PATH", stubDir)
+	}
 	cmd, err := a.RunFollowUp(context.Background(), adapters.SessionRecord{
 		SessionID:   "omp-123",
 		ProjectPath: "/tmp/proj",
@@ -255,14 +272,14 @@ func TestOMPRunFollowUpAndNewSessionSecurity(t *testing.T) {
 		Policy: config.CLIPolicy{
 			DefaultPermission: "full-access",
 			AllowFullAccess:   false,
-			BinaryPath:        "/usr/local/bin/omp-custom",
+			BinaryPath:        customBin,
 		},
 	})
 	if err != nil {
 		t.Fatalf("RunFollowUp: %v", err)
 	}
 	wantArgs := []string{
-		"/usr/local/bin/omp-custom",
+		customBin,
 		"-p",
 		"--mode=json",
 		"--approval-mode=write",
@@ -310,7 +327,7 @@ func TestOMPRunFollowUpAndNewSessionSecurity(t *testing.T) {
 		t.Fatalf("RunNewSession: %v", err)
 	}
 	wantNewArgs := []string{
-		"omp",
+		defaultBin,
 		"-p",
 		"--mode=json",
 		"--approval-mode=write",
@@ -320,6 +337,20 @@ func TestOMPRunFollowUpAndNewSessionSecurity(t *testing.T) {
 	}
 	if !reflect.DeepEqual(newCmd.Args, wantNewArgs) {
 		t.Fatalf("unexpected RunNewSession args:\ngot:  %#v\nwant: %#v", newCmd.Args, wantNewArgs)
+	}
+
+	// Non-full-access tiers (read-only, default, workspace-write) must never pass yolo even when AllowFullAccess=true.
+	for _, perm := range []string{"read-only", "default", "workspace-write"} {
+		cmdTier, err := a.RunNewSession(context.Background(), "/tmp/proj", "check", adapters.PromptOptions{
+			PermissionMode: perm,
+			Policy:         config.CLIPolicy{AllowFullAccess: true},
+		})
+		if err != nil {
+			t.Fatalf("RunNewSession(%s): %v", perm, err)
+		}
+		if containsArg(cmdTier.Args, "--approval-mode=yolo") {
+			t.Fatalf("%s must never pass yolo approval mode: %#v", perm, cmdTier.Args)
+		}
 	}
 }
 
@@ -389,5 +420,266 @@ func TestOMPUserImageMarkerParsing(t *testing.T) {
 	}
 	if len(rec.Messages) != 2 || rec.Messages[0].Markdown != "[Image]" || rec.Messages[1].Markdown != "See attached\n\n[2 images]" {
 		t.Fatalf("unexpected OMP image marker messages: %+v", rec.Messages)
+	}
+}
+
+func TestOMPParseCacheHitInvalidationEvictionAndRunningTransition(t *testing.T) {
+	sessionsRoot := t.TempDir()
+	projDir := filepath.Join(t.TempDir(), "app")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	p1 := filepath.Join(sessionsRoot, "s1.jsonl")
+	p2 := filepath.Join(sessionsRoot, "s2.jsonl")
+	line1 := strings.Join([]string{
+		`{"type":"session","id":"omp-1","cwd":` + strconv.Quote(projDir) + `}`,
+		`{"type":"message","timestamp":"2026-12-02T10:00:01Z","message":{"role":"user","content":"hello A"}}`,
+	}, "\n") + "\n"
+	line2 := strings.Join([]string{
+		`{"type":"session","id":"omp-2","cwd":` + strconv.Quote(projDir) + `}`,
+		`{"type":"message","timestamp":"2026-12-02T10:00:01Z","message":{"role":"user","content":"second"}}`,
+		`{"type":"message","timestamp":"2026-12-02T10:00:02Z","message":{"role":"assistant","stopReason":"stop","content":"done"}}`,
+	}, "\n") + "\n"
+	writeFile(t, p1, line1)
+	writeFile(t, p2, line2)
+	baseTime := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(p1, baseTime, baseTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p2, baseTime, baseTime); err != nil {
+		t.Fatal(err)
+	}
+
+	currentNow := baseTime.Add(1 * time.Minute)
+	a := New(sessionsRoot, "omp")
+	a.nowFunc = func() time.Time { return currentNow }
+
+	// Initial Discover parses both files once.
+	recs, err := a.Discover(context.Background(), []string{projDir})
+	if err != nil {
+		t.Fatalf("Discover 1: %v", err)
+	}
+	if len(recs) != 2 || a.parseCount.Load() != 2 || a.cache.Len() != 2 {
+		t.Fatalf("expected 2 recs, parseCount=2, cache=2; got recs=%d parse=%d cache=%d", len(recs), a.parseCount.Load(), a.cache.Len())
+	}
+
+	// Second Discover + direct ParseSessionFile hit cache.
+	if _, err := a.Discover(context.Background(), []string{projDir}); err != nil {
+		t.Fatalf("Discover 2: %v", err)
+	}
+	rec1, err := a.ParseSessionFile(p1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile hit: %v", err)
+	}
+	if a.parseCount.Load() != 2 {
+		t.Fatalf("expected parseCount=2 on cache hit, got %d", a.parseCount.Load())
+	}
+	if rec1.Status != "running" {
+		t.Fatalf("expected running within stale window, got %q", rec1.Status)
+	}
+
+	// Mutating returned record/Messages must not corrupt cache.
+	rec1.Title = "TAMPERED"
+	rec1.Messages[0].Markdown = "TAMPERED"
+	rec1Check, err := a.ParseSessionFile(p1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile check: %v", err)
+	}
+	if rec1Check.Title != "hello A" || rec1Check.Messages[0].Markdown != "hello A" {
+		t.Fatalf("cache corrupted by mutation: %+v", rec1Check)
+	}
+
+	// Advance nowFunc past runningStaleWindow -> running transitions to idle on cache hit.
+	currentNow = baseTime.Add(runningStaleWindow + time.Second)
+	rec1Stale, err := a.ParseSessionFile(p1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile stale: %v", err)
+	}
+	if rec1Stale.Status != "idle" {
+		t.Fatalf("expected running->idle transition on cache hit, got %q", rec1Stale.Status)
+	}
+	if a.parseCount.Load() != 2 {
+		t.Fatalf("expected no re-parse on running->idle transition, got %d", a.parseCount.Load())
+	}
+
+	// Same-size modification with new mtime invalidates cache.
+	sameSizeLine1 := strings.Replace(line1, "hello A", "hello B", 1)
+	writeFile(t, p1, sameSizeLine1)
+	mtime2 := baseTime.Add(2 * time.Second)
+	if err := os.Chtimes(p1, mtime2, mtime2); err != nil {
+		t.Fatal(err)
+	}
+	rec1Mod, err := a.ParseSessionFile(p1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile same-size mod: %v", err)
+	}
+	if a.parseCount.Load() != 3 || rec1Mod.Messages[0].Markdown != "hello B" {
+		t.Fatalf("expected re-parse on mtime change, parse=%d msg=%q", a.parseCount.Load(), rec1Mod.Messages[0].Markdown)
+	}
+
+	// Size change invalidates cache.
+	appended := sameSizeLine1 + `{"type":"message","timestamp":"2026-12-02T10:00:05Z","message":{"role":"assistant","stopReason":"stop","content":"reply"}}` + "\n"
+	writeFile(t, p1, appended)
+	rec1App, err := a.ParseSessionFile(p1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile size mod: %v", err)
+	}
+	if a.parseCount.Load() != 4 || len(rec1App.Messages) != 2 {
+		t.Fatalf("expected re-parse on size change, parse=%d msgs=%d", a.parseCount.Load(), len(rec1App.Messages))
+	}
+
+	// Cancelled Discover must NOT evict cache entries.
+	if err := os.Remove(p2); err != nil {
+		t.Fatal(err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := a.Discover(canceledCtx, []string{projDir}); err == nil {
+		t.Fatal("expected canceled Discover to return error")
+	}
+	if a.cache.Len() != 2 {
+		t.Fatalf("canceled Discover must not evict cache, got len=%d", a.cache.Len())
+	}
+
+	// Completed Discover prunes deleted p2.
+	recs, err = a.Discover(context.Background(), []string{projDir})
+	if err != nil {
+		t.Fatalf("Discover after delete: %v", err)
+	}
+	if len(recs) != 1 || a.cache.Len() != 1 {
+		t.Fatalf("expected 1 session and cache len=1, got recs=%d cache=%d", len(recs), a.cache.Len())
+	}
+
+	// Direct ParseSessionFile on deleted file evicts from cache.
+	if err := os.Remove(p1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ParseSessionFile(p1); !os.IsNotExist(err) {
+		t.Fatalf("expected ErrNotExist, got %v", err)
+	}
+	if a.cache.Len() != 0 {
+		t.Fatalf("expected cache len=0 after ErrNotExist, got %d", a.cache.Len())
+	}
+
+	// Missing sessionsRoot clears all cached entries.
+	writeFile(t, p1, appended)
+	if _, err := a.ParseSessionFile(p1); err != nil {
+		t.Fatal(err)
+	}
+	if a.cache.Len() != 1 {
+		t.Fatalf("expected cache len=1, got %d", a.cache.Len())
+	}
+	if err := os.RemoveAll(sessionsRoot); err != nil {
+		t.Fatal(err)
+	}
+	recs, err = a.Discover(context.Background(), []string{projDir})
+	if err != nil {
+		t.Fatalf("Discover missing root: %v", err)
+	}
+	if len(recs) != 0 || a.cache.Len() != 0 {
+		t.Fatalf("expected cleared cache when sessionsRoot missing, recs=%d cache=%d", len(recs), a.cache.Len())
+	}
+}
+
+func TestOMPParseCacheConcurrency(t *testing.T) {
+	sessionsRoot := t.TempDir()
+	projDir := filepath.Join(t.TempDir(), "app")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p1 := filepath.Join(sessionsRoot, "s1.jsonl")
+	writeFile(t, p1, strings.Join([]string{
+		`{"type":"session","id":"omp-race","cwd":` + strconv.Quote(projDir) + `}`,
+		`{"type":"message","timestamp":"2026-12-02T10:00:01Z","message":{"role":"user","content":"hi"}}`,
+	}, "\n")+"\n")
+
+	a := New(sessionsRoot, "omp")
+	var wg sync.WaitGroup
+	for g := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for range 25 {
+				if id%2 == 0 {
+					recs, err := a.Discover(context.Background(), []string{projDir})
+					if err != nil {
+						t.Errorf("Discover error: %v", err)
+						return
+					}
+					for i := range recs {
+						recs[i].Title = "mutated"
+						if len(recs[i].Messages) > 0 {
+							recs[i].Messages[0].Markdown = "mutated"
+						}
+					}
+				} else {
+					rec, err := a.ParseSessionFile(p1)
+					if err != nil {
+						t.Errorf("ParseSessionFile error: %v", err)
+						return
+					}
+					rec.Title = "mutated"
+					if len(rec.Messages) > 0 {
+						rec.Messages[0].Markdown = "mutated"
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestOMPAskToolResultSurfacesUserRepliesAndStripsOtherTools(t *testing.T) {
+	dir := t.TempDir()
+	fpath := filepath.Join(dir, "s-ask.jsonl")
+	fixture := strings.Join([]string{
+		`{"type":"session","id":"omp-ask","cwd":"/tmp/app"}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:00Z","message":{"role":"user","content":"Configure storage"}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:01Z","message":{"role":"assistant","stopReason":"toolUse","content":[{"type":"toolCall","name":"ask"}]}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:02Z","message":{"role":"toolResult","toolName":"ask","isError":false,"content":[{"type":"text","text":"User selected: SQLite"}]}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:03Z","message":{"role":"toolResult","toolName":"read","isError":false,"content":[{"type":"text","text":"SECRET_FILE_BYTES"}]}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:04Z","message":{"role":"toolResult","toolName":"ask","isError":false,"content":[{"type":"text","text":"User provided custom input: Store in ~/.actrl/state.db"}]}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:05Z","message":{"role":"toolResult","toolName":"ask","isError":false,"content":[{"type":"text","text":"User answers:\n1. Mode: WAL\n2. Backup: Daily"}]}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:06Z","message":{"role":"toolResult","toolName":"ask","isError":false,"content":[],"details":{"selectedOptions":["Yes"]}}}`,
+		// Error and cancelled ask results must be skipped.
+		`{"type":"message","timestamp":"2026-12-15T10:00:07Z","message":{"role":"toolResult","toolName":"ask","isError":true,"content":[{"type":"text","text":"User selected: Should not appear"}]}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:08Z","message":{"role":"toolResult","toolName":"ask","isError":false,"content":[{"type":"text","text":"User cancelled"}]}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:09Z","message":{"role":"toolResult","toolName":"ask","isError":false,"content":[{"type":"text","text":"User selected: Cancelled by details"}],"details":{"cancelled":true}}}`,
+		`{"type":"message","timestamp":"2026-12-15T10:00:10Z","message":{"role":"bashExecution","command":"ls","content":"SECRET_BASH"}}`,
+	}, "\n") + "\n"
+	writeFile(t, fpath, fixture)
+
+	a := New(dir, "omp")
+	rec, err := a.ParseSessionFile(fpath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if rec.Status != "running" {
+		t.Fatalf("expected status=running while waiting for assistant after toolResult, got %q", rec.Status)
+	}
+	if rec.Title != "Configure storage" {
+		t.Fatalf("unexpected title: %q", rec.Title)
+	}
+	if rec.LatestAssistantSeq != 0 {
+		t.Fatalf("ask toolResult must never advance LatestAssistantSeq, got %d", rec.LatestAssistantSeq)
+	}
+	want := []string{
+		"Configure storage",
+		"SQLite",
+		"Store in ~/.actrl/state.db",
+		"1. Mode: WAL\n2. Backup: Daily",
+		"Yes",
+	}
+	if len(rec.Messages) != len(want) {
+		t.Fatalf("expected %d user messages, got %d: %+v", len(want), len(rec.Messages), rec.Messages)
+	}
+	for i, w := range want {
+		if rec.Messages[i].Role != "user" || rec.Messages[i].Markdown != w {
+			t.Fatalf("msg[%d] got=(role=%q md=%q) want=(role=user md=%q)", i, rec.Messages[i].Role, rec.Messages[i].Markdown, w)
+		}
+	}
+	if rec.LatestUserSeq != int64(len(want)) {
+		t.Fatalf("expected LatestUserSeq=%d, got %d", len(want), rec.LatestUserSeq)
 	}
 }

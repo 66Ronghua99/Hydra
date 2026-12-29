@@ -1,8 +1,9 @@
 import React from "react";
 import { Pin } from "lucide-react";
-import type { SessionSummary } from "@actrls/protocol";
+import type { SessionSummary } from "@hydra/protocol";
 import { sessionCompositeKey } from "../views/sorting.js";
-import { shortAgentLabel, StatusDot } from "./AgentBadge.js";
+import { AgentIcon, shortAgentLabel, StatusDot } from "./AgentBadge.js";
+import { useTranslation } from "../i18n/index.js";
 
 interface Props {
   pinnedSessions: SessionSummary[];
@@ -21,14 +22,15 @@ export function PinnedStrip({
   onSelectSession,
   className = "",
 }: Props) {
+  const { t } = useTranslation();
   if (pinnedSessions.length === 0) return null;
 
   return (
     <div
-      aria-label="Pinned sessions"
+      aria-label={t("workspace.pinnedSessionsAria")}
       className={`flex items-center gap-1.5 overflow-x-auto no-scrollbar edge-fade-r pr-4 ${className}`}
     >
-      <span className="inline-flex items-center text-zinc-400 shrink-0 pr-0.5" aria-hidden="true">
+      <span className="inline-flex items-center text-fg-muted shrink-0 pr-0.5" aria-hidden="true">
         <Pin className="h-3.5 w-3.5" />
       </span>
       {pinnedSessions.map((s) => {
@@ -41,12 +43,13 @@ export function PinnedStrip({
             onClick={() => onSelectSession(s)}
             className={`h-9 shrink-0 max-w-[210px] inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-xs transition ${
               isActive
-                ? "border-white/[0.18] bg-[#171A21] text-zinc-100"
-                : "border-white/[0.07] bg-[#111318] text-zinc-300 hover:bg-[#171A21] hover:text-zinc-100"
+                ? "border-line-strong bg-elevated text-fg"
+                : "border-line-subtle bg-surface text-fg-secondary hover:bg-elevated hover:text-fg"
             }`}
           >
             <StatusDot session={s} />
-            <span className="font-mono text-[10px] text-zinc-400 shrink-0">
+            <AgentIcon agent={s.agent_type} size="xs" decorative />
+            <span className="font-mono text-[10px] text-fg-muted shrink-0">
               {shortAgentLabel(s.agent_type)}
             </span>
             <span className="truncate font-medium">

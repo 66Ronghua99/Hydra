@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 func TestPolicyIntersectionAndEscalationRejection(t *testing.T) {
@@ -28,7 +28,7 @@ func TestPolicyIntersectionAndEscalationRejection(t *testing.T) {
 		Workspace: BotWorkspaceSpec{Mode: WorkspaceWorktree},
 		Permissions: BotPermissionsSpec{
 			CLIPermission: "workspace-write",
-			Actions:       BotActionsSpec{EmitTasks: true, Network: true, NotifyOwner: true},
+			Actions:       BotActionsSpec{EmitTasks: true, NotifyOwner: true},
 			Approval:      BotApprovalSpec{OnStart: false, OnComplete: false},
 		},
 	}
@@ -45,7 +45,7 @@ func TestPolicyIntersectionAndEscalationRejection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("narrowing failed: %v", err)
 	}
-	if eff.WorkspaceMode != WorkspaceReadOnly || eff.CLIPermission != "default" || !eff.ApprovalOnComplete || eff.Model != "gemini-4-flash" {
+	if eff.WorkspaceMode != WorkspaceReadOnly || eff.CLIPermission != CLIPermWorkspaceWrite || !eff.ApprovalOnComplete || eff.Model != "gemini-4-flash" {
 		t.Fatalf("unexpected effective policy: %+v", eff)
 	}
 
@@ -62,6 +62,67 @@ func TestPolicyIntersectionAndEscalationRejection(t *testing.T) {
 	// Disallowed model override must fail.
 	if _, err := ResolveEffectivePolicy(cfg, bot, nil, &protocol.TaskRuntimeOverride{Model: "forbidden-model"}); err == nil {
 		t.Fatalf("expected disallowed model error")
+	}
+
+	// inherit_worktree + workspace-write must be preserved (backed by post-run readonly-clean-tree).
+	reviewBot := BotSpec{
+		ID:        "review-bot",
+		Runtime:   BotRuntimeSpec{CLI: "agy", Model: "gemini-4-neon", Effort: "high"},
+		Workspace: BotWorkspaceSpec{Mode: WorkspaceInheritWorktree},
+		Permissions: BotPermissionsSpec{
+			CLIPermission: CLIPermWorkspaceWrite,
+			Actions:       BotActionsSpec{EmitTasks: true, NotifyOwner: true},
+		},
+	}
+	effRev, err := ResolveEffectivePolicy(cfg, reviewBot, nil, nil)
+	if err != nil {
+		t.Fatalf("resolve review-bot policy: %v", err)
+	}
+	if effRev.WorkspaceMode != WorkspaceInheritWorktree || effRev.CLIPermission != CLIPermWorkspaceWrite {
+		t.Fatalf("expected inherit_worktree + workspace-write preserved, got %+v", effRev)
+	}
+	// Escalating inherit_worktree -> worktree must fail.
+	if _, err := ResolveEffectivePolicy(cfg, reviewBot, &protocol.TaskPermissionGrant{WorkspaceMode: WorkspaceWorktree}, nil); err == nil {
+		t.Fatalf("expected inherit_worktree -> worktree escalation error")
+	}
+	// Escalating workspace-write -> full-access must fail.
+	if _, err := ResolveEffectivePolicy(cfg, reviewBot, &protocol.TaskPermissionGrant{CLIPermission: CLIPermFullAccess}, nil); err == nil {
+		t.Fatalf("expected workspace-write -> full-access escalation error")
+	}
+	// Empty enabled_clis must fail closed.
+	if _, err := ResolveEffectivePolicy(&config.Config{}, reviewBot, nil, nil); err == nil {
+		t.Fatalf("expected empty enabled_clis to fail closed")
+	}
+
+	// WorkspaceNone must NEVER elevate read-only to default, while capping workspace-write down to default.
+	roBot := BotSpec{
+		ID:          "ro-bot",
+		Runtime:     BotRuntimeSpec{CLI: "agy", Model: "gemini-4-neon"},
+		Workspace:   BotWorkspaceSpec{Mode: WorkspaceNone},
+		Permissions: BotPermissionsSpec{CLIPermission: CLIPermReadOnly},
+	}
+	effRO, err := ResolveEffectivePolicy(cfg, roBot, nil, nil)
+	if err != nil {
+		t.Fatalf("resolve ro-bot policy: %v", err)
+	}
+	if effRO.CLIPermission != CLIPermReadOnly {
+		t.Fatalf("WorkspaceNone must preserve read-only (never elevate to default), got %q", effRO.CLIPermission)
+	}
+	if _, err := ResolveEffectivePolicy(cfg, roBot, &protocol.TaskPermissionGrant{CLIPermission: CLIPermDefault}, nil); err == nil {
+		t.Fatalf("expected read-only -> default escalation error")
+	}
+	wsNoneBot := BotSpec{
+		ID:          "ws-none-bot",
+		Runtime:     BotRuntimeSpec{CLI: "agy", Model: "gemini-4-neon"},
+		Workspace:   BotWorkspaceSpec{Mode: WorkspaceNone},
+		Permissions: BotPermissionsSpec{CLIPermission: CLIPermWorkspaceWrite},
+	}
+	effNoneClamp, err := ResolveEffectivePolicy(cfg, wsNoneBot, nil, nil)
+	if err != nil {
+		t.Fatalf("resolve ws-none-bot policy: %v", err)
+	}
+	if effNoneClamp.CLIPermission != CLIPermDefault {
+		t.Fatalf("WorkspaceNone must clamp workspace-write down to default, got %q", effNoneClamp.CLIPermission)
 	}
 }
 
@@ -98,7 +159,7 @@ func TestWorktreeProvisionSharedPathsEscapeAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Provision: %v", err)
 	}
-	if branch != "actrl/dev-bot/tsk-123" {
+	if branch != "hydra/dev-bot/tsk-123" {
 		t.Fatalf("unexpected branch %q", branch)
 	}
 	if data, err := os.ReadFile(filepath.Join(wtPath, "node_modules", "marker.txt")); err != nil || string(data) != "ok" {
@@ -108,6 +169,15 @@ func TestWorktreeProvisionSharedPathsEscapeAndCleanup(t *testing.T) {
 	// Refusing to cleanup unmanaged directory outside baseDir.
 	if err := wtMgr.Cleanup(ctx, repo, outside); err == nil {
 		t.Fatalf("expected cleanup of unmanaged dir to be rejected")
+	}
+
+	// Detached worktree fallback succeeds even for a branch already checked out in wtPath.
+	detPath, err := wtMgr.ProvisionDetached(ctx, repo, "tsk-review-fallback", branch, []string{"node_modules"})
+	if err != nil {
+		t.Fatalf("ProvisionDetached on checked-out branch: %v", err)
+	}
+	if err := wtMgr.Cleanup(ctx, repo, detPath); err != nil {
+		t.Fatalf("Cleanup detached: %v", err)
 	}
 
 	// Cleanup managed worktree succeeds.

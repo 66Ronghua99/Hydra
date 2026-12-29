@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"time"
 
-	"github.com/cory/actrls/internal/agent/adapters"
-	"github.com/cory/actrls/internal/agent/checkpoint"
-	"github.com/cory/actrls/internal/agent/runtime"
-	"github.com/cory/actrls/internal/agent/store"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/agent/checkpoint"
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
+	"github.com/66Ronghua99/Hydra/internal/agent/store"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/google/uuid"
 )
 
@@ -125,8 +125,9 @@ func stripRebindContextEnvelope(md string) string {
 	if !strings.HasPrefix(trimmed, rebindContextStartTag) {
 		return md
 	}
-	endIdx := strings.Index(trimmed, rebindContextEndTag)
-	if endIdx < 0 {
+	startIdx := 0
+	endIdx := strings.LastIndex(trimmed, rebindContextEndTag)
+	if endIdx <= startIdx || endIdx < len(rebindContextStartTag) {
 		return md
 	}
 	rest := strings.TrimSpace(trimmed[endIdx+len(rebindContextEndTag):])
@@ -134,7 +135,7 @@ func stripRebindContextEnvelope(md string) string {
 }
 
 func (m *Manager) lookupSessionForAction(agentType, sessionID string) (cachedSession, *store.SessionState, *protocol.RPCError) {
-	if _, ok := m.adapters[agentType]; !ok {
+	if _, ok := m.enabledAdapters()[agentType]; !ok {
 		return cachedSession{}, nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "adapter not enabled"}
 	}
 	var st *store.SessionState
@@ -150,12 +151,39 @@ func (m *Manager) lookupSessionForAction(agentType, sessionID string) (cachedSes
 		if st != nil && !st.Hidden && strings.TrimSpace(st.SeededProjectPath) != "" {
 			cs = m.syntheticCachedSession(*st)
 			ok = true
+		} else if workDir, botOK := m.resolveAuthorizedBotSession(agentType, sessionID, ""); botOK {
+			mode := "managed"
+			status := "idle"
+			if rt := m.runtimeMgr(); rt != nil {
+				if rt.HasNativeDriver(agentType) {
+					mode = "native"
+				}
+				if ov, hasOv := rt.OverlaySummary(agentType, sessionID); hasOv && ov.Status != "" {
+					status = ov.Status
+				}
+			}
+			if status == "idle" && m.isSessionRunning(agentType, sessionID) {
+				status = "running"
+			}
+			cs = cachedSession{
+				rec: adapters.SessionRecord{
+					AgentType:   agentType,
+					SessionID:   sessionID,
+					ProjectPath: workDir,
+					Status:      status,
+					UpdatedAt:   m.now().Unix(),
+					IsAutomated: true,
+				},
+				mode:               mode,
+				effectiveAutomated: true,
+			}
+			ok = true
 		}
 	}
 	if !ok {
 		return cachedSession{}, st, &protocol.RPCError{Code: protocol.ErrNotFound, Message: "session not found"}
 	}
-	if strings.TrimSpace(cs.rec.ProjectPath) == "" || !adapters.IsProjectPathAllowed(cs.rec.ProjectPath, m.cfg.AllowedRoots) {
+	if strings.TrimSpace(cs.rec.ProjectPath) == "" || !m.isSessionPathAllowed(agentType, sessionID, cs.rec.ProjectPath) {
 		return cachedSession{}, st, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "session project path outside allowed_roots"}
 	}
 	return cs, st, nil
@@ -218,11 +246,14 @@ func (m *Manager) checkSessionIdle(agentType, sessionID string, cs cachedSession
 			if ov.Status == "running" {
 				return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
 			}
+			if cs.rec.AppDataDir != "" && cs.rec.Status == "running" && cs.rec.UpdatedAt > ov.LastActivityAt {
+				return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
+			}
 		} else if rt.IsSessionWaitingInput(agentType, sessionID) {
 			return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is waiting for interaction response; answer or abort first"}
 		}
 	}
-	if (!hasActiveRuntime && cs.rec.Status == "running") || m.isSessionRunning(agentType, sessionID) {
+	if (!hasActiveRuntime && cs.rec.Status == "running") || m.isSessionRunning(agentType, sessionID) || m.IsAdapterBackgroundRunning(agentType, sessionID) {
 		return &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is currently running"}
 	}
 	return nil
@@ -238,7 +269,7 @@ func (m *Manager) readFullDisplayMessages(agentType, sessionID string, cs cached
 
 	var diskMsgs []protocol.ContentMessage
 	if strings.TrimSpace(cs.rec.FilePath) != "" {
-		adapter, ok := m.adapters[agentType]
+		adapter, ok := m.enabledAdapters()[agentType]
 		if ok && adapters.IsUnderAnyRoot(cs.rec.FilePath, adapter.WatchRoots()) {
 			if fresh, err := adapter.ParseSessionFile(cs.rec.FilePath); err == nil && fresh != nil {
 				diskMsgs = fresh.Messages
@@ -273,15 +304,63 @@ func (m *Manager) readFullDisplayMessages(agentType, sessionID string, cs cached
 	}
 
 	if m.state != nil && len(out) > 0 {
-		if seqSet, err := m.state.ListPreTurnCheckpointSeqs(agentType, sessionID); err == nil && len(seqSet) > 0 {
+		if cps, err := m.state.ListPreTurnCheckpoints(agentType, sessionID); err == nil && len(cps) > 0 {
 			for i := range out {
-				if out[i].Role == "user" && seqSet[out[i].Seq] {
+				if matchPreTurnCheckpointForMessage(out[i], cps) != nil {
 					out[i].HasCheckpoint = true
 				}
 			}
 		}
 	}
 	return out, nil
+}
+
+// matchPreTurnCheckpointForMessage resolves the newest pre_turn checkpoint matching msg.
+// When both message and checkpoint carry non-empty turn_id, matching requires exact turn_id
+// equality (preventing misaligned restores after parser-filter seq shifts). It falls back to
+// user_msg_seq only when turn_id is absent on either side, and ignores out-of-range seqs.
+func matchPreTurnCheckpointForMessage(msg protocol.ContentMessage, cps []store.SessionCheckpoint) *store.SessionCheckpoint {
+	if msg.Role != "user" || len(cps) == 0 {
+		return nil
+	}
+	msgTurnID := strings.TrimSpace(msg.TurnID)
+	if msgTurnID != "" {
+		for i := range cps {
+			if strings.TrimSpace(cps[i].TurnID) == msgTurnID {
+				return &cps[i]
+			}
+		}
+	}
+	if msg.Seq <= 0 {
+		return nil
+	}
+	for i := range cps {
+		cpTurnID := strings.TrimSpace(cps[i].TurnID)
+		if msgTurnID != "" && cpTurnID != "" {
+			continue
+		}
+		if cps[i].UserMsgSeq > 0 && cps[i].UserMsgSeq == msg.Seq {
+			return &cps[i]
+		}
+	}
+	return nil
+}
+
+func (m *Manager) findPreTurnCheckpointForMessage(agentType, sessionID string, targetMsg *protocol.ContentMessage, targetSeq int64) (*store.SessionCheckpoint, error) {
+	if m.state == nil {
+		return nil, nil
+	}
+	if targetMsg != nil {
+		cps, err := m.state.ListPreTurnCheckpoints(agentType, sessionID)
+		if err != nil {
+			return nil, err
+		}
+		return matchPreTurnCheckpointForMessage(*targetMsg, cps), nil
+	}
+	if targetSeq <= 0 {
+		return nil, nil
+	}
+	return m.state.FindPreTurnCheckpoint(agentType, sessionID, targetSeq)
 }
 
 // capturePreTurnCheckpoint takes a best-effort Shadow Git workspace snapshot right before sending a prompt.
@@ -309,7 +388,7 @@ func (m *Manager) capturePreTurnCheckpoint(ctx context.Context, agentType, sessi
 		cpMgr.DeleteRefs(ctx, projectPath, []string{cpID})
 		return ""
 	}
-	maxKeep := m.cfg.EffectiveCheckpoints().MaxPerSession
+	maxKeep := m.currentConfig().EffectiveCheckpoints().MaxPerSession
 	if pruned, err := m.state.PruneOldCheckpoints(agentType, sessionID, maxKeep); err == nil && len(pruned) > 0 {
 		cpMgr.DeleteRefs(ctx, projectPath, pruned)
 	}
@@ -318,7 +397,7 @@ func (m *Manager) capturePreTurnCheckpoint(ctx context.Context, agentType, sessi
 
 // CheckpointDiff previews the file changes that restoring the pre_turn workspace snapshot for targetSeq would make.
 func (m *Manager) CheckpointDiff(ctx context.Context, agentType, sessionID string, targetSeq int64) (*protocol.CheckpointDiffResponse, *protocol.RPCError) {
-	cs, _, rpcErr := m.lookupSessionForAction(agentType, sessionID)
+	cs, st, rpcErr := m.lookupSessionForAction(agentType, sessionID)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -337,7 +416,18 @@ func (m *Manager) CheckpointDiff(ctx context.Context, agentType, sessionID strin
 			Files:     []protocol.CheckpointFileChange{},
 		}, nil
 	}
-	cp, err := m.state.FindPreTurnCheckpoint(agentType, sessionID, targetSeq)
+	var targetMsg *protocol.ContentMessage
+	if allMsgs, err := m.readFullDisplayMessages(agentType, sessionID, cs, st, false); err == nil && len(allMsgs) > 0 {
+		targetMsg, _ = findUserTurnOrdinal(allMsgs, targetSeq)
+		if targetMsg == nil || targetMsg.Role != "user" {
+			return &protocol.CheckpointDiffResponse{
+				Available: false,
+				Reason:    "No workspace checkpoint recorded for this turn",
+				Files:     []protocol.CheckpointFileChange{},
+			}, nil
+		}
+	}
+	cp, err := m.findPreTurnCheckpointForMessage(agentType, sessionID, targetMsg, targetSeq)
 	if err != nil {
 		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 	}
@@ -360,9 +450,14 @@ func (m *Manager) CheckpointDiff(ctx context.Context, agentType, sessionID strin
 
 func findUserTurnOrdinal(msgs []protocol.ContentMessage, targetSeq int64) (targetMsg *protocol.ContentMessage, userTurnIdx int) {
 	userIdx := -1
+	lastUserTurnID := ""
 	for i := range msgs {
 		if msgs[i].Role == "user" {
-			userIdx++
+			tid := strings.TrimSpace(msgs[i].TurnID)
+			if tid == "" || tid != lastUserTurnID {
+				userIdx++
+			}
+			lastUserTurnID = tid
 		}
 		if msgs[i].Seq == targetSeq {
 			cp := msgs[i]
@@ -388,6 +483,7 @@ func (m *Manager) pinCopiedCheckpointRefs(ctx context.Context, projectPath strin
 }
 
 func (m *Manager) RewindSession(ctx context.Context, req protocol.RewindSessionPayload) (*protocol.RewindSessionResponse, *protocol.RPCError) {
+	m.invalidateTmuxCache()
 	agentType := strings.TrimSpace(req.Agent)
 	sessionID := strings.TrimSpace(req.SessionID)
 	key := m.runs.Key(agentType, sessionID)
@@ -403,6 +499,9 @@ func (m *Manager) RewindSession(ctx context.Context, req protocol.RewindSessionP
 	if busyErr := m.checkSessionIdle(agentType, sessionID, cs); busyErr != nil {
 		return nil, busyErr
 	}
+	if m.isPromptQueueDraining(key) {
+		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is dispatching a queued prompt"}
+	}
 
 	// 1. Cancel pending ACP rewind (zero-cost undo before sending).
 	if req.CancelPendingRewind {
@@ -411,6 +510,8 @@ func (m *Manager) RewindSession(ctx context.Context, req protocol.RewindSessionP
 				return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 			}
 		}
+		m.ClearPendingUserMessages(agentType, sessionID)
+		m.clearPromptQueue(ctx, agentType, sessionID)
 		m.recordAudit("rewind_session_cancel", "ok", fmt.Sprintf("agent=%s session=%s", agentType, sessionID))
 		m.NotifySessionStateChanged(ctx, agentType, sessionID)
 		summary := m.buildSummary(cs, nil)
@@ -448,6 +549,7 @@ func (m *Manager) RewindSession(ctx context.Context, req protocol.RewindSessionP
 			Kind:        "pre_restore",
 			CreatedAt:   m.now().Unix(),
 		})
+		m.clearPromptQueue(ctx, agentType, sessionID)
 		m.recordAudit("rewind_workspace_undo", "ok", fmt.Sprintf("agent=%s session=%s checkpoint=%s", agentType, sessionID, cpID))
 		summary := m.buildSummary(cs, nil)
 		return &protocol.RewindSessionResponse{
@@ -484,7 +586,7 @@ func (m *Manager) RewindSession(ctx context.Context, req protocol.RewindSessionP
 		if cpMgr == nil || !cpMgr.Enabled() || m.state == nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "workspace checkpoints are not enabled"}
 		}
-		cp, err := m.state.FindPreTurnCheckpoint(agentType, sessionID, req.TargetSeq)
+		cp, err := m.findPreTurnCheckpointForMessage(agentType, sessionID, targetMsg, req.TargetSeq)
 		if err != nil {
 			return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 		}
@@ -552,6 +654,7 @@ func (m *Manager) RewindSession(ctx context.Context, req protocol.RewindSessionP
 				}
 				_ = m.state.ResetCursorsAfterRewind(agentType, sessionID, lastContentSeq, lastAssistantMD, lastUserSeq)
 			}
+			m.ClearPendingUserMessages(agentType, sessionID)
 			m.scanAll(ctx, false)
 			resp.ConversationRewound = true
 			resp.PendingRebind = false
@@ -565,12 +668,14 @@ func (m *Manager) RewindSession(ctx context.Context, req protocol.RewindSessionP
 				rollbackWorkspaceOnErr()
 				return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()}
 			}
+			m.ClearPendingUserMessages(agentType, sessionID)
 			resp.ConversationRewound = true
 			resp.PendingRebind = true
 			resp.RestoredPromptText = targetMsg.Markdown
 		}
 	}
 
+	m.clearPromptQueue(ctx, agentType, sessionID)
 	m.recordAudit("rewind_session", "ok", fmt.Sprintf("agent=%s session=%s target_seq=%d conv=%v ws=%v pending_rebind=%v",
 		agentType, sessionID, req.TargetSeq, resp.ConversationRewound, resp.WorkspaceRestored, resp.PendingRebind))
 	m.NotifySessionStateChanged(ctx, agentType, sessionID)
@@ -643,6 +748,7 @@ func (m *Manager) executeACPRebindSend(
 		rt.CloseSession(ctx, agentType, newSessionID)
 		return nil, rpcErr
 	}
+	pendingMarkdown := formatPendingUserMarkdown(text, len(input.Images), input.Files)
 
 	envelope := buildRebindContextEnvelope(prefixMsgs)
 	if envelope != "" {
@@ -673,6 +779,7 @@ func (m *Manager) executeACPRebindSend(
 		HistoryPrefixJSON: marshalHistoryPrefix(prefixMsgs),
 		SeededProjectPath: cs.rec.ProjectPath,
 		SeededTitle:       title,
+		ParserVersion:     clidesc.ParserVersion(agentType),
 	}
 	if st != nil {
 		newState.Pinned = st.Pinned
@@ -681,6 +788,9 @@ func (m *Manager) executeACPRebindSend(
 		newState.Model = st.Model
 		newState.Effort = st.Effort
 		newState.AgentMode = st.AgentMode
+		if st.ParserVersion > newState.ParserVersion {
+			newState.ParserVersion = st.ParserVersion
+		}
 	}
 	if cfgState != nil {
 		if cfgState.PermissionMode != "" {
@@ -711,10 +821,15 @@ func (m *Manager) executeACPRebindSend(
 	}
 
 	// Capture pre-turn workspace checkpoint for S2's new user turn.
-	nextUserSeq := int64(len(prefixMsgs)) + 1
+	baseLastSeq := int64(len(prefixMsgs))
+	nextUserSeq := baseLastSeq + 1
 	_ = m.capturePreTurnCheckpoint(ctx, agentType, newSessionID, cs.rec.ProjectPath, nextUserSeq)
 
+	newKey := m.runs.Key(agentType, newSessionID)
+	pendingID := m.enqueuePendingUserMessage(newKey, pendingMarkdown, countUserMessages(prefixMsgs), baseLastSeq, false)
+
 	if rpcErr := rt.SendPrompt(ctx, agentType, newSessionID, cs.rec.ProjectPath, input, effectivePatch); rpcErr != nil {
+		m.removePendingUserMessage(newKey, pendingID)
 		if m.state != nil {
 			if deletedIDs, _ := m.state.DeleteSessionCheckpoints(agentType, newSessionID); len(deletedIDs) > 0 {
 				if cpMgr := m.checkpointMgr(); cpMgr != nil {
@@ -736,13 +851,15 @@ func (m *Manager) executeACPRebindSend(
 			}
 		}
 	}
+	m.ClearPendingUserMessages(agentType, oldSessionID)
+	m.clearPromptQueue(ctx, agentType, oldSessionID)
 	rt.CloseSession(ctx, agentType, oldSessionID)
 
 	newCS := m.syntheticCachedSession(newState)
 	newCS.rec.Status = "running"
 	newCS.rec.UpdatedAt = m.now().Unix()
 	m.mu.Lock()
-	m.sessions[m.runs.Key(agentType, newSessionID)] = newCS
+	m.sessions[newKey] = newCS
 	m.mu.Unlock()
 
 	summary := m.buildSummary(newCS, &newState)
@@ -750,7 +867,7 @@ func (m *Manager) executeACPRebindSend(
 
 	if m.emit != nil {
 		m.emit(ctx, "session.rebound", protocol.SessionReboundEvent{
-			MachineID:    m.cfg.MachineID,
+			MachineID:    m.currentConfig().MachineID,
 			AgentType:    agentType,
 			OldSessionID: oldSessionID,
 			NewSessionID: newSessionID,
@@ -767,6 +884,7 @@ func (m *Manager) executeACPRebindSend(
 // ForkSession branches a new independent session from either the current end (native thread/fork or ACP session/fork)
 // or an earlier historical message (Codex native lastTurnId, or ACP context-seeded new session keeping original intact).
 func (m *Manager) ForkSession(ctx context.Context, req protocol.ForkSessionPayload) (*protocol.ForkSessionResponse, *protocol.RPCError) {
+	m.invalidateTmuxCache()
 	agentType := strings.TrimSpace(req.Agent)
 	sessionID := strings.TrimSpace(req.SessionID)
 	key := m.runs.Key(agentType, sessionID)
@@ -781,6 +899,9 @@ func (m *Manager) ForkSession(ctx context.Context, req protocol.ForkSessionPaylo
 	}
 	if busyErr := m.checkSessionIdle(agentType, sessionID, cs); busyErr != nil {
 		return nil, busyErr
+	}
+	if m.isPromptQueueDraining(key) {
+		return nil, &protocol.RPCError{Code: protocol.ErrSessionBusy, Message: "session is dispatching a queued prompt"}
 	}
 	rt := m.runtimeMgr()
 	if rt == nil || !rt.HasNativeDriver(agentType) {
@@ -822,9 +943,15 @@ func (m *Manager) ForkSession(ctx context.Context, req protocol.ForkSessionPaylo
 	}
 
 	// Attempt native driver fork first (Codex tail/mid-history, ACP tail).
-	newID, native, rpcErr := rt.ForkSession(ctx, agentType, sessionID, cs.rec.ProjectPath, targetTurnID, userTurnIdx, midHistory)
-	if rpcErr != nil {
-		return nil, rpcErr
+	// For external isolated sessions (e.g. Orca agy-sessions), use the context-seeded fork path
+	// so explicit forks land cleanly in Hydra's default CLI data dir without stranding an isolated subprocess.
+	var newID string
+	var native bool
+	if cs.rec.AppDataDir == "" {
+		newID, native, rpcErr = rt.ForkSession(ctx, agentType, sessionID, cs.rec.ProjectPath, targetTurnID, userTurnIdx, midHistory)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
 	}
 
 	if native && newID != "" {
@@ -836,6 +963,7 @@ func (m *Manager) ForkSession(ctx context.Context, req protocol.ForkSessionPaylo
 			LastOrigin:        "remote",
 			SeededProjectPath: cs.rec.ProjectPath,
 			SeededTitle:       forkTitle,
+			ParserVersion:     clidesc.ParserVersion(agentType),
 		}
 		if st != nil {
 			newState.PermissionMode = st.PermissionMode
@@ -844,6 +972,9 @@ func (m *Manager) ForkSession(ctx context.Context, req protocol.ForkSessionPaylo
 			newState.AgentMode = st.AgentMode
 			if st.HistoryPrefixJSON != "" {
 				newState.HistoryPrefixJSON = st.HistoryPrefixJSON
+			}
+			if st.ParserVersion > newState.ParserVersion {
+				newState.ParserVersion = st.ParserVersion
 			}
 		}
 		if m.state != nil {
@@ -908,12 +1039,16 @@ func (m *Manager) ForkSession(ctx context.Context, req protocol.ForkSessionPaylo
 		PendingContextSeed: len(prefix) > 0,
 		SeededProjectPath:  cs.rec.ProjectPath,
 		SeededTitle:        forkTitle,
+		ParserVersion:      clidesc.ParserVersion(agentType),
 	}
 	if st != nil {
 		newState.PermissionMode = st.PermissionMode
 		newState.Model = st.Model
 		newState.Effort = st.Effort
 		newState.AgentMode = st.AgentMode
+		if st.ParserVersion > newState.ParserVersion {
+			newState.ParserVersion = st.ParserVersion
+		}
 	}
 	if cfgState != nil {
 		if cfgState.PermissionMode != "" {
@@ -940,7 +1075,7 @@ func (m *Manager) ForkSession(ctx context.Context, req protocol.ForkSessionPaylo
 	}
 
 	forkCS := m.syntheticCachedSession(newState)
-	forkCS.rec.UpdatedAt = time.Now().Unix()
+	forkCS.rec.UpdatedAt = m.now().Unix()
 	m.mu.Lock()
 	m.sessions[m.runs.Key(agentType, newID)] = forkCS
 	m.mu.Unlock()

@@ -4,13 +4,16 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/adapters"
-	"github.com/cory/actrls/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
 )
 
 func TestCodexParserStripsReasoningAndToolsAndHandlesCorruptLines(t *testing.T) {
@@ -159,21 +162,23 @@ func TestCodexDiscoverFiltersAllowedRootsAndSkipsUnreadable(t *testing.T) {
 		}
 	}
 
-	write(allowedFile, `{"type":"session_meta","payload":{"session_id":"s-allowed","cwd":"`+allowedProj+`"}}`+"\n"+
+	write(allowedFile, `{"type":"session_meta","payload":{"session_id":"s-allowed","cwd":`+strconv.Quote(allowedProj)+`}}`+"\n"+
 		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}`+"\n")
-	write(outsideFile, `{"type":"session_meta","payload":{"session_id":"s-outside","cwd":"`+outsideProj+`"}}`+"\n"+
+	write(outsideFile, `{"type":"session_meta","payload":{"session_id":"s-outside","cwd":`+strconv.Quote(outsideProj)+`}}`+"\n"+
 		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"secret"}]}}`+"\n")
 	write(emptyCWDFile, `{"type":"session_meta","payload":{"session_id":"s-empty-cwd","cwd":""}}`+"\n"+
 		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"no cwd"}]}}`+"\n")
 	write(corruptFile, `{not valid json at all`+"\n")
-	write(unreadableFile, `{"type":"session_meta","payload":{"session_id":"s-unreadable","cwd":"`+allowedProj+`"}}`+"\n")
-	if err := os.Chmod(unreadableFile, 0o000); err != nil {
-		t.Fatalf("chmod unreadable: %v", err)
+	if runtime.GOOS != "windows" {
+		write(unreadableFile, `{"type":"session_meta","payload":{"session_id":"s-unreadable","cwd":`+strconv.Quote(allowedProj)+`}}`+"\n")
+		if err := os.Chmod(unreadableFile, 0o000); err != nil {
+			t.Fatalf("chmod unreadable: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadableFile, 0o644) })
 	}
-	t.Cleanup(func() { _ = os.Chmod(unreadableFile, 0o644) })
 
 	// Symlink inside sessionsRoot pointing outside sessionsRoot must be blocked even if cwd is allowed.
-	write(outsideSessionTarget, `{"type":"session_meta","payload":{"session_id":"s-symlink-escape","cwd":"`+allowedProj+`"}}`+"\n"+
+	write(outsideSessionTarget, `{"type":"session_meta","payload":{"session_id":"s-symlink-escape","cwd":`+strconv.Quote(allowedProj)+`}}`+"\n"+
 		`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"escaped"}]}}`+"\n")
 	if err := os.Symlink(outsideSessionTarget, filepath.Join(sessionsRoot, "escape.jsonl")); err != nil {
 		t.Fatalf("symlink escape: %v", err)
@@ -206,6 +211,19 @@ func TestCodexDiscoverFiltersAllowedRootsAndSkipsUnreadable(t *testing.T) {
 }
 
 func TestCodexRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
+	defaultBin := "codex"
+	customBin := "/usr/local/bin/codex-custom"
+	if runtime.GOOS == "windows" {
+		stubDir := t.TempDir()
+		defaultBin = filepath.Join(stubDir, "codex.exe")
+		customBin = filepath.Join(stubDir, "codex-custom.exe")
+		for _, p := range []string{defaultBin, customBin} {
+			if err := os.WriteFile(p, []byte("stub"), 0o755); err != nil {
+				t.Fatalf("write stub %s: %v", p, err)
+			}
+		}
+		t.Setenv("PATH", stubDir)
+	}
 	a := New(t.TempDir(), "codex")
 	ctx := context.Background()
 
@@ -252,7 +270,7 @@ func TestCodexRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
 	if slices.Contains(cmdDenied.Args, "--dangerously-bypass-approvals-and-sandbox") {
 		t.Fatalf("AllowFullAccess=false must never pass bypass flag: %v", cmdDenied.Args)
 	}
-	wantDenied := []string{"codex", "exec", "--sandbox", "workspace-write", "resume", "--", "codex-s1", "-flag-looking-prompt"}
+	wantDenied := []string{defaultBin, "exec", "--sandbox", "workspace-write", "resume", "--", "codex-s1", "-flag-looking-prompt"}
 	if !slices.Equal(cmdDenied.Args, wantDenied) {
 		t.Fatalf("unexpected args when AllowFullAccess=false: got %v want %v", cmdDenied.Args, wantDenied)
 	}
@@ -265,13 +283,13 @@ func TestCodexRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
 		PermissionMode: "full-access",
 		Policy: config.CLIPolicy{
 			AllowFullAccess: true,
-			BinaryPath:      "/usr/local/bin/codex-custom",
+			BinaryPath:      customBin,
 		},
 	})
 	if err != nil {
 		t.Fatalf("RunFollowUp allowed full-access: %v", err)
 	}
-	wantAllowed := []string{"/usr/local/bin/codex-custom", "exec", "--dangerously-bypass-approvals-and-sandbox", "resume", "--", "codex-s1", "ship it"}
+	wantAllowed := []string{customBin, "exec", "--dangerously-bypass-approvals-and-sandbox", "resume", "--", "codex-s1", "ship it"}
 	if !slices.Equal(cmdAllowed.Args, wantAllowed) {
 		t.Fatalf("unexpected args when AllowFullAccess=true: got %v want %v", cmdAllowed.Args, wantAllowed)
 	}
@@ -287,7 +305,7 @@ func TestCodexRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunNewSession: %v", err)
 	}
-	wantNew := []string{"codex", "exec", "--sandbox", "workspace-write", "--", "--dangerously-bypass-approvals-and-sandbox"}
+	wantNew := []string{defaultBin, "exec", "--sandbox", "workspace-write", "--", "--dangerously-bypass-approvals-and-sandbox"}
 	if !slices.Equal(cmdNew.Args, wantNew) {
 		t.Fatalf("unexpected RunNewSession args: got %v want %v", cmdNew.Args, wantNew)
 	}
@@ -302,6 +320,35 @@ func TestCodexRunFollowUpAndNewSessionSecurityGuards(t *testing.T) {
 	}
 	if cmdDash.Stdin == nil {
 		t.Fatalf("expected non-nil Stdin when prompt is literal '-'")
+	}
+
+	// Non-full-access tiers (read-only, default, workspace-write) must NEVER emit bypass flag.
+	for _, tc := range []struct {
+		perm        string
+		wantSandbox string
+	}{
+		{"read-only", "read-only"},
+		{"default", "workspace-write"},
+		{"workspace-write", "workspace-write"},
+	} {
+		cmdTier, err := a.RunNewSession(ctx, "/tmp/proj", "check", adapters.PromptOptions{
+			PermissionMode: tc.perm,
+			Policy:         config.CLIPolicy{AllowFullAccess: true},
+		})
+		if err != nil {
+			t.Fatalf("RunNewSession(%s): %v", tc.perm, err)
+		}
+		if slices.Contains(cmdTier.Args, "--dangerously-bypass-approvals-and-sandbox") {
+			t.Fatalf("%s must never pass bypass flag: %v", tc.perm, cmdTier.Args)
+		}
+		want := []string{defaultBin, "exec", "--sandbox", tc.wantSandbox, "--", "check"}
+		if runtime.GOOS == "windows" {
+			if len(cmdTier.Args) != len(want) || !strings.EqualFold(filepath.Base(cmdTier.Args[0]), "codex.exe") || !slices.Equal(cmdTier.Args[1:], want[1:]) {
+				t.Fatalf("perm=%s got %v want base=codex.exe args=%v", tc.perm, cmdTier.Args, want[1:])
+			}
+		} else if !slices.Equal(cmdTier.Args, want) {
+			t.Fatalf("perm=%s got %v want %v", tc.perm, cmdTier.Args, want)
+		}
 	}
 }
 
@@ -399,5 +446,527 @@ func TestCodexUserImageMarkerParsing(t *testing.T) {
 	}
 	if rec.Messages[1].Markdown != "Check screenshots\n\n[2 images]" {
 		t.Fatalf("expected text + [2 images], got %q", rec.Messages[1].Markdown)
+	}
+}
+
+func TestCodexParseCacheHitInvalidationEvictionAndRunningTransition(t *testing.T) {
+	sessionsRoot := t.TempDir()
+	projDir := filepath.Join(t.TempDir(), "proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	p1 := filepath.Join(sessionsRoot, "rollout-1.jsonl")
+	p2 := filepath.Join(sessionsRoot, "rollout-2.jsonl")
+	line1 := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-02T10:00:00Z","payload":{"session_id":"c1","cwd":` + strconv.Quote(projDir) + `}}`,
+		`{"type":"event_msg","timestamp":"2026-12-02T10:00:01Z","payload":{"type":"task_started"}}`,
+		`{"type":"response_item","timestamp":"2026-12-02T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello A"}]}}`,
+	}, "\n") + "\n"
+	line2 := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-02T10:00:00Z","payload":{"session_id":"c2","cwd":` + strconv.Quote(projDir) + `}}`,
+		`{"type":"response_item","timestamp":"2026-12-02T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"second"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(p1, []byte(line1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p2, []byte(line2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseTime := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(p1, baseTime, baseTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p2, baseTime, baseTime); err != nil {
+		t.Fatal(err)
+	}
+
+	currentNow := baseTime.Add(1 * time.Minute)
+	a := New(sessionsRoot, "codex")
+	a.nowFunc = func() time.Time { return currentNow }
+
+	// Initial Discover parses both files once.
+	recs, err := a.Discover(context.Background(), []string{projDir})
+	if err != nil {
+		t.Fatalf("Discover 1: %v", err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 records, got %d", len(recs))
+	}
+	if got := a.parseCount.Load(); got != 2 {
+		t.Fatalf("expected parseCount=2, got %d", got)
+	}
+	if a.cache.Len() != 2 {
+		t.Fatalf("expected cache.Len()=2, got %d", a.cache.Len())
+	}
+
+	// Second Discover & direct ParseSessionFile hit cache without re-parsing.
+	recs, err = a.Discover(context.Background(), []string{projDir})
+	if err != nil {
+		t.Fatalf("Discover 2: %v", err)
+	}
+	rec1, err := a.ParseSessionFile(p1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile hit: %v", err)
+	}
+	if got := a.parseCount.Load(); got != 2 {
+		t.Fatalf("expected parseCount to remain 2 on cache hits, got %d", got)
+	}
+	if rec1.Status != "running" {
+		t.Fatalf("expected status=running within stale window, got %q", rec1.Status)
+	}
+
+	// Mutating returned record/Messages must not corrupt cache.
+	rec1.Title = "TAMPERED"
+	rec1.Messages[0].Markdown = "TAMPERED"
+	rec1Again, err := a.ParseSessionFile(p1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile after mutation: %v", err)
+	}
+	if rec1Again.Title != "hello A" || rec1Again.Messages[0].Markdown != "hello A" {
+		t.Fatalf("cache was corrupted by caller mutation: %+v", rec1Again)
+	}
+
+	// Advancing nowFunc past runningStaleWindow transitions running -> idle on cache hit.
+	currentNow = baseTime.Add(runningStaleWindow + time.Second)
+	rec1Stale, err := a.ParseSessionFile(p1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile stale: %v", err)
+	}
+	if rec1Stale.Status != "idle" {
+		t.Fatalf("expected running->idle transition on cache hit, got %q", rec1Stale.Status)
+	}
+	if got := a.parseCount.Load(); got != 2 {
+		t.Fatalf("expected no re-parse on running->idle transition, got %d", got)
+	}
+	recs, err = a.Discover(context.Background(), []string{projDir})
+	if err != nil {
+		t.Fatalf("Discover stale: %v", err)
+	}
+	for _, r := range recs {
+		if r.SessionID == "c1" && r.Status != "idle" {
+			t.Fatalf("expected Discover c1 status=idle after stale window, got %q", r.Status)
+		}
+	}
+	if got := a.parseCount.Load(); got != 2 {
+		t.Fatalf("expected parseCount=2 after Discover cache hit, got %d", got)
+	}
+
+	// Same-size modification with new mtime invalidates cache.
+	sameSizeLine1 := strings.Replace(line1, "hello A", "hello B", 1)
+	if len(sameSizeLine1) != len(line1) {
+		t.Fatalf("test setup error: expected same byte size")
+	}
+	if err := os.WriteFile(p1, []byte(sameSizeLine1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mtime2 := baseTime.Add(2 * time.Second)
+	if err := os.Chtimes(p1, mtime2, mtime2); err != nil {
+		t.Fatal(err)
+	}
+	rec1Mod, err := a.ParseSessionFile(p1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile same-size mod: %v", err)
+	}
+	if got := a.parseCount.Load(); got != 3 {
+		t.Fatalf("expected parseCount=3 after mtime change, got %d", got)
+	}
+	if rec1Mod.Messages[0].Markdown != "hello B" {
+		t.Fatalf("expected updated content 'hello B', got %q", rec1Mod.Messages[0].Markdown)
+	}
+
+	// Size change invalidates cache.
+	appended := sameSizeLine1 + `{"type":"response_item","timestamp":"2026-12-02T10:00:05Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"reply"}]}}` + "\n"
+	if err := os.WriteFile(p1, []byte(appended), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec1Appended, err := a.ParseSessionFile(p1)
+	if err != nil {
+		t.Fatalf("ParseSessionFile size mod: %v", err)
+	}
+	if got := a.parseCount.Load(); got != 4 {
+		t.Fatalf("expected parseCount=4 after size change, got %d", got)
+	}
+	if len(rec1Appended.Messages) != 2 || rec1Appended.LatestAssistantMarkdown != "reply" {
+		t.Fatalf("expected appended reply, got %+v", rec1Appended.Messages)
+	}
+
+	// Cancelled Discover must NOT evict cached entries even if a file is deleted.
+	if err := os.Remove(p2); err != nil {
+		t.Fatal(err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := a.Discover(canceledCtx, []string{projDir}); err == nil {
+		t.Fatal("expected canceled Discover to return error")
+	}
+	if a.cache.Len() != 2 {
+		t.Fatalf("canceled Discover must not evict cache entries, got len=%d", a.cache.Len())
+	}
+
+	// Completed Discover prunes deleted p2.
+	recs, err = a.Discover(context.Background(), []string{projDir})
+	if err != nil {
+		t.Fatalf("Discover after delete: %v", err)
+	}
+	if len(recs) != 1 || a.cache.Len() != 1 {
+		t.Fatalf("expected 1 remaining session and cache len=1, got recs=%d cache=%d", len(recs), a.cache.Len())
+	}
+
+	// Direct ParseSessionFile on missing file deletes its cache entry.
+	if err := os.Remove(p1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ParseSessionFile(p1); !os.IsNotExist(err) {
+		t.Fatalf("expected ErrNotExist, got %v", err)
+	}
+	if a.cache.Len() != 0 {
+		t.Fatalf("expected cache len=0 after ErrNotExist delete, got %d", a.cache.Len())
+	}
+
+	// Repopulate cache and remove sessionsRoot -> Discover clears all cached entries.
+	if err := os.WriteFile(p1, []byte(appended), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ParseSessionFile(p1); err != nil {
+		t.Fatal(err)
+	}
+	if a.cache.Len() != 1 {
+		t.Fatalf("expected cache len=1, got %d", a.cache.Len())
+	}
+	if err := os.RemoveAll(sessionsRoot); err != nil {
+		t.Fatal(err)
+	}
+	recs, err = a.Discover(context.Background(), []string{projDir})
+	if err != nil {
+		t.Fatalf("Discover missing root: %v", err)
+	}
+	if len(recs) != 0 || a.cache.Len() != 0 {
+		t.Fatalf("expected empty recs and cleared cache when root missing, got recs=%d cache=%d", len(recs), a.cache.Len())
+	}
+}
+
+func TestCodexParseCacheConcurrency(t *testing.T) {
+	sessionsRoot := t.TempDir()
+	projDir := filepath.Join(t.TempDir(), "proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sf := filepath.Join(sessionsRoot, "rollout-race.jsonl")
+	base := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-02T10:00:00Z","payload":{"session_id":"race-1","cwd":` + strconv.Quote(projDir) + `}}`,
+		`{"type":"response_item","timestamp":"2026-12-02T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(sf, []byte(base), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a := New(sessionsRoot, "codex")
+	var wg sync.WaitGroup
+	for g := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for range 25 {
+				if id%2 == 0 {
+					recs, err := a.Discover(context.Background(), []string{projDir})
+					if err != nil {
+						t.Errorf("Discover error: %v", err)
+						return
+					}
+					for i := range recs {
+						recs[i].Title = "mutated"
+						if len(recs[i].Messages) > 0 {
+							recs[i].Messages[0].Markdown = "mutated"
+						}
+					}
+				} else {
+					rec, err := a.ParseSessionFile(sf)
+					if err != nil {
+						t.Errorf("ParseSessionFile error: %v", err)
+						return
+					}
+					rec.Title = "mutated"
+					if len(rec.Messages) > 0 {
+						rec.Messages[0].Markdown = "mutated"
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestCodexRequestUserInputSurfacesRepliesWithTurnIDAndStripsOtherTools(t *testing.T) {
+	dir := t.TempDir()
+	fpath := filepath.Join(dir, "rollout-ask.jsonl")
+	fixture := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-15T10:00:00Z","payload":{"session_id":"codex-ask","cwd":"/tmp/proj"}}`,
+		`{"type":"turn_context","timestamp":"2026-12-15T10:00:01Z","payload":{"turn_id":"turn-1"}}`,
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Create service"}]}}`,
+		// Normal shell tool call + output must stay stripped.
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:02Z","payload":{"type":"function_call","name":"shell","call_id":"call-sh","arguments":"{\"cmd\":\"ls\"}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:02Z","payload":{"type":"function_call_output","call_id":"call-sh","output":"SECRET_SHELL_OUTPUT"}}`,
+		// Single-question request_user_input
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:03Z","payload":{"type":"function_call","name":"request_user_input","call_id":"call-q1","arguments":"{\"questions\":[{\"id\":\"lang\",\"header\":\"Language\"}]}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:04Z","payload":{"type":"function_call_output","call_id":"call-q1","output":"{\"answers\":{\"lang\":{\"answers\":[\"Go\"]}}}"}}`,
+		// Multi-question request_user_input preserves question order & headers
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:05Z","payload":{"type":"function_call","name":"request_user_input","call_id":"call-q2","arguments":"{\"questions\":[{\"id\":\"z_db\",\"header\":\"Database\"},{\"id\":\"a_auth\",\"header\":\"Auth\"}]}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:06Z","payload":{"type":"function_call_output","call_id":"call-q2","output":"{\"answers\":{\"a_auth\":{\"answers\":[\"Ed25519\",\"TOTP\"]},\"z_db\":{\"answers\":[\"SQLite\"]}}}"}}`,
+		// Cancelled (empty answers) & errored request_user_input must be skipped
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:07Z","payload":{"type":"function_call","name":"request_user_input","call_id":"call-empty","arguments":"{}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:07Z","payload":{"type":"function_call_output","call_id":"call-empty","output":"{\"answers\":{}}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:08Z","payload":{"type":"function_call","name":"request_user_input","call_id":"call-err","arguments":"{}"}}`,
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:08Z","payload":{"type":"function_call_output","call_id":"call-err","output":"User cancelled"}}`,
+		`{"type":"response_item","timestamp":"2026-12-15T10:00:09Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Service scaffolded."}]}}`,
+		`{"type":"event_msg","timestamp":"2026-12-15T10:00:10Z","payload":{"type":"task_complete"}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(fpath, []byte(fixture), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	a := New(dir, "codex")
+	rec, err := a.ParseSessionFile(fpath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if rec.Title != "Create service" {
+		t.Fatalf("unexpected title: %q", rec.Title)
+	}
+	want := []struct {
+		role   string
+		md     string
+		turnID string
+	}{
+		{"user", "Create service", "turn-1"},
+		{"user", "Go", "turn-1"},
+		{"user", "Database: SQLite\nAuth: Ed25519, TOTP", "turn-1"},
+		{"assistant", "Service scaffolded.", "turn-1"},
+	}
+	if len(rec.Messages) != len(want) {
+		t.Fatalf("expected %d messages, got %d: %+v", len(want), len(rec.Messages), rec.Messages)
+	}
+	for i, w := range want {
+		got := rec.Messages[i]
+		if got.Role != w.role || got.Markdown != w.md || got.TurnID != w.turnID {
+			t.Fatalf("msg[%d] got=(role=%q md=%q turn=%q) want=(role=%q md=%q turn=%q)", i, got.Role, got.Markdown, got.TurnID, w.role, w.md, w.turnID)
+		}
+	}
+	if rec.LatestUserSeq != 3 || rec.LatestAssistantSeq != 4 {
+		t.Fatalf("unexpected seqs: user=%d assistant=%d", rec.LatestUserSeq, rec.LatestAssistantSeq)
+	}
+}
+
+func TestCodexAdapterClearsTurnIDAtTurnEndAndHandlesTurnStarted(t *testing.T) {
+	dir := t.TempDir()
+	fpath := filepath.Join(dir, "rollout-turn-boundary.jsonl")
+	fixture := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-16T10:00:00Z","payload":{"session_id":"codex-turn-clear","cwd":"/tmp/proj"}}`,
+		`{"type":"event_msg","timestamp":"2026-12-16T10:00:01Z","payload":{"type":"turn_started","turn_id":"turn-1"}}`,
+		`{"type":"response_item","timestamp":"2026-12-16T10:00:01Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"First question"}]}}`,
+		`{"type":"response_item","timestamp":"2026-12-16T10:00:02Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"First answer"}]}}`,
+		`{"type":"event_msg","timestamp":"2026-12-16T10:00:03Z","payload":{"type":"task_complete"}}`,
+		// Turn 2 user message written BEFORE turn_context must NOT inherit turn-1.
+		`{"type":"response_item","timestamp":"2026-12-16T10:00:04Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Second question before turn_context"}]}}`,
+		`{"type":"turn_context","timestamp":"2026-12-16T10:00:05Z","payload":{"turn_id":"turn-2"}}`,
+		`{"type":"response_item","timestamp":"2026-12-16T10:00:06Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Second answer"}]}}`,
+		`{"type":"event_msg","timestamp":"2026-12-16T10:00:07Z","payload":{"type":"turn_aborted"}}`,
+		// Turn 3 user message after turn_aborted must NOT inherit turn-2.
+		`{"type":"response_item","timestamp":"2026-12-16T10:00:08Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Third question after abort"}]}}`,
+		`{"type":"event_msg","timestamp":"2026-12-16T10:00:09Z","payload":{"type":"turn_started","turn_id":"turn-3"}}`,
+		`{"type":"event_msg","timestamp":"2026-12-16T10:00:10Z","payload":{"type":"turn_failed","message":"boom"}}`,
+		// Turn 4 user message after turn_failed must NOT inherit turn-3.
+		`{"type":"response_item","timestamp":"2026-12-16T10:00:11Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fourth question after failure"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(fpath, []byte(fixture), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	a := New(dir, "codex")
+	rec, err := a.ParseSessionFile(fpath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	want := []struct {
+		role   string
+		md     string
+		turnID string
+	}{
+		{"user", "First question", "turn-1"},
+		{"assistant", "First answer", "turn-1"},
+		{"user", "Second question before turn_context", ""},
+		{"assistant", "Second answer", "turn-2"},
+		{"user", "Third question after abort", ""},
+		{"user", "Fourth question after failure", ""},
+	}
+	if len(rec.Messages) != len(want) {
+		t.Fatalf("expected %d messages, got %d: %+v", len(want), len(rec.Messages), rec.Messages)
+	}
+	for i, w := range want {
+		got := rec.Messages[i]
+		if got.Role != w.role || got.Markdown != w.md || got.TurnID != w.turnID {
+			t.Fatalf("msg[%d] got=(role=%q md=%q turn=%q) want=(role=%q md=%q turn=%q)", i, got.Role, got.Markdown, got.TurnID, w.role, w.md, w.turnID)
+		}
+	}
+}
+
+func TestCodexAdapterFiltersInjectedSkillAndAttributedXMLBlocks(t *testing.T) {
+	dir := t.TempDir()
+	fpath := filepath.Join(dir, "rollout-injected.jsonl")
+	fixture := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-16T10:00:00Z","payload":{"session_id":"codex-filter","cwd":"/tmp/proj"}}`,
+		`{"type":"response_item","timestamp":"2026-12-16T10:00:01Z","payload":{"type":"message","role":"user","content":[` +
+			`{"type":"input_text","text":"<skill>\nname: brainstorming\n</skill>"},` +
+			`{"type":"input_text","text":"<skill name=\"hydra\">body</skill>"},` +
+			`{"type":"input_text","text":"<subagent_notification id=\"sub-1\">done</subagent_notification>"},` +
+			`{"type":"input_text","text":"<user_instructions>be concise</user_instructions>"},` +
+			`{"type":"input_text","text":"<developer_instructions>internal</developer_instructions>"},` +
+			`{"type":"input_text","text":"<ide_context version=\"2\">open files</ide_context>"},` +
+			`{"type":"input_text","text":"<active_file path=\"main.go\"/>"},` +
+			`{"type":"input_text","text":"<instructions>lowercase</instructions>"},` +
+			`{"type":"input_text","text":"<apps_instructions>apps</apps_instructions>"},` +
+			`{"type":"input_text","text":"<mcp_instructions>mcp</mcp_instructions>"},` +
+			`{"type":"input_text","text":"Please explain how <skill> tags work"},` +
+			`{"type":"input_text","text":"<skillset> list my skills"}` +
+			`]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(fpath, []byte(fixture), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	a := New(dir, "codex")
+	rec, err := a.ParseSessionFile(fpath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if len(rec.Messages) != 1 {
+		t.Fatalf("expected 1 filtered user message, got %d: %+v", len(rec.Messages), rec.Messages)
+	}
+	want := "Please explain how <skill> tags work\n\n<skillset> list my skills"
+	if rec.Messages[0].Markdown != want {
+		t.Fatalf("unexpected filtered markdown:\ngot:  %q\nwant: %q", rec.Messages[0].Markdown, want)
+	}
+}
+
+func TestCodexSubagentForkedSessionMetaDoesNotCollideWithParent(t *testing.T) {
+	base := t.TempDir()
+	projDir := filepath.Join(base, "Sasiki")
+	sessionsDir := filepath.Join(base, "sessions", "2026", "03", "29")
+	for _, d := range []string{projDir, sessionsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	write := func(name string, lines ...string) {
+		t.Helper()
+		p := filepath.Join(sessionsDir, name)
+		if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	// Root human vscode session.
+	write("rollout-2026-03-29T10-26-05-root-1.jsonl",
+		`{"type":"session_meta","timestamp":"2026-03-29T10:26:05Z","payload":{"id":"root-1","cwd":`+strconv.Quote(projDir)+`,"source":"vscode"}}`,
+		`{"type":"response_item","timestamp":"2026-03-29T10:26:06Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Root prompt"}]}}`,
+		`{"type":"response_item","timestamp":"2026-03-29T10:26:07Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Root answer"}]}}`,
+	)
+	// Depth-1 forked subagent carrying its own session_meta on line 1 and parent vscode session_meta on line 2.
+	write("rollout-2026-03-29T23-50-30-child-1.jsonl",
+		`{"type":"session_meta","timestamp":"2026-03-29T23:50:30Z","payload":{"id":"child-1","cwd":`+strconv.Quote(projDir)+`,"source":{"subagent":{"thread_spawn":{"parent_thread_id":"root-1","depth":1}}}}}`,
+		`{"type":"session_meta","timestamp":"2026-03-29T10:26:05Z","payload":{"id":"root-1","cwd":`+strconv.Quote(projDir)+`,"source":"vscode"}}`,
+		`{"type":"response_item","timestamp":"2026-03-29T23:50:31Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Child answer"}]}}`,
+	)
+	// Depth-2 forked subagent carrying child + parent + root session_meta chain.
+	write("rollout-2026-03-29T23-51-03-grandchild-1.jsonl",
+		`{"type":"session_meta","timestamp":"2026-03-29T23:51:03Z","payload":{"id":"grandchild-1","cwd":`+strconv.Quote(projDir)+`,"source":{"subagent":{"thread_spawn":{"parent_thread_id":"child-1","depth":2}}}}}`,
+		`{"type":"session_meta","timestamp":"2026-03-29T23:50:30Z","payload":{"id":"child-1","cwd":`+strconv.Quote(projDir)+`,"source":{"subagent":{"thread_spawn":{"parent_thread_id":"root-1","depth":1}}}}}`,
+		`{"type":"session_meta","timestamp":"2026-03-29T10:26:05Z","payload":{"id":"root-1","cwd":`+strconv.Quote(projDir)+`,"source":"vscode"}}`,
+		`{"type":"response_item","timestamp":"2026-03-29T23:51:04Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Grandchild answer"}]}}`,
+	)
+	// Newer Codex exec parent + review subagent where child payload.session_id == parent_thread_id.
+	write("rollout-2026-12-11T11-34-40-parent-exec-1.jsonl",
+		`{"type":"session_meta","timestamp":"2026-12-11T11:34:40Z","payload":{"id":"parent-exec-1","session_id":"parent-exec-1","cwd":`+strconv.Quote(projDir)+`,"source":"exec"}}`,
+		`{"type":"response_item","timestamp":"2026-12-11T11:34:41Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Exec answer"}]}}`,
+	)
+	write("rollout-2026-12-11T11-34-41-review-1.jsonl",
+		`{"type":"session_meta","timestamp":"2026-12-11T11:34:41Z","payload":{"id":"review-1","session_id":"parent-exec-1","parent_thread_id":"parent-exec-1","cwd":`+strconv.Quote(projDir)+`,"source":{"subagent":"review"}}}`,
+		`{"type":"response_item","timestamp":"2026-12-11T11:34:42Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Review findings"}]}}`,
+	)
+	// Subagent identified solely via parent_thread_id even if source is a plain string.
+	write("rollout-2026-12-11T11-35-00-parent-ref-1.jsonl",
+		`{"type":"session_meta","timestamp":"2026-12-11T11:35:00Z","payload":{"id":"parent-ref-1","parent_thread_id":"root-1","cwd":`+strconv.Quote(projDir)+`,"source":"cli"}}`,
+		`{"type":"response_item","timestamp":"2026-12-11T11:35:01Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Child via parent_thread_id"}]}}`,
+	)
+
+	a := New(filepath.Join(base, "sessions"), "codex")
+	recs, err := a.Discover(context.Background(), []string{projDir})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(recs) != 6 {
+		t.Fatalf("expected 6 distinct sessions, got %d: %+v", len(recs), recs)
+	}
+
+	byID := make(map[string]adapters.SessionRecord, len(recs))
+	for _, r := range recs {
+		if _, dup := byID[r.SessionID]; dup {
+			t.Fatalf("duplicate SessionID %q emitted by Discover", r.SessionID)
+		}
+		byID[r.SessionID] = r
+	}
+
+	wantExpected := map[string]struct {
+		auto bool
+		md   string
+	}{
+		"root-1":        {auto: false, md: "Root answer"},
+		"child-1":       {auto: true, md: "Child answer"},
+		"grandchild-1":  {auto: true, md: "Grandchild answer"},
+		"parent-exec-1": {auto: true, md: "Exec answer"},
+		"review-1":      {auto: true, md: "Review findings"},
+		"parent-ref-1":  {auto: true, md: "Child via parent_thread_id"},
+	}
+	for id, want := range wantExpected {
+		rec, ok := byID[id]
+		if !ok {
+			t.Fatalf("missing expected session %q in discovered set", id)
+		}
+		if rec.IsAutomated != want.auto {
+			t.Fatalf("session %q: IsAutomated=%v, want %v", id, rec.IsAutomated, want.auto)
+		}
+		if rec.LatestAssistantMarkdown != want.md {
+			t.Fatalf("session %q: LatestAssistantMarkdown=%q, want %q", id, rec.LatestAssistantMarkdown, want.md)
+		}
+	}
+}
+
+func TestCodexSubsequentSessionMetaBackfillsMissingFieldsWithoutOverwriting(t *testing.T) {
+	dir := t.TempDir()
+	fpath := filepath.Join(dir, "rollout-backfill.jsonl")
+	fixture := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-16T10:00:00Z","payload":null}`,
+		`{"type":"session_meta","timestamp":"2026-12-16T10:00:00Z","payload":{"id":"s-primary","cwd":"","source":"vscode"}}`,
+		`{"type":"session_meta","timestamp":"2026-12-16T10:00:01Z","payload":{"id":"s-ancestor","cwd":"/tmp/proj","source":"exec"}}`,
+		`{"type":"response_item","timestamp":"2026-12-16T10:00:02Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(fpath, []byte(fixture), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+
+	a := New(dir, "codex")
+	rec, err := a.ParseSessionFile(fpath)
+	if err != nil {
+		t.Fatalf("ParseSessionFile: %v", err)
+	}
+	if rec.SessionID != "s-primary" {
+		t.Fatalf("SessionID = %q, want %q", rec.SessionID, "s-primary")
+	}
+	if rec.ProjectPath != "/tmp/proj" {
+		t.Fatalf("ProjectPath = %q, want %q", rec.ProjectPath, "/tmp/proj")
+	}
+	if rec.IsAutomated {
+		t.Fatalf("expected IsAutomated=false from primary vscode session_meta")
 	}
 }

@@ -1,0 +1,592 @@
+package broker
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
+)
+
+const (
+	ackFlushInterval     = 50 * time.Millisecond
+	ackFlushBatchCount   = 32
+	closeAckFlushTimeout = 200 * time.Millisecond
+	defaultSpawnWait     = 10 * time.Second
+)
+
+// Client is a multiplexed Unix domain socket client connected to a runtime broker Server.
+type Client struct {
+	conn     net.Conn
+	br       *bufio.Reader
+	bw       *bufio.Writer
+	handlers ClientHandlers
+
+	binaryVersion string
+	binaryCommit  string
+	capabilities  map[string]struct{}
+
+	writeMu sync.Mutex
+	nextReq atomic.Uint64
+
+	pendingMu sync.Mutex
+	pending   map[uint64]chan wireMessage
+	closed    bool
+
+	ackMu        sync.Mutex
+	pendingAcks  map[string]uint64
+	unackedCount int
+	ackWakeCh    chan struct{}
+	ackStopCh    chan struct{}
+	ackDoneCh    chan struct{}
+
+	done           chan struct{}
+	closedByClient atomic.Bool
+	closeOnce      sync.Once
+	connCloseOnce  sync.Once
+	disconnectOnce sync.Once
+}
+
+// ErrUnsupportedCapability indicates the connected broker does not advertise a
+// required protocol capability (for example, an older broker binary still alive).
+var ErrUnsupportedCapability = errors.New("broker does not support capability")
+
+// IsUnavailableErr reports whether err indicates that no runtime broker is currently listening.
+func IsUnavailableErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED)
+}
+
+// QueryStatus connects to a running broker in read-only mode (without displacing
+// the active controller connection or draining exited tombstones) and returns a
+// point-in-time BrokerStatus snapshot.
+func QueryStatus(ctx context.Context, sockPath string) (*BrokerStatus, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sockPath = strings.TrimSpace(sockPath)
+	if sockPath == "" {
+		return nil, fmt.Errorf("broker socket path is required")
+	}
+
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "unix", sockPath)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(helloReadTimeout))
+	}
+
+	helloRaw, err := json.Marshal(helloPayload{
+		ProtocolVersion: ProtocolVersion,
+		ClientPID:       os.Getpid(),
+		ReadOnly:        true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := writeWireFrame(conn, wireMessage{
+		Type:    msgTypeHello,
+		ReqID:   1,
+		Payload: helloRaw,
+	}); err != nil {
+		return nil, fmt.Errorf("broker status hello write: %w", err)
+	}
+
+	resp, err := readWireFrame(conn)
+	if err != nil {
+		return nil, fmt.Errorf("broker status read: %w", err)
+	}
+	if resp.Type != msgTypeResp || resp.ReqID != 1 {
+		return nil, fmt.Errorf("unexpected broker status frame type=%q req_id=%d", resp.Type, resp.ReqID)
+	}
+	if resp.Error != "" {
+		return nil, fmt.Errorf("broker status rejected: %s", resp.Error)
+	}
+
+	var status BrokerStatus
+	if err := json.Unmarshal(resp.Payload, &status); err != nil {
+		return nil, fmt.Errorf("decode broker status: %w", err)
+	}
+	return &status, nil
+}
+
+// Dial connects to an existing runtime broker over sockPath, completes the
+// hello/welcome handshake, and starts asynchronous event dispatch and ack batching.
+func Dial(ctx context.Context, sockPath string, handlers ClientHandlers) (*Client, *WelcomePayload, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sockPath = strings.TrimSpace(sockPath)
+	if sockPath == "" {
+		return nil, nil, fmt.Errorf("broker socket path is required")
+	}
+
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "unix", sockPath)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(helloReadTimeout))
+	}
+
+	spawnEnv := handlers.SpawnEnv
+	if spawnEnv == nil {
+		spawnEnv = collectSyncableSpawnEnv(os.Environ())
+	} else {
+		spawnEnv = append([]string(nil), spawnEnv...)
+	}
+	helloRaw, err := json.Marshal(helloPayload{
+		ProtocolVersion: ProtocolVersion,
+		ClientPID:       os.Getpid(),
+		Capabilities:    CurrentCapabilities(),
+		SpawnEnv:        spawnEnv,
+	})
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	br := bufio.NewReaderSize(conn, 64*1024)
+	bw := bufio.NewWriterSize(conn, 64*1024)
+	if err := writeWireFrame(bw, wireMessage{
+		Type:    msgTypeHello,
+		ReqID:   1,
+		Payload: helloRaw,
+	}); err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("broker hello write: %w", err)
+	}
+	if err := bw.Flush(); err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("broker hello flush: %w", err)
+	}
+
+	resp, err := readWireFrame(br)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("broker welcome read: %w", err)
+	}
+	_ = conn.SetDeadline(time.Time{})
+
+	if resp.Type != msgTypeResp || resp.ReqID != 1 {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("unexpected broker handshake frame type=%q req_id=%d", resp.Type, resp.ReqID)
+	}
+	if resp.Error != "" {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("broker hello rejected: %s", resp.Error)
+	}
+
+	var welcome WelcomePayload
+	if err := json.Unmarshal(resp.Payload, &welcome); err != nil {
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("decode broker welcome: %w", err)
+	}
+
+	caps := make(map[string]struct{}, len(welcome.Capabilities))
+	for _, capName := range welcome.Capabilities {
+		if trimmed := strings.TrimSpace(capName); trimmed != "" {
+			caps[trimmed] = struct{}{}
+		}
+	}
+	c := &Client{
+		conn:          conn,
+		br:            br,
+		bw:            bw,
+		handlers:      handlers,
+		binaryVersion: welcome.BinaryVersion,
+		binaryCommit:  welcome.BinaryCommit,
+		capabilities:  caps,
+		pending:       make(map[uint64]chan wireMessage),
+		pendingAcks:   make(map[string]uint64),
+		ackWakeCh:     make(chan struct{}, 1),
+		ackStopCh:     make(chan struct{}),
+		ackDoneCh:     make(chan struct{}),
+		done:          make(chan struct{}),
+	}
+	c.nextReq.Store(1)
+
+	go c.ackLoop()
+	go c.readLoop()
+
+	return c, &welcome, nil
+}
+
+// HasCapability reports whether the connected broker advertised capability cap
+// in its WelcomePayload handshake.
+func (c *Client) HasCapability(cap string) bool {
+	if c == nil || cap == "" {
+		return false
+	}
+	_, ok := c.capabilities[cap]
+	return ok
+}
+
+// BinaryVersion returns the connected broker's advertised binary version.
+func (c *Client) BinaryVersion() string {
+	if c == nil {
+		return ""
+	}
+	return c.binaryVersion
+}
+
+// BinaryCommit returns the connected broker's advertised binary commit.
+func (c *Client) BinaryCommit() string {
+	if c == nil {
+		return ""
+	}
+	return c.binaryCommit
+}
+
+// IsStale reports whether the connected broker is running an older binary that
+// lacks current capabilities or mismatches the current agent-server build.
+func (c *Client) IsStale(curVersion, curCommit string) bool {
+	if c == nil {
+		return false
+	}
+	return isStaleBrokerIdentity(c.binaryVersion, c.binaryCommit, c.HasCapability, curVersion, curCommit)
+}
+
+// WaitUnavailable polls sockPath until the broker stops accepting connections
+// or timeout/ctx expires, returning true once the socket is unavailable.
+func WaitUnavailable(ctx context.Context, sockPath string, timeout time.Duration) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	backoff := 15 * time.Millisecond
+	for {
+		probeCtx, probeCancel := context.WithTimeout(waitCtx, 200*time.Millisecond)
+		_, err := QueryStatus(probeCtx, sockPath)
+		probeCancel()
+		if err != nil && IsUnavailableErr(err) {
+			return true
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+		if backoff < 100*time.Millisecond {
+			backoff += 15 * time.Millisecond
+		}
+	}
+}
+
+// DialOrSpawn connects to a running broker if present, or atomically spawns a
+// detached `<Executable> runtime-broker --config-dir <ConfigDir>` process
+// serialized via LockPath and dials it once ready.
+func DialOrSpawn(ctx context.Context, spawnOpts SpawnOptions, handlers ClientHandlers) (*Client, *WelcomePayload, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cfgDir := strings.TrimSpace(spawnOpts.ConfigDir)
+	if cfgDir == "" {
+		cfgDir = config.DefaultConfigDir()
+	}
+	sockPath := strings.TrimSpace(spawnOpts.SocketPath)
+	if sockPath == "" {
+		if spawnOpts.BotMode {
+			sockPath = DefaultBotSocketPath(cfgDir)
+		} else {
+			sockPath = DefaultSocketPath(cfgDir)
+		}
+	}
+	lockPath := strings.TrimSpace(spawnOpts.LockPath)
+	if lockPath == "" {
+		if spawnOpts.BotMode {
+			lockPath = DefaultBotLockPath(cfgDir)
+		} else {
+			lockPath = DefaultLockPath(cfgDir)
+		}
+	}
+	botMode := spawnOpts.BotMode || filepath.Clean(sockPath) == filepath.Clean(DefaultBotSocketPath(cfgDir))
+
+	// Fast path: broker is already running.
+	if client, welcome, err := Dial(ctx, sockPath, handlers); err == nil {
+		return client, welcome, nil
+	}
+
+	exe := strings.TrimSpace(spawnOpts.Executable)
+	if exe == "" {
+		var err error
+		exe, err = os.Executable()
+		if err != nil {
+			return nil, nil, fmt.Errorf("resolve current executable: %w", err)
+		}
+	}
+
+	if err := ensureDir0700(filepath.Dir(lockPath)); err != nil {
+		return nil, nil, fmt.Errorf("prepare broker lock dir: %w", err)
+	}
+
+	// Serialize concurrent DialOrSpawn callers using a dedicated spawn lock so we
+	// never block the spawned broker from acquiring LockPath itself.
+	spawnLockPath := lockPath + ".spawn"
+	spawnLock, err := acquireExclusiveLockCtx(ctx, spawnLockPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("acquire broker spawn lock: %w", err)
+	}
+	defer func() {
+		_ = funlock(spawnLock)
+		_ = spawnLock.Close()
+	}()
+
+	// Re-check after acquiring spawn lock in case another caller just started it.
+	if client, welcome, err := Dial(ctx, sockPath, handlers); err == nil {
+		return client, welcome, nil
+	}
+
+	// Check whether a broker already holds LockPath and is still binding the socket.
+	brokerAlreadyStarting := false
+	if probe, err := acquireExclusiveLockFile(lockPath, false); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			brokerAlreadyStarting = true
+		} else {
+			return nil, nil, fmt.Errorf("probe broker lock %s: %w", lockPath, err)
+		}
+	} else {
+		_ = funlock(probe)
+		_ = probe.Close()
+	}
+
+	logName := "runtime-broker.log"
+	if botMode {
+		logName = "runtime-broker-bot.log"
+	}
+	logPath := filepath.Join(cfgDir, "logs", logName)
+	if !brokerAlreadyStarting {
+		if err := spawnDetachedBroker(exe, cfgDir, sockPath, lockPath, logPath, botMode); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	waitCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		waitCtx, cancel = context.WithTimeout(ctx, defaultSpawnWait)
+		defer cancel()
+	}
+
+	backoff := 25 * time.Millisecond
+	var lastErr error
+	for {
+		client, welcome, err := Dial(waitCtx, sockPath, handlers)
+		if err == nil {
+			return client, welcome, nil
+		}
+		lastErr = err
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+			return nil, nil, fmt.Errorf("timed out waiting for runtime-broker (%s): %w (last dial error: %v)", logPath, waitCtx.Err(), lastErr)
+		case <-timer.C:
+		}
+		if backoff < 150*time.Millisecond {
+			backoff += 25 * time.Millisecond
+		}
+	}
+}
+
+func acquireExclusiveLockCtx(ctx context.Context, path string) (*os.File, error) {
+	for {
+		f, err := acquireExclusiveLockFile(path, false)
+		if err == nil {
+			return f, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			return nil, err
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func spawnDetachedBroker(exe, cfgDir, sockPath, lockPath, logPath string, botMode bool) error {
+	if err := ensureDir0700(filepath.Dir(logPath)); err != nil {
+		return fmt.Errorf("prepare broker log dir: %w", err)
+	}
+	logFile, err := openNoFollow0600(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND)
+	if err != nil {
+		return fmt.Errorf("open broker log file %s: %w", logPath, err)
+	}
+
+	cmd := exec.Command(exe, "runtime-broker", "--config-dir", cfgDir)
+	var envOverrides []string
+	if botMode {
+		runSock := DefaultRunSocketPath(cfgDir)
+		envOverrides = append(envOverrides,
+			envBrokerRole+"=bot",
+			"HYDRA_SOCK="+runSock,
+		)
+	} else {
+		envOverrides = append(envOverrides, envBrokerRole+"=human")
+	}
+	defaultSock := DefaultSocketPath(cfgDir)
+	defaultLock := DefaultLockPath(cfgDir)
+	if botMode {
+		defaultSock = DefaultBotSocketPath(cfgDir)
+		defaultLock = DefaultBotLockPath(cfgDir)
+	}
+	if filepath.Clean(sockPath) != filepath.Clean(defaultSock) {
+		envOverrides = append(envOverrides, envBrokerSocket+"="+sockPath)
+	} else {
+		envOverrides = append(envOverrides, envBrokerSocket+"=")
+	}
+	if filepath.Clean(lockPath) != filepath.Clean(defaultLock) {
+		envOverrides = append(envOverrides, envBrokerLock+"="+lockPath)
+	} else {
+		envOverrides = append(envOverrides, envBrokerLock+"=")
+	}
+	cmd.Env = mergeEnv(os.Environ(), envOverrides)
+	cmd.Stdin = nil
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	procutil.ConfigureDetached(cmd)
+
+	startErr := cmd.Start()
+	_ = logFile.Close()
+	if startErr != nil {
+		return fmt.Errorf("spawn runtime-broker %s: %w", exe, startErr)
+	}
+	// Reap the detached child asynchronously if it exits while this parent is still
+	// alive so it never becomes a <defunct> zombie; if this parent exits first,
+	// Setsid detaches the broker and the OS reparents it to init/PID 1.
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
+}
+
+// Close detaches the UDS client connection only; it never kills broker-managed CLI processes.
+func (c *Client) Close() error {
+	var closeErr error
+	c.closeOnce.Do(func() {
+		c.closedByClient.Store(true)
+		close(c.ackStopCh)
+		<-c.ackDoneCh
+		c.flushAcksWithTimeout(closeAckFlushTimeout)
+		c.failAllPending()
+		closeErr = c.closeConn()
+	})
+	return closeErr
+}
+
+func (c *Client) closeConn() error {
+	var err error
+	c.connCloseOnce.Do(func() {
+		err = c.conn.Close()
+	})
+	return err
+}
+
+func (c *Client) readLoop() {
+	var readErr error
+	var readScratch []byte
+	procIDIntern := make(map[string]string, 16)
+	reader := c.br
+	if reader == nil && c.conn != nil {
+		reader = bufio.NewReaderSize(c.conn, 64*1024)
+	}
+	for {
+		msg, err := readWireFrameInto(reader, &readScratch, procIDIntern)
+		if err != nil {
+			readErr = err
+			break
+		}
+		switch msg.Type {
+		case msgTypeResp:
+			c.pendingMu.Lock()
+			ch, ok := c.pending[msg.ReqID]
+			if ok {
+				delete(c.pending, msg.ReqID)
+			}
+			c.pendingMu.Unlock()
+			if ok {
+				ch <- msg
+			}
+
+		case msgTypeEventStdout:
+			if msg.fastStdout {
+				if c.handlers.OnStdout != nil {
+					c.handlers.OnStdout(msg.fastProcID, msg.fastSeq, msg.fastLine, msg.fastReplayed)
+				}
+				if !c.handlers.ManualAck {
+					c.recordBatchedAck(msg.fastProcID, msg.fastSeq)
+				}
+				continue
+			}
+			var ev stdoutEventPayload
+			if err := json.Unmarshal(msg.Payload, &ev); err == nil {
+				if c.handlers.OnStdout != nil {
+					c.handlers.OnStdout(ev.ProcID, ev.Seq, append([]byte(nil), ev.Line...), ev.Replayed)
+				}
+				if !c.handlers.ManualAck {
+					c.recordBatchedAck(ev.ProcID, ev.Seq)
+				}
+			}
+
+		case msgTypeEventStderr:
+			var ev stderrEventPayload
+			if err := json.Unmarshal(msg.Payload, &ev); err == nil {
+				if c.handlers.OnStderr != nil {
+					c.handlers.OnStderr(ev.ProcID, ev.Line)
+				}
+			}
+
+		case msgTypeEventProcExited:
+			var ev procExitedEventPayload
+			if err := json.Unmarshal(msg.Payload, &ev); err == nil {
+				if c.handlers.OnProcExited != nil {
+					c.handlers.OnProcExited(ev.ProcID, ev.AgentType, ev.SessionIDs, ev.ExitErr)
+				}
+			}
+		}
+	}
+
+	c.failAllPending()
+	close(c.done)
+
+	if !c.closedByClient.Load() && c.handlers.OnDisconnected != nil {
+		c.disconnectOnce.Do(func() {
+			c.handlers.OnDisconnected(readErr)
+		})
+	}
+}

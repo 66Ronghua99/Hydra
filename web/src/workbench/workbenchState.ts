@@ -1,7 +1,12 @@
-import type { SessionSummary } from "@actrls/protocol";
+import type { SessionSummary, WorkroomWorkspaceMount } from "@hydra/protocol";
+import { pathBaseName } from "../utils/pathUtils.js";
 import type {
   ActiveProjectContext,
+  CoworkersContextSnapshot,
   PaneId,
+  ResolvedRightFileTreeContext,
+  RightFileTreeContextSource,
+  RightFileTreeEmptyReason,
   WorkbenchPaneState,
   WorkbenchState,
   WorkbenchTab,
@@ -10,13 +15,71 @@ import type {
 export const MIN_SPLIT_RATIO = 0.25;
 export const MAX_SPLIT_RATIO = 0.75;
 export const DEFAULT_SPLIT_RATIO = 0.5;
+export const MAX_KEEP_ALIVE_TABS_PER_PANE = 6;
+
+/**
+ * Stateful timeline and document tabs (`coworkers`, `session`, `file`, `diff`) remain
+ * mounted when inactive (bounded by `MAX_KEEP_ALIVE_TABS_PER_PANE`) so switching back
+ * to PDFs, diffs, chats, or workrooms is instant with 0 network refetches.
+ * Lightweight list tabs (`inbox`, `project`, `tasks`) unmount immediately to avoid
+ * duplicate DOM text and wasted memory.
+ */
+export function isKeepAliveEligibleTab(tab: Pick<WorkbenchTab, "kind">): boolean {
+  return (
+    tab.kind === "coworkers" ||
+    tab.kind === "session" ||
+    tab.kind === "file" ||
+    tab.kind === "diff"
+  );
+}
+
+/**
+ * Maintains a bounded LRU list of mounted tab IDs per pane (oldest -> newest).
+ * - Immediately drops tabs that were closed (no longer in `openTabs`).
+ * - Keeps inactive tabs only when `isKeepAliveEligibleTab(tab)` is true.
+ * - Always mounts and promotes the active tab (regardless of `kind`) to most-recently-used.
+ * - Evicts the least-recently-used non-active tabs whenever length exceeds `maxCached`.
+ */
+export function reconcileKeepAliveTabIds(
+  prevIds: ReadonlyArray<string>,
+  openTabs: ReadonlyArray<Pick<WorkbenchTab, "id" | "kind">>,
+  activeTabId: string | null,
+  maxCached: number = MAX_KEEP_ALIVE_TABS_PER_PANE
+): string[] {
+  const openById = new Map(openTabs.map((t) => [t.id, t]));
+  const resolvedActive =
+    activeTabId && openById.has(activeTabId) ? activeTabId : (openTabs[0]?.id ?? null);
+  const kept: string[] = [];
+  for (const id of prevIds) {
+    if (id === resolvedActive) continue;
+    const tab = openById.get(id);
+    if (tab && isKeepAliveEligibleTab(tab)) {
+      kept.push(id);
+    }
+  }
+  if (resolvedActive) {
+    kept.push(resolvedActive);
+  }
+  const cap = Math.max(1, maxCached);
+  while (kept.length > cap) {
+    kept.shift();
+  }
+  if (kept.length === prevIds.length && kept.every((id, i) => id === prevIds[i])) {
+    return prevIds as string[];
+  }
+  return kept;
+}
 
 export function inboxTab(): WorkbenchTab {
   return { id: "inbox", kind: "inbox", title: "Inbox" };
 }
 
 export function tasksTab(): WorkbenchTab {
-  return { id: "tasks", kind: "tasks", title: "Tasks" };
+  return { id: "tasks", kind: "tasks", title: "Workflow" };
+}
+
+export function coworkersTab(): WorkbenchTab {
+  return { id: "coworkers", kind: "coworkers", title: "Coworkers" };
 }
 
 export function sessionTabFromSummary(s: SessionSummary): WorkbenchTab {
@@ -57,9 +120,11 @@ export function fileTab(opts: {
   filePath: string;
   highlightStart?: number;
   highlightEnd?: number;
+  initialEditMode?: boolean;
+  workroomId?: string;
+  mountAccess?: "rw" | "ro";
 }): WorkbenchTab {
-  const parts = opts.filePath.split("/").filter(Boolean);
-  const base = parts[parts.length - 1] || opts.filePath;
+  const base = pathBaseName(opts.filePath, opts.filePath) || opts.filePath;
   return {
     id: `file:${opts.machineId}:${opts.projectPath}:${opts.filePath}`,
     kind: "file",
@@ -69,6 +134,9 @@ export function fileTab(opts: {
     filePath: opts.filePath,
     highlightStart: opts.highlightStart,
     highlightEnd: opts.highlightEnd,
+    initialEditMode: opts.initialEditMode,
+    workroomId: opts.workroomId,
+    mountAccess: opts.mountAccess,
     title: base,
   };
 }
@@ -419,38 +487,470 @@ export function getActiveTab(state: WorkbenchState): WorkbenchTab | null {
   return pane.tabs.find((t) => t.id === pane.activeTabId) ?? null;
 }
 
+export function rebindWorkbenchSessionTab(
+  state: WorkbenchState,
+  oldKey: string,
+  nextSummary: SessionSummary
+): WorkbenchState {
+  const nextTab = sessionTabFromSummary(nextSummary);
+  let changed = false;
+  const panes = state.panes.map((pane) => {
+    let paneChanged = false;
+    let nextActiveTabId = pane.activeTabId;
+    const tabs = pane.tabs.map((tab) => {
+      if (
+        tab.kind === "session" &&
+        `${tab.machineId}:${tab.agentType}:${tab.sessionId}` === oldKey
+      ) {
+        paneChanged = true;
+        if (pane.activeTabId === tab.id) {
+          nextActiveTabId = nextTab.id;
+        }
+        return nextTab;
+      }
+      return tab;
+    });
+    if (!paneChanged) return pane;
+    changed = true;
+    return { ...pane, tabs, activeTabId: nextActiveTabId };
+  });
+  return changed ? { ...state, panes } : state;
+}
+
+export function renameWorkbenchSessionTab(
+  state: WorkbenchState,
+  sessionKey: string,
+  nextTitle: string
+): WorkbenchState {
+  if (!nextTitle) return state;
+  let changed = false;
+  const panes = state.panes.map((pane) => {
+    let paneChanged = false;
+    const tabs = pane.tabs.map((tab) => {
+      if (
+        tab.kind === "session" &&
+        `${tab.machineId}:${tab.agentType}:${tab.sessionId}` === sessionKey &&
+        tab.title !== nextTitle
+      ) {
+        paneChanged = true;
+        return { ...tab, title: nextTitle };
+      }
+      return tab;
+    });
+    if (!paneChanged) return pane;
+    changed = true;
+    return { ...pane, tabs };
+  });
+  return changed ? { ...state, panes } : state;
+}
+
+/**
+ * Closes all machine-scoped tabs (`session`, `project`, `file`, `diff`) belonging to
+ * machines in `removedMachineIds` so revoked/removed machines never retain kept-alive
+ * views or DOM state. Re-scans `next.panes` dynamically so split-pane collapse/promotion
+ * (`secondary` -> `primary`) can never orphan remaining tabs.
+ */
+export function closeWorkbenchTabsForRemovedMachines(
+  state: WorkbenchState,
+  removedMachineIds: ReadonlySet<string>
+): WorkbenchState {
+  if (removedMachineIds.size === 0) return state;
+  let next = state;
+  while (true) {
+    let target: { paneId: PaneId; tabId: string } | null = null;
+    for (const pane of next.panes) {
+      const match = pane.tabs.find(
+        (tab) => "machineId" in tab && removedMachineIds.has(tab.machineId)
+      );
+      if (match) {
+        target = { paneId: pane.id, tabId: match.id };
+        break;
+      }
+    }
+    if (!target) break;
+    const closed = closeWorkbenchTab(next, target.paneId, target.tabId);
+    if (closed === next) break;
+    next = closed;
+  }
+  return next;
+}
+
+function projectContextFromTab(
+  tab: WorkbenchTab | null | undefined
+): ActiveProjectContext | null {
+  if (!tab || tab.kind === "inbox" || tab.kind === "tasks" || tab.kind === "coworkers") {
+    return null;
+  }
+  if (!tab.projectPath) return null;
+  return {
+    machineId: tab.machineId,
+    projectPath: tab.projectPath,
+    projectName: tab.projectName,
+    projectId: "projectId" in tab ? tab.projectId : undefined,
+  };
+}
+
+export function resolveFocusedTabProjectContext(
+  state: WorkbenchState
+): ActiveProjectContext | null {
+  return projectContextFromTab(getActiveTab(state));
+}
+
 export function resolveActiveProjectContext(
   state: WorkbenchState
 ): ActiveProjectContext | null {
-  const checkTab = (tab: WorkbenchTab | null | undefined): ActiveProjectContext | null => {
-    if (!tab || tab.kind === "inbox" || tab.kind === "tasks") return null;
-    if (!tab.projectPath) return null;
-    return {
-      machineId: tab.machineId,
-      projectPath: tab.projectPath,
-      projectName: tab.projectName,
-      projectId: "projectId" in tab ? tab.projectId : undefined,
-    };
-  };
-
   // 1. Check active tab in focused pane
-  const active = checkTab(getActiveTab(state));
+  const active = projectContextFromTab(getActiveTab(state));
   if (active) return active;
 
   // 2. Check active tab in the other pane (if split)
   for (const pane of state.panes) {
     if (pane.id === state.activePaneId) continue;
     const t = pane.tabs.find((x) => x.id === pane.activeTabId);
-    const ctx = checkTab(t);
+    const ctx = projectContextFromTab(t);
     if (ctx) return ctx;
   }
 
   // 3. Fallback to any open project-scoped tab
   for (const pane of state.panes) {
     for (const t of pane.tabs) {
-      const ctx = checkTab(t);
+      const ctx = projectContextFromTab(t);
       if (ctx) return ctx;
     }
   }
   return null;
+}
+
+export function projectContextFromWorkroomMount(
+  machineId: string,
+  roomId: string,
+  roomTitle: string,
+  mount: WorkroomWorkspaceMount
+): ActiveProjectContext | null {
+  const worktreeEnabled = Boolean(mount.git_worktree?.enabled);
+  const worktreePath = mount.git_worktree?.worktree_path?.trim() ?? "";
+  const sourcePath = mount.path.trim();
+  const effectivePath = worktreeEnabled && worktreePath ? worktreePath : sourcePath;
+  if (!machineId || !effectivePath) {
+    return null;
+  }
+  const isIsolatedWorktree = Boolean(
+    worktreeEnabled && worktreePath && worktreePath !== sourcePath
+  );
+  const projectName =
+    mount.label?.trim() || pathBaseName(effectivePath, "Workspace") || "Workspace";
+  return {
+    machineId,
+    projectPath: effectivePath,
+    projectName,
+    roomId,
+    roomTitle,
+    mountId: mount.id,
+    mountAccess: mount.access,
+    isPrimaryMount: mount.is_primary,
+    isIsolatedWorktree,
+    branch: worktreeEnabled
+      ? mount.git_worktree?.branch?.trim() || "worktree"
+      : undefined,
+    sourcePath: isIsolatedWorktree ? sourcePath : undefined,
+  };
+}
+
+interface TabAutoResolution {
+  project: ActiveProjectContext | null;
+  source: Exclude<RightFileTreeContextSource, "manual"> | null;
+  activeWorkroom: ResolvedRightFileTreeContext["activeWorkroom"];
+  emptyReason: RightFileTreeEmptyReason | null;
+}
+
+function resolveCoworkersTabAutoContext(
+  coworkersCtx: CoworkersContextSnapshot | null,
+  selectedMountByRoomId: Record<string, string>
+): TabAutoResolution {
+  if (!coworkersCtx) {
+    return {
+      project: null,
+      source: null,
+      activeWorkroom: null,
+      emptyReason: "no_focused_project",
+    };
+  }
+  if (coworkersCtx.subView === "roster") {
+    return {
+      project: null,
+      source: null,
+      activeWorkroom: null,
+      emptyReason: "roster_view",
+    };
+  }
+  if (!coworkersCtx.roomId) {
+    return {
+      project: null,
+      source: null,
+      activeWorkroom: null,
+      emptyReason: "no_focused_project",
+    };
+  }
+  if (coworkersCtx.mounts.length === 0) {
+    return {
+      project: null,
+      source: null,
+      activeWorkroom: {
+        machineId: coworkersCtx.machineId,
+        roomId: coworkersCtx.roomId,
+        roomTitle: coworkersCtx.roomTitle,
+        mounts: [],
+        selectedMountId: null,
+      },
+      emptyReason: "workroom_no_workspace",
+    };
+  }
+
+  const rememberedMountId = selectedMountByRoomId[coworkersCtx.roomId];
+  const chosenMount =
+    (rememberedMountId
+      ? coworkersCtx.mounts.find((m) => m.id === rememberedMountId)
+      : undefined) ??
+    (coworkersCtx.primaryMountId
+      ? coworkersCtx.mounts.find((m) => m.id === coworkersCtx.primaryMountId)
+      : undefined) ??
+    coworkersCtx.mounts.find((m) => m.is_primary) ??
+    coworkersCtx.mounts[0]!;
+
+  const project = projectContextFromWorkroomMount(
+    coworkersCtx.machineId,
+    coworkersCtx.roomId,
+    coworkersCtx.roomTitle,
+    chosenMount
+  );
+  if (!project) {
+    return {
+      project: null,
+      source: null,
+      activeWorkroom: {
+        machineId: coworkersCtx.machineId,
+        roomId: coworkersCtx.roomId,
+        roomTitle: coworkersCtx.roomTitle,
+        mounts: coworkersCtx.mounts,
+        selectedMountId: null,
+      },
+      emptyReason: "workroom_no_workspace",
+    };
+  }
+  return {
+    project,
+    source: "workroom",
+    activeWorkroom: {
+      machineId: coworkersCtx.machineId,
+      roomId: coworkersCtx.roomId,
+      roomTitle: coworkersCtx.roomTitle,
+      mounts: coworkersCtx.mounts,
+      selectedMountId: chosenMount.id,
+    },
+    emptyReason: null,
+  };
+}
+
+function resolveTabAutoContext(
+  tab: WorkbenchTab | null | undefined,
+  coworkersCtx: CoworkersContextSnapshot | null,
+  selectedMountByRoomId: Record<string, string>
+): TabAutoResolution {
+  if (!tab) {
+    return {
+      project: null,
+      source: null,
+      activeWorkroom: null,
+      emptyReason: "no_focused_project",
+    };
+  }
+  if (tab.kind === "coworkers") {
+    return resolveCoworkersTabAutoContext(coworkersCtx, selectedMountByRoomId);
+  }
+  if (tab.kind === "inbox" || tab.kind === "tasks") {
+    return {
+      project: null,
+      source: null,
+      activeWorkroom: null,
+      emptyReason: "no_focused_project",
+    };
+  }
+  const ctx = projectContextFromTab(tab);
+  if (!ctx) {
+    return {
+      project: null,
+      source: null,
+      activeWorkroom: null,
+      emptyReason: "no_focused_project",
+    };
+  }
+  return {
+    project: ctx,
+    source: tab.kind === "session" ? "session" : "tab",
+    activeWorkroom: null,
+    emptyReason: null,
+  };
+}
+
+export function computeWorkbenchFocusContextKey(
+  state: WorkbenchState,
+  activeMachineId: string | null,
+  coworkersCtx: CoworkersContextSnapshot | null
+): string {
+  const focusedTab = getActiveTab(state);
+  const machinePart = activeMachineId ?? "";
+  const panePart = state.activePaneId;
+  const tabPart = focusedTab ? `${focusedTab.kind}:${focusedTab.id}` : "none";
+  let coworkersPart = "";
+  if (focusedTab?.kind === "coworkers") {
+    coworkersPart = coworkersCtx
+      ? `${coworkersCtx.subView}:${coworkersCtx.roomId ?? ""}`
+      : "none";
+  } else if (
+    (focusedTab?.kind === "inbox" || focusedTab?.kind === "tasks") &&
+    state.panes.length > 1
+  ) {
+    const siblingPane = state.panes.find((p) => p.id !== state.activePaneId);
+    const siblingTab = siblingPane?.tabs.find((t) => t.id === siblingPane.activeTabId);
+    if (siblingTab?.kind === "coworkers") {
+      coworkersPart = `sibling:${coworkersCtx?.subView ?? ""}:${coworkersCtx?.roomId ?? ""}`;
+    } else if (siblingTab) {
+      coworkersPart = `sibling:${siblingTab.kind}:${siblingTab.id}`;
+    }
+  }
+  return `${machinePart}|${panePart}|${tabPart}|${coworkersPart}`;
+}
+
+export function resolveRightFileTreeState(opts: {
+  state: WorkbenchState;
+  coworkersCtx: CoworkersContextSnapshot | null;
+  selectedMountByRoomId: Record<string, string>;
+  manualProjectCtx: ActiveProjectContext | null;
+}): ResolvedRightFileTreeContext {
+  const { state, coworkersCtx, selectedMountByRoomId, manualProjectCtx } = opts;
+  const focusedTab = getActiveTab(state);
+
+  let auto: TabAutoResolution;
+  if (focusedTab?.kind === "inbox" || focusedTab?.kind === "tasks") {
+    auto = {
+      project: null,
+      source: null,
+      activeWorkroom: null,
+      emptyReason: "no_focused_project",
+    };
+    if (state.panes.length > 1) {
+      for (const pane of state.panes) {
+        if (pane.id === state.activePaneId) continue;
+        const siblingTab = pane.tabs.find((t) => t.id === pane.activeTabId);
+        const siblingAuto = resolveTabAutoContext(
+          siblingTab,
+          coworkersCtx,
+          selectedMountByRoomId
+        );
+        if (siblingAuto.project) {
+          auto = siblingAuto;
+          break;
+        }
+      }
+    }
+  } else {
+    auto = resolveTabAutoContext(focusedTab, coworkersCtx, selectedMountByRoomId);
+  }
+
+  if (manualProjectCtx) {
+    return {
+      project: manualProjectCtx,
+      source: "manual",
+      autoProject: auto.project,
+      autoSource: auto.source,
+      activeWorkroom: auto.activeWorkroom,
+      emptyReason: null,
+    };
+  }
+
+  return {
+    project: auto.project,
+    source: auto.source,
+    autoProject: auto.project,
+    autoSource: auto.source,
+    activeWorkroom: auto.activeWorkroom,
+    emptyReason: auto.project ? null : auto.emptyReason,
+  };
+}
+
+function remapPathPrefix(filePath: string, fromPath: string, toPath: string): string | null {
+  if (filePath === fromPath) return toPath;
+  const prefix = fromPath.endsWith("/") ? fromPath : `${fromPath}/`;
+  if (filePath.startsWith(prefix)) {
+    return `${toPath}/${filePath.slice(prefix.length)}`;
+  }
+  return null;
+}
+
+export function renameWorkbenchFileTabs(
+  state: WorkbenchState,
+  machineId: string,
+  projectPath: string,
+  fromPath: string,
+  toPath: string
+): WorkbenchState {
+  let changed = false;
+  const nextPanes = state.panes.map((pane) => {
+    let nextActiveId = pane.activeTabId;
+    const nextTabs = pane.tabs.map((tab) => {
+      if (
+        tab.kind !== "file" ||
+        tab.machineId !== machineId ||
+        tab.projectPath !== projectPath
+      ) {
+        return tab;
+      }
+      const nextFilePath = remapPathPrefix(tab.filePath, fromPath, toPath);
+      if (!nextFilePath) return tab;
+      changed = true;
+      const nextTab = fileTab({
+        machineId: tab.machineId,
+        projectPath: tab.projectPath,
+        projectName: tab.projectName,
+        filePath: nextFilePath,
+        highlightStart: tab.highlightStart,
+        highlightEnd: tab.highlightEnd,
+        workroomId: tab.workroomId,
+        mountAccess: tab.mountAccess,
+      });
+      if (nextActiveId === tab.id) {
+        nextActiveId = nextTab.id;
+      }
+      return nextTab;
+    });
+    return { ...pane, tabs: nextTabs, activeTabId: nextActiveId };
+  });
+  return changed ? { ...state, panes: nextPanes } : state;
+}
+
+export function closeWorkbenchFileTabsForPath(
+  state: WorkbenchState,
+  machineId: string,
+  projectPath: string,
+  deletedPath: string
+): WorkbenchState {
+  const prefix = deletedPath.endsWith("/") ? deletedPath : `${deletedPath}/`;
+  let next = state;
+  const toClose: Array<{ paneId: PaneId; tabId: string }> = [];
+  for (const pane of state.panes) {
+    for (const tab of pane.tabs) {
+      if (
+        tab.kind === "file" &&
+        tab.machineId === machineId &&
+        tab.projectPath === projectPath &&
+        (tab.filePath === deletedPath || tab.filePath.startsWith(prefix))
+      ) {
+        toClose.push({ paneId: pane.id, tabId: tab.id });
+      }
+    }
+  }
+  for (const item of toClose) {
+    next = closeWorkbenchTab(next, item.paneId, item.tabId);
+  }
+  return next;
 }

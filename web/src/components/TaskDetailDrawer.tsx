@@ -1,29 +1,57 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  AlertTriangle,
-  ArrowRight,
   Bot,
   CheckCircle2,
   Clock,
   ExternalLink,
-  FileCode2,
   GitBranch,
   Play,
   RotateCcw,
-  ShieldAlert,
-  Terminal,
   X,
   XCircle,
 } from "lucide-react";
-import type {
-  ACtrlsClient,
-  TaskDetailResponse,
-  TaskEventItem,
-  VaultKeyManager,
-} from "@actrls/protocol";
+import {
+  ActionGetTaskDetail,
+  type HydraClient,
+  type SessionSummary,
+  type TaskDetailResponse,
+  type VaultKeyManager,
+} from "@hydra/protocol";
+import {
+  formatTaskStatus,
+  statusBadgeClass,
+  waitingReasonBadgeClass,
+} from "./tasks/tasksUtils.js";
+import { Tooltip } from "./Tooltip.js";
+import {
+  canResumeTask,
+  classifyGateEvent,
+  deriveBotSessionStatus,
+  formatWaitingReason,
+} from "./tasks/taskDetailHelpers.js";
+import {
+  TaskDetailWaitingCallout,
+  TaskGroupBadge,
+  renderTaskDetailAuditTimeline,
+  renderTaskDetailOpenAsks,
+} from "./tasks/TaskDetailSections.js";
+import { useTranslation } from "../i18n/index.js";
+
+export { statusBadgeClass };
+export {
+  buildRuntimeInteractionResolvePayload,
+  canResumeTask,
+  classifyGateEvent,
+  deriveBotSessionStatus,
+  extractPermissionDecision,
+  formatWaitingReason,
+  permissionVerdictTone,
+  type WaitingReasonMeta,
+} from "./tasks/taskDetailHelpers.js";
+export { TaskDetailWaitingCallout, TaskGroupBadge } from "./tasks/TaskDetailSections.js";
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machineId: string;
   taskId: string;
@@ -35,60 +63,10 @@ interface Props {
     sessionId: string;
     projectPath: string;
     title: string;
+    status?: SessionSummary["status"];
   }) => void;
   onRequestUnlock: () => void;
   onMutated: () => void;
-}
-
-export function statusBadgeClass(status: string): string {
-  switch (status) {
-    case "completed":
-      return "bg-emerald-500/15 text-emerald-300 border-emerald-500/25";
-    case "running":
-    case "gate_checking":
-      return "bg-sky-500/15 text-sky-300 border-sky-500/25";
-    case "needs_you":
-    case "pending_approval":
-      return "bg-amber-500/15 text-amber-300 border-amber-500/30";
-    case "failed":
-      return "bg-rose-500/15 text-rose-300 border-rose-500/25";
-    case "cancelled":
-      return "bg-zinc-500/15 text-zinc-400 border-zinc-500/25";
-    default:
-      return "bg-white/[0.06] text-zinc-300 border-white/[0.1]";
-  }
-}
-
-function eventIcon(kind: string) {
-  switch (kind) {
-    case "command":
-      return <Terminal className="h-3.5 w-3.5 text-sky-400 shrink-0" />;
-    case "file":
-      return <FileCode2 className="h-3.5 w-3.5 text-indigo-400 shrink-0" />;
-    case "gate":
-      return <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />;
-    case "ask":
-      return <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0" />;
-    case "error":
-      return <XCircle className="h-3.5 w-3.5 text-rose-400 shrink-0" />;
-    case "emit":
-      return <ArrowRight className="h-3.5 w-3.5 text-violet-400 shrink-0" />;
-    default:
-      return <Clock className="h-3.5 w-3.5 text-zinc-400 shrink-0" />;
-  }
-}
-
-function formatTime(unixSec?: number): string {
-  if (!unixSec) return "";
-  try {
-    return new Date(unixSec * 1000).toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-  } catch {
-    return "";
-  }
 }
 
 export function TaskDetailDrawer({
@@ -102,6 +80,7 @@ export function TaskDetailDrawer({
   onRequestUnlock,
   onMutated,
 }: Props) {
+  const { t, locale } = useTranslation();
   const [detail, setDetail] = useState<TaskDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
@@ -115,22 +94,17 @@ export function TaskDetailDrawer({
     setLoading(true);
     setErr("");
     try {
-      const resp = await client.rpc<TaskDetailResponse>(machineId, "get_task_detail", {
+      const resp = await client.rpc<TaskDetailResponse>(machineId, ActionGetTaskDetail, {
         task_id: taskId,
       });
       if (seq !== reqSeqRef.current) return;
-      if (resp.error) {
-        setErr(resp.error.message);
-      } else if (resp.payload) {
-        setDetail(resp.payload);
-      }
+      if (resp.error) setErr(resp.error.message);
+      else if (resp.payload) setDetail(resp.payload);
     } catch (e) {
       if (seq !== reqSeqRef.current) return;
-      setErr(e instanceof Error ? e.message : "Failed to load task detail");
+      setErr(e instanceof Error ? e.message : t("tasks.detail.loadFailed"));
     } finally {
-      if (seq === reqSeqRef.current) {
-        setLoading(false);
-      }
+      if (seq === reqSeqRef.current) setLoading(false);
     }
   };
 
@@ -156,7 +130,7 @@ export function TaskDetailDrawer({
       await loadDetail();
       onMutated();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : "Action failed");
+      setErr(e instanceof Error ? e.message : t("tasks.detail.actionFailed"));
     } finally {
       setBusy(false);
     }
@@ -171,251 +145,193 @@ export function TaskDetailDrawer({
   const gateEvents = (detail?.events ?? []).filter((e) => e.kind === "gate");
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-xs"
-      onClick={onClose}
-    >
+    <div className="fixed inset-0 z-50 flex justify-end bg-overlay" onClick={onClose}>
       <div
         role="dialog"
-        aria-label="Task detail"
+        aria-label={t("tasks.detail.dialogAria")}
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl h-full bg-[#0E1016] border-l border-white/[0.08] flex flex-col overflow-hidden shadow-2xl"
+        className="w-full max-w-2xl h-full bg-surface border-l border-line flex flex-col overflow-hidden shadow-2xl"
       >
-        {/* Header */}
-        <div className="px-4 py-3 border-b border-white/[0.07] flex items-center justify-between gap-2 shrink-0 bg-[#0B0D12]">
+        <div className="px-3 sm:px-4 py-2.5 sm:py-3 border-b border-line-subtle flex items-center justify-between gap-2 shrink-0 bg-surface-subtle">
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
-              <span className="font-mono text-[11px] text-zinc-400">{taskId}</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono text-[11px] text-fg-muted">{taskId}</span>
               {detail && (
                 <span
                   className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium ${statusBadgeClass(
                     detail.task.status
                   )}`}
                 >
-                  {detail.task.status}
+                  {formatTaskStatus(detail.task.status, locale)}
                 </span>
               )}
               {detail && (
-                <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-300">
+                <span className="rounded border border-line-subtle bg-elevated px-1.5 py-0.5 font-mono text-[10.5px] text-fg-secondary">
                   {detail.task.type}
                 </span>
               )}
+              {detail && <TaskGroupBadge taskGroupId={detail.task.task_group_id} />}
             </div>
-            <h2 className="text-sm font-semibold text-zinc-100 truncate mt-0.5">
-              {detail?.task.title ?? "Loading task..."}
+            <h2 className="text-sm font-semibold text-fg truncate mt-0.5">
+              {detail?.task.title ?? t("tasks.detail.loadingTitle")}
             </h2>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
             {latestSessionRun && (
+              <Tooltip content={t("tasks.detail.openBotSession")} side="bottom">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenBotSession({
+                      machineId,
+                      agentType: latestSessionRun.agent_type,
+                      sessionId: latestSessionRun.session_id!,
+                      projectPath:
+                        latestSessionRun.worktree_path || detail?.task.project_root || "",
+                      title: `${detail?.task.assigned_bot_id || t("tasks.detail.botFallbackName")} · ${detail?.task.title || taskId}`,
+                      status: deriveBotSessionStatus(latestSessionRun.status, detail?.task.status),
+                    })
+                  }
+                  aria-label={t("tasks.detail.openBotSession")}
+                  className="h-7 inline-flex items-center gap-1 rounded-md border border-accent-line bg-accent-subtle hover:opacity-90 px-2 sm:px-2.5 text-xs font-medium text-accent-text transition"
+                >
+                  <ExternalLink className="h-3 w-3 shrink-0" />
+                  <span className="sm:hidden">{t("tasks.detail.sessionShort")}</span>
+                  <span className="hidden sm:inline">{t("tasks.detail.openBotSession")}</span>
+                </button>
+              </Tooltip>
+            )}
+            <Tooltip content={t("tasks.detail.closeAria")} side="bottom">
               <button
                 type="button"
-                onClick={() =>
-                  onOpenBotSession({
-                    machineId,
-                    agentType: latestSessionRun.agent_type,
-                    sessionId: latestSessionRun.session_id!,
-                    projectPath:
-                      latestSessionRun.worktree_path || detail?.task.project_root || "",
-                    title: `${detail?.task.assigned_bot_id || "Bot"} · ${detail?.task.title || taskId}`,
-                  })
-                }
-                className="h-7 inline-flex items-center gap-1 rounded-md border border-indigo-400/30 bg-indigo-500/15 hover:bg-indigo-500/25 px-2.5 text-xs font-medium text-indigo-200 transition"
+                onClick={onClose}
+                aria-label={t("tasks.detail.closeAria")}
+                className="h-7 w-7 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg"
               >
-                <ExternalLink className="h-3 w-3" />
-                <span>Open Bot Session</span>
+                <X className="h-4 w-4" />
               </button>
-            )}
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close task detail"
-              className="h-7 w-7 inline-flex items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-100"
-            >
-              <X className="h-4 w-4" />
-            </button>
+            </Tooltip>
           </div>
         </div>
 
-        {/* Body */}
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
           {err && (
-            <div className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+            <div className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger">
               {err}
             </div>
           )}
 
           {loading && !detail && (
-            <div className="text-xs text-zinc-500 py-8 text-center">Loading task details...</div>
+            <div className="text-xs text-fg-muted py-8 text-center">
+              {t("tasks.detail.loadingBody")}
+            </div>
           )}
 
           {detail && (
             <>
-              {/* Open Needs You Asks */}
-              {openAsks.length > 0 && (
-                <div className="space-y-2">
-                  {openAsks.map((ask) => (
-                    <div
-                      key={ask.id}
-                      className="rounded-xl border border-amber-500/35 bg-amber-950/20 p-3 space-y-2.5"
-                    >
-                      <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
-                        <ShieldAlert className="h-4 w-4 text-amber-400 shrink-0" />
-                        <span>Needs You ({ask.kind})</span>
-                      </div>
-                      <p className="text-xs text-zinc-200 whitespace-pre-wrap">{ask.prompt}</p>
-                      <input
-                        type="text"
-                        placeholder="Optional feedback note..."
-                        value={noteByAsk[ask.id] ?? ""}
-                        onChange={(e) =>
-                          setNoteByAsk((prev) => ({ ...prev, [ask.id]: e.target.value }))
-                        }
-                        className="w-full rounded-lg border border-white/[0.08] bg-[#0B0D12] px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-amber-400/50"
-                      />
-                      <div className="flex flex-wrap gap-2">
-                        {ask.kind === "gate_exhausted" ? (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void sendSigned("resolve_task_ask", {
-                                ask_id: ask.id,
-                                decision: "retry",
-                                note: noteByAsk[ask.id] ?? "",
-                              })
-                            }
-                            className="h-7 rounded-md bg-emerald-600 hover:bg-emerald-500 px-3 text-xs font-medium text-white disabled:opacity-50"
-                          >
-                            Retry Task
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void sendSigned("resolve_task_ask", {
-                                ask_id: ask.id,
-                                decision: ask.kind === "human_finish" ? "acknowledge" : "approve",
-                                note: noteByAsk[ask.id] ?? "",
-                              })
-                            }
-                            className="h-7 rounded-md bg-emerald-600 hover:bg-emerald-500 px-3 text-xs font-medium text-white disabled:opacity-50"
-                          >
-                            {ask.kind === "human_finish" ? "Acknowledge" : "Approve"}
-                          </button>
-                        )}
-                        {(ask.kind === "approval_complete" || ask.kind === "bot_question") && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              void sendSigned("resolve_task_ask", {
-                                ask_id: ask.id,
-                                decision: "reject",
-                                note: noteByAsk[ask.id] ?? "",
-                              })
-                            }
-                            className="h-7 rounded-md border border-amber-500/35 bg-amber-500/15 hover:bg-amber-500/25 px-3 text-xs font-medium text-amber-200 disabled:opacity-50"
-                          >
-                            {ask.kind === "approval_complete" ? "Reject & Retry" : "Reject"}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void sendSigned("resolve_task_ask", {
-                              ask_id: ask.id,
-                              decision: "cancel",
-                              note: noteByAsk[ask.id] ?? "",
-                            })
-                          }
-                          className="h-7 rounded-md border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-3 text-xs font-medium text-rose-200 disabled:opacity-50"
-                        >
-                          Cancel Task
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
+              {renderTaskDetailOpenAsks({
+                t,
+                locale,
+                openAsks,
+                busy,
+                noteByAsk,
+                onNoteChange: (askId, val) =>
+                  setNoteByAsk((prev) => ({ ...prev, [askId]: val })),
+                onSendSigned: (action, payload) => void sendSigned(action, payload),
+              })}
 
-              {/* Decision Summary Card */}
-              <div className="rounded-xl border border-white/[0.07] bg-[#13161F] p-3.5 space-y-3">
+              <TaskDetailWaitingCallout task={detail.task} />
+
+              <div className="rounded-xl border border-line-subtle bg-elevated p-3.5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-300">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-fg-secondary">
                     <span className="inline-flex items-center gap-1">
-                      <Bot className="h-3.5 w-3.5 text-zinc-400" />
-                      <strong>{detail.task.assigned_bot_id || detail.task.target_bot_id || "Unassigned"}</strong>
+                      <Bot className="h-3.5 w-3.5 text-fg-muted" />
+                      <strong>
+                        {detail.task.assigned_bot_id ||
+                          detail.task.target_bot_id ||
+                          t("tasks.detail.unassigned")}
+                      </strong>
                     </span>
                     {detail.task.assigned_cli && (
-                      <span className="font-mono text-[11px] text-zinc-400">
+                      <span className="font-mono text-[11px] text-fg-muted">
                         ({detail.task.assigned_cli})
                       </span>
                     )}
                     {detail.task.branch_name && (
-                      <span className="inline-flex items-center gap-1 rounded bg-white/[0.05] px-1.5 py-0.5 font-mono text-[11px] text-sky-300">
+                      <span className="inline-flex items-center gap-1 rounded border border-line-subtle bg-surface px-1.5 py-0.5 font-mono text-[11px] text-info">
                         <GitBranch className="h-3 w-3" />
                         {detail.task.branch_name}
                       </span>
                     )}
                   </div>
                   <div className="flex items-center gap-1.5">
-                    {detail.task.status !== "running" &&
-                      detail.task.status !== "gate_checking" &&
-                      detail.task.type !== "finish" &&
-                      detail.runs.some((r) => Boolean(r.session_id)) && (
+                    {detail.task.status === "ready" && detail.task.type !== "finish" && (
+                      <span
+                        title={
+                          formatWaitingReason(detail.task.waiting_reason, locale)?.label ??
+                          t("tasks.detail.queuedTitle")
+                        }
+                        className="h-6 inline-flex items-center gap-1 rounded border border-accent-line bg-accent-subtle px-2 text-[11px] font-medium text-accent-text"
+                      >
+                        <Clock className="h-3 w-3" />
+                        {t("tasks.detail.queued")}
+                      </span>
+                    )}
+                    {canResumeTask(detail.task.status, detail.task.type, detail.runs) && (
+                      <Tooltip content={t("tasks.detail.resumeTitle")} side="bottom">
                         <button
                           type="button"
                           disabled={busy}
-                          title="Continue in the same session and worktree"
-                          onClick={() =>
-                            void sendSigned("resume_task", { task_id: detail.task.id })
-                          }
-                          className="h-6 inline-flex items-center gap-1 rounded border border-emerald-500/30 bg-emerald-500/15 hover:bg-emerald-500/25 px-2 text-[11px] font-medium text-emerald-200 disabled:opacity-50"
+                          onClick={() => void sendSigned("resume_task", { task_id: detail.task.id })}
+                          className="h-6 inline-flex items-center gap-1 rounded border border-success-line bg-success-subtle hover:opacity-90 px-2 text-[11px] font-medium text-success disabled:opacity-50"
                         >
                           <Play className="h-3 w-3" />
-                          Resume
+                          {t("tasks.detail.resume")}
                         </button>
-                      )}
+                      </Tooltip>
+                    )}
                     {detail.task.status !== "running" &&
                       detail.task.status !== "gate_checking" &&
                       detail.task.type !== "finish" && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          title="Start a clean retry with a fresh session and worktree"
-                          onClick={() =>
-                            void sendSigned("retry_task", { task_id: detail.task.id })
-                          }
-                          className="h-6 inline-flex items-center gap-1 rounded border border-white/[0.1] bg-white/[0.04] hover:bg-white/[0.08] px-2 text-[11px] text-zinc-200 disabled:opacity-50"
-                        >
-                          <RotateCcw className="h-3 w-3" />
-                          Retry
-                        </button>
+                        <Tooltip content={t("tasks.detail.retryTitle")} side="bottom">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void sendSigned("retry_task", { task_id: detail.task.id })
+                            }
+                            className="h-6 inline-flex items-center gap-1 rounded border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary disabled:opacity-50"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            {t("common.retry")}
+                          </button>
+                        </Tooltip>
                       )}
                     {detail.task.status !== "completed" &&
                       detail.task.status !== "cancelled" && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() =>
-                            void sendSigned("cancel_task", {
-                              task_id: detail.task.id,
-                              reason: "Cancelled by owner",
-                            })
-                          }
-                          className="h-6 inline-flex items-center gap-1 rounded border border-rose-500/25 bg-rose-500/10 hover:bg-rose-500/20 px-2 text-[11px] text-rose-200"
-                        >
-                          <XCircle className="h-3 w-3" />
-                          Cancel
-                        </button>
+                        <Tooltip content={t("tasks.detail.cancelTooltip")} side="bottom">
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              void sendSigned("cancel_task", {
+                                task_id: detail.task.id,
+                                reason: "Cancelled by owner",
+                              })
+                            }
+                            className="h-6 inline-flex items-center gap-1 rounded border border-danger-line bg-danger-subtle hover:opacity-90 px-2 text-[11px] text-danger"
+                          >
+                            <XCircle className="h-3 w-3" />
+                            {t("common.cancel")}
+                          </button>
+                        </Tooltip>
                       )}
                   </div>
                 </div>
 
                 {detail.task.result_summary && (
-                  <div className="rounded-lg bg-emerald-950/20 border border-emerald-500/20 px-3 py-2 text-xs text-emerald-100 whitespace-pre-wrap">
+                  <div className="rounded-lg bg-success-subtle border border-success-line px-3 py-2 text-xs text-success whitespace-pre-wrap">
                     {detail.task.result_summary}
                   </div>
                 )}
@@ -435,15 +351,15 @@ export function TaskDetailDrawer({
                       return (
                         <span
                           key={k}
-                          className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 text-[11px] text-zinc-200"
+                          className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-0.5 text-[11px] text-fg"
                         >
-                          <span className="text-zinc-500">{k}:</span>
+                          <span className="text-fg-muted">{k}:</span>
                           {safeHref ? (
                             <a
                               href={safeHref}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="text-indigo-300 underline"
+                              className="text-accent-text underline"
                             >
                               {v}
                             </a>
@@ -457,19 +373,24 @@ export function TaskDetailDrawer({
                 )}
 
                 {gateEvents.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5 pt-1 border-t border-white/[0.05]">
+                  <div className="flex flex-wrap gap-1.5 pt-1 border-t border-line-subtle">
                     {gateEvents.map((g) => {
-                      const passed = g.summary.toLowerCase().includes("passed");
+                      const gateStatus = classifyGateEvent(g);
+                      const badgeClass =
+                        gateStatus === "skipped"
+                          ? "border-info-line bg-info-subtle text-info"
+                          : gateStatus === "passed"
+                            ? "border-success-line bg-success-subtle text-success"
+                            : "border-danger-line bg-danger-subtle text-danger";
                       return (
                         <span
                           key={g.id}
-                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] ${
-                            passed
-                              ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-300"
-                              : "border-rose-500/25 bg-rose-500/10 text-rose-300"
-                          }`}
+                          data-gate-status={gateStatus}
+                          className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] ${badgeClass}`}
                         >
-                          {passed ? (
+                          {gateStatus === "skipped" ? (
+                            <Clock className="h-3 w-3" />
+                          ) : gateStatus === "passed" ? (
                             <CheckCircle2 className="h-3 w-3" />
                           ) : (
                             <XCircle className="h-3 w-3" />
@@ -482,28 +403,27 @@ export function TaskDetailDrawer({
                 )}
 
                 {detail.fields && Object.keys(detail.fields).length > 0 && (
-                  <div className="text-[11px] text-zinc-400 space-y-1 pt-1 border-t border-white/[0.05]">
-                    <div className="font-medium text-zinc-500 uppercase tracking-wider text-[10px]">
-                      Structured Fields
+                  <div className="text-[11px] text-fg-muted space-y-1 pt-1 border-t border-line-subtle">
+                    <div className="font-medium text-fg-muted uppercase tracking-wider text-[10px]">
+                      {t("tasks.detail.structuredFields")}
                     </div>
-                    <pre className="font-mono text-[11px] text-zinc-300 bg-[#0B0D12] rounded-lg p-2 overflow-x-auto">
+                    <pre className="font-mono text-[11px] text-code-fg bg-code border border-line-subtle rounded-lg p-2 overflow-x-auto">
                       {JSON.stringify(detail.fields, null, 2)}
                     </pre>
                   </div>
                 )}
 
                 {detail.body_md && (
-                  <div className="text-xs text-zinc-300 whitespace-pre-wrap pt-1 border-t border-white/[0.05]">
+                  <div className="text-xs text-fg-secondary whitespace-pre-wrap pt-1 border-t border-line-subtle">
                     {detail.body_md}
                   </div>
                 )}
               </div>
 
-              {/* Downstream Children */}
               {detail.children && detail.children.length > 0 && (
                 <div className="space-y-1.5">
-                  <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-                    Downstream Tasks ({detail.children.length})
+                  <div className="text-[11px] font-medium uppercase tracking-wider text-fg-muted">
+                    {t("tasks.detail.downstreamTasks", { count: detail.children.length })}
                   </div>
                   <div className="space-y-1">
                     {detail.children.map((ch) => (
@@ -511,19 +431,19 @@ export function TaskDetailDrawer({
                         key={ch.id}
                         type="button"
                         onClick={() => onSelectTask(ch.id)}
-                        className="w-full flex items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#13161F] hover:bg-white/[0.05] px-3 py-2 text-left text-xs transition"
+                        className="w-full flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-elevated hover:bg-hover px-3 py-2 text-left text-xs transition"
                       >
                         <span className="flex items-center gap-2 min-w-0">
-                          <Play className="h-3 w-3 text-violet-400 shrink-0" />
-                          <span className="font-mono text-[11px] text-zinc-400">{ch.type}</span>
-                          <span className="text-zinc-200 truncate">{ch.title}</span>
+                          <Play className="h-3 w-3 text-accent-text shrink-0" />
+                          <span className="font-mono text-[11px] text-fg-muted">{ch.type}</span>
+                          <span className="text-fg truncate">{ch.title}</span>
                         </span>
                         <span
                           className={`rounded border px-1.5 py-0.5 text-[10px] ${statusBadgeClass(
                             ch.status
                           )}`}
                         >
-                          {ch.status}
+                          {formatTaskStatus(ch.status, locale)}
                         </span>
                       </button>
                     ))}
@@ -531,64 +451,14 @@ export function TaskDetailDrawer({
                 </div>
               )}
 
-              {/* Compact Behavior Audit Timeline */}
-              <div className="space-y-2">
-                <div className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
-                  Behavior Audit Timeline ({detail.events.length})
-                </div>
-                {detail.events.length === 0 ? (
-                  <div className="text-xs text-zinc-500 py-3">No events recorded yet.</div>
-                ) : (
-                  <div className="space-y-1.5">
-                    {detail.events.map((ev: TaskEventItem) => {
-                      const hasDetail = ev.detail && Object.keys(ev.detail).length > 0;
-                      const isExpanded = Boolean(expandedEventIds[ev.id]);
-                      return (
-                        <div
-                          key={ev.id}
-                          className="rounded-lg border border-white/[0.06] bg-[#12151E] px-3 py-2 text-xs"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="flex items-start gap-2 min-w-0">
-                              <span className="mt-0.5">{eventIcon(ev.kind)}</span>
-                              <div className="min-w-0">
-                                <span className="font-mono text-[10px] uppercase text-zinc-500 mr-1.5">
-                                  {ev.kind}
-                                </span>
-                                <span className="text-zinc-200 break-words">{ev.summary}</span>
-                              </div>
-                            </div>
-                            <span className="text-[10.5px] text-zinc-500 tabular-nums shrink-0">
-                              {formatTime(ev.created_at)}
-                            </span>
-                          </div>
-                          {hasDetail && (
-                            <div className="mt-1 pl-5">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedEventIds((prev) => ({
-                                    ...prev,
-                                    [ev.id]: !prev[ev.id],
-                                  }))
-                                }
-                                className="text-[10.5px] text-zinc-400 hover:text-zinc-200 underline"
-                              >
-                                {isExpanded ? "Hide detail" : "Show detail"}
-                              </button>
-                              {isExpanded && (
-                                <pre className="mt-1 font-mono text-[10.5px] text-zinc-300 bg-[#0A0C10] rounded p-2 overflow-x-auto max-h-48">
-                                  {JSON.stringify(ev.detail, null, 2)}
-                                </pre>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
+              {renderTaskDetailAuditTimeline({
+                t,
+                locale,
+                events: detail.events,
+                expandedEventIds,
+                onToggleExpand: (eventId) =>
+                  setExpandedEventIds((prev) => ({ ...prev, [eventId]: !prev[eventId] })),
+              })}
             </>
           )}
         </div>

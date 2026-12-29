@@ -1,4 +1,6 @@
-import type { SessionSummary } from "@actrls/protocol";
+import type { SessionSummary } from "@hydra/protocol";
+import { formatRelativeTimeCompact, type Locale } from "../i18n/index.js";
+import { shortenHomePath } from "../utils/pathUtils.js";
 
 export const ACTIVE_WINDOW_DAYS = 30;
 export const ACTIVE_WINDOW_SEC = ACTIVE_WINDOW_DAYS * 24 * 60 * 60;
@@ -10,12 +12,12 @@ export function sessionCompositeKey(
 }
 
 export function recencyTimestamp(s: SessionSummary): number {
-  return Math.max(s.last_completed_at ?? 0, s.running_since ?? 0);
+  return Math.max(s.last_completed_at ?? 0, s.running_since ?? 0, s.last_error_at ?? 0);
 }
 
 /**
  * Returns true if the session should appear in the default active lists:
- * pinned, running, waiting_input, unread, or active within the last 30 days.
+ * pinned, running, waiting_input, error, unread, or active within the last 30 days.
  */
 export function isSessionActiveInWindow(
   s: SessionSummary,
@@ -26,6 +28,7 @@ export function isSessionActiveInWindow(
     s.pinned ||
     s.status === "running" ||
     s.status === "waiting_input" ||
+    s.status === "error" ||
     s.has_unread
   ) {
     return true;
@@ -36,10 +39,11 @@ export function isSessionActiveInWindow(
 
 function priorityRank(s: SessionSummary): number {
   if (s.status === "waiting_input") return 0;
-  if (s.has_unread && s.status === "idle") return 1;
-  if (s.status === "running") return 2;
-  if (s.has_unread) return 3;
-  return 4;
+  if (s.status === "error") return 1;
+  if (s.has_unread && s.status === "idle") return 2;
+  if (s.status === "running") return 3;
+  if (s.has_unread) return 4;
+  return 5;
 }
 
 export function sortSessionsByPriority(list: SessionSummary[]): SessionSummary[] {
@@ -65,20 +69,46 @@ export function sortSessionsByRecency(list: SessionSummary[]): SessionSummary[] 
 
 /**
  * Actionable Inbox contains ONLY human-initiated (non-automated) sessions
- * that need input, have unread replies, or are actively running.
+ * that need input, encountered an error, have unread replies, or are actively running.
  */
 export function filterActionableInbox(list: SessionSummary[]): SessionSummary[] {
   return sortSessionsByPriority(
     list.filter(
       (s) =>
+        !s.is_bot &&
         !s.is_automated &&
-        (s.has_unread || s.status === "running" || s.status === "waiting_input")
+        (s.has_unread ||
+          s.status === "running" ||
+          s.status === "waiting_input" ||
+          s.status === "error")
     )
   );
 }
 
 export function filterPinnedSessions(list: SessionSummary[]): SessionSummary[] {
-  return sortSessionsByRecency(list.filter((s) => Boolean(s.pinned)));
+  return sortSessionsByRecency(list.filter((s) => !s.is_bot && Boolean(s.pinned)));
+}
+
+/**
+ * Counts human sessions requiring attention per machine for machine-selector badges:
+ * unread idle replies, waiting_input prompts, and errors (never actively running turns).
+ */
+export function countUnreadByMachine(
+  sessions: readonly SessionSummary[]
+): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const s of sessions) {
+    if (
+      !s.is_bot &&
+      !s.is_automated &&
+      ((s.status === "idle" && s.has_unread) ||
+        s.status === "waiting_input" ||
+        s.status === "error")
+    ) {
+      counts[s.machine_id] = (counts[s.machine_id] ?? 0) + 1;
+    }
+  }
+  return counts;
 }
 
 export interface ProjectGroup {
@@ -99,6 +129,7 @@ export interface ProjectGroup {
   unreadCount: number;
   runningCount: number;
   waitingCount: number;
+  errorCount: number;
   latestActivityAt: number;
 }
 
@@ -111,7 +142,7 @@ export function groupProjectsForMachine(
 ): ProjectGroup[] {
   const byProject = new Map<string, SessionSummary[]>();
   for (const s of sessions) {
-    if (s.machine_id !== machineId) continue;
+    if (s.machine_id !== machineId || s.is_bot) continue;
     const arr = byProject.get(s.project_id) ?? [];
     arr.push(s);
     byProject.set(s.project_id, arr);
@@ -146,9 +177,10 @@ export function groupProjectsForMachine(
       recentActiveSessions: activeHuman.slice(0, recentLimit),
       isInactive,
       agents,
-      unreadCount: human.filter((s) => s.has_unread).length,
+      unreadCount: human.filter((s) => s.has_unread && s.status === "idle").length,
       runningCount: human.filter((s) => s.status === "running").length,
       waitingCount: human.filter((s) => s.status === "waiting_input").length,
+      errorCount: human.filter((s) => s.status === "error").length,
       latestActivityAt: human.length > 0 ? recencyTimestamp(human[0]) : 0,
     });
   }
@@ -199,6 +231,9 @@ export function filterProjectSessions(
     if (s.machine_id !== opts.machineId || s.project_id !== opts.projectId) {
       return false;
     }
+    if (s.is_bot) {
+      return false;
+    }
     if (!opts.showAutomated && s.is_automated) {
       return false;
     }
@@ -222,25 +257,14 @@ export function filterProjectSessions(
   });
 }
 
-export function formatRelativeTime(unixSec: number | undefined, nowMs = Date.now()): string {
-  if (!unixSec || unixSec <= 0) return "";
-  const diffSec = Math.max(0, Math.floor(nowMs / 1000) - unixSec);
-  if (diffSec < 60) return "now";
-  const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h`;
-  const days = Math.floor(hrs / 24);
-  if (days < 30) return `${days}d`;
-  const months = Math.floor(days / 30);
-  return `${months}mo`;
+export function formatRelativeTime(
+  unixSec: number | undefined,
+  nowMs = Date.now(),
+  locale: Locale = "en"
+): string {
+  return formatRelativeTimeCompact(unixSec, locale, nowMs);
 }
 
 export function shortenPath(fullPath: string): string {
-  if (!fullPath) return "";
-  const homeMatch = fullPath.match(/^\/(?:Users|home)\/[^/]+(\/.*)?$/);
-  if (homeMatch) {
-    return `~${homeMatch[1] || ""}`;
-  }
-  return fullPath;
+  return shortenHomePath(fullPath);
 }

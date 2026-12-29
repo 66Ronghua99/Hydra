@@ -1,27 +1,44 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, Plus, Server, Shield, ShieldOff } from "lucide-react";
-import type { MachineInfo } from "@actrls/protocol";
+import { Check, ChevronDown, Plus, Server, Settings, Shield, ShieldOff, Users } from "lucide-react";
+import type { MachineInfo } from "@hydra/protocol";
+import { Tooltip } from "./Tooltip.js";
+import { useTranslation } from "../i18n/index.js";
+
+const EMPTY_COUNTS: Record<string, number> = {};
 
 interface Props {
   machines: MachineInfo[];
   activeMachine: MachineInfo | null;
   unreadByMachine: Record<string, number>;
+  tasksNeedsYouByMachine?: Record<string, number>;
+  coworkersNeedsBossByMachine?: Record<string, number>;
   onSelectMachine: (machineId: string) => void;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
   onOpenAddMachine: () => void;
+  onOpenSettings?: () => void;
+  skillsNeedsUpdate?: boolean;
+  releaseUpdateAvailable?: boolean;
   compact?: boolean;
+  defaultOpen?: boolean;
 }
 
 export function GlobalMachineSelector({
   machines,
   activeMachine,
   unreadByMachine,
+  tasksNeedsYouByMachine = EMPTY_COUNTS,
+  coworkersNeedsBossByMachine = EMPTY_COUNTS,
   onSelectMachine,
   onToggleMode,
   onOpenAddMachine,
+  onOpenSettings,
+  skillsNeedsUpdate = false,
+  releaseUpdateAvailable = false,
   compact = false,
+  defaultOpen = false,
 }: Props) {
-  const [open, setOpen] = useState(false);
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(defaultOpen);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -101,82 +118,195 @@ export function GlobalMachineSelector({
     return sum;
   }, [machines, activeMachine, unreadByMachine]);
 
+  const otherTasksNeedsYouCount = useMemo(() => {
+    let sum = 0;
+    for (const m of machines) {
+      if (m.machine_id !== activeMachine?.machine_id) {
+        sum += tasksNeedsYouByMachine[m.machine_id] ?? 0;
+      }
+    }
+    return sum;
+  }, [machines, activeMachine, tasksNeedsYouByMachine]);
+
+  const otherCoworkersNeedsBossCount = useMemo(() => {
+    let sum = 0;
+    for (const m of machines) {
+      if (m.machine_id !== activeMachine?.machine_id) {
+        sum += coworkersNeedsBossByMachine[m.machine_id] ?? 0;
+      }
+    }
+    return sum;
+  }, [machines, activeMachine, coworkersNeedsBossByMachine]);
+
+  const otherAttentionCount = otherTasksNeedsYouCount + otherCoworkersNeedsBossCount;
+  const otherAttentionLabel =
+    otherTasksNeedsYouCount > 0 && otherCoworkersNeedsBossCount > 0
+      ? t("machine.otherTasksAndCoworkersNeedsAttention", {
+          tasksCount: otherTasksNeedsYouCount,
+          coworkersCount: otherCoworkersNeedsBossCount,
+        })
+      : otherTasksNeedsYouCount > 0
+        ? t("machine.otherTasksNeedsYou", { count: otherTasksNeedsYouCount })
+        : otherCoworkersNeedsBossCount > 0
+          ? t("machine.otherCoworkersNeedsAttention", { count: otherCoworkersNeedsBossCount })
+          : "";
+
   const isRO = activeMachine?.mode === "readonly";
+  const showSkillsDot = Boolean(skillsNeedsUpdate && activeMachine?.online);
+  const showUpdateDot = showSkillsDot || Boolean(releaseUpdateAvailable);
+
+  const settingsTitle =
+    showSkillsDot && releaseUpdateAvailable
+      ? t("machine.settingsBothUpdates")
+      : releaseUpdateAvailable
+      ? t("machine.settingsSystemUpdate")
+      : showSkillsDot
+      ? t("machine.settingsSkillsUpdate")
+      : t("nav.settings");
+
+  const machineStatusLabel = !activeMachine?.online
+    ? t("machine.statusOffline")
+    : isRO
+      ? t("machine.statusOnlineReadOnly")
+      : t("machine.statusOnlineControl");
+  const baseSelectorTooltip = activeMachine
+    ? t("machine.selectorTooltip", {
+        name: activeMachine.name,
+        status: machineStatusLabel,
+      })
+    : t("machine.selectAria");
+  const machineSelectorTooltip = otherAttentionLabel
+    ? `${baseSelectorTooltip} · ${otherAttentionLabel}`
+    : baseSelectorTooltip;
+
+  const settingsButton = onOpenSettings ? (
+    <Tooltip content={settingsTitle} side="bottom">
+      <button
+        type="button"
+        data-tour="hub-settings-btn"
+        onClick={onOpenSettings}
+        aria-label={t("nav.settings")}
+        className={`relative shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border border-line bg-surface text-fg-muted hover:bg-elevated hover:text-fg text-[11px] font-medium transition ${
+          compact ? "h-7 w-7 sm:h-8 sm:w-8" : "h-7 px-2"
+        }`}
+      >
+        <Settings className="h-3.5 w-3.5" />
+        {!compact && <span className="hidden xl:inline">{t("nav.settings")}</span>}
+        {showUpdateDot && (
+          <>
+            <span
+              data-testid="settings-update-dot"
+              aria-hidden="true"
+              className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warning-solid ring-2 ring-surface-subtle"
+            />
+            <span className="sr-only">{settingsTitle}</span>
+          </>
+        )}
+      </button>
+    </Tooltip>
+  ) : null;
 
   if (machines.length === 0) {
     return (
-      <button
-        type="button"
-        onClick={onOpenAddMachine}
-        className={`inline-flex items-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.04] hover:bg-white/[0.08] px-2.5 text-xs font-medium text-zinc-200 transition shrink-0 ${
-          compact ? "h-8" : "h-7"
-        }`}
-      >
-        <Plus className="h-3.5 w-3.5" />
-        <span>Add Machine</span>
-      </button>
+      <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+        <Tooltip content={t("nav.enrollNewMachine")} side="bottom">
+          <button
+            type="button"
+            data-tour="hub-machine-switcher"
+            onClick={onOpenAddMachine}
+            className={`inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-elevated text-xs font-medium text-fg-secondary hover:text-fg transition shrink-0 ${
+              compact ? "h-7 sm:h-8 px-2 sm:px-2.5" : "h-7 px-2.5"
+            }`}
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>{t("nav.addMachine")}</span>
+          </button>
+        </Tooltip>
+        {settingsButton}
+      </div>
     );
   }
 
   return (
-    <div className="flex items-center gap-1.5 min-w-0">
-      <div ref={containerRef} className="relative min-w-0">
-        <button
-          ref={triggerRef}
-          type="button"
-          onClick={() => setOpen((v) => !v)}
-          aria-haspopup="menu"
-          aria-expanded={open}
-          aria-label="Select active machine"
-          className={`inline-flex items-center gap-1.5 rounded-lg border border-white/[0.08] bg-[#13161E] hover:bg-[#191D28] text-xs text-zinc-100 transition min-w-0 ${
-            compact ? "h-8 px-2 max-w-[165px]" : "h-7 px-2.5 max-w-[260px]"
-          }`}
-        >
+    <div
+      className={`flex items-center gap-1 sm:gap-1.5 min-w-0 ${compact ? "flex-1" : ""}`}
+    >
+      <div
+        ref={containerRef}
+        className={`relative min-w-0 ${compact ? "flex-1 max-w-[165px]" : "max-w-[260px]"}`}
+      >
+        <Tooltip content={machineSelectorTooltip} side="bottom" disabled={open}>
+          <button
+            ref={triggerRef}
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            aria-haspopup="menu"
+            aria-expanded={open}
+            aria-label={t("machine.selectAria")}
+            className={`w-full max-w-full overflow-hidden inline-flex items-center gap-1 sm:gap-1.5 rounded-lg border border-line bg-surface hover:bg-elevated text-xs text-fg transition min-w-0 ${
+              compact ? "h-7 sm:h-8 px-1.5 sm:px-2" : "h-7 px-2.5"
+            }`}
+            data-tour="hub-machine-switcher"
+          >
           <span
             className={`h-2 w-2 rounded-full shrink-0 ${
-              activeMachine?.online ? "bg-emerald-400" : "bg-zinc-600"
+              activeMachine?.online ? "bg-success-solid" : "bg-fg-faint"
             }`}
           />
-          {!compact && <Server className="h-3 w-3 text-zinc-500 shrink-0" />}
-          <span className="truncate font-medium">
-            {activeMachine?.name ?? "Select machine"}
+          {!compact && <Server className="h-3 w-3 text-fg-muted shrink-0" />}
+          <span className={`truncate font-medium min-w-0 ${compact ? "flex-1 text-left" : ""}`}>
+            {activeMachine?.name ?? t("machine.selectPlaceholder")}
           </span>
           {!compact && activeMachine?.os && (
-            <span className="text-[10px] text-zinc-500 shrink-0 hidden sm:inline">
+            <span className="text-[10px] text-fg-muted shrink-0 hidden sm:inline">
               {activeMachine.os}
             </span>
           )}
           {!activeMachine?.online && (
-            <span className="text-[10px] text-zinc-500 shrink-0 hidden sm:inline">offline</span>
+            <span className="text-[10px] text-fg-muted shrink-0 hidden sm:inline">
+              {t("common.offline")}
+            </span>
+          )}
+          {otherAttentionCount > 0 && (
+            <>
+              <span
+                data-testid="other-machine-needs-you-dot"
+                title={otherAttentionLabel}
+                aria-hidden="true"
+                className="h-1.5 w-1.5 rounded-full bg-warning-solid shrink-0"
+              />
+              <span className="sr-only">{otherAttentionLabel}</span>
+            </>
           )}
           {otherUnreadCount > 0 && (
             <>
               <span
-                title={`${otherUnreadCount} unread on other machine(s)`}
+                title={t("machine.otherUnread", { count: otherUnreadCount })}
                 aria-hidden="true"
-                className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0"
+                className="h-1.5 w-1.5 rounded-full bg-success-solid shrink-0"
               />
               <span className="sr-only">
-                {otherUnreadCount} unread on other machine(s)
+                {t("machine.otherUnread", { count: otherUnreadCount })}
               </span>
             </>
           )}
-          <ChevronDown className="h-3.5 w-3.5 text-zinc-500 shrink-0" />
+          <ChevronDown className="h-3.5 w-3.5 text-fg-muted shrink-0" />
         </button>
+        </Tooltip>
 
         {open && (
           <div
             ref={menuRef}
             role="menu"
-            aria-label="Machines"
-            className={`absolute left-0 z-50 mt-1.5 w-64 max-h-[calc(100dvh-4rem)] flex flex-col rounded-xl border border-white/[0.09] bg-[#111318] p-1.5 shadow-2xl ${
-              compact ? "top-8" : "top-7"
+            aria-label={t("machine.menuAria")}
+            className={`absolute left-0 z-50 mt-1.5 w-64 max-w-[calc(100vw-1.5rem)] max-h-[calc(100dvh-4rem)] flex flex-col rounded-xl border border-line bg-surface p-1.5 shadow-2xl ${
+              compact ? "top-7 sm:top-8" : "top-7"
             }`}
           >
-            <div className="px-2.5 py-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-zinc-500 shrink-0">
-              <span>Machines</span>
+            <div className="px-2.5 py-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-fg-muted shrink-0">
+              <span>{t("machine.machines")}</span>
               <span className="tabular-nums">
-                {onlineCount}/{machines.length} online
+                {t("machine.onlineRatio", { online: onlineCount, total: machines.length })}
               </span>
             </div>
 
@@ -184,6 +314,8 @@ export function GlobalMachineSelector({
               {machines.map((m) => {
                 const isSelected = m.machine_id === activeMachine?.machine_id;
                 const unread = unreadByMachine[m.machine_id] ?? 0;
+                const needsYou = tasksNeedsYouByMachine[m.machine_id] ?? 0;
+                const coworkersNeedsBoss = coworkersNeedsBossByMachine[m.machine_id] ?? 0;
                 return (
                   <button
                     key={m.machine_id}
@@ -195,40 +327,64 @@ export function GlobalMachineSelector({
                       setOpen(false);
                       triggerRef.current?.focus();
                     }}
-                    className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition focus:outline-none focus:ring-1 focus:ring-indigo-400/60 ${
+                    className={`w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition focus:outline-none focus:ring-1 focus:ring-accent-line ${
                       isSelected
-                        ? "bg-white/[0.08] text-zinc-100"
-                        : "text-zinc-300 hover:bg-white/[0.04] hover:text-zinc-100"
+                        ? "bg-active text-fg"
+                        : "text-fg-secondary hover:bg-hover hover:text-fg"
                     }`}
                   >
                     <span className="flex items-center gap-2 min-w-0">
                       <span
                         className={`h-2 w-2 rounded-full shrink-0 ${
-                          m.online ? "bg-emerald-400" : "bg-zinc-600"
+                          m.online ? "bg-success-solid" : "bg-fg-faint"
                         }`}
                       />
                       <span className="truncate font-medium">{m.name}</span>
-                      {m.os && <span className="text-[10px] text-zinc-500 shrink-0">{m.os}</span>}
+                      {m.os && <span className="text-[10px] text-fg-muted shrink-0">{m.os}</span>}
                       {m.online && m.mode === "readonly" && (
-                        <span className="rounded bg-amber-500/15 px-1 py-0.2 text-[9.5px] font-medium text-amber-300 shrink-0">
-                          RO
+                        <span className="rounded bg-warning-subtle px-1 py-0.2 text-[9.5px] font-medium text-warning shrink-0">
+                          {t("common.readOnlyShort")}
                         </span>
                       )}
                     </span>
                     <span className="flex items-center gap-1.5 shrink-0">
+                      {needsYou > 0 && (
+                        <span
+                          data-testid={`machine-needs-you-${m.machine_id}`}
+                          title={t("machine.tasksNeedYou", { count: needsYou })}
+                          className="tabular-nums rounded bg-warning-subtle px-1.5 py-0.5 text-[10px] font-medium text-warning"
+                        >
+                          {needsYou}
+                        </span>
+                      )}
+                      {coworkersNeedsBoss > 0 && (
+                        <span
+                          data-testid={`machine-coworkers-needs-boss-${m.machine_id}`}
+                          title={t("machine.coworkersNeedAttention", {
+                            count: coworkersNeedsBoss,
+                          })}
+                          aria-label={t("machine.coworkersNeedAttention", {
+                            count: coworkersNeedsBoss,
+                          })}
+                          className="inline-flex items-center gap-0.5 tabular-nums rounded bg-warning-subtle px-1.5 py-0.5 text-[10px] font-medium text-warning"
+                        >
+                          <Users className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                          <span>{coworkersNeedsBoss}</span>
+                        </span>
+                      )}
                       {unread > 0 && (
-                        <span className="tabular-nums rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                        <span className="tabular-nums rounded bg-success-subtle px-1.5 py-0.5 text-[10px] font-medium text-success">
                           {unread}
                         </span>
                       )}
-                      {isSelected && <Check className="h-3.5 w-3.5 text-indigo-400" />}
+                      {isSelected && <Check className="h-3.5 w-3.5 text-accent-text" />}
                     </span>
                   </button>
                 );
               })}
             </div>
 
-            <div className="pt-1 mt-1 border-t border-white/[0.06] shrink-0">
+            <div className="pt-1 mt-1 border-t border-line-subtle shrink-0">
               <button
                 type="button"
                 role="menuitem"
@@ -236,10 +392,10 @@ export function GlobalMachineSelector({
                   setOpen(false);
                   onOpenAddMachine();
                 }}
-                className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-zinc-300 hover:bg-white/[0.04] hover:text-zinc-100 transition focus:outline-none focus:ring-1 focus:ring-indigo-400/60"
+                className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-xs text-fg-secondary hover:bg-hover hover:text-fg transition focus:outline-none focus:ring-1 focus:ring-accent-line"
               >
                 <Plus className="h-3.5 w-3.5" />
-                <span>Enroll New Machine</span>
+                <span>{t("nav.enrollNewMachine")}</span>
               </button>
             </div>
           </div>
@@ -247,27 +403,33 @@ export function GlobalMachineSelector({
       </div>
 
       {activeMachine?.online && (
-        <button
-          type="button"
-          onClick={() => onToggleMode(activeMachine.machine_id, isRO ? "control" : "readonly")}
-          title={
-            isRO
-              ? "Machine is Read-Only; click to enable Control"
-              : "Control enabled; click for Read-Only"
-          }
-          aria-label={isRO ? "Switch machine to Control mode" : "Switch machine to Read-Only mode"}
-          className={`shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border text-[11px] font-medium transition ${
-            compact ? "h-8 w-8" : "h-7 px-2"
-          } ${
-            isRO
-              ? "border-amber-500/30 bg-amber-950/30 text-amber-300 hover:bg-amber-950/45"
-              : "border-white/[0.08] bg-[#13161E] text-zinc-400 hover:bg-[#191D28] hover:text-zinc-200"
-          }`}
+        <Tooltip
+          content={isRO ? t("machine.modeReadOnlyTitle") : t("machine.modeControlTitle")}
+          side="bottom"
         >
-          {isRO ? <ShieldOff className="h-3.5 w-3.5" /> : <Shield className="h-3.5 w-3.5" />}
-          {!compact && <span className="hidden md:inline">{isRO ? "Read-Only" : "Control"}</span>}
-        </button>
+          <button
+            type="button"
+            onClick={() => onToggleMode(activeMachine.machine_id, isRO ? "control" : "readonly")}
+            aria-label={isRO ? t("machine.switchToControlAria") : t("machine.switchToReadOnlyAria")}
+            className={`shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border text-[11px] font-medium transition ${
+              compact ? "h-7 w-7 sm:h-8 sm:w-8" : "h-7 px-2"
+            } ${
+              isRO
+                ? "border-warning-line bg-warning-subtle text-warning hover:opacity-90"
+                : "border-line bg-surface text-fg-muted hover:bg-elevated hover:text-fg"
+            }`}
+          >
+            {isRO ? <ShieldOff className="h-3.5 w-3.5" /> : <Shield className="h-3.5 w-3.5" />}
+            {!compact && (
+              <span className="hidden md:inline">
+                {isRO ? t("common.readOnly") : t("common.control")}
+              </span>
+            )}
+          </button>
+        </Tooltip>
       )}
+
+      {settingsButton}
     </div>
   );
 }

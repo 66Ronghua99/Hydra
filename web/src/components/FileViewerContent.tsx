@@ -1,99 +1,165 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { Check, Code2, Copy, Eye, Plus, RefreshCw } from "lucide-react";
 import type {
-  ACtrlsClient,
-  FileContentResponse,
+  HydraClient,
+  MachineInfo,
   ParsedFileLink,
-} from "@actrls/protocol";
+  VaultKeyManager,
+} from "@hydra/protocol";
+import { ConfirmActionModal } from "./ConfirmActionModal.js";
+import {
+  FileCodeMirrorSplitPane,
+  FileConflictBanner,
+  FileEditorModeButtons,
+  FileEditorSaveButton,
+} from "./FileEditorSharedUI.js";
 import { MarkdownContent } from "./MarkdownContent.js";
+import { MediaFilePreview } from "./MediaFilePreview.js";
+import { VideoFilePreview } from "./VideoFilePreview.js";
+import { useFileEditorSession } from "../hooks/useFileEditorSession.js";
+import { formatFileSize } from "../utils/mediaPreview.js";
+import { useTranslation } from "../i18n/index.js";
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
+  vault?: VaultKeyManager;
+  machine?: MachineInfo | null;
   machineId: string;
   projectPath: string;
   filePath: string;
+  workroomId?: string;
+  mountAccess?: "rw" | "ro";
   highlightStart?: number;
   highlightEnd?: number;
+  initialEditMode?: boolean;
   onOpenFileLink: (link: ParsedFileLink) => void;
   onAttachToChat?: (filePath: string, startLine?: number, endLine?: number) => void;
+  onRequestUnlock?: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
+  onSaved?: (filePath: string) => void;
 }
 
 export function FileViewerContent({
   client,
+  vault,
+  machine,
   machineId,
   projectPath,
   filePath,
+  workroomId,
+  mountAccess,
   highlightStart,
   highlightEnd,
+  initialEditMode = false,
   onOpenFileLink,
   onAttachToChat,
+  onRequestUnlock,
+  onDirtyChange,
+  onSaved,
 }: Props) {
-  const [file, setFile] = useState<FileContentResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [err, setErr] = useState("");
-  const [mdPreview, setMdPreview] = useState(highlightStart === undefined);
+  const { t } = useTranslation();
+  const [confirmReloadOpen, setConfirmReloadOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [attached, setAttached] = useState(false);
-
-  const lineRef = useRef<HTMLDivElement | null>(null);
-  const reqSeqRef = useRef(0);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const attachedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {
-      if (attachedTimerRef.current !== null) {
-        clearTimeout(attachedTimerRef.current);
-      }
+      if (attachedTimerRef.current !== null) clearTimeout(attachedTimerRef.current);
     };
   }, []);
 
-  const isMarkdown = filePath.toLowerCase().endsWith(".md");
+  const editor = useFileEditorSession({
+    client,
+    vault,
+    machine,
+    machineId,
+    projectPath,
+    filePath,
+    workroomId,
+    mountAccess,
+    highlightStart,
+    initialEditMode,
+    initialMarkdownEditMode: "split",
+    onRequestUnlock,
+    onDirtyChange,
+    onSaved,
+  });
 
-  const loadFile = useCallback(async () => {
-    const reqId = ++reqSeqRef.current;
-    setLoading(true);
-    setErr("");
-    try {
-      const resp = await client.rpc<FileContentResponse>(machineId, "file_read", {
-        project_path: projectPath,
-        path: filePath,
-      });
-      if (reqId !== reqSeqRef.current) return;
-      if (resp.error) {
-        setFile(null);
-        setErr(`${resp.error.code}: ${resp.error.message}`);
-      } else if (resp.payload) {
-        setFile(resp.payload);
-      }
-    } catch (e) {
-      if (reqId !== reqSeqRef.current) return;
-      setFile(null);
-      setErr(e instanceof Error ? e.message : "Failed to read file");
-    } finally {
-      if (reqId === reqSeqRef.current) {
-        setLoading(false);
-      }
+  const {
+    targetKey,
+    activeFile,
+    activeErr,
+    loading,
+    isVideoCandidate,
+    activeVideoMeta,
+    setVideoMeta,
+    videoReloadToken,
+    previewKind,
+    isMarkdown,
+    isBinaryMedia,
+    isUnsupportedBinary,
+    isPreviewableText,
+    showMediaPreview,
+    mediaPreviewKind,
+    cachedMedia,
+    writeGate,
+    editDisabledReasonTitle,
+    canShowEditorControls,
+    vaultLocked,
+    previewMode,
+    setPreviewMode,
+    editMode,
+    setEditMode,
+    isEditing,
+    isDirty,
+    draftContent,
+    setDraftContent,
+    displayedContent,
+    lines,
+    showMarkdownPreviewOnly,
+    saving,
+    saveErr,
+    setSaveErr,
+    justSaved,
+    conflictState,
+    loadFile,
+    executeSave,
+    handleOverwriteConflict,
+  } = editor;
+
+  const showRawLines =
+    Boolean(activeFile) &&
+    !isUnsupportedBinary &&
+    !showMediaPreview &&
+    !isEditing &&
+    !showMarkdownPreviewOnly;
+
+  const lineVirtualizer = useVirtualizer({
+    count: showRawLines ? lines.length : 0,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => 20,
+    overscan: 25,
+    initialRect: { width: 900, height: 700 },
+  });
+
+  useEffect(() => {
+    if (
+      showRawLines &&
+      highlightStart !== undefined &&
+      highlightStart >= 1 &&
+      highlightStart <= lines.length
+    ) {
+      lineVirtualizer.scrollToIndex(highlightStart - 1, { align: "center" });
     }
-  }, [client, machineId, projectPath, filePath]);
-
-  useEffect(() => {
-    setMdPreview(highlightStart === undefined);
-  }, [filePath, highlightStart]);
-
-  useEffect(() => {
-    void loadFile();
-  }, [loadFile]);
-
-  useEffect(() => {
-    if (lineRef.current && (!isMarkdown || !mdPreview)) {
-      lineRef.current.scrollIntoView({ block: "center" });
-    }
-  }, [file, highlightStart, isMarkdown, mdPreview]);
+  }, [activeFile, highlightStart, lines.length, lineVirtualizer, showRawLines]);
 
   const copyContent = async () => {
-    if (!file) return;
+    if (!activeFile || isBinaryMedia || isUnsupportedBinary) return;
     try {
-      await navigator.clipboard.writeText(file.content);
+      await navigator.clipboard.writeText(displayedContent);
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     } catch {
@@ -101,43 +167,110 @@ export function FileViewerContent({
     }
   };
 
-  const lines = file ? file.content.split("\n") : [];
-
   return (
-    <div className="flex flex-col h-full bg-[#090A0D]">
-      {/* Compact Read-Only File Sub-Header */}
-      <div className="h-9 shrink-0 flex items-center justify-between gap-2 border-b border-white/[0.06] bg-[#0D0F14]/70 px-3 text-[11px]">
+    <div className="flex flex-col h-full bg-canvas" data-testid="file-viewer-content">
+      {/* Compact File Sub-Header */}
+      <div className="h-9 shrink-0 flex items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle px-3 text-[11px]">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="font-mono text-zinc-300 truncate" title={filePath}>
+          <span className="font-mono text-fg truncate" title={filePath}>
             {filePath}
           </span>
-          {file && (
-            <span className="text-zinc-500 tabular-nums shrink-0">
-              {lines.length} lines · Read-only
+          {isDirty && (
+            <span
+              data-testid="file-unsaved-badge"
+              className="inline-flex items-center gap-1 rounded border border-warning-line bg-warning-subtle px-1.5 py-0.25 text-[10px] font-medium text-warning shrink-0"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-warning-solid" />
+              {t("files.editor.unsaved")}
             </span>
           )}
+          {justSaved && !isDirty && (
+            <span
+              data-testid="file-saved-badge"
+              className="inline-flex items-center gap-1 rounded border border-success-line bg-success-subtle px-1.5 py-0.25 text-[10px] font-medium text-success shrink-0"
+            >
+              <Check className="h-2.5 w-2.5" />
+              {t("files.editor.saved")}
+            </span>
+          )}
+          {isVideoCandidate && activeVideoMeta ? (
+            <span className="text-fg-muted tabular-nums shrink-0 hidden sm:inline">
+              {t("files.binaryMetaReadOnly", {
+                mime: activeVideoMeta.mimeType,
+                size: formatFileSize(activeVideoMeta.size),
+              })}
+            </span>
+          ) : (
+            activeFile && (
+              <span className="text-fg-muted tabular-nums shrink-0 hidden sm:inline">
+                {isBinaryMedia || isUnsupportedBinary
+                  ? t("files.binaryMetaReadOnly", {
+                      mime: activeFile.mime_type || "application/octet-stream",
+                      size: formatFileSize(activeFile.size),
+                    })
+                  : writeGate.canEditFile
+                    ? t("files.editor.linesCount", { count: lines.length })
+                    : t("files.linesReadOnly", { count: lines.length })}
+              </span>
+            )
+          )}
         </div>
+
         <div className="flex items-center gap-1 shrink-0">
-          {isMarkdown && file && (
+          {canShowEditorControls && (
+            <FileEditorModeButtons
+              testIdPrefix="file"
+              compact
+              isMarkdown={isMarkdown}
+              showMarkdownPreviewOnly={showMarkdownPreviewOnly}
+              isEditing={isEditing}
+              editMode={editMode}
+              canEditFile={writeGate.canEditFile}
+              editDisabledReasonTitle={editDisabledReasonTitle}
+              onSelectPreview={() => {
+                setPreviewMode(true);
+                setEditMode("preview");
+              }}
+              onSelectMode={setEditMode}
+            />
+          )}
+
+          {canShowEditorControls && (isEditing || isDirty) && writeGate.canEditFile && (
+            <FileEditorSaveButton
+              testId="file-save-btn"
+              compact
+              saving={saving}
+              isDirty={isDirty}
+              vaultLocked={vaultLocked}
+              onSave={() => void executeSave()}
+            />
+          )}
+
+          {isPreviewableText && activeFile && (!canShowEditorControls || (!isMarkdown && !isEditing)) && (
             <button
               type="button"
-              onClick={() => setMdPreview((p) => !p)}
-              title={mdPreview ? "View raw Markdown source" : "Preview rendered Markdown"}
-              className="h-6 inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] px-2 text-[11px] text-zinc-300 hover:text-zinc-100 transition"
+              onClick={() => setPreviewMode((p) => !p)}
+              title={
+                previewMode
+                  ? t("files.viewRawTitle", { kind: previewKind === "svg" ? "SVG" : "Markdown" })
+                  : t("files.previewRenderedTitle", {
+                      kind: previewKind === "svg" ? "SVG" : "Markdown",
+                    })
+              }
+              className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary hover:text-fg transition"
             >
-              {mdPreview ? <Code2 className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
-              <span>{mdPreview ? "Raw" : "Preview"}</span>
+              {previewMode ? <Code2 className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+              <span>{previewMode ? t("files.raw") : t("files.preview")}</span>
             </button>
           )}
-          {file && onAttachToChat && (
+
+          {activeFile && onAttachToChat && !isBinaryMedia && !isUnsupportedBinary && (
             <button
               type="button"
               onClick={() => {
                 onAttachToChat(filePath, highlightStart, highlightEnd);
                 setAttached(true);
-                if (attachedTimerRef.current !== null) {
-                  clearTimeout(attachedTimerRef.current);
-                }
+                if (attachedTimerRef.current !== null) clearTimeout(attachedTimerRef.current);
                 attachedTimerRef.current = setTimeout(() => {
                   attachedTimerRef.current = null;
                   setAttached(false);
@@ -145,99 +278,229 @@ export function FileViewerContent({
               }}
               title={
                 highlightStart
-                  ? `Attach ${filePath}:L${highlightStart}${highlightEnd && highlightEnd > highlightStart ? `-L${highlightEnd}` : ""} to chat`
-                  : `Attach ${filePath} to chat context`
+                  ? t("files.attachRangeToChat", {
+                      path: filePath,
+                      range: `${highlightStart}${highlightEnd && highlightEnd > highlightStart ? `-L${highlightEnd}` : ""}`,
+                    })
+                  : t("files.attachFileToChat", { path: filePath })
               }
-              className="h-6 inline-flex items-center gap-1 rounded-md border border-sky-500/25 bg-sky-500/10 hover:bg-sky-500/20 px-2 text-[11px] text-sky-300 hover:text-sky-100 transition"
+              className="h-6 inline-flex items-center gap-1 rounded-md border border-accent-line bg-accent-subtle hover:bg-surface px-2 text-[11px] text-accent-text transition"
             >
-              {attached ? <Check className="h-3 w-3 text-emerald-400" /> : <Plus className="h-3 w-3" />}
-              <span>{attached ? "Added" : "Attach"}</span>
+              {attached ? <Check className="h-3 w-3 text-success" /> : <Plus className="h-3 w-3" />}
+              <span>{attached ? t("files.added") : t("files.attach")}</span>
             </button>
           )}
-          {file && (
+
+          {activeFile && !isBinaryMedia && !isUnsupportedBinary && (
             <button
               type="button"
               onClick={() => void copyContent()}
-              title="Copy file content"
-              className="h-6 inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] px-2 text-[11px] text-zinc-300 hover:text-zinc-100 transition"
+              title={t("files.copyFileContent")}
+              className="h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary hover:text-fg transition"
             >
-              {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-              <span>{copied ? "Copied" : "Copy"}</span>
+              {copied ? <Check className="h-3 w-3 text-success" /> : <Copy className="h-3 w-3" />}
+              <span>{copied ? t("files.copiedShort") : t("common.copy")}</span>
             </button>
           )}
+
           <button
             type="button"
             disabled={loading}
-            onClick={() => void loadFile()}
-            title="Reload file"
-            aria-label="Reload file"
-            className="h-6 w-6 inline-flex items-center justify-center rounded-md border border-white/[0.08] bg-[#111318] hover:bg-[#171A21] text-zinc-400 hover:text-zinc-100 disabled:opacity-40 transition"
+            onClick={() => (isDirty ? setConfirmReloadOpen(true) : void loadFile(true, true))}
+            title={t("files.reloadFile")}
+            aria-label={t("files.reloadFile")}
+            className="h-6 w-6 inline-flex items-center justify-center rounded-md border border-line bg-surface hover:bg-hover text-fg-muted hover:text-fg disabled:opacity-40 transition"
           >
             <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
           </button>
         </div>
       </div>
 
-      {/* Scrollable File Body */}
-      <div className="flex-1 min-h-0 overflow-auto">
-        {err && (
-          <div className="p-4">
-            <div
-              role="alert"
-              className="rounded-lg border border-amber-500/30 bg-amber-950/30 p-3 text-xs text-amber-200 font-mono"
-            >
-              {err}
-            </div>
-          </div>
-        )}
-        {loading && !file && !err && (
-          <p className="p-5 text-xs text-zinc-500">Loading {filePath}...</p>
-        )}
-        {file && (
+      {conflictState && (
+        <FileConflictBanner
+          saving={saving}
+          testIdPrefix="file"
+          className="mx-3 mt-2.5"
+          onReload={() => void loadFile(true, true)}
+          onOverwrite={() => void handleOverwriteConflict()}
+        />
+      )}
+
+      {saveErr && (
+        <div
+          role="alert"
+          data-testid="file-save-error"
+          className="mx-3 mt-2.5 shrink-0 rounded-lg border border-danger-line bg-danger-subtle px-3 py-1.5 text-xs text-danger font-mono break-all flex items-center justify-between gap-2"
+        >
+          <span>{saveErr}</span>
+          <button
+            type="button"
+            onClick={() => setSaveErr("")}
+            className="text-[11px] underline shrink-0"
+          >
+            {t("common.dismiss")}
+          </button>
+        </div>
+      )}
+
+      {activeFile?.truncated && (
+        <div
+          data-testid="file-truncated-banner"
+          className="mx-4 mt-3 shrink-0 rounded-lg border border-warning-line bg-warning-subtle px-3 py-1.5 text-xs text-warning"
+        >
+          {t("files.truncatedTab")}
+        </div>
+      )}
+
+      {/* Scrollable File Body / Editor / Split View */}
+      <div
+        ref={scrollContainerRef}
+        className={`flex-1 min-h-0 ${
+          isVideoCandidate || showMediaPreview || isEditing
+            ? "flex flex-col overflow-hidden"
+            : "overflow-auto"
+        }`}
+      >
+        {isVideoCandidate ? (
+          <VideoFilePreview
+            key={targetKey}
+            client={client}
+            machineId={machineId}
+            projectPath={projectPath}
+            filePath={filePath}
+            reloadToken={videoReloadToken}
+            onMetadataLoaded={(meta) => setVideoMeta({ key: targetKey, ...meta })}
+          />
+        ) : (
           <>
-            {file.truncated && (
-              <div className="mx-4 mt-3 rounded-lg border border-amber-500/30 bg-amber-950/30 px-3 py-1.5 text-xs text-amber-200">
-                File exceeds 1 MiB read-only cap; displaying first 1 MiB.
+            {activeErr && (
+              <div className="p-4">
+                <div
+                  role="alert"
+                  className="rounded-lg border border-warning-line bg-warning-subtle p-3 text-xs text-warning font-mono"
+                >
+                  {activeErr}
+                </div>
               </div>
             )}
-            {isMarkdown && mdPreview ? (
-              <div className="max-w-[68ch] mx-auto px-5 py-6">
-                <MarkdownContent
-                  markdown={file.content}
-                  projectPath={projectPath}
-                  onOpenFileLink={onOpenFileLink}
-                />
-              </div>
-            ) : (
-              <div className="py-3 font-mono text-xs leading-5">
-                {lines.map((line, i) => {
-                  const num = i + 1;
-                  const highlighted =
-                    highlightStart !== undefined &&
-                    num >= highlightStart &&
-                    num <= (highlightEnd ?? highlightStart);
-                  return (
+            {loading && !activeFile && !activeErr && (
+              <p className="p-5 text-xs text-fg-muted">
+                {t("files.loadingFile", { path: filePath })}
+              </p>
+            )}
+            {activeFile && (
+              <>
+                {isUnsupportedBinary ? (
+                  <div className="p-4">
                     <div
-                      key={num}
-                      ref={num === highlightStart ? lineRef : undefined}
-                      className={`flex gap-4 px-3 ${
-                        highlighted ? "bg-amber-500/15 border-l-2 border-amber-400" : ""
-                      }`}
+                      role="alert"
+                      className="rounded-lg border border-warning-line bg-warning-subtle p-3 text-xs text-warning"
                     >
-                      <span className="w-10 shrink-0 select-none text-right tabular-nums text-zinc-600">
-                        {num}
-                      </span>
-                      <span className="whitespace-pre-wrap break-all text-zinc-200">
-                        {line || " "}
-                      </span>
+                      {t("files.unsupportedBinary", {
+                        mime: activeFile.mime_type || t("files.unknownMime"),
+                        size: formatFileSize(activeFile.size),
+                      })}
                     </div>
-                  );
-                })}
-              </div>
+                  </div>
+                ) : !isEditing && showMediaPreview && mediaPreviewKind ? (
+                  <div className="flex-1 min-h-0 flex flex-col">
+                    <MediaFilePreview
+                      key={`${targetKey}:${mediaPreviewKind}`}
+                      file={activeFile}
+                      filePath={filePath}
+                      kind={mediaPreviewKind}
+                      cachedBlobUrl={cachedMedia.url}
+                      cachedDecodeErr={cachedMedia.error}
+                      machineId={machineId}
+                    />
+                  </div>
+                ) : isEditing ? (
+                  <FileCodeMirrorSplitPane
+                    value={draftContent}
+                    filePath={filePath}
+                    projectPath={projectPath}
+                    isMarkdown={isMarkdown}
+                    isSplit={editMode === "split"}
+                    readOnly={!writeGate.canEditFile || saving}
+                    previewContainerClassName="hidden md:block w-1/2 min-w-0 h-full overflow-auto bg-canvas px-5 py-6"
+                    previewInnerClassName="max-w-[68ch] mx-auto"
+                    previewTestId="markdown-split-preview"
+                    onChange={setDraftContent}
+                    onSave={() => void executeSave()}
+                    onOpenFileLink={onOpenFileLink}
+                  />
+                ) : showMarkdownPreviewOnly ? (
+                  <div className="max-w-[68ch] mx-auto px-5 py-6">
+                    <MarkdownContent
+                      markdown={displayedContent}
+                      projectPath={projectPath}
+                      onOpenFileLink={onOpenFileLink}
+                    />
+                  </div>
+                ) : (
+                  <div className="min-h-full bg-code py-3 font-mono text-xs leading-5">
+                    <div
+                      style={{
+                        height: `${lineVirtualizer.getTotalSize()}px`,
+                        width: "100%",
+                        position: "relative",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {lineVirtualizer.getVirtualItems().map((vRow) => {
+                        const num = vRow.index + 1;
+                        const line = lines[vRow.index] ?? "";
+                        const highlighted =
+                          highlightStart !== undefined &&
+                          num >= highlightStart &&
+                          num <= (highlightEnd ?? highlightStart);
+                        return (
+                          <div
+                            key={vRow.key}
+                            data-index={vRow.index}
+                            ref={lineVirtualizer.measureElement}
+                            style={{
+                              position: "absolute",
+                              top: 0,
+                              left: 0,
+                              width: "100%",
+                              transform: `translateY(${vRow.start}px)`,
+                            }}
+                            className={`flex gap-4 px-3 ${
+                              highlighted ? "bg-accent-subtle border-l-2 border-accent" : ""
+                            }`}
+                          >
+                            <span className="w-10 shrink-0 select-none text-right tabular-nums text-fg-faint">
+                              {num}
+                            </span>
+                            <span className="whitespace-pre-wrap break-all text-code-fg">
+                              {line || " "}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </>
             )}
           </>
         )}
       </div>
+
+      <ConfirmActionModal
+        open={confirmReloadOpen}
+        title={t("files.editor.unsavedTitle")}
+        description={t("files.editor.unsavedDesc", { path: filePath })}
+        confirmLabel={t("files.editor.unsavedDiscard")}
+        cancelLabel={t("files.editor.unsavedKeepEditing")}
+        tone="warning"
+        onConfirm={() => {
+          setConfirmReloadOpen(false);
+          void loadFile(true, true);
+        }}
+        onCancel={() => setConfirmReloadOpen(false)}
+      />
     </div>
   );
 }

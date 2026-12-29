@@ -23,9 +23,15 @@ const (
 	ErrPathForbidden    ErrorCode = "ERR_PATH_FORBIDDEN"
 	ErrSessionBusy      ErrorCode = "ERR_SESSION_BUSY"
 	ErrUnauthorized     ErrorCode = "ERR_UNAUTHORIZED"
-	ErrBadRequest       ErrorCode = "ERR_BAD_REQUEST"
-	ErrNotFound         ErrorCode = "ERR_NOT_FOUND"
-	ErrInternal         ErrorCode = "ERR_INTERNAL"
+	ErrBadRequest         ErrorCode = "ERR_BAD_REQUEST"
+	ErrNotFound           ErrorCode = "ERR_NOT_FOUND"
+	ErrConflict           ErrorCode = "ERR_CONFLICT"
+	ErrNotSupported       ErrorCode = "ERR_NOT_SUPPORTED"
+	ErrUnsupportedMedia   ErrorCode = "ERR_UNSUPPORTED_MEDIA"
+	ErrPayloadTooLarge    ErrorCode = "ERR_PAYLOAD_TOO_LARGE"
+	ErrInternal           ErrorCode = "ERR_INTERNAL"
+	ErrUpdateInProgress   ErrorCode = "ERR_UPDATE_IN_PROGRESS"
+	ErrUpdateNotSupported ErrorCode = "ERR_UPDATE_NOT_SUPPORTED"
 )
 
 const (
@@ -46,51 +52,209 @@ const (
 	ActionSetSessionConfig   = "set_session_config"
 	ActionRespondInteraction = "respond_interaction"
 	ActionTakeoverNative     = "takeover_native"
-	ActionRewindSession      = "rewind_session"
-	ActionForkSession        = "fork_session"
+	ActionRewindSession        = "rewind_session"
+	ActionForkSession          = "fork_session"
+	ActionRenameSession        = "rename_session"
+	ActionCancelQueuedPrompt   = "cancel_queued_prompt"
+	ActionInsertQueuedPrompt   = "insert_queued_prompt"
+
+	EventSessionQueueUpdated = "session.queue_updated"
 
 	ActionListSessions        = "list_sessions_summary"
 	ActionReadMessages        = "read_messages"
 	ActionMarkRead            = "mark_read"
 	ActionSetWatch            = "set_watch"
 	ActionSetPin              = "set_pin"
+	ActionDismissError        = "dismiss_error"
 	ActionGitDiff             = "git_diff"
 	ActionCheckpointDiff      = "checkpoint_diff"
 	ActionFileTree            = "file_tree"
 	ActionFileRead            = "file_read"
+	ActionFileReadRaw         = "file_read_raw"
+	ActionFileStreamRange     = "file_stream_range"
+	ActionFileStreamAck       = "file_stream_ack"
+	ActionFileStreamCancel    = "file_stream_cancel"
 	ActionFileSearch          = "file_search"
+	ActionFileWrite           = "file_write"
+	ActionFileCreate          = "file_create"
+	ActionFileMkdir           = "file_mkdir"
+	ActionFileRename          = "file_rename"
+	ActionFileDelete          = "file_delete"
 	ActionListDirs            = "list_dirs"
 	ActionTmuxTail            = "tmux_tail"
 	ActionGetCLICatalog       = "get_cli_catalog"
 	ActionGetSessionLiveState = "get_session_live_state"
 
 	// Task Hub read actions
-	ActionListBots       = "list_bots"
-	ActionListTasks      = "list_tasks"
-	ActionGetTaskDetail  = "get_task_detail"
-	ActionListWorktrees  = "list_worktrees"
-	ActionGetBotMemory   = "get_bot_memory"
-	ActionGetTaskMetrics = "get_task_metrics"
+	ActionListBots               = "list_bots"
+	ActionListTasks              = "list_tasks"
+	ActionGetTaskDetail          = "get_task_detail"
+	ActionListWorktrees          = "list_worktrees"
+	ActionGetBotMemory           = "get_bot_memory"
+	ActionGetTaskMetrics         = "get_task_metrics"
+	ActionGetMachineSkillsStatus = "get_machine_skills_status"
+	ActionListTaskGroups         = "list_task_groups"
+	ActionGetTaskGroupDetail     = "get_task_group_detail"
+	ActionGetBotSchema           = "get_bot_schema"
+	ActionListTaskHubDrafts      = "list_taskhub_drafts"
+	ActionGetTaskHubDraft        = "get_taskhub_draft"
 
 	// Task Hub signed write actions
-	ActionCreateTask      = "create_task"
-	ActionCancelTask      = "cancel_task"
-	ActionRetryTask       = "retry_task"
-	ActionResumeTask      = "resume_task"
-	ActionResolveTaskAsk  = "resolve_task_ask"
-	ActionTrustBot        = "trust_bot"
-	ActionSetBotEnabled   = "set_bot_enabled"
-	ActionInitBotPack     = "init_bot_pack"
-	ActionCleanupWorktree = "cleanup_worktree"
-	ActionSaveBotMemory   = "save_bot_memory"
-	ActionArchiveTasks    = "archive_tasks"
+	ActionCreateTask             = "create_task"
+	ActionCancelTask             = "cancel_task"
+	ActionRetryTask              = "retry_task"
+	ActionResumeTask             = "resume_task"
+	ActionResolveTaskAsk         = "resolve_task_ask"
+	ActionTrustBot               = "trust_bot"
+	ActionSetBotEnabled          = "set_bot_enabled"
+	ActionInitBotPack            = "init_bot_pack"
+	ActionCleanupWorktree        = "cleanup_worktree"
+	ActionSaveBotMemory          = "save_bot_memory"
+	ActionArchiveTasks           = "archive_tasks"
+	ActionSyncMachineSkills      = "sync_machine_skills"
+	ActionUninstallMachineSkills = "uninstall_machine_skills"
+	ActionCreateTaskGroup        = "create_task_group"
+	ActionApproveTaskGroup       = "approve_task_group"
+	ActionUpdateTaskGroup        = "update_task_group"
+	ActionCancelTaskGroup        = "cancel_task_group"
+	ActionArchiveTaskGroup       = "archive_task_group"
+	ActionStartTaskHubDraft      = "start_taskhub_draft"
+	ActionCancelTaskHubDraft     = "cancel_taskhub_draft"
+	ActionRetryTaskHubDraft      = "retry_taskhub_draft"
+	ActionApplyTaskHubDraft      = "apply_taskhub_draft"
+	ActionDismissTaskHubDraft    = "dismiss_taskhub_draft"
 
 	// Task Hub ephemeral live events
-	EventTaskUpdated        = "task.updated"
-	EventTaskEventAppended  = "task.event"
-	EventTaskAskOpened      = "task.ask"
-	EventTaskChainCompleted = "task.chain_completed"
-	EventBotRegistryUpdated = "bot.registry"
+	EventTaskUpdated            = "task.updated"
+	EventTaskEventAppended      = "task.event"
+	EventTaskAskOpened          = "task.ask"
+	EventTaskChainCompleted     = "task.chain_completed"
+	EventBotRegistryUpdated     = "bot.registry"
+	EventTaskGroupUpdated       = "task_group.updated"
+	EventTaskHubDraftJobUpdated = "taskhub.draft_job_updated"
+
+	// Self-update & fleet rollout actions and events
+	ActionSelfUpdate         = "self_update"
+	ActionHubSelfUpdate      = "hub_self_update"
+	EventFleetUpdateProgress = "system.fleet_update"
+
+	// Network acceleration config actions
+	ActionGetMachineNetworkConfig = "get_machine_network_config"
+	ActionSetMachineNetworkConfig = "set_machine_network_config"
+	ActionSetHubNetworkConfig     = "set_hub_network_config"
+
+	// Machine configuration, controlled CLI discovery, and project dir creation
+	ActionGetMachineConfig    = "get_machine_config"
+	ActionDiscoverCLIBinaries = "discover_cli_binaries"
+	ActionUpdateMachineConfig = "update_machine_config"
+	ActionCreateProjectDir    = "create_project_dir"
+	EventMachineConfigUpdated = "machine.config_updated"
+
+	// Machine CLI status, controlled async package install, and safe detached restart
+	ActionGetMachineCLIStatus     = "get_machine_cli_status"
+	ActionInstallMachineCLI       = "install_machine_cli"
+	ActionCancelMachineCLIInstall = "cancel_machine_cli_install"
+	ActionRestartMachineAgent     = "restart_machine_agent"
+	EventMachineCLIInstallUpdated = "machine.cli_install_updated"
+
+	// Machine write-only official API keys management
+	ActionListMachineAPIKeys  = "list_machine_api_keys"
+	ActionSetMachineAPIKey    = "set_machine_api_key"
+	ActionDeleteMachineAPIKey = "delete_machine_api_key"
+
+	// Non-invasive Claude Code Provider Profiles management
+	ActionListClaudeProfiles    = "list_claude_profiles"
+	ActionUpsertClaudeProfile   = "upsert_claude_profile"
+	ActionDeleteClaudeProfile   = "delete_claude_profile"
+	ActionActivateClaudeProfile = "activate_claude_profile"
+
+	// CLI Account Manager read actions
+	ActionListCLIAccounts   = "list_cli_accounts"
+	ActionGetCLILoginStatus = "get_cli_login_status"
+
+	// CLI Account Manager signed write actions
+	ActionStartCLILogin      = "start_cli_login"
+	ActionSubmitCLILoginCode = "submit_cli_login_code"
+	ActionCancelCLILogin     = "cancel_cli_login"
+	ActionSwitchCLIAccount   = "switch_cli_account"
+	ActionRefreshCLIAccount  = "refresh_cli_account"
+	ActionUpdateCLIAccount   = "update_cli_account"
+	ActionDeleteCLIAccount   = "delete_cli_account"
+
+	// CLI Account Manager ephemeral live events
+	EventCLIAccountUpdated = "cli_account.updated"
+	EventCLILoginUpdated   = "cli_account.login_updated"
+
+	// Coworkers & Workrooms read actions
+	ActionListCoworkers          = "list_coworkers"
+	ActionGetCoworker            = "get_coworker"
+	ActionListWorkrooms          = "list_workrooms"
+	ActionGetWorkroom            = "get_workroom"
+	ActionGetWorkroomMemory      = "get_workroom_memory"
+	ActionListMemoryCandidates   = "list_memory_candidates"
+	ActionListMemoryRevisions    = "list_memory_revisions"
+	ActionListWorkroomSchedules  = "list_workroom_schedules"
+	ActionListCoworkerSkills      = "list_coworker_skills"
+	ActionGetCoworkerSkill        = "get_coworker_skill"
+	ActionGetCoworkerSetupSession = "get_coworker_setup_session"
+	ActionListCoworkerGroups      = "list_coworker_groups"
+	ActionGetCoworkerGroup        = "get_coworker_group"
+	ActionPreviewWorkroomGroupSync = "preview_workroom_group_sync"
+
+	// Coworkers & Workrooms signed write actions
+	ActionCreateCoworker                 = "create_coworker"
+	ActionUpdateCoworker                 = "update_coworker"
+	ActionDeleteCoworker                 = "delete_coworker"
+	ActionTrustCoworker                  = "trust_coworker"
+	ActionAIDraftCoworker                = "ai_draft_coworker"
+	ActionCancelCoworkerDraft            = "cancel_coworker_draft"
+	ActionDismissCoworkerDraft           = "dismiss_coworker_draft"
+	ActionCreateWorkroom                 = "create_workroom"
+	ActionUpdateWorkroom                 = "update_workroom"
+	ActionPostWorkroomMessage            = "post_workroom_message"
+	ActionPauseWorkroom                  = "pause_workroom"
+	ActionResumeWorkroom                 = "resume_workroom"
+	ActionAcknowledgeWorkroom            = "acknowledge_workroom"
+	ActionArchiveWorkroom                = "archive_workroom"
+	ActionUnarchiveWorkroom              = "unarchive_workroom"
+	ActionInviteWorkroomMember           = "invite_workroom_member"
+	ActionRemoveWorkroomMember           = "remove_workroom_member"
+	ActionSetWorkroomLead                = "set_workroom_lead"
+	ActionRefreshWorkroomMember          = "refresh_workroom_member"
+	ActionRefreshWorkroomAll             = "refresh_workroom_all"
+	ActionAbortWorkroomMember            = "abort_workroom_member"
+	ActionUpdateWorkroomMemory           = "update_workroom_memory"
+	ActionPromoteMemoryCandidate         = "promote_memory_candidate"
+	ActionDismissMemoryCandidate         = "dismiss_memory_candidate"
+	ActionRollbackMemoryRevision         = "rollback_memory_revision"
+	ActionCreateWorkroomSchedule         = "create_workroom_schedule"
+	ActionUpdateWorkroomSchedule         = "update_workroom_schedule"
+	ActionDeleteWorkroomSchedule         = "delete_workroom_schedule"
+	ActionTriggerWorkroomSchedule        = "trigger_workroom_schedule"
+	ActionDeleteCoworkerSkill            = "delete_coworker_skill"
+	ActionStartCoworkerSetupSession      = "start_coworker_setup_session"
+	ActionSendCoworkerSetupPrompt        = "send_coworker_setup_prompt"
+	ActionRespondCoworkerSetupInteraction = "respond_coworker_setup_interaction"
+	ActionAbortCoworkerSetupTurn          = "abort_coworker_setup_turn"
+	ActionCloseCoworkerSetupSession       = "close_coworker_setup_session"
+	ActionCreateCoworkerGroup             = "create_coworker_group"
+	ActionUpdateCoworkerGroup             = "update_coworker_group"
+	ActionDeleteCoworkerGroup             = "delete_coworker_group"
+	ActionImportGroupToWorkroom           = "import_group_to_workroom"
+	ActionSyncWorkroomGroup               = "sync_workroom_group"
+	ActionUpdateWorkroomGroupLink         = "update_workroom_group_link"
+	ActionUpdateWorkroomOrg               = "update_workroom_org"
+
+	// Coworkers & Workrooms ephemeral live events
+	EventCoworkerRosterUpdated       = "coworker.roster_updated"
+	EventCoworkerGroupsUpdated       = "coworker.groups_updated"
+	EventCoworkerDraftJobUpdated     = "coworker.draft_job_updated"
+	EventCoworkerSetupSessionUpdated = "coworker.setup_session_updated"
+	EventWorkroomUpdated             = "workroom.updated"
+	EventWorkroomMessage             = "workroom.message"
+	EventWorkroomMemberStatus        = "workroom.member_status"
+	EventWorkroomNeedsAttention      = "workroom.needs_attention"
+	EventWorkroomSchedulesUpdated    = "workroom.schedules_updated"
 )
 
 type RPCError struct {
@@ -103,24 +267,30 @@ func (e *RPCError) Error() string {
 }
 
 type WireFrame struct {
-	Type      string          `json:"type"`
-	ID        string          `json:"id,omitempty"`
-	Action    string          `json:"action,omitempty"`
-	MachineID string          `json:"machine_id,omitempty"`
-	Payload   json.RawMessage `json:"payload,omitempty"`
-	Error     *RPCError       `json:"error,omitempty"`
+	Type         string                `json:"type"`
+	ID           string                `json:"id,omitempty"`
+	Action       string                `json:"action,omitempty"`
+	MachineID    string                `json:"machine_id,omitempty"`
+	Payload      json.RawMessage       `json:"payload,omitempty"`
+	Error        *RPCError             `json:"error,omitempty"`
+	Notification *PushNotificationMeta `json:"notification,omitempty"`
 }
-
 type AuthChallenge struct {
 	Nonce     string `json:"nonce"`
 	Timestamp int64  `json:"timestamp"`
 }
-
 type AuthResponse struct {
-	MachineID string `json:"machine_id"`
-	Nonce     string `json:"nonce"`
-	Timestamp int64  `json:"timestamp"`
-	Signature string `json:"signature"`
+	MachineID    string             `json:"machine_id"`
+	Nonce        string             `json:"nonce"`
+	Timestamp    int64              `json:"timestamp"`
+	Signature    string             `json:"signature"`
+	Version      string             `json:"version,omitempty"`
+	Channel      string             `json:"channel,omitempty"`
+	Commit       string             `json:"commit,omitempty"`
+	OS           string             `json:"os,omitempty"`
+	Arch         string             `json:"arch,omitempty"`
+	Mode         string             `json:"mode,omitempty"`
+	Capabilities *AgentCapabilities `json:"capabilities,omitempty"`
 }
 
 type SignedWriteEnvelope struct {
@@ -137,7 +307,11 @@ type MachineInfo struct {
 	ID         string `json:"machine_id"`
 	Name       string `json:"name"`
 	OS         string `json:"os"`
-	Mode       string `json:"mode"`
+	Arch       string `json:"arch,omitempty"`
+	Mode       string `json:"mode,omitempty" tstype:"'control' | 'readonly'"`
+	Version    string `json:"version,omitempty"`
+	Channel    string `json:"channel,omitempty"`
+	Commit     string `json:"commit,omitempty"`
 	Online     bool   `json:"online"`
 	LastSeenAt int64  `json:"last_seen_at"`
 }
@@ -152,13 +326,15 @@ type SessionSummary struct {
 	SessionID               string `json:"session_id"`
 	Title                   string `json:"title"`
 	Status                  string `json:"status"`
-	ControlMode             string `json:"control_mode"`
+	ControlMode             string `json:"control_mode" tstype:"'native' | 'managed' | 'local_tmux' | 'local_readonly'"`
+	ExternalSource          string `json:"external_source,omitempty"`
 	PaneID                  string `json:"pane_id,omitempty"`
 	PermissionMode          string `json:"permission_mode,omitempty"`
 	Model                   string `json:"model,omitempty"`
 	Effort                  string `json:"effort,omitempty"`
 	AgentMode               string `json:"agent_mode,omitempty"`
 	PendingInteractionCount int    `json:"pending_interaction_count,omitempty"`
+	QueuedPromptCount       int    `json:"queued_prompt_count,omitempty"`
 	LastContentSeq          int64  `json:"last_content_seq"`
 	LastReadSeq             int64  `json:"last_read_seq"`
 	LastUserSeq             int64  `json:"last_user_seq,omitempty"`
@@ -167,8 +343,12 @@ type SessionSummary struct {
 	Watched                 bool   `json:"watched"`
 	Pinned                  bool   `json:"pinned,omitempty"`
 	IsAutomated             bool   `json:"is_automated,omitempty"`
+	IsBot                   bool   `json:"is_bot,omitempty"`
 	LastCompletedAt         int64  `json:"last_completed_at,omitempty"`
 	RunningSince            int64  `json:"running_since,omitempty"`
+	LastActivityAt          int64  `json:"last_activity_at,omitempty"`
+	LastError               string `json:"last_error,omitempty"`
+	LastErrorAt             int64  `json:"last_error_at,omitempty"`
 	Preview                 string `json:"preview,omitempty"`
 }
 
@@ -190,7 +370,7 @@ type SlashCommand struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	InputHint   string `json:"input_hint,omitempty"`
-	Kind        string `json:"kind"` // "command" | "skill"
+	Kind        string `json:"kind"` // "control" | "command" | "skill"
 }
 
 type PromptCapabilities struct {
@@ -203,16 +383,35 @@ type PromptAttachment struct {
 	MIMEType   string `json:"mime_type,omitempty"`
 	DataBase64 string `json:"data_base64,omitempty"`
 	Name       string `json:"name,omitempty"`
+	SizeBytes  int    `json:"size_bytes,omitempty"`
 	Path       string `json:"path,omitempty"`
 	StartLine  int    `json:"start_line,omitempty"`
 	EndLine    int    `json:"end_line,omitempty"`
+}
+
+// Unified 4-tier permission modes shared across sessions, Coworkers, and TaskHub Bots.
+const (
+	PermissionModeReadOnly       = "read-only"
+	PermissionModeDefault        = "default"
+	PermissionModeWorkspaceWrite = "workspace-write"
+	PermissionModeFullAccess     = "full-access"
+)
+
+// IsValidPermissionMode reports whether mode is one of the 4 canonical permission modes.
+func IsValidPermissionMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case PermissionModeReadOnly, PermissionModeDefault, PermissionModeWorkspaceWrite, PermissionModeFullAccess:
+		return true
+	default:
+		return false
+	}
 }
 
 type CLICatalog struct {
 	AgentType          string              `json:"agent_type"`
 	NativeSupported    bool                `json:"native_supported"`
 	AllowFullAccess    bool                `json:"allow_full_access"`
-	DefaultPermission  string              `json:"default_permission"`
+	DefaultPermission  string              `json:"default_permission"` // "read-only" | "default" | "workspace-write" | "full-access"
 	DefaultModel       string              `json:"default_model,omitempty"`
 	DefaultEffort      string              `json:"default_effort,omitempty"`
 	Models             []ModelOption       `json:"models"`
@@ -224,7 +423,7 @@ type CLICatalog struct {
 }
 
 type SessionConfigState struct {
-	PermissionMode      string              `json:"permission_mode"`
+	PermissionMode      string              `json:"permission_mode"` // "read-only" | "default" | "workspace-write" | "full-access"
 	AllowFullAccess     bool                `json:"allow_full_access"`
 	CurrentModel        string              `json:"current_model,omitempty"`
 	AvailableModels     []ModelOption       `json:"available_models"`
@@ -241,6 +440,7 @@ type InteractionOption struct {
 	Label       string `json:"label"`
 	Description string `json:"description,omitempty"`
 	Style       string `json:"style,omitempty"` // "primary" | "secondary" | "danger"
+	Scope       string `json:"scope,omitempty"` // "once" | "session" | "reject"
 }
 
 type InteractionQuestion struct {
@@ -267,30 +467,62 @@ type PendingInteraction struct {
 }
 
 type LiveActivity struct {
-	Phase     string `json:"phase"` // "thinking" | "tool" | "streaming" | "waiting_input" | "idle"
+	Phase     string `json:"phase"` // "thinking" | "tool" | "streaming" | "waiting_input" | "retrying" | "error" | "idle"
 	Label     string `json:"label"`
 	UpdatedAt int64  `json:"updated_at"`
 }
 
+type LiveSegment struct {
+	SegmentID string `json:"segment_id"`
+	Status    string `json:"status"` // "streaming" | "sealed"
+	Markdown  string `json:"markdown"`
+	Truncated bool   `json:"truncated,omitempty"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
+type TurnOutcome struct {
+	TurnID     string `json:"turn_id,omitempty"`
+	State      string `json:"state"` // "completed" | "cancelled" | "error" | "interrupted" | "truncated"
+	StopReason string `json:"stop_reason,omitempty"`
+	Error      string `json:"error,omitempty"`
+	OccurredAt int64  `json:"occurred_at"`
+}
+
 type SessionLiveState struct {
-	AgentType              string               `json:"agent_type"`
-	SessionID              string               `json:"session_id"`
-	Status                 string               `json:"status"`
-	Config                 SessionConfigState   `json:"config"`
-	Activity               *LiveActivity        `json:"activity,omitempty"`
-	StreamingMarkdown      string               `json:"streaming_markdown,omitempty"`
-	PendingInteractions    []PendingInteraction `json:"pending_interactions"`
-	AvailableCommands      []SlashCommand       `json:"available_commands,omitempty"`
-	PendingRewindBeforeSeq int64                `json:"pending_rewind_before_seq,omitempty"`
-	PendingRewindPrompt    string               `json:"pending_rewind_prompt,omitempty"`
+	AgentType                  string               `json:"agent_type"`
+	SessionID                  string               `json:"session_id"`
+	Status                     string               `json:"status"`
+	Config                     SessionConfigState   `json:"config"`
+	Activity                   *LiveActivity        `json:"activity,omitempty"`
+	StreamingMarkdown          string               `json:"streaming_markdown,omitempty"`
+	PendingInteractions        []PendingInteraction `json:"pending_interactions"`
+	AvailableCommands          []SlashCommand       `json:"available_commands,omitempty"`
+	PendingRewindBeforeSeq     int64                `json:"pending_rewind_before_seq,omitempty"`
+	PendingRewindPrompt        string               `json:"pending_rewind_prompt,omitempty"`
+	QueuedPrompts              []QueuedPromptView   `json:"queued_prompts,omitempty"`
+	QueuePaused                bool                 `json:"queue_paused,omitempty"`
+	QueuePauseReason           string               `json:"queue_pause_reason,omitempty"`
+	LastError                  string               `json:"last_error,omitempty"`
+	LastErrorAt                int64                `json:"last_error_at,omitempty"`
+	LiveRevision               uint64               `json:"live_revision,omitempty"`
+	TurnID                     string               `json:"turn_id,omitempty"`
+	TurnBaseSeq                int64                `json:"turn_base_seq,omitempty"`
+	LiveSegments               []LiveSegment        `json:"live_segments,omitempty"`
+	StreamTruncated            bool                 `json:"stream_truncated,omitempty"`
+	StreamDegraded             bool                 `json:"stream_degraded,omitempty"`
+	StreamDegradedReason       string               `json:"stream_degraded_reason,omitempty"`
+	LastOutcome                *TurnOutcome         `json:"last_outcome,omitempty"`
+	UnpersistedPartialSegments []LiveSegment        `json:"unpersisted_partial_segments,omitempty"`
 }
 
 type InteractionRequestedEvent struct {
-	PendingInteraction
+	PendingInteraction `tstype:",extends"`
 	MachineName  string `json:"machine_name,omitempty"`
 	ProjectName  string `json:"project_name,omitempty"`
 	SessionTitle string `json:"session_title,omitempty"`
 	Notify       bool   `json:"notify,omitempty"`
+	LiveRevision uint64 `json:"live_revision,omitempty"`
+	Status       string `json:"status,omitempty"`
 }
 
 type InteractionResolvedEvent struct {
@@ -298,16 +530,28 @@ type InteractionResolvedEvent struct {
 	AgentType     string `json:"agent_type"`
 	SessionID     string `json:"session_id"`
 	InteractionID string `json:"interaction_id"`
+	LiveRevision  uint64 `json:"live_revision,omitempty"`
+	Status        string `json:"status,omitempty"`
 }
 
 type SessionLiveUpdateEvent struct {
-	MachineID         string        `json:"machine_id"`
-	AgentType         string        `json:"agent_type"`
-	SessionID         string        `json:"session_id"`
-	Activity          *LiveActivity `json:"activity,omitempty"`
-	StreamingMarkdown string         `json:"streaming_markdown,omitempty"`
-	ResetStream       bool           `json:"reset_stream,omitempty"`
-	AvailableCommands []SlashCommand `json:"available_commands,omitempty"`
+	MachineID                  string         `json:"machine_id"`
+	AgentType                  string         `json:"agent_type"`
+	SessionID                  string         `json:"session_id"`
+	Activity                   *LiveActivity  `json:"activity,omitempty"`
+	StreamingMarkdown          string         `json:"streaming_markdown,omitempty"`
+	ResetStream                bool           `json:"reset_stream,omitempty"`
+	AvailableCommands          []SlashCommand `json:"available_commands,omitempty"`
+	LiveRevision               uint64         `json:"live_revision,omitempty"`
+	Status                     string         `json:"status,omitempty"`
+	TurnID                     string         `json:"turn_id,omitempty"`
+	TurnBaseSeq                int64          `json:"turn_base_seq,omitempty"`
+	LiveSegments               []LiveSegment  `json:"live_segments,omitempty"`
+	StreamTruncated            bool           `json:"stream_truncated,omitempty"`
+	StreamDegraded             bool           `json:"stream_degraded,omitempty"`
+	StreamDegradedReason       string         `json:"stream_degraded_reason,omitempty"`
+	Outcome                    *TurnOutcome   `json:"outcome,omitempty"`
+	UnpersistedPartialSegments []LiveSegment  `json:"unpersisted_partial_segments,omitempty"`
 }
 
 type ContentMessage struct {
@@ -318,6 +562,7 @@ type ContentMessage struct {
 	Origin        string `json:"origin"`
 	TurnID        string `json:"turn_id,omitempty"`
 	HasCheckpoint bool   `json:"has_checkpoint,omitempty"`
+	Pending       bool   `json:"pending,omitempty"`
 }
 
 type CheckpointFileChange struct {
@@ -366,10 +611,61 @@ type ForkSessionResponse struct {
 	Summary SessionSummary `json:"summary"`
 }
 
+type RenameSessionPayload struct {
+	Agent     string `json:"agent"`
+	SessionID string `json:"session_id"`
+	Title     string `json:"title"`
+}
+
+type RenameSessionResponse struct {
+	OK          bool            `json:"ok"`
+	Title       string          `json:"title"`
+	CustomTitle string          `json:"custom_title,omitempty"`
+	Summary     *SessionSummary `json:"summary,omitempty"`
+}
+
+type QueuedPromptView struct {
+	QueueID         string   `json:"queue_id"`
+	Text            string   `json:"text"`
+	Preview         string   `json:"preview"`
+	AttachmentCount int      `json:"attachment_count,omitempty"`
+	ImageCount      int      `json:"image_count,omitempty"`
+	FilePaths       []string `json:"file_paths,omitempty"`
+	CreatedAt       int64    `json:"created_at"`
+	State           string   `json:"state"` // "queued" | "dispatching" | "paused"
+}
+
+type QueuedPromptActionRequest struct {
+	Agent     string `json:"agent"`
+	SessionID string `json:"session_id"`
+	QueueID   string `json:"queue_id"`
+}
+
+type QueuedPromptActionResponse struct {
+	OK            bool               `json:"ok"`
+	QueuedPrompts []QueuedPromptView `json:"queued_prompts"`
+	QueuePaused   bool               `json:"queue_paused,omitempty"`
+	PauseReason   string             `json:"pause_reason,omitempty"`
+}
+
+type SessionQueueUpdatedEvent struct {
+	MachineID     string             `json:"machine_id"`
+	AgentType     string             `json:"agent_type"`
+	SessionID     string             `json:"session_id"`
+	QueuedPrompts []QueuedPromptView `json:"queued_prompts"`
+	QueuePaused   bool               `json:"queue_paused,omitempty"`
+	PauseReason   string             `json:"pause_reason,omitempty"`
+}
+
 type SendPromptResponse struct {
-	OK               bool            `json:"ok"`
-	ReboundSessionID string          `json:"rebound_session_id,omitempty"`
-	Summary          *SessionSummary `json:"summary,omitempty"`
+	OK               bool               `json:"ok"`
+	ReboundSessionID string             `json:"rebound_session_id,omitempty"`
+	Summary          *SessionSummary    `json:"summary,omitempty"`
+	Queued           bool               `json:"queued,omitempty"`
+	QueuedPrompt     *QueuedPromptView  `json:"queued_prompt,omitempty"`
+	QueuedPrompts    []QueuedPromptView `json:"queued_prompts,omitempty"`
+	QueuePaused      bool               `json:"queue_paused,omitempty"`
+	PauseReason      string             `json:"pause_reason,omitempty"`
 }
 
 type SessionReboundEvent struct {
@@ -412,19 +708,23 @@ type DirEntry struct {
 }
 
 type DirListResponse struct {
-	CurrentPath  string     `json:"current_path"`
-	ParentPath   string     `json:"parent_path"`
-	HomePath     string     `json:"home_path"`
-	AllowedRoots []string   `json:"allowed_roots"`
-	Entries      []DirEntry `json:"entries"`
-	Truncated    bool       `json:"truncated,omitempty"`
+	CurrentPath             string     `json:"current_path"`
+	ParentPath              string     `json:"parent_path"`
+	HomePath                string     `json:"home_path"`
+	AllowedRoots            []string   `json:"allowed_roots"`
+	Entries                 []DirEntry `json:"entries"`
+	Truncated               bool       `json:"truncated,omitempty"`
+	UnrestrictedRootWarning bool       `json:"unrestricted_root_warning,omitempty"`
 }
 
 type FileContentResponse struct {
 	Path      string `json:"path"`
 	Content   string `json:"content"`
+	Encoding  string `json:"encoding,omitempty"`  // "" / "utf-8" for text; "base64" for allowlisted binary media
+	MIMEType  string `json:"mime_type,omitempty"` // canonical MIME type (e.g. "image/png", "application/pdf", "image/svg+xml")
 	Truncated bool   `json:"truncated"`
 	Size      int64  `json:"size"`
+	SHA256    string `json:"sha256,omitempty"` // lowercase hex SHA-256 of UTF-8 file content (for CAS file_write)
 }
 
 type GitDiffResponse struct {
@@ -447,6 +747,9 @@ func IsControlWriteAction(action string) bool {
 		ActionTakeoverNative,
 		ActionRewindSession,
 		ActionForkSession,
+		ActionRenameSession,
+		ActionCancelQueuedPrompt,
+		ActionInsertQueuedPrompt,
 		ActionCreateTask,
 		ActionCancelTask,
 		ActionRetryTask,
@@ -457,7 +760,85 @@ func IsControlWriteAction(action string) bool {
 		ActionInitBotPack,
 		ActionCleanupWorktree,
 		ActionSaveBotMemory,
-		ActionArchiveTasks:
+		ActionArchiveTasks,
+		ActionSyncMachineSkills,
+		ActionUninstallMachineSkills,
+		ActionCreateTaskGroup,
+		ActionApproveTaskGroup,
+		ActionUpdateTaskGroup,
+		ActionCancelTaskGroup,
+		ActionArchiveTaskGroup,
+		ActionStartTaskHubDraft,
+		ActionCancelTaskHubDraft,
+		ActionRetryTaskHubDraft,
+		ActionApplyTaskHubDraft,
+		ActionDismissTaskHubDraft,
+		ActionSelfUpdate,
+		ActionSetMachineNetworkConfig,
+		ActionUpdateMachineConfig,
+		ActionCreateProjectDir,
+		ActionFileWrite,
+		ActionFileCreate,
+		ActionFileMkdir,
+		ActionFileRename,
+		ActionFileDelete,
+		ActionInstallMachineCLI,
+		ActionCancelMachineCLIInstall,
+		ActionRestartMachineAgent,
+		ActionSetMachineAPIKey,
+		ActionDeleteMachineAPIKey,
+		ActionUpsertClaudeProfile,
+		ActionDeleteClaudeProfile,
+		ActionActivateClaudeProfile,
+		ActionStartCLILogin,
+		ActionSubmitCLILoginCode,
+		ActionCancelCLILogin,
+		ActionSwitchCLIAccount,
+		ActionRefreshCLIAccount,
+		ActionUpdateCLIAccount,
+		ActionDeleteCLIAccount,
+		ActionCreateCoworker,
+		ActionUpdateCoworker,
+		ActionDeleteCoworker,
+		ActionTrustCoworker,
+		ActionAIDraftCoworker,
+		ActionCancelCoworkerDraft,
+		ActionDismissCoworkerDraft,
+		ActionCreateWorkroom,
+		ActionUpdateWorkroom,
+		ActionPostWorkroomMessage, ActionEditWorkroomMessage, ActionWithdrawWorkroomMessage,
+		ActionPauseWorkroom,
+		ActionResumeWorkroom,
+		ActionAcknowledgeWorkroom,
+		ActionArchiveWorkroom,
+		ActionUnarchiveWorkroom,
+		ActionInviteWorkroomMember,
+		ActionRemoveWorkroomMember,
+		ActionSetWorkroomLead,
+		ActionRefreshWorkroomMember,
+		ActionRefreshWorkroomAll,
+		ActionAbortWorkroomMember,
+		ActionUpdateWorkroomMemory,
+		ActionPromoteMemoryCandidate,
+		ActionDismissMemoryCandidate,
+		ActionRollbackMemoryRevision,
+		ActionCreateWorkroomSchedule,
+		ActionUpdateWorkroomSchedule,
+		ActionCreateCoworkerGroup,
+		ActionUpdateCoworkerGroup,
+		ActionDeleteCoworkerGroup,
+		ActionImportGroupToWorkroom,
+		ActionSyncWorkroomGroup,
+		ActionUpdateWorkroomGroupLink,
+		ActionUpdateWorkroomOrg,
+		ActionDeleteWorkroomSchedule,
+		ActionTriggerWorkroomSchedule,
+		ActionDeleteCoworkerSkill,
+		ActionStartCoworkerSetupSession,
+		ActionSendCoworkerSetupPrompt,
+		ActionRespondCoworkerSetupInteraction,
+		ActionAbortCoworkerSetupTurn,
+		ActionCloseCoworkerSetupSession:
 		return true
 	default:
 		return false

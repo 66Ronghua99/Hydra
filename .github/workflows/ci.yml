@@ -1,0 +1,411 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect Changed Scopes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      run_go: ${{ steps.detect.outputs.run_go }}
+      run_web: ${{ steps.detect.outputs.run_web }}
+      run_e2e: ${{ steps.detect.outputs.run_e2e }}
+      run_packaging_check: ${{ steps.detect.outputs.run_packaging_check }}
+      desktop_darwin: ${{ steps.detect.outputs.desktop_darwin }}
+      desktop_linux: ${{ steps.detect.outputs.desktop_linux }}
+      desktop_windows_go: ${{ steps.detect.outputs.desktop_windows_go }}
+      desktop_windows_rust: ${{ steps.detect.outputs.desktop_windows_rust }}
+      desktop_windows: ${{ steps.detect.outputs.desktop_windows }}
+      desktop_package: ${{ steps.detect.outputs.desktop_package }}
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed scopes
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+          PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
+        run: ./scripts/ci-detect-changes.sh
+
+  arch-guardrails:
+    name: Architecture & Dead-Code Guardrails
+    needs: [changes]
+    if: >-
+      needs.changes.outputs.run_go == 'true' ||
+      needs.changes.outputs.run_web == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go & Node workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Run golangci-lint
+        if: needs.changes.outputs.run_go == 'true'
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.11
+
+      - name: Run architecture & dead-code guardrails
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: bash scripts/arch-check.sh
+
+  test:
+    name: Go & TypeScript Verification
+    needs: [changes]
+    if: >-
+      needs.changes.outputs.run_go == 'true' ||
+      needs.changes.outputs.run_web == 'true' ||
+      needs.changes.outputs.run_packaging_check == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go & Node workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          setup-go: ${{ needs.changes.outputs.run_go }}
+          setup-node: ${{ needs.changes.outputs.run_web == 'true' || needs.changes.outputs.run_go == 'true' }}
+          install-deps: ${{ needs.changes.outputs.run_web == 'true' || needs.changes.outputs.run_go == 'true' }}
+
+      - name: Verify Go & TypeScript
+        uses: ./.github/actions/verify-go-ts
+        with:
+          run-go: ${{ needs.changes.outputs.run_go }}
+          run-web: ${{ needs.changes.outputs.run_web }}
+
+      - name: Go Windows cross-compile & vet gate
+        if: needs.changes.outputs.run_go == 'true'
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          go build ./...
+          go vet ./...
+          for pkg in $(go list ./...); do
+            go test -c -o /dev/null "$pkg"
+          done
+
+      - name: Validate desktop packaging configs, sidecar allowlist & CI workflow scripts
+        if: needs.changes.outputs.run_packaging_check == 'true'
+        run: |
+          set -euo pipefail
+          bash -n scripts/lib/*.sh scripts/arch-check.sh scripts/package-desktop.sh scripts/test-package-desktop.sh scripts/build-release.sh scripts/ci-detect-changes.sh scripts/dev-build-detect-changes.sh scripts/test-ci-workflows.sh scripts/macos-sign-and-notarize.sh scripts/overlay-signed-core-darwin.sh
+          python3 - <<'PYEOF'
+          import json
+
+          with open("desktop/src-tauri/tauri.conf.json", "r", encoding="utf-8") as fh:
+              base_cfg = json.load(fh)
+          assert "externalBin" not in base_cfg.get("bundle", {}), (
+              "default tauri.conf.json must not declare bundle.externalBin (keeps cargo test/clippy sidecar-free)"
+          )
+
+          with open("desktop/src-tauri/tauri.unix.conf.json", "r", encoding="utf-8") as fh:
+              unix_cfg = json.load(fh)
+          assert unix_cfg.get("bundle", {}).get("externalBin") == [
+              "binaries/hydra-hub",
+              "binaries/hydra-agent-server",
+              "binaries/hydra",
+          ], f"unexpected unix externalBin: {unix_cfg}"
+
+          with open("desktop/src-tauri/tauri.windows.conf.json", "r", encoding="utf-8") as fh:
+              win_cfg = json.load(fh)
+          assert win_cfg.get("bundle", {}).get("externalBin") == [
+              "binaries/hydra-hub",
+              "binaries/hydra-agent-server",
+          ], f"unexpected windows externalBin: {win_cfg}"
+          print("Validated tauri.conf.json, tauri.unix.conf.json, tauri.windows.conf.json")
+          PYEOF
+          ./scripts/test-package-desktop.sh
+          ./scripts/test-ci-workflows.sh
+
+  e2e:
+    name: Full-Stack Deterministic E2E (Playwright)
+    needs: [changes]
+    if: needs.changes.outputs.run_e2e == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go & Node workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Typecheck E2E package
+        run: pnpm --dir e2e typecheck
+
+      - name: Build web frontend
+        run: pnpm --dir web build
+
+      - name: Install Playwright Chromium
+        run: pnpm --dir e2e exec playwright install --with-deps chromium
+
+      - name: Run full-stack E2E suite
+        env:
+          HYDRA_QA_SKIP_BUILD: "1"
+        run: pnpm --dir e2e test
+
+      - name: Upload QA artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-e2e-artifacts
+          path: artifacts/qa/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  desktop-darwin:
+    name: Desktop Companion (macos-latest)
+    needs: [changes]
+    if: needs.changes.outputs.desktop_darwin == 'true'
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup desktop toolchain
+        uses: ./.github/actions/setup-desktop-toolchain
+        with:
+          setup-go: ${{ needs.changes.outputs.desktop_package }}
+
+      - name: Install desktop dependencies
+        run: pnpm --dir desktop install --frozen-lockfile
+
+      - name: Test desktop frontend
+        run: pnpm --dir desktop test
+
+      - name: Build desktop frontend
+        run: pnpm --dir desktop build
+
+      - name: Rust clippy (-D warnings)
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Install workspace dependencies & build embedded Web UI (packaging mode)
+        if: needs.changes.outputs.desktop_package == 'true'
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: Build bundled macOS sidecars (hydra-hub, hydra-agent-server, hydra)
+        if: needs.changes.outputs.desktop_package == 'true'
+        uses: ./.github/actions/build-sidecars
+        with:
+          goos: darwin
+          goarch: arm64
+          triple: aarch64-apple-darwin
+          channel: dev
+
+      - name: Package self-contained desktop companion (darwin-arm64)
+        if: needs.changes.outputs.desktop_package == 'true'
+        run: |
+          set -euo pipefail
+          ./scripts/package-desktop.sh --binaries-from dist/sidecars --out dist/desktop
+          ls -lh dist/desktop
+          cat dist/desktop/checksums-darwin-arm64.sha256
+
+  desktop-linux:
+    name: Desktop Companion (ubuntu-24.04)
+    needs: [changes]
+    if: needs.changes.outputs.desktop_linux == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup desktop toolchain
+        uses: ./.github/actions/setup-desktop-toolchain
+        with:
+          install-linux-deps: "true"
+          setup-go: ${{ needs.changes.outputs.desktop_package }}
+
+      - name: Install desktop dependencies
+        run: pnpm --dir desktop install --frozen-lockfile
+
+      - name: Test desktop frontend
+        run: pnpm --dir desktop test
+
+      - name: Build desktop frontend
+        run: pnpm --dir desktop build
+
+      - name: Rust clippy (-D warnings)
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Install workspace dependencies & build embedded Web UI (packaging mode)
+        if: needs.changes.outputs.desktop_package == 'true'
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: Build bundled Linux sidecars (hydra-hub, hydra-agent-server, hydra)
+        if: needs.changes.outputs.desktop_package == 'true'
+        uses: ./.github/actions/build-sidecars
+        with:
+          goos: linux
+          goarch: amd64
+          triple: x86_64-unknown-linux-gnu
+          channel: dev
+
+      - name: Package self-contained desktop companion (linux-amd64)
+        if: needs.changes.outputs.desktop_package == 'true'
+        run: |
+          set -euo pipefail
+          ./scripts/package-desktop.sh --binaries-from dist/sidecars --out dist/desktop
+          ls -lh dist/desktop
+          cat dist/desktop/checksums-linux-amd64.sha256
+
+  desktop-windows:
+    name: Desktop Self-Contained (windows-amd64)
+    needs: [changes]
+    if: needs.changes.outputs.desktop_windows == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup desktop toolchain
+        uses: ./.github/actions/setup-desktop-toolchain
+        with:
+          setup-go: ${{ needs.changes.outputs.desktop_windows_go == 'true' || needs.changes.outputs.desktop_package == 'true' }}
+          setup-rust: ${{ needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true' }}
+          setup-node: ${{ needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true' }}
+
+      - name: Native Windows Go security & runtime tests
+        if: needs.changes.outputs.desktop_windows_go == 'true' || needs.changes.outputs.desktop_package == 'true'
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: |
+          set -euo pipefail
+          go test \
+            ./internal/fssec/... \
+            ./internal/hub/store/... \
+            ./internal/agent/store/... \
+            ./internal/agent/config/... \
+            ./internal/agent/guard/... \
+            ./internal/agent/procutil/... \
+            ./internal/agent/fspolicy/... \
+            ./internal/agent/files/... \
+            ./internal/agent/runtime \
+            ./internal/agent/adapters/... \
+            ./internal/agent/accounts/... \
+            ./internal/agent/skillsmgr/... \
+            ./internal/tailscale/... \
+            ./internal/agent/hubdial/... \
+            ./cmd/hub/...
+
+      - name: Install workspace dependencies & build embedded Web UI (packaging mode)
+        if: needs.changes.outputs.desktop_package == 'true'
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: Build bundled Windows sidecars (hydra-hub & hydra-agent-server)
+        if: needs.changes.outputs.desktop_package == 'true'
+        uses: ./.github/actions/build-sidecars
+        with:
+          goos: windows
+          goarch: amd64
+          triple: x86_64-pc-windows-msvc
+          channel: dev
+          out-dir: desktop/src-tauri/binaries
+          smoke-check: "false"
+
+      - name: Stage placeholder Windows sidecars for tauri_build check (non-packaging mode)
+        if: needs.changes.outputs.desktop_package != 'true' && needs.changes.outputs.desktop_windows_rust == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p desktop/src-tauri/binaries
+          : > desktop/src-tauri/binaries/hydra-hub-x86_64-pc-windows-msvc.exe
+          : > desktop/src-tauri/binaries/hydra-agent-server-x86_64-pc-windows-msvc.exe
+
+      - name: Install, test & build desktop frontend
+        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
+        run: |
+          set -euo pipefail
+          pnpm --dir desktop install --frozen-lockfile
+          pnpm --dir desktop test
+          pnpm --dir desktop build
+
+      - name: Rust clippy (-D warnings)
+        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        if: needs.changes.outputs.desktop_windows_rust == 'true' || needs.changes.outputs.desktop_package == 'true'
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Clean up placeholder Windows sidecars (non-packaging mode)
+        if: always() && needs.changes.outputs.desktop_package != 'true' && needs.changes.outputs.desktop_windows_rust == 'true'
+        run: |
+          rm -f \
+            desktop/src-tauri/binaries/hydra-hub-x86_64-pc-windows-msvc.exe \
+            desktop/src-tauri/binaries/hydra-agent-server-x86_64-pc-windows-msvc.exe
+
+      - name: Package self-contained Windows NSIS installer
+        if: needs.changes.outputs.desktop_package == 'true'
+        run: |
+          set -euo pipefail
+          ./scripts/package-desktop.sh --out dist/desktop
+          ls -lh dist/desktop
+          cat dist/desktop/checksums-windows-amd64.sha256

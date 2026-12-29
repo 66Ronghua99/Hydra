@@ -1,348 +1,27 @@
 package runtime
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/testkit/fakecodex"
+	"github.com/66Ronghua99/Hydra/internal/updater"
 )
 
 func TestHelperCodexAppServer(t *testing.T) {
 	if os.Getenv("GO_WANT_CODEX_HELPER") != "1" {
 		return
 	}
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	enc := json.NewEncoder(os.Stdout)
-
-	var mu sync.Mutex
-	write := func(v any) {
-		mu.Lock()
-		_ = enc.Encode(v)
-		mu.Unlock()
-	}
-
-	serverRespCh := make(chan json.RawMessage, 4)
-
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var env rpcEnvelope
-		if json.Unmarshal([]byte(line), &env) != nil {
-			continue
-		}
-		if env.Method == "" {
-			select {
-			case serverRespCh <- env.Result:
-			default:
-			}
-			continue
-		}
-		switch env.Method {
-		case "initialize":
-			// Omit jsonrpc just like real codex app-server.
-			write(map[string]any{"id": json.RawMessage(env.ID), "result": map[string]any{"userAgent": "codex-helper/1.0"}})
-		case "initialized":
-			// notification
-		case "model/list":
-			write(map[string]any{
-				"id": json.RawMessage(env.ID),
-				"result": map[string]any{
-					"data": []map[string]any{
-						{
-							"id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "displayName": "GPT-6.2-Sol",
-							"isDefault": true, "defaultReasoningEffort": "medium",
-							"supportedReasoningEfforts": []map[string]any{
-								{"reasoningEffort": "low"},
-								{"reasoningEffort": "medium"},
-								{"reasoningEffort": "high"},
-							},
-						},
-						{
-							"id": "gpt-6.2-astra", "model": "gpt-6.2-astra", "displayName": "GPT-6.2-Astra",
-							"isDefault": false, "defaultReasoningEffort": "high",
-							"supportedReasoningEfforts": []map[string]any{
-								{"reasoningEffort": "medium"},
-								{"reasoningEffort": "high"},
-								{"reasoningEffort": "xhigh"},
-							},
-						},
-					},
-				},
-			})
-		case "skills/list":
-			var p struct {
-				CWDs []string `json:"cwds"`
-			}
-			_ = json.Unmarshal(env.Params, &p)
-			cwd := "/tmp"
-			if len(p.CWDs) > 0 && p.CWDs[0] != "" {
-				cwd = p.CWDs[0]
-			}
-			skills := []map[string]any{
-				{
-					"name":        "brainstorming",
-					"description": "Design before coding",
-					"path":        cwd + "/skills/brainstorming/SKILL.md",
-					"enabled":     true,
-				},
-				{
-					"name":        "disabled-skill",
-					"description": "Should be ignored",
-					"path":        cwd + "/skills/disabled/SKILL.md",
-					"enabled":     false,
-				},
-			}
-			if cwd == "/proj-b" {
-				skills = append(skills, map[string]any{
-					"name":        "proj-b-only",
-					"description": "Project B helper",
-					"path":        "/proj-b/skills/proj-b-only/SKILL.md",
-					"enabled":     true,
-					"interface":   map[string]any{"shortDescription": "Short B desc"},
-				})
-			}
-			write(map[string]any{
-				"id": json.RawMessage(env.ID),
-				"result": map[string]any{
-					"data": []map[string]any{{"cwd": cwd, "skills": skills}},
-				},
-			})
-		case "thread/turns/list":
-			write(map[string]any{
-				"id": json.RawMessage(env.ID),
-				"result": map[string]any{
-					"turns": []map[string]any{
-						{"id": "turn-0"},
-						{"id": "turn-1"},
-						{"id": "turn-2"},
-					},
-				},
-			})
-		case "thread/revert":
-			var p struct {
-				ThreadID     string `json:"threadId"`
-				BeforeTurnID string `json:"beforeTurnId"`
-			}
-			_ = json.Unmarshal(env.Params, &p)
-			if p.ThreadID == "" || p.BeforeTurnID == "" {
-				write(map[string]any{"id": json.RawMessage(env.ID), "error": map[string]any{"code": -32602, "message": "missing params"}})
-				continue
-			}
-			write(map[string]any{"id": json.RawMessage(env.ID), "result": map[string]any{"revertedBefore": p.BeforeTurnID}})
-		case "thread/fork":
-			var p struct {
-				ThreadID   string `json:"threadId"`
-				LastTurnID string `json:"lastTurnId"`
-			}
-			_ = json.Unmarshal(env.Params, &p)
-			newID := p.ThreadID + "-fork"
-			if p.LastTurnID != "" {
-				newID = p.ThreadID + "-fork-" + p.LastTurnID
-			}
-			write(map[string]any{
-				"id": json.RawMessage(env.ID),
-				"result": map[string]any{
-					"thread":          map[string]any{"id": newID},
-					"model":           "gpt-5.4",
-					"reasoningEffort": "high",
-				},
-			})
-		case "thread/compact/start":
-			var p struct {
-				ThreadID string `json:"threadId"`
-			}
-			_ = json.Unmarshal(env.Params, &p)
-			write(map[string]any{"id": json.RawMessage(env.ID), "result": map[string]any{}})
-			go func() {
-				write(map[string]any{
-					"method": "item/started",
-					"params": map[string]any{"threadId": p.ThreadID, "item": map[string]any{"type": "contextCompaction"}},
-				})
-				write(map[string]any{
-					"method": "item/agentMessage/delta",
-					"params": map[string]any{"threadId": p.ThreadID, "turnId": "compact-turn", "delta": "compacted:" + p.ThreadID},
-				})
-				write(map[string]any{
-					"method": "turn/completed",
-					"params": map[string]any{"threadId": p.ThreadID, "turn": map[string]any{"id": "compact-turn", "status": "completed"}},
-				})
-			}()
-		case "review/start":
-			var p struct {
-				ThreadID string         `json:"threadId"`
-				Delivery string         `json:"delivery"`
-				Target   map[string]any `json:"target"`
-			}
-			_ = json.Unmarshal(env.Params, &p)
-			write(map[string]any{
-				"id": json.RawMessage(env.ID),
-				"result": map[string]any{
-					"reviewThreadId": p.ThreadID,
-					"turn":           map[string]any{"id": "review-turn"},
-				},
-			})
-			targetJSON, _ := json.Marshal(p.Target)
-			go func() {
-				write(map[string]any{
-					"method": "item/started",
-					"params": map[string]any{"threadId": p.ThreadID, "item": map[string]any{"type": "enteredReviewMode"}},
-				})
-				write(map[string]any{
-					"method": "item/agentMessage/delta",
-					"params": map[string]any{"threadId": p.ThreadID, "turnId": "review-turn", "delta": "review:" + p.Delivery + ":" + string(targetJSON)},
-				})
-				write(map[string]any{
-					"method": "turn/completed",
-					"params": map[string]any{"threadId": p.ThreadID, "turn": map[string]any{"id": "review-turn", "status": "completed"}},
-				})
-			}()
-		case "thread/start", "thread/resume":
-			tid := "codex-thread-1"
-			var p struct {
-				ThreadID string `json:"threadId"`
-				Model    string `json:"model"`
-			}
-			_ = json.Unmarshal(env.Params, &p)
-			if p.ThreadID != "" {
-				tid = p.ThreadID
-			}
-			model := p.Model
-			if model == "" {
-				model = "gpt-6.2-sol"
-			}
-			write(map[string]any{
-				"id": json.RawMessage(env.ID),
-				"result": map[string]any{
-					"thread":          map[string]any{"id": tid},
-					"model":           model,
-					"reasoningEffort": "medium",
-				},
-			})
-		case "thread/settings/update":
-			// Simulate stable codex app-server returning -32601 (method not found);
-			// CodexDriver must gracefully treat this as a no-op since turn/start carries all overrides.
-			write(map[string]any{
-				"id":    json.RawMessage(env.ID),
-				"error": map[string]any{"code": -32601, "message": "method not found"},
-			})
-		case "turn/start":
-			var p struct {
-				ThreadID       string `json:"threadId"`
-				ApprovalPolicy string `json:"approvalPolicy"`
-				Model          string `json:"model"`
-				Effort         string `json:"effort"`
-				Input          []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-					Name string `json:"name"`
-					Path string `json:"path"`
-				} `json:"input"`
-			}
-			_ = json.Unmarshal(env.Params, &p)
-			write(map[string]any{
-				"id":     json.RawMessage(env.ID),
-				"result": map[string]any{"turn": map[string]any{"id": "turn-1"}},
-			})
-			text := ""
-			var skillEcho []string
-			for _, item := range p.Input {
-				if item.Type == "text" && text == "" {
-					text = item.Text
-				}
-				if item.Type == "skill" {
-					skillEcho = append(skillEcho, item.Name+"="+item.Path)
-				}
-			}
-			go func() {
-				if len(skillEcho) > 0 {
-					write(map[string]any{
-						"method": "item/agentMessage/delta",
-						"params": map[string]any{"threadId": p.ThreadID, "turnId": "turn-1", "delta": "text=" + text + " skills=" + strings.Join(skillEcho, ",")},
-					})
-					write(map[string]any{
-						"method": "turn/completed",
-						"params": map[string]any{"threadId": p.ThreadID, "turn": map[string]any{"id": "turn-1", "status": "completed"}},
-					})
-					return
-				}
-				if strings.Contains(text, "ask_cmd") {
-					write(map[string]any{
-						"id":     101,
-						"method": "item/commandExecution/requestApproval",
-						"params": map[string]any{
-							"threadId": p.ThreadID,
-							"turnId":   "turn-1",
-							"itemId":   "item-1",
-							"command":  "rm -rf build",
-							"cwd":      "/tmp",
-						},
-					})
-					ans := <-serverRespCh
-					write(map[string]any{
-						"method": "item/agentMessage/delta",
-						"params": map[string]any{"threadId": p.ThreadID, "turnId": "turn-1", "delta": "cmd=" + string(ans)},
-					})
-				} else if strings.Contains(text, "ask_question") {
-					write(map[string]any{
-						"id":     102,
-						"method": "item/tool/requestUserInput",
-						"params": map[string]any{
-							"threadId":   p.ThreadID,
-							"turnId":     "turn-1",
-							"itemId":     "item-2",
-							"isBlocking": true,
-							"questions": []map[string]any{
-								{
-									"id":       "q_env",
-									"header":   "Target Environment",
-									"question": "Which environment?",
-									"isOther":  true,
-									"options": []map[string]any{
-										{"label": "Staging", "description": "Safe test env"},
-										{"label": "Prod", "description": "Production"},
-									},
-								},
-							},
-						},
-					})
-					ans := <-serverRespCh
-					write(map[string]any{
-						"method": "item/agentMessage/delta",
-						"params": map[string]any{"threadId": p.ThreadID, "turnId": "turn-1", "delta": "q=" + string(ans)},
-					})
-				} else {
-					write(map[string]any{
-						"method": "item/agentMessage/delta",
-						"params": map[string]any{
-							"threadId": p.ThreadID,
-							"turnId":   "turn-1",
-							"delta":    "policy=" + p.ApprovalPolicy + " model=" + p.Model + " effort=" + p.Effort,
-						},
-					})
-				}
-				write(map[string]any{
-					"method": "turn/completed",
-					"params": map[string]any{
-						"threadId": p.ThreadID,
-						"turn":     map[string]any{"id": "turn-1", "status": "completed"},
-					},
-				})
-			}()
-		case "turn/interrupt", "thread/unsubscribe":
-			write(map[string]any{"id": json.RawMessage(env.ID), "result": map[string]any{}})
-		}
-	}
+	fakecodex.RunUnitServer(os.Stdin, os.Stdout)
 	os.Exit(0)
 }
 
@@ -360,7 +39,7 @@ func TestCodexDriverCatalogConfigApprovalsAndUserInput(t *testing.T) {
 	doneCh := make(chan error, 4)
 
 	drv.SetCallbacks(DriverCallbacks{
-		OnContentDelta: func(_ SessionKey, _ string, delta string) {
+		OnContentDelta: func(_ SessionKey, _, _ string, delta string) {
 			mu.Lock()
 			deltas = append(deltas, delta)
 			mu.Unlock()
@@ -368,8 +47,12 @@ func TestCodexDriverCatalogConfigApprovalsAndUserInput(t *testing.T) {
 		OnInteractionRequested: func(_ SessionKey, item protocol.PendingInteraction) {
 			reqCh <- item
 		},
-		OnTurnFinished: func(_ SessionKey, _ string, err error) {
-			doneCh <- err
+		OnTurnFinished: func(_ SessionKey, outcome protocol.TurnOutcome) {
+			if outcome.Error != "" {
+				doneCh <- errors.New(outcome.Error)
+			} else {
+				doneCh <- nil
+			}
 		},
 	})
 
@@ -511,7 +194,7 @@ func TestCodexSlashCommandsAndSkills(t *testing.T) {
 	var activities []string
 	doneCh := make(chan error, 8)
 	drv.SetCallbacks(DriverCallbacks{
-		OnContentDelta: func(_ SessionKey, _ string, delta string) {
+		OnContentDelta: func(_ SessionKey, _, _ string, delta string) {
 			mu.Lock()
 			deltas = append(deltas, delta)
 			mu.Unlock()
@@ -521,8 +204,12 @@ func TestCodexSlashCommandsAndSkills(t *testing.T) {
 			activities = append(activities, act.Label)
 			mu.Unlock()
 		},
-		OnTurnFinished: func(_ SessionKey, _ string, err error) {
-			doneCh <- err
+		OnTurnFinished: func(_ SessionKey, outcome protocol.TurnOutcome) {
+			if outcome.Error != "" {
+				doneCh <- errors.New(outcome.Error)
+			} else {
+				doneCh <- nil
+			}
 		},
 	})
 
@@ -681,5 +368,252 @@ func TestCodexDriverRevertAndFork(t *testing.T) {
 	midForkID, err := drv.ForkSession(ctx, "thr-1", "/tmp/proj", "", 1, policy)
 	if err != nil || midForkID != "thr-1-fork-turn-1" {
 		t.Fatalf("mid ForkSession: id=%q err=%v", midForkID, err)
+	}
+}
+
+func TestCodexDriverSuppressesTrailingUpdatesAfterCancelOrIdle(t *testing.T) {
+	drv := NewCodexDriver(CodexDriverOptions{})
+	defer drv.Shutdown(context.Background())
+
+	var mu sync.Mutex
+	var deltas []string
+	var activities []protocol.LiveActivity
+	var finished []error
+	drv.SetCallbacks(DriverCallbacks{
+		OnContentDelta: func(_ SessionKey, _, _ string, delta string) {
+			mu.Lock()
+			deltas = append(deltas, delta)
+			mu.Unlock()
+		},
+		OnActivity: func(_ SessionKey, act protocol.LiveActivity) {
+			mu.Lock()
+			activities = append(activities, act)
+			mu.Unlock()
+		},
+		OnTurnFinished: func(_ SessionKey, outcome protocol.TurnOutcome) {
+			mu.Lock()
+			if outcome.Error != "" {
+				finished = append(finished, errors.New(outcome.Error))
+			} else {
+				finished = append(finished, nil)
+			}
+			mu.Unlock()
+		},
+	})
+
+	drv.mu.Lock()
+	drv.threads["thr-cancel"] = &codexThreadMeta{
+		threadID:     "thr-cancel",
+		turnActive:   true,
+		activeTurnID: "turn-1",
+	}
+	drv.threads["thr-idle"] = &codexThreadMeta{
+		threadID: "thr-idle",
+	}
+	drv.mu.Unlock()
+
+	// Active turn forwards delta and activity normally.
+	drv.handleNotification("item/agentMessage/delta", json.RawMessage(`{"threadId":"thr-cancel","turnId":"turn-1","delta":"ok"}`))
+	drv.handleNotification("item/started", json.RawMessage(`{"threadId":"thr-cancel","turnId":"turn-1","item":{"type":"reasoning"}}`))
+
+	// Simulate CancelTurn state transition (clears activeTurnID/turnActive, records cancelledTurnID).
+	drv.mu.Lock()
+	drv.threads["thr-cancel"].activeTurnID = ""
+	drv.threads["thr-cancel"].turnActive = false
+	drv.threads["thr-cancel"].cancelledTurnID = "turn-1"
+	drv.mu.Unlock()
+
+	// Trailing notifications for cancelled or idle threads must be suppressed.
+	for _, tid := range []string{"thr-cancel", "thr-idle"} {
+		drv.handleNotification("item/agentMessage/delta", json.RawMessage(`{"threadId":"`+tid+`","turnId":"turn-1","delta":"stale"}`))
+		drv.handleNotification("item/started", json.RawMessage(`{"threadId":"`+tid+`","turnId":"turn-1","item":{"type":"commandExecution","command":"ls"}}`))
+		drv.handleNotification("error", json.RawMessage(`{"threadId":"`+tid+`","turnId":"turn-1","willRetry":true,"message":"EOF"}`))
+	}
+
+	// Trailing interaction request on an inactive/cancelled or closed thread returns immediately without blocking.
+	if _, ok := drv.waitInteraction(context.Background(), "thr-cancel", protocol.PendingInteraction{}); ok {
+		t.Fatalf("expected waitInteraction to reject trailing interaction on cancelled thread")
+	}
+	if _, ok := drv.waitInteraction(context.Background(), "thr-closed", protocol.PendingInteraction{}); ok {
+		t.Fatalf("expected waitInteraction to reject trailing interaction on closed thread")
+	}
+
+	// turn/completed for the cancelled turn must finish with nil error even if status=failed.
+	drv.handleNotification("turn/completed", json.RawMessage(`{"threadId":"thr-cancel","turn":{"id":"turn-1","status":"failed","error":{"message":"interrupted"}}}`))
+
+	// Cancelling while turn/start is in flight (turnActive=true, activeTurnID="") records pendingCancel
+	// so late turn/started does NOT reactivate the turn and trailing deltas remain suppressed.
+	drv.markTurnStarting("thr-cancel", 0)
+	drv.mu.Lock()
+	drv.threads["thr-cancel"].pendingCancel = true
+	drv.threads["thr-cancel"].turnActive = false
+	drv.mu.Unlock()
+
+	drv.handleNotification("turn/started", json.RawMessage(`{"threadId":"thr-cancel","turn":{"id":"turn-pending"}}`))
+	drv.handleNotification("item/agentMessage/delta", json.RawMessage(`{"threadId":"thr-cancel","turnId":"turn-pending","delta":"should-not-emit"}`))
+	drv.mu.Lock()
+	metaAfterPending := *drv.threads["thr-cancel"]
+	drv.mu.Unlock()
+	if metaAfterPending.turnActive || metaAfterPending.activeTurnID != "" || metaAfterPending.cancelledTurnID != "turn-pending" {
+		t.Fatalf("expected pendingCancel to keep late turn inactive and recorded as cancelled, got %+v", metaAfterPending)
+	}
+	drv.handleNotification("turn/completed", json.RawMessage(`{"threadId":"thr-cancel","turn":{"id":"turn-pending","status":"interrupted"}}`))
+
+	mu.Lock()
+	if len(deltas) != 1 || deltas[0] != "ok" {
+		t.Fatalf("expected only pre-cancel delta 'ok', got %+v", deltas)
+	}
+	if len(activities) != 1 || activities[0].Phase != "thinking" {
+		t.Fatalf("expected only pre-cancel thinking activity, got %+v", activities)
+	}
+	if len(finished) != 2 || finished[0] != nil || finished[1] != nil {
+		t.Fatalf("expected clean nil finishes for cancelled turns, got %+v", finished)
+	}
+	mu.Unlock()
+
+	// Starting a new turn resumes forwarding deltas, while stale turn-1 deltas stay suppressed.
+	drv.handleNotification("turn/started", json.RawMessage(`{"threadId":"thr-cancel","turn":{"id":"turn-2"}}`))
+	drv.handleNotification("item/agentMessage/delta", json.RawMessage(`{"threadId":"thr-cancel","turnId":"turn-1","delta":"late-turn-1"}`))
+	drv.handleNotification("item/agentMessage/delta", json.RawMessage(`{"threadId":"thr-cancel","turnId":"turn-2","delta":"turn-2-ok"}`))
+
+	mu.Lock()
+	if len(deltas) != 2 || deltas[1] != "turn-2-ok" {
+		t.Fatalf("expected turn-2 delta delivered and late turn-1 delta suppressed, got %+v", deltas)
+	}
+	mu.Unlock()
+}
+
+func TestCodexDriverDynamicEnvProvider(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://stale-host-proxy:2222")
+	envLog := filepath.Join(t.TempDir(), "codex-env.jsonl")
+
+	var envMu sync.RWMutex
+	curNetCfg := updater.NetworkConfig{
+		Mode:            updater.NetworkModeProxy,
+		ProxyURL:        "http://127.0.0.1:7890",
+		NoProxy:         "internal.corp",
+		ApplyToRuntimes: true,
+	}
+
+	drv := NewCodexDriver(CodexDriverOptions{
+		DefaultBinary: os.Args[0],
+		Args:          []string{"-test.run=^TestHelperCodexAppServer$"},
+		ExtraEnv:      []string{"GO_WANT_CODEX_HELPER=1", "CODEX_ENV_LOG=" + envLog},
+		EnvProvider: func() []string {
+			envMu.RLock()
+			cfg := curNetCfg
+			envMu.RUnlock()
+			return config.BuildRuntimeProxyEnv(cfg, "https://hub.example.com")
+		},
+		InitTimeout:    5 * time.Second,
+		RequestTimeout: 5 * time.Second,
+	})
+	defer drv.Shutdown(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	policy := config.CLIPolicy{DefaultPermission: "workspace-write", AllowFullAccess: true}
+
+	snap1, err := drv.OpenSession(ctx, OpenSessionRequest{ProjectPath: t.TempDir(), CreateNew: true, Policy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession #1: %v", err)
+	}
+	if err := drv.CloseSession(ctx, snap1.SessionID); err != nil {
+		t.Fatalf("CloseSession #1: %v", err)
+	}
+	drv.EvictIdleProcess(ctx, 0)
+
+	envMu.Lock()
+	curNetCfg = updater.NetworkConfig{
+		Mode:            updater.NetworkModeProxy,
+		ProxyURL:        "http://127.0.0.1:8888",
+		NoProxy:         "next.corp",
+		ApplyToRuntimes: true,
+	}
+	envMu.Unlock()
+
+	snap2, err := drv.OpenSession(ctx, OpenSessionRequest{ProjectPath: t.TempDir(), CreateNew: true, Policy: policy})
+	if err != nil {
+		t.Fatalf("OpenSession #2: %v", err)
+	}
+	_ = drv.CloseSession(ctx, snap2.SessionID)
+
+	raw, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatalf("read env log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 spawned codex env snapshots, got %d (%q)", len(lines), string(raw))
+	}
+	var first, second map[string]string
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatalf("unmarshal snapshot #1: %v", err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatalf("unmarshal snapshot #2: %v", err)
+	}
+
+	if first["HTTPS_PROXY"] != "http://127.0.0.1:7890" || first["NO_PROXY"] != "127.0.0.1,localhost,::1,hub.example.com,internal.corp" {
+		t.Fatalf("unexpected first codex proxy env: %+v", first)
+	}
+	if second["HTTPS_PROXY"] != "http://127.0.0.1:8888" || second["ALL_PROXY"] != "http://127.0.0.1:8888" || second["NO_PROXY"] != "127.0.0.1,localhost,::1,hub.example.com,next.corp" {
+		t.Fatalf("unexpected second codex proxy env: %+v", second)
+	}
+}
+
+func TestCodexDriverContextTelemetryNotifications(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		events   []ContextTelemetry
+		keysSeen []SessionKey
+	)
+	drv := NewCodexDriver(CodexDriverOptions{})
+	drv.SetCallbacks(DriverCallbacks{
+		OnContextTelemetry: func(key SessionKey, ev ContextTelemetry) {
+			mu.Lock()
+			keysSeen = append(keysSeen, key)
+			events = append(events, ev)
+			mu.Unlock()
+		},
+	})
+
+	// 1. item/completed with contextCompaction emits Compacted=true.
+	drv.handleNotification("item/completed", json.RawMessage(`{"threadId":"thr-tel-1","item":{"type":"contextCompaction"}}`))
+
+	// 2. thread/tokenUsage/updated with camelCase fields emits InputTokens & ContextWindow.
+	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"threadId":"thr-tel-1","tokenUsage":{"last":{"inputTokens":145000},"modelContextWindow":200000}}`))
+
+	// 3. thread/tokenUsage/updated with snake_case fallback fields also parses cleanly.
+	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"thread_id":"thr-tel-2","token_usage":{"total":{"total_tokens":180000},"context_window":256000}}`))
+
+	// 4. Malformed / empty / negative / fractional / oversized (>100_000_000) payloads are ignored safely.
+	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"threadId":"thr-tel-2","tokenUsage":{}}`))
+	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"threadId":"thr-tel-2","tokenUsage":{"last":{"inputTokens":-10},"modelContextWindow":100000001}}`))
+	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"threadId":"thr-tel-2","tokenUsage":{"last":{"inputTokens":123.45},"modelContextWindow":"200000"}}`))
+	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`not-json`))
+	// 5. Partial valid: zero/0.0/negative/oversized primary fields fall through to valid fallback fields.
+	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"threadId":"thr-tel-3","tokenUsage":{"last":{"inputTokens":0,"totalTokens":55000},"modelContextWindow":999999999}}`))
+	drv.handleNotification("thread/tokenUsage/updated", json.RawMessage(`{"threadId":"thr-tel-4","tokenUsage":{"last":{"inputTokens":-1,"totalTokens":62000},"modelContextWindow":0.0,"contextWindow":200000}}`))
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 5 {
+		t.Fatalf("expected 5 context telemetry events, got %d (%+v)", len(events), events)
+	}
+	if keysSeen[0].SessionID != "thr-tel-1" || !events[0].Compacted {
+		t.Fatalf("unexpected event[0]: key=%+v ev=%+v", keysSeen[0], events[0])
+	}
+	if keysSeen[1].SessionID != "thr-tel-1" || events[1].Compacted || events[1].InputTokens != 145000 || events[1].ContextWindow != 200000 {
+		t.Fatalf("unexpected event[1]: key=%+v ev=%+v", keysSeen[1], events[1])
+	}
+	if keysSeen[2].SessionID != "thr-tel-2" || events[2].InputTokens != 180000 || events[2].ContextWindow != 256000 {
+		t.Fatalf("unexpected event[2]: key=%+v ev=%+v", keysSeen[2], events[2])
+	}
+	if keysSeen[3].SessionID != "thr-tel-3" || events[3].InputTokens != 55000 || events[3].ContextWindow != 0 {
+		t.Fatalf("unexpected event[3]: key=%+v ev=%+v", keysSeen[3], events[3])
+	}
+	if keysSeen[4].SessionID != "thr-tel-4" || events[4].InputTokens != 62000 || events[4].ContextWindow != 200000 {
+		t.Fatalf("unexpected event[4]: key=%+v ev=%+v", keysSeen[4], events[4])
 	}
 }

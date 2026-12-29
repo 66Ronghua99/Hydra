@@ -6,8 +6,9 @@ import (
 	"errors"
 	"os/exec"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 )
 
 const (
@@ -19,6 +20,7 @@ type GateResult struct {
 	Name       string `json:"name"`
 	Cmd        string `json:"cmd"`
 	Passed     bool   `json:"passed"`
+	Skipped    bool   `json:"skipped,omitempty"`
 	ExitCode   int    `json:"exit_code"`
 	DurationMs int64  `json:"duration_ms"`
 	OutputTail string `json:"output_tail,omitempty"`
@@ -50,14 +52,14 @@ func runSingleCommandGate(ctx context.Context, workDir string, g CommandGateSpec
 	start := time.Now()
 	cmd := exec.Command("/bin/sh", "-c", g.Cmd)
 	cmd.Dir = workDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	var buf tailBuffer
 	buf.limit = maxGateOutputBytes
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
 
-	if err := cmd.Start(); err != nil {
+	pg, err := procutil.StartProcessGroup(cmd)
+	if err != nil {
 		return GateResult{
 			Name:       g.Name,
 			Cmd:        g.Cmd,
@@ -67,6 +69,7 @@ func runSingleCommandGate(ctx context.Context, workDir string, g CommandGateSpec
 			OutputTail: err.Error(),
 		}
 	}
+	defer pg.Close()
 
 	waitCh := make(chan error, 1)
 	go func() {
@@ -79,9 +82,7 @@ func runSingleCommandGate(ctx context.Context, workDir string, g CommandGateSpec
 	case waitErr = <-waitCh:
 	case <-runCtx.Done():
 		timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
+		_ = pg.Kill()
 		waitErr = <-waitCh
 	}
 

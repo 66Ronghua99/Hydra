@@ -1,17 +1,28 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AtSign, FolderOpen, ImagePlus, Loader2, Slash, X } from "lucide-react";
-import type {
-  ACtrlsClient,
-  CLICatalog,
-  FileTreeEntry,
-  MachineInfo,
-  SessionSummary,
-  SlashCommand,
-  VaultKeyManager,
-} from "@actrls/protocol";
+import {
+  ActionCreateSession,
+  ActionGetCLICatalog,
+  type CLICatalog,
+  type FileTreeEntry,
+  type HydraClient,
+  type MachineInfo,
+  type PermissionMode,
+  type SessionSummary,
+  type SlashCommand,
+  type VaultKeyManager,
+} from "@hydra/protocol";
 import { groupProjectsForMachine, splitProjectsByActivity } from "../views/sorting.js";
 import { DirectoryPicker } from "./DirectoryPicker.js";
+import { isAbsolutePath } from "../utils/pathUtils.js";
+import { NewSessionAccountBar } from "./accounts/NewSessionAccountBar.js";
+import {
+  getAvailableEffortsForModel,
+  reconcileEffortOnModelChange,
+  resolveInitialRuntimeFromCatalog,
+} from "./coworkers/useCoworkerCliCatalog.js";
 import { ComposerAttachmentBar } from "./ComposerAttachmentBar.js";
+import { DirectImageFileInput } from "./DirectImageFileInput.js";
 import {
   FileMentionPopover,
   type FileMentionPopoverHandle,
@@ -25,17 +36,18 @@ import {
   removeMentionToken,
   type ActiveFileMention,
 } from "../utils/fileMention.js";
+import { useImeCompositionGuard } from "../utils/composerKeyboard.js";
 import {
   applySlashCommand,
   detectActiveSlashTrigger,
   type ActiveSlashTrigger,
 } from "../utils/slashCommand.js";
 import {
-  ALLOWED_IMAGE_MIMES,
   MAX_PROMPT_FILES,
   MAX_PROMPT_IMAGES,
   MAX_TOTAL_IMAGE_BYTES,
   fileDraftKey,
+  isSelectableImageFile,
   processImageFile,
   revokeImageDraft,
   revokeImageDrafts,
@@ -43,11 +55,18 @@ import {
   type ComposerFileDraft,
   type ComposerImageDraft,
 } from "../utils/imageAttachment.js";
+import { useTranslation } from "../i18n/index.js";
+import {
+  PERMISSION_MODE_ORDER,
+  permissionModeDescriptionKey,
+  permissionModeLabelKey,
+} from "../utils/permissionModes.js";
+import { BUILTIN_CLI_ORDER } from "../cli/registry.js";
 
-const SUPPORTED_CLIS = ["codex", "agy", "omp", "kimi-code"] as const;
+const SUPPORTED_CLIS = BUILTIN_CLI_ORDER;
 
 interface Props {
-  client: ACtrlsClient;
+  client: HydraClient;
   vault: VaultKeyManager;
   machines: MachineInfo[];
   sessions: SessionSummary[];
@@ -71,6 +90,7 @@ export function NewSessionModal({
   onRequestUnlock,
   onCreated,
 }: Props) {
+  const { t } = useTranslation();
   const onlineMachines = useMemo(() => machines.filter((m) => m.online), [machines]);
   const selectedMachine = useMemo(() => {
     if (defaultMachineId) {
@@ -83,11 +103,12 @@ export function NewSessionModal({
   const [agent, setAgent] = useState(defaultAgent || "codex");
   const [projectPath, setProjectPath] = useState(defaultProjectPath || "");
   const [pickerOpen, setPickerOpen] = useState(!defaultProjectPath);
-  const [permMode, setPermMode] = useState<"default" | "full-access">("default");
+  const [permMode, setPermMode] = useState<PermissionMode>("default");
   const [model, setModel] = useState("");
   const [effort, setEffort] = useState("");
   const [catalog, setCatalog] = useState<CLICatalog | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogRefreshNonce, setCatalogRefreshNonce] = useState(0);
   const [prompt, setPrompt] = useState("");
   const [attachedImages, setAttachedImages] = useState<ComposerImageDraft[]>([]);
   const [attachedFiles, setAttachedFiles] = useState<ComposerFileDraft[]>([]);
@@ -108,6 +129,7 @@ export function NewSessionModal({
   const mentionPopoverRef = useRef<FileMentionPopoverHandle | null>(null);
   const slashPopoverRef = useRef<SlashCommandPopoverHandle | null>(null);
   const projectCatalogKeyRef = useRef("");
+  const promptIme = useImeCompositionGuard();
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -148,7 +170,7 @@ export function NewSessionModal({
     setEffort("");
     void (async () => {
       try {
-        const resp = await client.rpc<CLICatalog>(machineId, "get_cli_catalog", { agent });
+        const resp = await client.rpc<CLICatalog>(machineId, ActionGetCLICatalog, { agent });
         if (cancelled) return;
         if (!resp.error && resp.payload) {
           const payload = resp.payload;
@@ -159,14 +181,11 @@ export function NewSessionModal({
             return payload;
           });
           if (!payload.allow_full_access) {
-            setPermMode("default");
+            setPermMode((prev) => (prev === "full-access" ? "default" : prev));
           }
-          if (payload.default_model) {
-            setModel(payload.default_model);
-          }
-          if (payload.default_effort) {
-            setEffort(payload.default_effort);
-          }
+          const initial = resolveInitialRuntimeFromCatalog(payload);
+          setModel(initial.model);
+          setEffort(initial.effort);
         } else {
           setCatalog(null);
         }
@@ -179,7 +198,7 @@ export function NewSessionModal({
     return () => {
       cancelled = true;
     };
-  }, [client, machineId, agent]);
+  }, [client, machineId, agent, catalogRefreshNonce]);
 
   // Refresh project-scoped commands/skills (e.g. Codex repo skills) without resetting selected model/effort.
   useEffect(() => {
@@ -192,7 +211,7 @@ export function NewSessionModal({
     const timer = setTimeout(() => {
       void (async () => {
         try {
-          const resp = await client.rpc<CLICatalog>(machineId, "get_cli_catalog", {
+          const resp = await client.rpc<CLICatalog>(machineId, ActionGetCLICatalog, {
             agent,
             project_path: trimmedPath,
           });
@@ -212,7 +231,7 @@ export function NewSessionModal({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [client, machineId, agent, projectPath]);
+  }, [client, machineId, agent, projectPath, catalogRefreshNonce]);
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -235,17 +254,10 @@ export function NewSessionModal({
   const supportsSlashCommands = availableCommands.length > 0;
   const allowDollarSkill = agent === "codex";
 
-  const activeModelObj = useMemo(
-    () => catalog?.models.find((m) => m.id === model) ?? null,
+  const availableEfforts = useMemo(
+    () => getAvailableEffortsForModel(catalog, model),
     [catalog, model]
   );
-
-  const availableEfforts = useMemo(() => {
-    if (activeModelObj?.supported_efforts && activeModelObj.supported_efforts.length > 0) {
-      return activeModelObj.supported_efforts;
-    }
-    return catalog?.efforts ?? [];
-  }, [activeModelObj, catalog]);
 
   const recentPaths = useMemo(() => {
     if (!machineId) return [];
@@ -258,7 +270,9 @@ export function NewSessionModal({
   const nativeSupported = catalog ? catalog.native_supported : true;
   const supportsImages =
     nativeSupported && (catalog?.prompt_capabilities ? catalog.prompt_capabilities.image : true);
-  const supportsFiles = nativeSupported && projectPath.trim().startsWith("/");
+  const supportsFiles = nativeSupported && isAbsolutePath(projectPath);
+  const imageAttachDisabled =
+    !supportsImages || busy || processingImages || attachedImages.length >= MAX_PROMPT_IMAGES;
 
   useEffect(() => {
     if (!supportsImages && attachedImagesRef.current.length > 0) {
@@ -283,7 +297,7 @@ export function NewSessionModal({
       const list = Array.from(rawFiles);
       if (list.length === 0) return;
       if (!supportsImages) {
-        setErr("This CLI does not support image attachments.");
+        setErr(t("newSession.errNoImageSupport"));
         return;
       }
       processingImagesCountRef.current += 1;
@@ -313,12 +327,14 @@ export function NewSessionModal({
         for (const draft of processed) {
           if (count >= MAX_PROMPT_IMAGES) {
             revokeImageDraft(draft);
-            if (!limitErr) limitErr = `At most ${MAX_PROMPT_IMAGES} images can be attached.`;
+            if (!limitErr) {
+              limitErr = t("newSession.errMaxImages", { max: MAX_PROMPT_IMAGES });
+            }
             continue;
           }
           if (total + draft.sizeBytes > MAX_TOTAL_IMAGE_BYTES) {
             revokeImageDraft(draft);
-            if (!limitErr) limitErr = "Total attached images exceed the 6 MB limit.";
+            if (!limitErr) limitErr = t("newSession.errTotalImageBytes");
             continue;
           }
           accepted.push(draft);
@@ -334,7 +350,7 @@ export function NewSessionModal({
       } catch (e2) {
         revokeImageDrafts(processed);
         if (!unmountedRef.current) {
-          setErr(e2 instanceof Error ? e2.message : "Failed to attach image");
+          setErr(e2 instanceof Error ? e2.message : t("newSession.errAttachImage"));
         }
       } finally {
         if (!unmountedRef.current) {
@@ -343,7 +359,7 @@ export function NewSessionModal({
         }
       }
     },
-    [supportsImages]
+    [supportsImages, t]
   );
 
   const handleSelectMention = useCallback(
@@ -382,8 +398,8 @@ export function NewSessionModal({
     const trimmedPrompt = prompt.trim();
     const attachments = toProtocolAttachments(attachedImages, attachedFiles);
     if (!machineId || !trimmedPath || (!trimmedPrompt && attachments.length === 0)) return;
-    if (!trimmedPath.startsWith("/")) {
-      setErr("Project path must be an absolute path starting with '/', or pick a folder with Browse.");
+    if (!isAbsolutePath(trimmedPath)) {
+      setErr(t("newSession.errAbsolutePath"));
       return;
     }
     if (!vault.isUnlocked()) {
@@ -393,11 +409,13 @@ export function NewSessionModal({
     setBusy(true);
     setErr("");
     try {
+      const effectivePermMode: PermissionMode =
+        !allowFullAccess && permMode === "full-access" ? "default" : permMode;
       const payload: Record<string, unknown> = {
         agent,
         project_path: trimmedPath,
         text: trimmedPrompt,
-        permission_mode: allowFullAccess ? permMode : "default",
+        permission_mode: effectivePermMode,
       };
       if (attachments.length > 0) {
         payload.attachments = attachments;
@@ -409,7 +427,7 @@ export function NewSessionModal({
         payload.effort = effort.trim();
       }
       const signed = await vault.signWriteEnvelope(machineId, "create_session", payload);
-      const resp = await client.rpc<SessionSummary>(machineId, "create_session", signed);
+      const resp = await client.rpc<SessionSummary>(machineId, ActionCreateSession, signed);
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
       } else {
@@ -417,7 +435,7 @@ export function NewSessionModal({
         onCreated(resp.payload);
       }
     } catch (e2) {
-      setErr(e2 instanceof Error ? e2.message : "Failed to create session");
+      setErr(e2 instanceof Error ? e2.message : t("newSession.errCreateSession"));
     } finally {
       setBusy(false);
     }
@@ -425,23 +443,23 @@ export function NewSessionModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-xs p-0 sm:p-4"
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-overlay p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="New Session"
+      aria-label={t("newSession.dialogAria")}
     >
       <form
         onSubmit={submit}
-        className="w-full sm:max-w-lg max-h-[92dvh] overflow-y-auto rounded-t-2xl sm:rounded-2xl border border-white/[0.08] bg-[#111318] p-5 space-y-4 shadow-2xl safe-pb"
+        className="w-full sm:max-w-lg max-h-[92dvh] overflow-y-auto rounded-t-2xl sm:rounded-2xl border border-line bg-surface p-5 space-y-4 shadow-2xl safe-pb"
       >
         <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold tracking-tight text-zinc-100">New Agent Session</h2>
+          <h2 className="text-sm font-semibold tracking-tight text-fg">{t("newSession.heading")}</h2>
           <button
             type="button"
             disabled={busy}
             onClick={onClose}
-            aria-label="Close"
-            className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition"
+            aria-label={t("common.close")}
+            className="rounded-lg p-1.5 text-fg-muted hover:bg-hover hover:text-fg transition"
           >
             <X className="h-4 w-4" />
           </button>
@@ -450,27 +468,27 @@ export function NewSessionModal({
         {err && (
           <div
             role="alert"
-            className="rounded-lg border border-rose-500/30 bg-rose-950/40 px-3 py-2 text-xs text-rose-200"
+            className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger"
           >
             {err}
           </div>
         )}
 
         {!targetMachine ? (
-          <p className="text-xs text-amber-300">
+          <p className="text-xs text-warning">
             {selectedMachine
-              ? `${selectedMachine.name} is currently offline. Close this modal and switch to an online machine in the header to start a new session.`
-              : "No online machines available. Connect an agent-server before creating a session."}
+              ? t("newSession.machineOffline", { name: selectedMachine.name })
+              : t("newSession.noOnlineMachines")}
           </p>
         ) : (
           <>
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-[#090A0D] px-3 py-2 text-xs">
-              <span className="text-zinc-500">Machine</span>
-              <span className="inline-flex items-center gap-1.5 font-medium text-zinc-200 min-w-0">
-                <span className="h-2 w-2 rounded-full bg-emerald-400 shrink-0" />
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-surface-subtle px-3 py-2 text-xs">
+              <span className="text-fg-muted">{t("newSession.machineLabel")}</span>
+              <span className="inline-flex items-center gap-1.5 font-medium text-fg min-w-0">
+                <span className="h-2 w-2 rounded-full bg-success-solid shrink-0" />
                 <span className="truncate">{targetMachine.name}</span>
                 {targetMachine.os && (
-                  <span className="text-[11px] font-normal text-zinc-500 shrink-0">
+                  <span className="text-[11px] font-normal text-fg-muted shrink-0">
                     ({targetMachine.os})
                   </span>
                 )}
@@ -479,11 +497,11 @@ export function NewSessionModal({
 
             <div className="grid grid-cols-2 gap-3">
               <label className="block space-y-1.5">
-                <span className="text-[11px] font-medium text-zinc-400">CLI Agent</span>
+                <span className="text-[11px] font-medium text-fg-muted">{t("newSession.cliAgent")}</span>
                 <select
                   value={agent}
                   onChange={(e) => setAgent(e.target.value)}
-                  className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm font-mono text-zinc-100 focus:border-white/25 focus:outline-none"
+                  className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm font-mono text-fg focus:border-line-strong focus:outline-none"
                 >
                   {SUPPORTED_CLIS.map((cli) => (
                     <option key={cli} value={cli}>
@@ -494,24 +512,51 @@ export function NewSessionModal({
               </label>
 
               <label className="block space-y-1.5">
-                <span className="text-[11px] font-medium text-zinc-400">Permission</span>
+                <span className="text-[11px] font-medium text-fg-muted">{t("newSession.permission")}</span>
                 <select
-                  value={allowFullAccess ? permMode : "default"}
-                  onChange={(e) => setPermMode(e.target.value as "default" | "full-access")}
-                  className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm text-zinc-100 focus:border-white/25 focus:outline-none"
+                  data-testid="new-session-permission-select"
+                  value={!allowFullAccess && permMode === "full-access" ? "default" : permMode}
+                  onChange={(e) => setPermMode(e.target.value as PermissionMode)}
+                  className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm text-fg focus:border-line-strong focus:outline-none"
                 >
-                  <option value="default">Default (Ask to confirm)</option>
-                  <option value="full-access" disabled={!allowFullAccess}>
-                    {allowFullAccess ? "Full Access" : "Full Access (Disabled)"}
-                  </option>
+                  {PERMISSION_MODE_ORDER.map((mode) => {
+                    const isDisabledFull = mode === "full-access" && !allowFullAccess;
+                    return (
+                      <option key={mode} value={mode} disabled={isDisabledFull}>
+                        {isDisabledFull
+                          ? t("newSession.permFullAccessDisabled")
+                          : t(permissionModeLabelKey(mode))}
+                      </option>
+                    );
+                  })}
                 </select>
               </label>
             </div>
+            <p
+              data-testid="new-session-permission-desc"
+              className="text-[11px] text-fg-muted leading-snug -mt-2"
+            >
+              {t(
+                permissionModeDescriptionKey(
+                  !allowFullAccess && permMode === "full-access" ? "default" : permMode,
+                  agent
+                )
+              )}
+            </p>
+
+            <NewSessionAccountBar
+              client={client}
+              vault={vault}
+              machine={targetMachine}
+              agent={agent}
+              onRequestUnlock={onRequestUnlock}
+              onAccountSwitched={() => setCatalogRefreshNonce((n) => n + 1)}
+            />
 
             <div className="grid grid-cols-2 gap-3">
               <label className="block space-y-1.5">
-                <span className="text-[11px] font-medium text-zinc-400">
-                  Model {catalogLoading ? "(loading...)" : ""}
+                <span className="text-[11px] font-medium text-fg-muted">
+                  {catalogLoading ? t("newSession.modelLoading") : t("newSession.model")}
                 </span>
                 <select
                   value={model}
@@ -519,19 +564,13 @@ export function NewSessionModal({
                   onChange={(e) => {
                     const nextModel = e.target.value;
                     setModel(nextModel);
-                    const found = catalog?.models.find((m) => m.id === nextModel);
-                    const nextEfforts = found?.supported_efforts ?? catalog?.efforts ?? [];
-                    if (!nextModel) {
-                      setEffort(catalog?.default_effort ?? "");
-                    } else if (found?.default_effort) {
-                      setEffort(found.default_effort);
-                    } else if (effort && !nextEfforts.includes(effort)) {
-                      setEffort("");
-                    }
+                    setEffort((prevEffort) =>
+                      reconcileEffortOnModelChange(catalog, nextModel, prevEffort)
+                    );
                   }}
-                  className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-xs text-zinc-100 disabled:opacity-55 focus:border-white/25 focus:outline-none"
+                  className="w-full rounded-lg bg-input border border-line px-3 py-2 text-xs text-fg disabled:opacity-55 focus:border-line-strong focus:outline-none"
                 >
-                  <option value="">CLI Default</option>
+                  <option value="">{t("newSession.cliDefault")}</option>
                   {(catalog?.models ?? []).map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.name}
@@ -541,14 +580,16 @@ export function NewSessionModal({
               </label>
 
               <label className="block space-y-1.5">
-                <span className="text-[11px] font-medium text-zinc-400">Reasoning Effort</span>
+                <span className="text-[11px] font-medium text-fg-muted">
+                  {t("newSession.reasoningEffort")}
+                </span>
                 <select
                   value={effort}
                   disabled={catalogLoading || availableEfforts.length === 0}
                   onChange={(e) => setEffort(e.target.value)}
-                  className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-xs text-zinc-100 disabled:opacity-55 focus:border-white/25 focus:outline-none"
+                  className="w-full rounded-lg bg-input border border-line px-3 py-2 text-xs text-fg disabled:opacity-55 focus:border-line-strong focus:outline-none"
                 >
-                  <option value="">Default</option>
+                  <option value="">{t("common.default")}</option>
                   {availableEfforts.map((eff) => (
                     <option key={eff} value={eff}>
                       {eff}
@@ -561,10 +602,10 @@ export function NewSessionModal({
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <label
-                  htmlFor="actrls-project-path-input"
-                  className="text-[11px] font-medium text-zinc-400"
+                  htmlFor="hydra-project-path-input"
+                  className="text-[11px] font-medium text-fg-muted"
                 >
-                  Project Folder
+                  {t("newSession.projectFolder")}
                 </label>
                 <button
                   type="button"
@@ -572,25 +613,25 @@ export function NewSessionModal({
                   aria-expanded={pickerOpen}
                   className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] transition ${
                     pickerOpen
-                      ? "border-white/20 bg-white/[0.09] text-zinc-100"
-                      : "border-white/[0.08] bg-white/[0.03] text-zinc-300 hover:bg-white/[0.07] hover:text-zinc-100"
+                      ? "border-line-strong bg-active text-fg"
+                      : "border-line bg-surface-subtle text-fg-secondary hover:bg-hover hover:text-fg"
                   }`}
                 >
                   <FolderOpen className="h-3 w-3" />
-                  <span>{pickerOpen ? "Hide Browser" : "Browse..."}</span>
+                  <span>{pickerOpen ? t("newSession.hideBrowser") : t("newSession.browse")}</span>
                 </button>
               </div>
               <input
-                id="actrls-project-path-input"
+                id="hydra-project-path-input"
                 type="text"
-                list="actrls-known-project-paths"
+                list="hydra-known-project-paths"
                 required
                 value={projectPath}
                 onChange={(e) => setProjectPath(e.target.value)}
                 placeholder="/Users/you/path/to/project"
-                className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-xs font-mono text-zinc-100 focus:border-white/25 focus:outline-none"
+                className="w-full rounded-lg bg-input border border-line px-3 py-2 text-xs font-mono text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
               />
-              <datalist id="actrls-known-project-paths">
+              <datalist id="hydra-known-project-paths">
                 {recentPaths.map((p) => (
                   <option key={p} value={p} />
                 ))}
@@ -601,6 +642,11 @@ export function NewSessionModal({
                   machineId={machineId}
                   selectedPath={projectPath}
                   recentPaths={recentPaths}
+                  vault={vault}
+                  onRequestUnlock={onRequestUnlock}
+                  machineReadOnly={selectedMachine?.mode === "readonly"}
+                  allowCreateProject={true}
+                  onGitInitWarning={(warn) => setErr(warn)}
                   onSelectPath={(p) => setProjectPath(p)}
                   onClose={() => setPickerOpen(false)}
                 />
@@ -609,21 +655,10 @@ export function NewSessionModal({
 
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-zinc-400">Initial Prompt</span>
+                <span className="text-[11px] font-medium text-fg-muted">
+                  {t("newSession.initialPrompt")}
+                </span>
                 <div className="flex items-center gap-1">
-                  <input
-                    ref={imageInputRef}
-                    type="file"
-                    accept={ALLOWED_IMAGE_MIMES.join(",")}
-                    multiple
-                    className="hidden"
-                    onChange={(e) => {
-                      if (e.target.files && e.target.files.length > 0) {
-                        void addImageFiles(e.target.files);
-                      }
-                      e.target.value = "";
-                    }}
-                  />
                   <button
                     type="button"
                     disabled={!supportsSlashCommands || busy}
@@ -651,34 +686,47 @@ export function NewSessionModal({
                     title={
                       supportsSlashCommands
                         ? allowDollarSkill
-                          ? "Insert slash command or skill (/ or $)"
-                          : "Insert slash command or skill (/)"
-                        : "No slash commands reported for this CLI yet"
+                          ? t("newSession.cmdTitleDollar")
+                          : t("newSession.cmdTitle")
+                        : t("newSession.cmdNone")
                     }
-                    className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.07] px-2 py-0.5 text-[11px] text-zinc-300 disabled:opacity-40 transition"
+                    className="inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle hover:bg-hover px-2 py-0.5 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
                   >
                     <Slash className="h-3 w-3" />
-                    <span>Cmd</span>
+                    <span>{t("newSession.cmdLabel")}</span>
                   </button>
-                  <button
-                    type="button"
-                    disabled={
-                      !supportsImages ||
-                      busy ||
-                      processingImages ||
-                      attachedImages.length >= MAX_PROMPT_IMAGES
-                    }
-                    onClick={() => imageInputRef.current?.click()}
-                    title={`Attach image (${attachedImages.length}/${MAX_PROMPT_IMAGES})`}
-                    className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.07] px-2 py-0.5 text-[11px] text-zinc-300 disabled:opacity-40 transition"
+                  <DirectImageFileInput
+                    disabled={imageAttachDisabled}
+                    ariaLabel={t("newSession.imageLabel")}
+                    title={t("newSession.attachImageTitle", {
+                      count: attachedImages.length,
+                      max: MAX_PROMPT_IMAGES,
+                    })}
+                    containerTestId="new-session-attach-image-btn"
+                    inputTestId="new-session-image-input"
+                    inputRef={imageInputRef}
+                    onFilesSelected={(files) => {
+                      void addImageFiles(files);
+                    }}
+                    className={`inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle px-2 py-0.5 text-[11px] text-fg-secondary transition ${
+                      imageAttachDisabled
+                        ? "opacity-40 cursor-not-allowed"
+                        : "hover:bg-hover hover:text-fg"
+                    }`}
                   >
-                    {processingImages ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <ImagePlus className="h-3 w-3" />
+                    {({ pickerPending }) => (
+                      <>
+                        <span className="pointer-events-none inline-flex items-center">
+                          {pickerPending || processingImages ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <ImagePlus className="h-3 w-3" />
+                          )}
+                        </span>
+                        <span className="pointer-events-none">{t("newSession.imageLabel")}</span>
+                      </>
                     )}
-                    <span>Image</span>
-                  </button>
+                  </DirectImageFileInput>
                   <button
                     type="button"
                     disabled={!supportsFiles || busy || attachedFiles.length >= MAX_PROMPT_FILES}
@@ -700,13 +748,16 @@ export function NewSessionModal({
                     }}
                     title={
                       supportsFiles
-                        ? `Attach project file (${attachedFiles.length}/${MAX_PROMPT_FILES})`
-                        : "Select a project folder first to attach files"
+                        ? t("newSession.attachFileTitle", {
+                            count: attachedFiles.length,
+                            max: MAX_PROMPT_FILES,
+                          })
+                        : t("newSession.selectFolderFirstTitle")
                     }
-                    className="inline-flex items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.07] px-2 py-0.5 text-[11px] text-zinc-300 disabled:opacity-40 transition"
+                    className="inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle hover:bg-hover px-2 py-0.5 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
                   >
                     <AtSign className="h-3 w-3" />
-                    <span>File</span>
+                    <span>{t("newSession.fileLabel")}</span>
                   </button>
                 </div>
               </div>
@@ -825,15 +876,18 @@ export function NewSessionModal({
                   }}
                   onPaste={(e) => {
                     const items = Array.from(e.clipboardData?.files ?? []).filter((f) =>
-                      f.type.startsWith("image/")
+                      isSelectableImageFile(f)
                     );
                     if (items.length > 0) {
                       e.preventDefault();
                       void addImageFiles(items);
                     }
                   }}
+                  onCompositionStart={promptIme.onCompositionStart}
+                  onCompositionEnd={promptIme.onCompositionEnd}
+                  onBlur={promptIme.onBlur}
                   onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing) return;
+                    if (promptIme.isComposingKeyDown(e)) return;
                     if (activeSlash && slashPopoverRef.current?.handleKeyDown(e)) {
                       return;
                     }
@@ -843,10 +897,10 @@ export function NewSessionModal({
                   }}
                   placeholder={
                     supportsSlashCommands
-                      ? "Describe the task to start... (/ commands & skills, @ files, paste images)"
-                      : "Describe the task to start... (@ for project files, paste images)"
+                      ? t("newSession.promptPlaceholderSlash")
+                      : t("newSession.promptPlaceholderFiles")
                   }
-                  className="w-full rounded-lg bg-[#090A0D] border border-white/[0.08] px-3 py-2 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-white/25 focus:outline-none"
+                  className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
                 />
               </div>
             </div>
@@ -856,16 +910,16 @@ export function NewSessionModal({
                 type="button"
                 disabled={busy}
                 onClick={onClose}
-                className="rounded-lg px-3 py-2 text-xs text-zinc-400 hover:text-zinc-100 transition"
+                className="rounded-lg px-3 py-2 text-xs text-fg-muted hover:text-fg transition"
               >
-                Cancel
+                {t("common.cancel")}
               </button>
               <button
                 type="submit"
                 disabled={busy || processingImages || !projectPath.trim() || !hasPromptOrAttachments}
-                className="rounded-lg bg-zinc-100 hover:bg-white disabled:opacity-40 px-4 py-2 text-xs font-semibold text-zinc-950 transition"
+                className="rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-4 py-2 text-xs font-semibold text-accent-fg transition"
               >
-                {busy ? "Creating..." : "Create Session"}
+                {busy ? t("common.creating") : t("newSession.createSession")}
               </button>
             </div>
           </>

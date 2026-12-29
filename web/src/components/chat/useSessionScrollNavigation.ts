@@ -1,0 +1,489 @@
+import type React from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ContentMessage } from "@hydra/protocol";
+import { extractTurnJumpItems, type TurnJumpItem } from "../TurnJumpRail.js";
+import type { Locale } from "../../i18n/index.js";
+import type { OptimisticUserMessage } from "../../utils/optimisticMessages.js";
+import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
+
+export const BOTTOM_STICKY_PX = 100;
+export const SMOOTH_SCROLL_LOCK_MS = 1000;
+
+export function reconcileChatBottomScrollState(params: {
+  scrollHeight: number;
+  scrollTop: number;
+  clientHeight: number;
+  nowMs: number;
+  programmaticBottomScrollUntil: number;
+  stickyPx?: number;
+}): {
+  nearBottom: boolean;
+  nextLockUntil: number;
+  nextIsNearBottom: boolean | null;
+  nextShowJumpLatest: boolean | null;
+} {
+  const stickyPx = params.stickyPx ?? BOTTOM_STICKY_PX;
+  const distanceFromBottom = params.scrollHeight - params.scrollTop - params.clientHeight;
+  const nearBottom = distanceFromBottom <= stickyPx;
+  const bottomScrollLocked = params.nowMs < params.programmaticBottomScrollUntil;
+  if (nearBottom) {
+    return {
+      nearBottom: true,
+      nextLockUntil: 0,
+      nextIsNearBottom: true,
+      nextShowJumpLatest: false,
+    };
+  }
+  if (bottomScrollLocked) {
+    return {
+      nearBottom: false,
+      nextLockUntil: params.programmaticBottomScrollUntil,
+      nextIsNearBottom: null,
+      nextShowJumpLatest: null,
+    };
+  }
+  return {
+    nearBottom: false,
+    nextLockUntil: 0,
+    nextIsNearBottom: false,
+    nextShowJumpLatest: params.scrollHeight > params.clientHeight + stickyPx,
+  };
+}
+
+export interface UseSessionScrollNavigationParams {
+  sessionKey: string;
+  locale: Locale;
+  messageState: { key: string; list: ContentMessage[] };
+  messages: ContentMessage[];
+  visibleOptimisticUserMsgs: OptimisticUserMessage[];
+  displayTail: readonly unknown[];
+  /** Optional visibility override (defaults to `useTabVisibility()`). */
+  isVisible?: boolean;
+}
+
+export interface SessionMessageVirtualizerBridge {
+  getVisibleIndexRange: () => { startIndex: number; endIndex: number } | null;
+  scrollToIndex: (
+    index: number,
+    opts?: { align?: "start" | "center" | "end" | "auto"; behavior?: "auto" | "smooth" }
+  ) => void;
+  measure: () => void;
+}
+
+export interface UseSessionScrollNavigationResult {
+  scrollContainerRef: React.RefObject<HTMLDivElement | null>;
+  userMsgRefs: React.RefObject<Map<number, HTMLDivElement>>;
+  virtualizerBridgeRef: React.RefObject<SessionMessageVirtualizerBridge | null>;
+  turnJumpItems: TurnJumpItem[];
+  activeTurnSeq: number | null;
+  highlightedTurnSeq: number | null;
+  showJumpLatest: boolean;
+  scrollToBottom: (behavior?: ScrollBehavior, userTriggered?: boolean) => void;
+  handleScroll: () => void;
+  handleUserScrollInterrupt: (
+    e?: React.WheelEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>
+  ) => void;
+  jumpToTurn: (seq: number) => void;
+  jumpToTop: () => void;
+  markOwnSendScroll: (scrollNow?: boolean) => void;
+  notifyVirtualSizeChange: () => void;
+  isStickyFollowingBottom: () => boolean;
+}
+
+export function useSessionScrollNavigation({
+  sessionKey,
+  locale,
+  messageState,
+  messages,
+  visibleOptimisticUserMsgs,
+  displayTail,
+  isVisible,
+}: UseSessionScrollNavigationParams): UseSessionScrollNavigationResult {
+  const tabVisible = useTabVisibility();
+  const effectiveVisible = isVisible ?? tabVisible;
+  const effectiveVisibleRef = useRef(effectiveVisible);
+  effectiveVisibleRef.current = effectiveVisible;
+  const wasVisibleRef = useRef(effectiveVisible);
+  const visibilityRestoreRafRef = useRef<number | null>(null);
+  const [activeTurnSeq, setActiveTurnSeq] = useState<number | null>(null);
+  const [highlightedTurnSeq, setHighlightedTurnSeq] = useState<number | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const jumpRefineRafRef = useRef<number | null>(null);
+  const userMsgRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const virtualizerBridgeRef = useRef<SessionMessageVirtualizerBridge | null>(null);
+  const messagesRef = useRef<ContentMessage[]>(messages);
+  messagesRef.current = messages;
+
+  // Smart scroll tracking: instant jump on initial load, smooth follow only when near bottom.
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const initialScrolledKeyRef = useRef<string>("");
+  const isNearBottomRef = useRef<boolean>(true);
+  const programmaticBottomScrollUntilRef = useRef<number>(0);
+  const pendingOwnSendScrollRef = useRef<boolean>(false);
+  const streamScrollRafRef = useRef<number | null>(null);
+  const [showJumpLatest, setShowJumpLatest] = useState(false);
+
+  const scrollToBottom = useCallback(
+    (behavior: ScrollBehavior = "instant", userTriggered = false) => {
+      const el = scrollContainerRef.current;
+      if (!el || !effectiveVisibleRef.current) return;
+      if (behavior === "instant") {
+        programmaticBottomScrollUntilRef.current = virtualizerBridgeRef.current
+          ? Date.now() + 180
+          : 0;
+        if (virtualizerBridgeRef.current && messagesRef.current.length > 0) {
+          virtualizerBridgeRef.current.scrollToIndex(messagesRef.current.length - 1, {
+            align: "end",
+          });
+        }
+        el.scrollTop = el.scrollHeight;
+        isNearBottomRef.current = true;
+        setShowJumpLatest((prev) => (prev ? false : prev));
+        return;
+      }
+      programmaticBottomScrollUntilRef.current = Date.now() + SMOOTH_SCROLL_LOCK_MS;
+      if (userTriggered || isNearBottomRef.current) {
+        isNearBottomRef.current = true;
+        setShowJumpLatest((prev) => (prev ? false : prev));
+      }
+      el.scrollTo({ top: el.scrollHeight, behavior });
+    },
+    []
+  );
+
+  const notifyVirtualSizeChange = useCallback(() => {
+    if (!effectiveVisibleRef.current || !isNearBottomRef.current) return;
+    const el = scrollContainerRef.current;
+    if (!el || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom > 1) {
+      programmaticBottomScrollUntilRef.current = Math.max(
+        programmaticBottomScrollUntilRef.current,
+        Date.now() + 180
+      );
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  const isStickyFollowingBottom = useCallback(
+    () =>
+      isNearBottomRef.current ||
+      pendingOwnSendScrollRef.current ||
+      Date.now() < programmaticBottomScrollUntilRef.current,
+    []
+  );
+
+  const handleUserScrollInterrupt = useCallback(
+    (e?: React.WheelEvent<HTMLDivElement> | React.TouchEvent<HTMLDivElement>) => {
+      if (e && "deltaX" in e && Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+        return;
+      }
+      programmaticBottomScrollUntilRef.current = 0;
+      pendingOwnSendScrollRef.current = false;
+      const el = scrollContainerRef.current;
+      if (!el) return;
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      if (distanceFromBottom > BOTTOM_STICKY_PX) {
+        isNearBottomRef.current = false;
+        setShowJumpLatest(true);
+      }
+    },
+    []
+  );
+
+  const turnJumpItems = useMemo(
+    () => extractTurnJumpItems(messages, locale),
+    [messages, locale]
+  );
+
+  const turnMessageIndexBySeq = useMemo(() => {
+    const map = new Map<number, number>();
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i]!;
+      if (m.role === "user") {
+        map.set(m.seq, i);
+      }
+    }
+    return map;
+  }, [messages]);
+  const turnMessageIndexBySeqRef = useRef(turnMessageIndexBySeq);
+  turnMessageIndexBySeqRef.current = turnMessageIndexBySeq;
+
+  const updateActiveTurnFromScroll = useCallback(() => {
+    if (!effectiveVisibleRef.current) return;
+    const container = scrollContainerRef.current;
+    if (!container || turnJumpItems.length === 0) {
+      setActiveTurnSeq(null);
+      return;
+    }
+    if (container.clientHeight === 0 && container.scrollHeight === 0) {
+      return;
+    }
+    const distanceFromBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    if (distanceFromBottom <= 24) {
+      const lastSeq = turnJumpItems[turnJumpItems.length - 1].seq;
+      setActiveTurnSeq((prev) => (prev === lastSeq ? prev : lastSeq));
+      return;
+    }
+
+    // O(1) virtualizer path: zero `getBoundingClientRect()` DOM reflows during scrolling.
+    const bridge = virtualizerBridgeRef.current;
+    if (bridge) {
+      const range = bridge.getVisibleIndexRange();
+      if (range) {
+        const indexMap = turnMessageIndexBySeqRef.current;
+        let activeSeq = turnJumpItems[0].seq;
+        for (let i = 0; i < turnJumpItems.length; i++) {
+          const turn = turnJumpItems[i]!;
+          const msgIdx = indexMap.get(turn.seq);
+          if (msgIdx !== undefined && msgIdx <= range.startIndex) {
+            activeSeq = turn.seq;
+          } else if (msgIdx !== undefined) {
+            break;
+          }
+        }
+        setActiveTurnSeq((prev) => (prev === activeSeq ? prev : activeSeq));
+        return;
+      }
+    }
+
+    // Non-virtualized fallback (Node unit tests).
+    const containerRect = container.getBoundingClientRect();
+    const thresholdY = containerRect.top + 80;
+    let activeSeq = turnJumpItems[0].seq;
+    for (const turn of turnJumpItems) {
+      const el = userMsgRefs.current.get(turn.seq);
+      if (!el) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.top <= thresholdY) {
+        activeSeq = turn.seq;
+      } else {
+        break;
+      }
+    }
+    setActiveTurnSeq((prev) => (prev === activeSeq ? prev : activeSeq));
+  }, [turnJumpItems]);
+
+  const handleScroll = useCallback(() => {
+    if (!effectiveVisibleRef.current) return;
+    const el = scrollContainerRef.current;
+    if (!el || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
+    const next = reconcileChatBottomScrollState({
+      scrollHeight: el.scrollHeight,
+      scrollTop: el.scrollTop,
+      clientHeight: el.clientHeight,
+      nowMs: Date.now(),
+      programmaticBottomScrollUntil: programmaticBottomScrollUntilRef.current,
+    });
+    programmaticBottomScrollUntilRef.current = next.nextLockUntil;
+    if (next.nextIsNearBottom !== null) {
+      isNearBottomRef.current = next.nextIsNearBottom;
+    }
+    if (next.nextShowJumpLatest !== null) {
+      const nextVal = next.nextShowJumpLatest;
+      setShowJumpLatest((prev) => (prev === nextVal ? prev : nextVal));
+    }
+    updateActiveTurnFromScroll();
+  }, [updateActiveTurnFromScroll]);
+
+  useEffect(() => {
+    updateActiveTurnFromScroll();
+  }, [updateActiveTurnFromScroll]);
+
+  const jumpToTurn = useCallback((seq: number) => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    programmaticBottomScrollUntilRef.current = 0;
+    pendingOwnSendScrollRef.current = false;
+    isNearBottomRef.current = false;
+
+    const bridge = virtualizerBridgeRef.current;
+    const msgIdx = turnMessageIndexBySeqRef.current.get(seq);
+    if (bridge && msgIdx !== undefined) {
+      // Two-pass scrollToIndex settles cleanly even when target turn was unmounted/unmeasured.
+      bridge.scrollToIndex(msgIdx, { align: "start" });
+      if (jumpRefineRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(jumpRefineRafRef.current);
+      }
+      if (typeof requestAnimationFrame === "function") {
+        jumpRefineRafRef.current = requestAnimationFrame(() => {
+          jumpRefineRafRef.current = null;
+          virtualizerBridgeRef.current?.scrollToIndex(msgIdx, { align: "start" });
+        });
+      }
+    } else {
+      const el = userMsgRefs.current.get(seq);
+      if (!el) return;
+      const containerRect = container.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      const targetTop = Math.max(0, container.scrollTop + (elRect.top - containerRect.top) - 16);
+      container.scrollTo({ top: targetTop, behavior: "smooth" });
+    }
+
+    setActiveTurnSeq(seq);
+    setHighlightedTurnSeq(seq);
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedTurnSeq((prev) => (prev === seq ? null : prev));
+    }, 1200);
+  }, []);
+
+  const jumpToTop = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    programmaticBottomScrollUntilRef.current = 0;
+    pendingOwnSendScrollRef.current = false;
+    isNearBottomRef.current = false;
+    container.scrollTo({ top: 0, behavior: "smooth" });
+  }, []);
+
+  const markOwnSendScroll = useCallback(
+    (scrollNow = false) => {
+      pendingOwnSendScrollRef.current = true;
+      isNearBottomRef.current = true;
+      if (scrollNow) {
+        setShowJumpLatest(false);
+        scrollToBottom("smooth", true);
+      }
+    },
+    [scrollToBottom]
+  );
+
+  // Reset per-session scroll & turn-jump state when switching sessions.
+  useEffect(() => {
+    setShowJumpLatest(false);
+    setActiveTurnSeq(null);
+    setHighlightedTurnSeq(null);
+    if (highlightTimerRef.current !== null) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    userMsgRefs.current.clear();
+    initialScrolledKeyRef.current = "";
+    isNearBottomRef.current = true;
+    programmaticBottomScrollUntilRef.current = 0;
+    pendingOwnSendScrollRef.current = false;
+  }, [sessionKey]);
+
+  // Clear highlight timer and pending streaming scroll rAF on unmount.
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+      if (streamScrollRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(streamScrollRafRef.current);
+        streamScrollRafRef.current = null;
+      }
+      if (
+        visibilityRestoreRafRef.current !== null &&
+        typeof cancelAnimationFrame === "function"
+      ) {
+        cancelAnimationFrame(visibilityRestoreRafRef.current);
+        visibilityRestoreRafRef.current = null;
+      }
+      if (jumpRefineRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(jumpRefineRafRef.current);
+        jumpRefineRafRef.current = null;
+      }
+    };
+  }, []);
+
+  // Restore sticky bottom immediately when a keep-alive tab transitions hidden -> visible.
+  useEffect(() => {
+    const wasVisible = wasVisibleRef.current;
+    wasVisibleRef.current = effectiveVisible;
+    if (!effectiveVisible) {
+      if (streamScrollRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(streamScrollRafRef.current);
+        streamScrollRafRef.current = null;
+      }
+      if (
+        visibilityRestoreRafRef.current !== null &&
+        typeof cancelAnimationFrame === "function"
+      ) {
+        cancelAnimationFrame(visibilityRestoreRafRef.current);
+        visibilityRestoreRafRef.current = null;
+      }
+      return;
+    }
+    if (!wasVisible && isNearBottomRef.current) {
+      const restore = () => {
+        visibilityRestoreRafRef.current = null;
+        if (effectiveVisibleRef.current && isNearBottomRef.current) {
+          scrollToBottom("instant");
+        }
+      };
+      if (typeof requestAnimationFrame === "function") {
+        visibilityRestoreRafRef.current = requestAnimationFrame(restore);
+      } else {
+        restore();
+      }
+    }
+  }, [effectiveVisible, scrollToBottom]);
+
+  // Auto-scroll to bottom on initial load (instant) and on new messages / streaming updates (if near bottom).
+  useLayoutEffect(() => {
+    if (!effectiveVisible) return;
+    if (messageState.key !== sessionKey) return;
+    if (
+      messageState.list.length === 0 &&
+      visibleOptimisticUserMsgs.length === 0 &&
+      displayTail.length === 0
+    ) {
+      return;
+    }
+    if (initialScrolledKeyRef.current !== sessionKey) {
+      initialScrolledKeyRef.current = sessionKey;
+      pendingOwnSendScrollRef.current = false;
+      scrollToBottom("instant");
+      return;
+    }
+    if (pendingOwnSendScrollRef.current) {
+      pendingOwnSendScrollRef.current = false;
+      scrollToBottom("smooth", true);
+      return;
+    }
+    if (isNearBottomRef.current) {
+      // Coalesce high-frequency streaming auto-follow scrolls into one rAF to avoid
+      // forcing synchronous `scrollHeight` layout reads on every single chunk commit.
+      if (displayTail.length > 0 && typeof requestAnimationFrame === "function") {
+        if (streamScrollRafRef.current === null) {
+          streamScrollRafRef.current = requestAnimationFrame(() => {
+            streamScrollRafRef.current = null;
+            if (effectiveVisibleRef.current && isNearBottomRef.current) {
+              scrollToBottom("instant");
+            }
+          });
+        }
+      } else {
+        scrollToBottom("smooth");
+      }
+    } else {
+      setShowJumpLatest(true);
+    }
+  }, [effectiveVisible, messageState, visibleOptimisticUserMsgs, displayTail, sessionKey, scrollToBottom]);
+
+  return {
+    scrollContainerRef,
+    userMsgRefs,
+    virtualizerBridgeRef,
+    turnJumpItems,
+    activeTurnSeq,
+    highlightedTurnSeq,
+    showJumpLatest,
+    scrollToBottom,
+    handleScroll,
+    handleUserScrollInterrupt,
+    jumpToTurn,
+    jumpToTop,
+    markOwnSendScroll,
+    notifyVirtualSizeChange,
+    isStickyFollowingBottom,
+  };
+}

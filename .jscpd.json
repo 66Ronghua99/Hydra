@@ -1,0 +1,20 @@
+{
+  "minLines": 10,
+  "minTokens": 75,
+  "path": [
+    "packages/protocol-ts/src",
+    "web/src",
+    "internal",
+    "cmd"
+  ],
+  "ignore": [
+    "**/*.test.*",
+    "**/__tests__/**",
+    "**/*_test.go",
+    "**/testdata/**",
+    "packages/protocol-ts/src/generated/**",
+    "web/src/i18n/locales/**",
+    "**/dist/**",
+    "**/node_modules/**"
+  ]
+}

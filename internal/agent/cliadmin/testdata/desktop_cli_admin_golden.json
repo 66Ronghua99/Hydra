@@ -1,0 +1,205 @@
+{
+  "specs": {
+    "os": "macos",
+    "cli_specs": [
+      {
+        "id": "agy",
+        "display_name": "AGY",
+        "binary_names": ["agy"],
+        "extra_win_home_subdirs": [],
+        "windows_install_command": "irm https://antigravity.google/install.ps1 | iex",
+        "requires_git_bash_on_windows": false,
+        "upstream_registry": "",
+        "upstream_package": "",
+        "min_node_major": 0,
+        "docs_url": "https://antigravity.google"
+      },
+      {
+        "id": "codex",
+        "display_name": "Codex",
+        "binary_names": ["codex"],
+        "extra_win_home_subdirs": [],
+        "windows_install_command": "npm install -g @openai/codex@latest",
+        "requires_git_bash_on_windows": false,
+        "upstream_registry": "npm",
+        "upstream_package": "@openai/codex",
+        "min_node_major": 0,
+        "docs_url": "https://github.com/openai/codex"
+      },
+      {
+        "id": "omp",
+        "display_name": "OMP",
+        "binary_names": ["omp"],
+        "extra_win_home_subdirs": [],
+        "windows_install_command": "npm install -g @oh-my-pi/pi-coding-agent@latest",
+        "requires_git_bash_on_windows": false,
+        "upstream_registry": "npm",
+        "upstream_package": "@oh-my-pi/pi-coding-agent",
+        "min_node_major": 0,
+        "docs_url": "https://github.com/can1357/oh-my-pi"
+      },
+      {
+        "id": "kimi-code",
+        "display_name": "Kimi Code",
+        "binary_names": ["kimi", "kimi-code"],
+        "extra_win_home_subdirs": [".kimi-code/bin"],
+        "windows_install_command": "irm https://code.kimi.com/kimi-code/install.ps1 | iex",
+        "requires_git_bash_on_windows": true,
+        "upstream_registry": "",
+        "upstream_package": "",
+        "min_node_major": 0,
+        "docs_url": "https://code.kimi.com/docs"
+      },
+      {
+        "id": "opencode",
+        "display_name": "OpenCode",
+        "binary_names": ["opencode"],
+        "extra_win_home_subdirs": [".opencode/bin"],
+        "windows_install_command": "npm install -g @opencode/cli@latest",
+        "requires_git_bash_on_windows": false,
+        "upstream_registry": "npm",
+        "upstream_package": "@opencode/cli",
+        "min_node_major": 0,
+        "docs_url": "https://opencode.ai/docs"
+      },
+      {
+        "id": "qwen-code",
+        "display_name": "Qwen Code",
+        "binary_names": ["qwen", "qwen-code"],
+        "extra_win_home_subdirs": [],
+        "windows_install_command": "npm install -g @qwen-code/qwen-code@latest",
+        "requires_git_bash_on_windows": false,
+        "upstream_registry": "npm",
+        "upstream_package": "@qwen-code/qwen-code",
+        "min_node_major": 20,
+        "docs_url": "https://github.com/QwenLM/qwen-code"
+      },
+      {
+        "id": "claude",
+        "display_name": "Claude Code",
+        "binary_names": ["claude"],
+        "extra_win_home_subdirs": [".local/bin"],
+        "windows_install_command": "npm install -g @anthropic-ai/claude-code@latest",
+        "requires_git_bash_on_windows": false,
+        "upstream_registry": "npm",
+        "upstream_package": "@anthropic-ai/claude-code",
+        "min_node_major": 0,
+        "docs_url": "https://docs.anthropic.com/en/docs/claude-code"
+      }
+    ]
+  },
+  "snapshot": {
+    "platform": "macos",
+    "checked_at": 1735280000,
+    "update_available_count": 1,
+    "safe_update_available_count": 1,
+    "proxy_active": true,
+    "proxy_summary": "http://***:***@127.0.0.1:7890",
+    "prereqs": {
+      "node": {
+        "available": true,
+        "path": "/usr/local/bin/node",
+        "version": "v22.14.0"
+      },
+      "npm": {
+        "available": true,
+        "path": "/usr/local/bin/npm",
+        "version": "10.9.1"
+      },
+      "uv": {
+        "available": false,
+        "path": null,
+        "version": null
+      }
+    },
+    "clis": [
+      {
+        "cli": "codex",
+        "display_name": "Codex",
+        "installed": true,
+        "binary_path": "/usr/local/bin/codex",
+        "version": "codex-cli 0.42.0",
+        "latest_version": "0.42.1",
+        "update_available": true,
+        "bump_kind": "patch",
+        "check_status": "ok",
+        "checked_at": 1735280000,
+        "check_error": null,
+        "install_strategy": "auto_package",
+        "package_manager": "npm",
+        "install_command_preview": "npm install -g @openai/codex@latest",
+        "guided_command": "npm install -g @openai/codex@latest",
+        "prereq_missing": null,
+        "prereq_hint": null,
+        "prereq_docs_url": null,
+        "docs_url": "https://github.com/openai/codex"
+      }
+    ]
+  },
+  "progress_line": {
+    "type": "progress",
+    "event": {
+      "cli": "codex",
+      "action": "update",
+      "status": "running",
+      "log_tail": "added 1 package\n",
+      "error": null,
+      "exit_code": null
+    }
+  },
+  "result_line": {
+    "type": "result",
+    "result": {
+      "ok": true,
+      "cli": "codex",
+      "action": "update",
+      "status": "succeeded",
+      "exit_code": 0,
+      "error": null,
+      "log_tail": "upgraded @openai/codex@latest\n",
+      "snapshot": {
+        "platform": "macos",
+        "checked_at": 1735280005,
+        "update_available_count": 0,
+        "safe_update_available_count": 0,
+        "proxy_active": false,
+        "proxy_summary": null,
+        "prereqs": {
+          "node": {
+            "available": true,
+            "path": "/usr/local/bin/node",
+            "version": "v22.14.0"
+          },
+          "npm": {
+            "available": true,
+            "path": "/usr/local/bin/npm",
+            "version": "10.9.1"
+          }
+        },
+        "clis": [
+          {
+            "cli": "codex",
+            "display_name": "Codex",
+            "installed": true,
+            "binary_path": "/usr/local/bin/codex",
+            "version": "codex-cli 0.42.1",
+            "latest_version": "0.42.1",
+            "update_available": false,
+            "bump_kind": "none",
+            "check_status": "ok",
+            "checked_at": 1735280005,
+            "check_error": null,
+            "install_strategy": "auto_package",
+            "package_manager": "npm",
+            "install_command_preview": "npm install -g @openai/codex@latest",
+            "guided_command": "npm install -g @openai/codex@latest",
+            "prereq_missing": null,
+            "prereq_hint": null,
+            "prereq_docs_url": null,
+            "docs_url": "https://github.com/openai/codex"
+          }
+        ]
+      }
+    }
+  }
+}

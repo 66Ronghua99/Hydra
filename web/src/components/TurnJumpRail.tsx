@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ArrowDownToLine, ArrowUpToLine, History, X } from "lucide-react";
-import type { ContentMessage } from "@actrls/protocol";
+import type { ContentMessage } from "@hydra/protocol";
 import { formatRelativeTime } from "../views/sorting.js";
+import { translate, useTranslation, type Locale } from "../i18n/index.js";
+import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 
 export interface TurnJumpItem {
   index: number;
@@ -11,7 +13,10 @@ export interface TurnJumpItem {
   hasCheckpoint: boolean;
 }
 
-export function extractTurnJumpItems(messages: ContentMessage[]): TurnJumpItem[] {
+export function extractTurnJumpItems(
+  messages: ContentMessage[],
+  locale: Locale = "en"
+): TurnJumpItem[] {
   const out: TurnJumpItem[] = [];
   for (const m of messages) {
     if (m.role !== "user") continue;
@@ -20,7 +25,7 @@ export function extractTurnJumpItems(messages: ContentMessage[]): TurnJumpItem[]
     out.push({
       index: out.length + 1,
       seq: m.seq,
-      preview: preview || "(empty prompt)",
+      preview: preview || translate(locale, "chat.turnJump.emptyPrompt"),
       timestamp: m.timestamp,
       hasCheckpoint: Boolean(m.has_checkpoint),
     });
@@ -57,13 +62,15 @@ export function sampleCollapsedTicks(
     .map((idx) => turns[idx]);
 }
 
-export function TurnJumpRail({
+function TurnJumpRailInner({
   turns,
   activeTurnSeq,
   onJumpToTurn,
   onJumpTop,
   onJumpBottom,
 }: Props) {
+  const { t, locale } = useTranslation();
+  const isTabVisible = useTabVisibility();
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -72,7 +79,14 @@ export function TurnJumpRail({
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!isTabVisible) {
+      wasOpenRef.current = false;
+      setOpen(false);
+    }
+  }, [isTabVisible]);
+
+  useEffect(() => {
+    if (!open || !isTabVisible) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setOpen(false);
@@ -91,9 +105,13 @@ export function TurnJumpRail({
       document.removeEventListener("mousedown", onPointerDown);
       document.removeEventListener("touchstart", onPointerDown);
     };
-  }, [open]);
+  }, [open, isTabVisible]);
 
   useEffect(() => {
+    if (!isTabVisible) {
+      wasOpenRef.current = false;
+      return;
+    }
     if (open) {
       const target = activeItemRef.current ?? firstItemRef.current;
       if (target) {
@@ -104,7 +122,7 @@ export function TurnJumpRail({
       triggerRef.current?.focus();
     }
     wasOpenRef.current = open;
-  }, [open]);
+  }, [open, isTabVisible]);
 
   if (turns.length < 2) return null;
 
@@ -118,12 +136,12 @@ export function TurnJumpRail({
       {open && (
         <div
           role="dialog"
-          aria-label="Jump to conversation turn"
-          className="pointer-events-auto w-64 sm:w-72 max-w-[78vw] max-h-[60vh] flex flex-col rounded-xl border border-white/[0.11] bg-[#111318]/95 backdrop-blur-md shadow-2xl overflow-hidden"
+          aria-label={t("chat.turnJump.dialogAria")}
+          className="pointer-events-auto w-64 sm:w-72 max-w-[78vw] max-h-[60vh] flex flex-col rounded-xl border border-line bg-surface shadow-2xl overflow-hidden"
         >
-          <div className="shrink-0 flex items-center justify-between gap-2 border-b border-white/[0.06] px-3 py-2">
-            <span className="text-[11px] font-semibold tracking-tight text-zinc-200 tabular-nums">
-              Turns ({turns.length})
+          <div className="shrink-0 flex items-center justify-between gap-2 border-b border-line-subtle px-3 py-2">
+            <span className="text-[11px] font-semibold tracking-tight text-fg tabular-nums">
+              {t("chat.turnJump.turnsCount", { count: turns.length })}
             </span>
             <div className="flex items-center gap-1">
               <button
@@ -132,9 +150,9 @@ export function TurnJumpRail({
                   onJumpTop();
                   setOpen(false);
                 }}
-                title="Jump to top"
-                aria-label="Jump to top"
-                className="h-6 w-6 inline-flex items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition"
+                title={t("chat.turnJump.top")}
+                aria-label={t("chat.turnJump.top")}
+                className="h-6 w-6 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg transition"
               >
                 <ArrowUpToLine className="h-3.5 w-3.5" />
               </button>
@@ -144,17 +162,17 @@ export function TurnJumpRail({
                   onJumpBottom();
                   setOpen(false);
                 }}
-                title="Jump to latest"
-                aria-label="Jump to latest"
-                className="h-6 w-6 inline-flex items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition"
+                title={t("chat.turnJump.latest")}
+                aria-label={t("chat.turnJump.latest")}
+                className="h-6 w-6 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg transition"
               >
                 <ArrowDownToLine className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
                 onClick={() => setOpen(false)}
-                aria-label="Close turn navigation"
-                className="h-6 w-6 inline-flex items-center justify-center rounded-md text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition"
+                aria-label={t("chat.turnJump.closeAria")}
+                className="h-6 w-6 inline-flex items-center justify-center rounded-md text-fg-muted hover:bg-hover hover:text-fg transition"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -164,7 +182,7 @@ export function TurnJumpRail({
           <div className="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-0.5">
             {turns.map((turn, idx) => {
               const active = turn.seq === activeTurnSeq;
-              const rel = formatRelativeTime(turn.timestamp);
+              const rel = formatRelativeTime(turn.timestamp, Date.now(), locale);
               return (
                 <button
                   key={turn.seq}
@@ -179,22 +197,22 @@ export function TurnJumpRail({
                   }}
                   className={`w-full text-left rounded-lg px-2.5 py-2 border transition flex items-start gap-2 ${
                     active
-                      ? "border-sky-500/35 bg-sky-500/15 text-sky-100"
-                      : "border-transparent hover:bg-white/[0.05] text-zinc-300"
+                      ? "border-accent-line bg-accent-subtle text-fg"
+                      : "border-transparent hover:bg-hover text-fg-secondary hover:text-fg"
                   }`}
                 >
                   <span
                     className={`shrink-0 font-mono text-[10px] pt-0.5 tabular-nums ${
-                      active ? "text-sky-300 font-semibold" : "text-zinc-500"
+                      active ? "text-accent-text font-semibold" : "text-fg-muted"
                     }`}
                   >
                     #{turn.index}
                   </span>
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <div className="text-[11.5px] leading-snug truncate">{turn.preview}</div>
-                    <div className="flex items-center gap-1.5 text-[10px] text-zinc-500 tabular-nums">
+                    <div className="flex items-center gap-1.5 text-[10px] text-fg-muted tabular-nums">
                       {turn.hasCheckpoint && (
-                        <History className="h-2.5 w-2.5 text-amber-400/80 shrink-0" />
+                        <History className="h-2.5 w-2.5 text-warning shrink-0" />
                       )}
                       {rel && <span>{rel}</span>}
                     </div>
@@ -211,13 +229,13 @@ export function TurnJumpRail({
         type="button"
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="dialog"
-        aria-label={`Turn navigation (${turns.length} turns)`}
+        aria-label={t("chat.turnJump.triggerAria", { count: turns.length })}
         aria-expanded={open}
-        title={`Jump to turn (${turns.length} turns)`}
-        className={`pointer-events-auto group flex flex-col items-end justify-center gap-1.5 rounded-full border px-1.5 py-2.5 backdrop-blur-sm transition ${
+        title={t("chat.turnJump.triggerTitle", { count: turns.length })}
+        className={`pointer-events-auto group flex flex-col items-end justify-center gap-1.5 rounded-full border px-1.5 py-2.5 transition ${
           open
-            ? "border-sky-500/40 bg-[#171A21]/95 shadow-lg"
-            : "border-white/[0.08] bg-[#111318]/75 hover:bg-[#171A21]/95 hover:border-white/[0.16]"
+            ? "border-accent-line bg-elevated/95 shadow-lg"
+            : "border-line bg-surface/80 hover:bg-elevated/95 hover:border-line-strong"
         }`}
       >
         {ticks.map((turn) => {
@@ -227,8 +245,8 @@ export function TurnJumpRail({
               key={turn.seq}
               className={`block h-[2px] rounded-full transition-all ${
                 active
-                  ? "w-4 bg-sky-400"
-                  : "w-2.5 bg-zinc-500/75 group-hover:bg-zinc-300/85"
+                  ? "w-4 bg-accent"
+                  : "w-2.5 bg-fg-faint group-hover:bg-fg-muted"
               }`}
             />
           );
@@ -237,3 +255,5 @@ export function TurnJumpRail({
     </div>
   );
 }
+
+export const TurnJumpRail = React.memo(TurnJumpRailInner);

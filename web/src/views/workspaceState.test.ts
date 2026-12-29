@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { SessionSummary } from "@actrls/protocol";
+import type { SessionSummary } from "@hydra/protocol";
 import {
   closeSessionNav,
   initialNavState,
@@ -13,8 +13,8 @@ const mockSession: SessionSummary = {
   machine_id: "m1",
   agent_type: "agy",
   project_id: "p1",
-  project_name: "ACtrls",
-  project_path: "/Users/cory/codes/ACtrls",
+  project_name: "Hydra",
+  project_path: "/Users/cory/codes/Hydra",
   is_git_repo: true,
   session_id: "s-bot-1",
   title: "Bot run",
@@ -43,5 +43,22 @@ describe("workspaceState tasks tab navigation", () => {
     nav = closeSessionNav(nav);
     expect(nav.activeSessionKey).toBeNull();
     expect(nav.section).toBe("tasks");
+  });
+
+  it("parses #coworkers and #s=coworkers hashes and returns to coworkers section", () => {
+    expect(parseNavFromHash("#coworkers").section).toBe("coworkers");
+    expect(parseNavFromHash("#s=coworkers").section).toBe("coworkers");
+    expect(parseNavFromHash("#s=coworkers&ret=coworkers").returnTo).toBe("coworkers");
+    expect(serializeNavToHash({ ...initialNavState(), section: "coworkers" })).toContain(
+      "s=coworkers"
+    );
+
+    let nav: WorkspaceNavState = { ...initialNavState(), section: "coworkers" };
+    nav = openSessionNav(nav, mockSession, "coworkers");
+    expect(nav.returnTo).toBe("coworkers");
+
+    nav = closeSessionNav(nav);
+    expect(nav.activeSessionKey).toBeNull();
+    expect(nav.section).toBe("coworkers");
   });
 });

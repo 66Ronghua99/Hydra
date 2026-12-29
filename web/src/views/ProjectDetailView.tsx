@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { ArrowLeft, Bot, Clock, Pin, Plus } from "lucide-react";
-import type { MachineInfo, SessionSummary } from "@actrls/protocol";
+import type { MachineInfo, SessionSummary } from "@hydra/protocol";
 import {
   filterProjectSessions,
   formatRelativeTime,
@@ -9,7 +9,8 @@ import {
   sessionCompositeKey,
   shortenPath,
 } from "./sorting.js";
-import { AgentBadge, StatusDot } from "../components/AgentBadge.js";
+import { AgentBadge, AgentIcon, StatusDot } from "../components/AgentBadge.js";
+import { useTranslation } from "../i18n/index.js";
 
 interface Props {
   machine: MachineInfo | null;
@@ -42,6 +43,7 @@ export function ProjectDetailView({
   onTogglePin,
   onOpenNewSession,
 }: Props) {
+  const { t, locale } = useTranslation();
   const [showInactive, setShowInactive] = useState(false);
 
   useEffect(() => {
@@ -49,7 +51,10 @@ export function ProjectDetailView({
   }, [machineId, projectId]);
 
   const projectAll = useMemo(
-    () => sessions.filter((s) => s.machine_id === machineId && s.project_id === projectId),
+    () =>
+      sessions.filter(
+        (s) => s.machine_id === machineId && s.project_id === projectId && !s.is_bot
+      ),
     [sessions, machineId, projectId]
   );
 
@@ -123,22 +128,22 @@ export function ProjectDetailView({
   return (
     <div className="max-w-3xl mx-auto">
       {/* Sticky Project Header + Agent Filter Bar */}
-      <div className="sticky top-0 z-20 border-b border-white/[0.06] bg-[#090A0D]/92 backdrop-blur px-3 py-3 md:px-6 space-y-2.5">
+      <div className="sticky top-0 z-20 border-b border-line-subtle bg-canvas px-3 py-3 md:px-6 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
               onClick={onBack}
-              aria-label="Back to projects"
-              className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100 transition shrink-0"
+              aria-label={t("project.backToProjectsAria")}
+              className="rounded-lg p-1.5 text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
             >
               <ArrowLeft className="h-4 w-4" />
             </button>
             <div className="min-w-0">
-              <h1 className="text-sm font-semibold tracking-tight text-zinc-100 truncate">
+              <h1 className="text-sm font-semibold tracking-tight text-fg truncate">
                 {projectName}
               </h1>
-              <p className="text-[11px] font-mono text-zinc-500 truncate">
+              <p className="text-[11px] font-mono text-fg-muted truncate">
                 {machine?.name ? `${machine.name} · ` : ""}
                 {shortenPath(projectPath)}
               </p>
@@ -155,10 +160,10 @@ export function ProjectDetailView({
                   agent: effectiveAgentFilter !== "all" ? effectiveAgentFilter : undefined,
                 })
               }
-              className="h-8 shrink-0 inline-flex items-center gap-1 rounded-lg bg-zinc-100 hover:bg-white px-2.5 text-xs font-semibold text-zinc-950 transition"
+              className="h-8 shrink-0 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover px-2.5 text-xs font-semibold text-accent-fg transition"
             >
               <Plus className="h-3.5 w-3.5" />
-              <span>New</span>
+              <span>{t("workspace.new")}</span>
             </button>
           )}
         </div>
@@ -171,24 +176,25 @@ export function ProjectDetailView({
               onClick={() => onChangeAgentFilter("all")}
               className={`shrink-0 min-h-9 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
                 effectiveAgentFilter === "all"
-                  ? "bg-white/[0.11] text-zinc-100"
-                  : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+                  ? "bg-active text-fg"
+                  : "text-fg-muted hover:bg-hover hover:text-fg-secondary"
               }`}
             >
-              All
+              {t("project.allAgents")}
             </button>
             {availableAgents.map((ag) => (
               <button
                 key={ag}
                 type="button"
                 onClick={() => onChangeAgentFilter(ag)}
-                className={`shrink-0 min-h-9 rounded-lg px-3 py-1.5 text-xs font-mono transition ${
+                className={`shrink-0 min-h-9 inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-mono transition ${
                   effectiveAgentFilter === ag
-                    ? "bg-white/[0.11] text-zinc-100"
-                    : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
+                    ? "bg-active text-fg"
+                    : "text-fg-muted hover:bg-hover hover:text-fg-secondary"
                 }`}
               >
-                {ag}
+                <AgentIcon agent={ag} size="sm" decorative />
+                <span>{ag}</span>
               </button>
             ))}
           </div>
@@ -201,12 +207,12 @@ export function ProjectDetailView({
                 aria-pressed={showInactive}
                 className={`shrink-0 min-h-9 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition tabular-nums ${
                   showInactive
-                    ? "border-white/[0.18] bg-white/[0.09] text-zinc-100"
-                    : "border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                    ? "border-line-strong bg-active text-fg"
+                    : "border-line-subtle text-fg-muted hover:text-fg-secondary"
                 }`}
               >
                 <Clock className="h-3.5 w-3.5" />
-                <span>&gt;30d ({inactiveCount})</span>
+                <span>{t("project.over30dCount", { count: inactiveCount })}</span>
               </button>
             )}
             {automatedCount > 0 && (
@@ -216,12 +222,12 @@ export function ProjectDetailView({
                 aria-pressed={showAutomated}
                 className={`shrink-0 min-h-9 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition tabular-nums ${
                   showAutomated
-                    ? "border-white/[0.18] bg-white/[0.09] text-zinc-100"
-                    : "border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                    ? "border-line-strong bg-active text-fg"
+                    : "border-line-subtle text-fg-muted hover:text-fg-secondary"
                 }`}
               >
                 <Bot className="h-3.5 w-3.5" />
-                <span>Auto ({automatedCount})</span>
+                <span>{t("project.autoCount", { count: automatedCount })}</span>
               </button>
             )}
           </div>
@@ -231,44 +237,46 @@ export function ProjectDetailView({
       {/* Session List */}
       <div className="px-3 py-4 md:px-6">
         {visibleSessions.length === 0 ? (
-          <div className="rounded-xl border border-white/[0.06] bg-[#111318] px-6 py-10 text-center space-y-2">
-            <p className="text-sm font-medium text-zinc-300">No matching sessions</p>
+          <div className="rounded-xl border border-line-subtle bg-surface px-6 py-10 text-center space-y-2">
+            <p className="text-sm font-medium text-fg-secondary">
+              {t("project.noMatchingSessions")}
+            </p>
             <div className="flex flex-wrap items-center justify-center gap-3">
               {inactiveCount > 0 && !effectiveShowInactive && (
                 <button
                   type="button"
                   onClick={() => setShowInactive(true)}
-                  className="text-xs text-zinc-400 hover:text-zinc-100 underline"
+                  className="text-xs text-fg-muted hover:text-fg underline"
                 >
-                  Show {inactiveCount} sessions older than 30 days
+                  {t("project.showOlderThan30d", { count: inactiveCount })}
                 </button>
               )}
               {automatedCount > 0 && !showAutomated && (
                 <button
                   type="button"
                   onClick={onToggleShowAutomated}
-                  className="text-xs text-zinc-400 hover:text-zinc-100 underline"
+                  className="text-xs text-fg-muted hover:text-fg underline"
                 >
-                  Show {automatedCount} automated / subagent sessions
+                  {t("project.showAutomatedSessions", { count: automatedCount })}
                 </button>
               )}
             </div>
           </div>
         ) : (
-          <div className="rounded-xl border border-white/[0.06] bg-[#111318] divide-y divide-white/[0.05] overflow-hidden">
+          <div className="rounded-xl border border-line-subtle bg-surface divide-y divide-line-subtle overflow-hidden">
             {visibleSessions.map((s) => {
               const sKey = sessionCompositeKey(s);
               const isSelected = activeSessionKey === sKey;
-              const rel = formatRelativeTime(recencyTimestamp(s));
+              const rel = formatRelativeTime(recencyTimestamp(s), Date.now(), locale);
               return (
                 <div
                   key={sKey}
                   className={`relative flex items-center transition ${
-                    isSelected ? "bg-[#171A21]" : "hover:bg-[#171A21]/75"
+                    isSelected ? "bg-elevated" : "hover:bg-hover"
                   } ${s.is_automated ? "opacity-65" : ""}`}
                 >
                   {isSelected && (
-                    <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-zinc-200" />
+                    <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-accent" />
                   )}
                   <button
                     type="button"
@@ -277,36 +285,50 @@ export function ProjectDetailView({
                   >
                     <div className="flex items-center gap-2 min-w-0">
                       <AgentBadge agent={s.agent_type} compact />
-                      {s.is_automated && (
-                        <span className="rounded border border-white/[0.08] bg-white/[0.03] px-1.5 py-0.5 text-[10px] font-mono text-zinc-400 shrink-0">
-                          auto
+                      {s.external_source && (
+                        <span className="rounded border border-info-line bg-info-subtle px-1.5 py-0.5 text-[10px] font-medium text-info shrink-0">
+                          {s.external_source === "orca" ? "Orca" : s.external_source}
                         </span>
                       )}
-                      <span className="text-[13.5px] font-medium tracking-tight text-zinc-100 truncate flex-1">
+                      {s.is_automated && (
+                        <span className="rounded border border-line bg-elevated px-1.5 py-0.5 text-[10px] font-mono text-fg-muted shrink-0">
+                          {t("project.autoTag")}
+                        </span>
+                      )}
+                      <span className="text-[13.5px] font-medium tracking-tight text-fg truncate flex-1">
                         {s.title || s.session_id}
                       </span>
                       {rel && (
-                        <span className="text-[11px] tabular-nums text-zinc-500 shrink-0">
+                        <span className="text-[11px] tabular-nums text-fg-muted shrink-0">
                           {rel}
                         </span>
                       )}
                     </div>
                     <div className="flex items-center gap-2 min-w-0 pl-0.5">
                       <StatusDot session={s} />
-                      <span className="text-xs text-zinc-400 truncate">
-                        {s.preview || "No assistant reply yet"}
-                      </span>
+                      {s.status === "error" && s.last_error ? (
+                        <span
+                          title={s.last_error}
+                          className="text-xs text-danger truncate font-mono"
+                        >
+                          {s.last_error}
+                        </span>
+                      ) : (
+                        <span className="text-xs text-fg-muted truncate">
+                          {s.preview || t("workspace.noAssistantReplyYet")}
+                        </span>
+                      )}
                     </div>
                   </button>
                   <button
                     type="button"
                     onClick={() => onTogglePin(s)}
-                    title={s.pinned ? "Unpin session" : "Pin session"}
-                    aria-label={s.pinned ? "Unpin session" : "Pin session"}
+                    title={s.pinned ? t("workspace.unpin") : t("workspace.pin")}
+                    aria-label={s.pinned ? t("workspace.unpin") : t("workspace.pin")}
                     className={`mr-1.5 rounded-lg p-2.5 transition shrink-0 ${
                       s.pinned
-                        ? "text-zinc-100 bg-white/[0.08]"
-                        : "text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]"
+                        ? "text-fg bg-active"
+                        : "text-fg-muted hover:text-fg hover:bg-hover"
                     }`}
                   >
                     <Pin className={`h-3.5 w-3.5 ${s.pinned ? "fill-current" : ""}`} />

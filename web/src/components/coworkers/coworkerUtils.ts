@@ -1,0 +1,525 @@
+import {
+  EventCoworkerRosterUpdated,
+  EventWorkroomMemberStatus,
+  EventWorkroomMessage,
+  EventWorkroomUpdated,
+  PERMISSION_MODES,
+  type CoworkerSummary,
+  type CoworkerTemplate,
+  type CoworkerTrustStatus,
+  type HydraClient,
+  type VaultKeyManager,
+  type WorkroomMemberContextHealth,
+  type WorkroomMemberStatus,
+  type WorkroomStatus,
+  type WorkroomSummary,
+} from "@hydra/protocol";
+
+import {
+  formatRelativeTimeVerbose,
+  translate,
+  type Locale,
+  type MessageKey,
+} from "../../i18n/index.js";
+import { permissionModeBadgeClass } from "../../utils/permissionModes.js";
+import { pathBaseName, shortenPathTail } from "../../utils/pathUtils.js";
+import {
+  BUILTIN_CLI_ORDER,
+  isSingleCwdCLI,
+} from "../../cli/registry.js";
+
+const MEMBER_STATUS_KEYS: Record<string, MessageKey> = {
+  idle: "workrooms.memberStatus.idle",
+  running: "workrooms.memberStatus.running",
+  waiting_input: "workrooms.memberStatus.waiting_input",
+  error: "workrooms.memberStatus.error",
+};
+
+export function formatWorkroomMemberStatus(
+  status: string,
+  locale: Locale = "en"
+): string {
+  if (Object.hasOwn(MEMBER_STATUS_KEYS, status)) {
+    return translate(locale, MEMBER_STATUS_KEYS[status]!);
+  }
+  return status;
+}
+
+const CONTEXT_HEALTH_LABEL_KEYS: Record<string, MessageKey> = {
+  fresh: "contextHealth.fresh",
+  warm: "contextHealth.warm",
+  heavy: "contextHealth.heavy",
+};
+
+export function formatContextHealthLabel(
+  level: string,
+  locale: Locale = "en"
+): string {
+  if (Object.hasOwn(CONTEXT_HEALTH_LABEL_KEYS, level)) {
+    return translate(locale, CONTEXT_HEALTH_LABEL_KEYS[level]!);
+  }
+  return translate(locale, "contextHealth.fresh");
+}
+
+export function contextHealthBadgeClass(level: string): string {
+  switch (level) {
+    case "heavy":
+      return "border-danger-line bg-danger-subtle text-danger";
+    case "warm":
+      return "border-warning-line bg-warning-subtle text-warning";
+    default:
+      return "border-success-line bg-success-subtle text-success";
+  }
+}
+
+export function getContextHealthPercent(
+  health:
+    | Pick<WorkroomMemberContextHealth, "last_input_tokens" | "context_window_tokens">
+    | null
+    | undefined
+): number | null {
+  if (!health) return null;
+  const tokens = health.last_input_tokens ?? 0;
+  const windowSize = health.context_window_tokens ?? 0;
+  if (
+    !Number.isFinite(tokens) ||
+    !Number.isFinite(windowSize) ||
+    tokens <= 0 ||
+    windowSize <= 0
+  ) {
+    return null;
+  }
+  return Math.round((tokens * 100) / windowSize);
+}
+
+export function formatContextHealthBadgeText(
+  health: WorkroomMemberContextHealth,
+  locale: Locale = "en"
+): string {
+  const levelLabel = formatContextHealthLabel(health.level, locale);
+  const percent = getContextHealthPercent(health);
+  if (percent === null) {
+    return levelLabel;
+  }
+  return `${levelLabel} ${percent}%`;
+}
+
+export function formatContextHealthTooltip(
+  health: WorkroomMemberContextHealth,
+  locale: Locale = "en"
+): string {
+  const levelLabel = formatContextHealthLabel(health.level, locale);
+  const kb = Math.max(0, Math.round((health.total_bytes || 0) / 1024));
+  const turns = health.turn_count || 0;
+  const compactions = health.compaction_count || 0;
+  const percent = getContextHealthPercent(health);
+  if (percent !== null) {
+    return translate(locale, "contextHealth.tooltipWithTokens", {
+      level: levelLabel,
+      turns,
+      kb,
+      compactions,
+      percent,
+    });
+  }
+  return translate(locale, "contextHealth.tooltip", {
+    level: levelLabel,
+    turns,
+    kb,
+    compactions,
+  });
+}
+
+export const COWORKER_CLI_OPTIONS = [...BUILTIN_CLI_ORDER].sort() as readonly string[];
+
+export const COWORKER_PERMISSION_OPTIONS = PERMISSION_MODES;
+
+export interface CoworkerColorToken {
+  key: string;
+  badge: string;
+  avatar: string;
+  dot: string;
+}
+
+const SEMANTIC_COLOR_PALETTE: ReadonlyArray<CoworkerColorToken> = [
+  {
+    key: "accent",
+    badge: "bg-accent-subtle text-accent-text border-accent-line",
+    avatar: "bg-accent-subtle text-accent-text border-accent-line",
+    dot: "bg-accent",
+  },
+  {
+    key: "info",
+    badge: "bg-info-subtle text-info border-info-line",
+    avatar: "bg-info-subtle text-info border-info-line",
+    dot: "bg-info-solid",
+  },
+  {
+    key: "success",
+    badge: "bg-success-subtle text-success border-success-line",
+    avatar: "bg-success-subtle text-success border-success-line",
+    dot: "bg-success-solid",
+  },
+  {
+    key: "warning",
+    badge: "bg-warning-subtle text-warning border-warning-line",
+    avatar: "bg-warning-subtle text-warning border-warning-line",
+    dot: "bg-warning-solid",
+  },
+  {
+    key: "danger",
+    badge: "bg-danger-subtle text-danger border-danger-line",
+    avatar: "bg-danger-subtle text-danger border-danger-line",
+    dot: "bg-danger-solid",
+  },
+  {
+    key: "neutral",
+    badge: "bg-elevated text-fg-secondary border-line",
+    avatar: "bg-elevated text-fg-secondary border-line",
+    dot: "bg-fg-muted",
+  },
+];
+
+const COLOR_ALIAS_MAP: Record<string, string> = {
+  accent: "accent",
+  purple: "accent",
+  violet: "accent",
+  indigo: "accent",
+  info: "info",
+  blue: "info",
+  cyan: "info",
+  sky: "info",
+  teal: "info",
+  success: "success",
+  green: "success",
+  emerald: "success",
+  warning: "warning",
+  amber: "warning",
+  orange: "warning",
+  yellow: "warning",
+  danger: "danger",
+  red: "danger",
+  rose: "danger",
+  pink: "danger",
+  neutral: "neutral",
+  muted: "neutral",
+  gray: "neutral",
+  grey: "neutral",
+};
+
+export function getCoworkerColorToken(color?: string, fallbackKey = ""): CoworkerColorToken {
+  const normalized = (color ?? "").trim().toLowerCase();
+  const mappedKey = COLOR_ALIAS_MAP[normalized];
+  if (mappedKey) {
+    const found = SEMANTIC_COLOR_PALETTE.find((item) => item.key === mappedKey);
+    if (found) return found;
+  }
+  let hash = 0;
+  for (let i = 0; i < fallbackKey.length; i++) {
+    hash = (hash * 31 + fallbackKey.charCodeAt(i)) >>> 0;
+  }
+  return SEMANTIC_COLOR_PALETTE[hash % (SEMANTIC_COLOR_PALETTE.length - 1)]!;
+}
+
+export function getCoworkerInitials(name?: string, id?: string): string {
+  const source = (name || id || "?").trim();
+  if (!source) return "?";
+  const parts = source.split(/[\s_-]+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0]![0] ?? ""}${parts[1]![0] ?? ""}`.toUpperCase();
+  }
+  return source.slice(0, 2).toUpperCase();
+}
+
+export function coworkerCompositeKey(
+  coworker: Pick<CoworkerSummary, "id" | "scope_root">
+): string {
+  return `${coworker.scope_root || ""}::${coworker.id}`;
+}
+
+export function formatCoworkerScopeLabel(
+  scopeRoot: string | undefined,
+  locale: Locale = "en"
+): string {
+  const trimmed = (scopeRoot ?? "").trim();
+  if (!trimmed) return translate(locale, "common.global");
+  return pathBaseName(trimmed, trimmed) || trimmed;
+}
+
+export function shortenPathLabel(fullPath: string): string {
+  return shortenPathTail(fullPath);
+}
+
+export function slugifyCoworkerId(input: string): string {
+  return input
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+}
+
+export function parseSkillsInput(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[,\n]/)) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function formatSkillsInput(skills?: ReadonlyArray<string>): string {
+  if (!skills || skills.length === 0) return "";
+  return skills.join(", ");
+}
+
+export function formatRelativeTime(
+  ts?: number,
+  nowMs = Date.now(),
+  locale: Locale = "en"
+): string {
+  return formatRelativeTimeVerbose(ts, locale, nowMs);
+}
+
+export function hasSingleCwdCli(
+  clis: ReadonlyArray<string | undefined>
+): boolean {
+  return clis.some((cli) => isSingleCwdCLI(cli));
+}
+
+export function shouldRefreshCoworkersOnEvent(action?: string): boolean {
+  return (
+    action === EventCoworkerRosterUpdated ||
+    action === EventWorkroomUpdated ||
+    action === EventWorkroomMessage ||
+    action === EventWorkroomMemberStatus
+  );
+}
+
+export type WorkroomSectionKey = "needs_boss" | "active" | "paused_archived";
+
+export function classifyWorkroomSection(room: WorkroomSummary): WorkroomSectionKey {
+  if (room.status === "archived") {
+    return "paused_archived";
+  }
+  if (room.needs_owner_attention) {
+    return "needs_boss";
+  }
+  if (room.status === "active") {
+    return "active";
+  }
+  return "paused_archived";
+}
+
+function compareWorkroomsDesc(a: WorkroomSummary, b: WorkroomSummary): number {
+  const diff = (b.updated_at || b.created_at || 0) - (a.updated_at || a.created_at || 0);
+  if (diff !== 0) return diff;
+  return a.id.localeCompare(b.id);
+}
+
+export interface GroupedWorkrooms {
+  needsBoss: WorkroomSummary[];
+  active: WorkroomSummary[];
+  pausedArchived: WorkroomSummary[];
+}
+
+export function groupWorkroomsByAttention(
+  rooms: ReadonlyArray<WorkroomSummary>
+): GroupedWorkrooms {
+  const needsBoss: WorkroomSummary[] = [];
+  const active: WorkroomSummary[] = [];
+  const pausedArchived: WorkroomSummary[] = [];
+
+  for (const room of rooms) {
+    const bucket = classifyWorkroomSection(room);
+    if (bucket === "needs_boss") {
+      needsBoss.push(room);
+    } else if (bucket === "active") {
+      active.push(room);
+    } else {
+      pausedArchived.push(room);
+    }
+  }
+
+  needsBoss.sort(compareWorkroomsDesc);
+  active.sort(compareWorkroomsDesc);
+  pausedArchived.sort(compareWorkroomsDesc);
+
+  return { needsBoss, active, pausedArchived };
+}
+
+export function sortWorkroomsForDashboard(
+  rooms: ReadonlyArray<WorkroomSummary>
+): WorkroomSummary[] {
+  const grouped = groupWorkroomsByAttention(rooms);
+  return [...grouped.needsBoss, ...grouped.active, ...grouped.pausedArchived];
+}
+
+export function coworkerTrustBadgeClass(status: CoworkerTrustStatus): string {
+  switch (status) {
+    case "trusted":
+      return "bg-success-subtle text-success border-success-line";
+    case "untrusted":
+    case "modified":
+      return "bg-warning-subtle text-warning border-warning-line";
+    default:
+      return "bg-elevated text-fg-muted border-line";
+  }
+}
+
+export function coworkerPermissionBadgeClass(permission: string): string {
+  return permissionModeBadgeClass(permission);
+}
+
+export function workroomMemberStatusDotClass(status: WorkroomMemberStatus): string {
+  switch (status) {
+    case "running":
+      return "bg-info-solid animate-pulse";
+    case "waiting_input":
+      return "bg-warning-solid";
+    case "error":
+      return "bg-danger-solid";
+    case "idle":
+    default:
+      return "bg-success-solid";
+  }
+}
+
+export function workroomStatusBadgeClass(
+  status: WorkroomStatus,
+  needsOwner?: boolean
+): string {
+  if (needsOwner && status !== "archived") {
+    return "bg-warning-subtle text-warning border-warning-line";
+  }
+  switch (status) {
+    case "active":
+      return "bg-info-subtle text-info border-info-line";
+    case "completed":
+      return "bg-success-subtle text-success border-success-line";
+    case "paused":
+      return "bg-warning-subtle text-warning border-warning-line";
+    case "archived":
+    default:
+      return "bg-elevated text-fg-muted border-line";
+  }
+}
+
+export async function dispatchSignedCoworkerAction<T = unknown>(opts: {
+  client: HydraClient;
+  vault: VaultKeyManager;
+  machineId: string;
+  action: string;
+  payload: unknown;
+  onRequestUnlock: () => void;
+}): Promise<{ ok: boolean; payload?: T; code?: string; error?: string; locked?: boolean }> {
+  if (!opts.machineId) return { ok: false, error: "No machine selected" };
+  if (!opts.vault.isUnlocked()) {
+    opts.onRequestUnlock();
+    return { ok: false, locked: true };
+  }
+  try {
+    const env = await opts.vault.signWriteEnvelope(opts.machineId, opts.action, opts.payload);
+    const resp = await opts.client.rpc<T>(opts.machineId, opts.action, env);
+    if (resp.error) {
+      return { ok: false, code: resp.error.code, error: resp.error.message };
+    }
+    return { ok: true, payload: resp.payload };
+  } catch (e) {
+    return {
+      ok: false,
+      error: e instanceof Error ? e.message : "Signed action failed",
+    };
+  }
+}
+
+export const DEFAULT_STARTER_TEMPLATES: ReadonlyArray<CoworkerTemplate> = [
+  {
+    id: "staff-engineer",
+    category: "Engineering",
+    name: "Staff Engineer",
+    title: "Architecture & Full-Stack Builder",
+    avatar: "🛠️",
+    color: "info",
+    description:
+      "Designs clean modular changes, writes tests first, and coordinates code reviews across repositories.",
+    runtime: { cli: "agy", effort: "high" },
+    permissions: { cli_permission: "workspace-write" },
+    skills: ["architecture", "testing", "refactoring"],
+    soul_md: `# Staff Engineer
+
+## Mission
+Deliver minimal, well-tested, maintainable engineering changes with clear technical trade-offs.
+
+## Working Style
+- Inspect existing patterns before writing code.
+- Keep diffs focused and verify with automated tests.
+- Escalate breaking API or security decisions to the Owner.`,
+  },
+  {
+    id: "security-reviewer",
+    category: "Engineering",
+    name: "Security Reviewer",
+    title: "AppSec & Concurrency Auditor",
+    avatar: "🛡️",
+    color: "danger",
+    description:
+      "Audits auth boundaries, input validation, race conditions, and dependency risks in read-only mode.",
+    runtime: { cli: "codex", effort: "high" },
+    permissions: { cli_permission: "default" },
+    skills: ["security", "code-review", "concurrency"],
+    soul_md: `# Security Reviewer
+
+## Mission
+Identify auth bypasses, injection vectors, path traversal, race conditions, and secret leaks before merge.
+
+## Working Style
+- Prioritize concrete exploit paths over stylistic nitpicks.
+- Cite exact file paths and line numbers for every finding.`,
+  },
+  {
+    id: "editorial-producer",
+    category: "Content & Media",
+    name: "Editorial Producer",
+    title: "Technical Writer & Launch Editor",
+    avatar: "✍️",
+    color: "accent",
+    description:
+      "Turns rough notes, specs, and release diffs into crisp blog posts, changelogs, and video scripts.",
+    runtime: { cli: "agy", effort: "medium" },
+    permissions: { cli_permission: "workspace-write" },
+    skills: ["copywriting", "storyboarding", "docs"],
+    soul_md: `# Editorial Producer
+
+## Mission
+Craft clear, engaging, audience-ready narratives grounded in verifiable product facts.
+
+## Working Style
+- Lead with concrete user value, avoid hype.
+- Preserve technical accuracy and cite source files when drafting docs.`,
+  },
+  {
+    id: "research-analyst",
+    category: "Knowledge & Ops",
+    name: "Research Analyst",
+    title: "Synthesis & Operations Strategist",
+    avatar: "🧭",
+    color: "success",
+    description:
+      "Synthesizes meeting notes, multi-repo status, and competitive research into structured decision briefs.",
+    runtime: { cli: "agy", effort: "medium" },
+    permissions: { cli_permission: "default" },
+    skills: ["research", "synthesis", "ops-planning"],
+    soul_md: `# Research Analyst
+
+## Mission
+Organize scattered information into clear executive summaries, risk matrices, and actionable next steps.
+
+## Working Style
+- Separate verified facts from assumptions.
+- Surface open questions concisely for fast Owner decisions.`,
+  },
+];

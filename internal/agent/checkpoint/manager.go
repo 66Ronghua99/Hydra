@@ -13,13 +13,15 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/google/uuid"
 )
 
@@ -53,7 +55,7 @@ var builtInExcludeFiles = []string{
 	"*.tmp",
 }
 
-// Manager maintains external Shadow Git repositories under ~/.actrl/checkpoints/
+// Manager maintains external Shadow Git repositories under ~/.hydra/checkpoints/
 // to provide workspace snapshots, diff previews, and reversible restores for both
 // Git repositories and non-Git directories without touching any project .git folder.
 type Manager struct {
@@ -61,6 +63,9 @@ type Manager struct {
 	cfg             config.EffectiveCheckpointConfig
 	guard           *guard.Guard
 	secretDenyGlobs []string
+	policyMu        sync.RWMutex
+	basePolicy      *fspolicy.Policy
+	derivedPolicy   *fspolicy.Policy
 	gitBinary       string
 
 	mu            sync.Mutex
@@ -69,24 +74,59 @@ type Manager struct {
 }
 
 func NewManager(checkpointsRoot string, cfg config.EffectiveCheckpointConfig, g *guard.Guard, secretDenyGlobs []string) *Manager {
-	globs := make([]string, 0, len(secretDenyGlobs))
-	for _, pat := range secretDenyGlobs {
-		if trimmed := strings.TrimSpace(pat); trimmed != "" {
-			globs = append(globs, trimmed)
+	var base, derived *fspolicy.Policy
+	globs := append([]string(nil), secretDenyGlobs...)
+	if g != nil {
+		if p := g.FSPolicy(); p != nil {
+			base = p
+			if len(globs) > 0 {
+				derived = p.WithExtraSecretGlobs(globs)
+			} else {
+				derived = p
+			}
 		}
-	}
-	if len(globs) == 0 {
-		globs = []string{".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "*.p12", "*.pfx", "*credentials*"}
 	}
 	return &Manager{
 		rootDir:         filepath.Clean(checkpointsRoot),
 		cfg:             cfg,
 		guard:           g,
 		secretDenyGlobs: globs,
+		basePolicy:      base,
+		derivedPolicy:   derived,
 		gitBinary:       "git",
 		projectLocks:    make(map[string]*sync.Mutex),
 		deletedCounts:   make(map[string]int),
 	}
+}
+
+func (m *Manager) activePolicy() *fspolicy.Policy {
+	if m == nil || m.guard == nil {
+		return nil
+	}
+	cur := m.guard.FSPolicy()
+	if cur == nil {
+		return nil
+	}
+	m.policyMu.RLock()
+	if cur == m.basePolicy && m.derivedPolicy != nil {
+		p := m.derivedPolicy
+		m.policyMu.RUnlock()
+		return p
+	}
+	m.policyMu.RUnlock()
+
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	if cur == m.basePolicy && m.derivedPolicy != nil {
+		return m.derivedPolicy
+	}
+	derived := cur
+	if len(m.secretDenyGlobs) > 0 {
+		derived = cur.WithExtraSecretGlobs(m.secretDenyGlobs)
+	}
+	m.basePolicy = cur
+	m.derivedPolicy = derived
+	return derived
 }
 
 func (m *Manager) Enabled() bool {
@@ -106,6 +146,10 @@ func (m *Manager) lockProject(canonicalPath string) func() {
 }
 
 func (m *Manager) resolveAllowedProject(projectPath string) (string, error) {
+	policy := m.activePolicy()
+	if m.guard == nil || policy == nil {
+		return "", fmt.Errorf("guard not configured")
+	}
 	raw := strings.TrimSpace(projectPath)
 	if raw == "" {
 		return "", fmt.Errorf("project path is required")
@@ -123,7 +167,7 @@ func (m *Manager) resolveAllowedProject(projectPath string) (string, error) {
 	if err != nil || !info.IsDir() {
 		return "", fmt.Errorf("project path must be an existing directory")
 	}
-	if m.guard != nil && !m.guard.IsPathAllowed(canonical) {
+	if !policy.IsPathAllowed(canonical) {
 		return "", fmt.Errorf("project path is outside allowed_roots")
 	}
 	if isForbiddenSnapshotRoot(canonical) {
@@ -159,37 +203,24 @@ func (m *Manager) gitAvailable() bool {
 	return err == nil
 }
 
-func (m *Manager) cleanGitEnv(shadowDir, workTree, indexFile string) []string {
-	base := os.Environ()
-	out := make([]string, 0, len(base)+4)
-	for _, kv := range base {
-		k, _, _ := strings.Cut(kv, "=")
-		switch k {
-		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
-			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
-			"GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT":
-			continue
-		default:
-			out = append(out, kv)
-		}
+func (m *Manager) runGit(ctx context.Context, repoRoot, shadowDir, workTree, indexFile string, stdin []byte, args ...string) ([]byte, error) {
+	policy := m.activePolicy()
+	if policy == nil {
+		return nil, fmt.Errorf("guard not configured")
 	}
+	var extraEnv []string
 	if shadowDir != "" {
-		out = append(out, "GIT_DIR="+shadowDir)
+		extraEnv = append(extraEnv, "GIT_DIR="+shadowDir)
 	}
 	if workTree != "" {
-		out = append(out, "GIT_WORK_TREE="+workTree)
+		extraEnv = append(extraEnv, "GIT_WORK_TREE="+workTree)
 	}
 	if indexFile != "" {
-		out = append(out, "GIT_INDEX_FILE="+indexFile)
+		extraEnv = append(extraEnv, "GIT_INDEX_FILE="+indexFile)
 	}
-	return out
-}
-
-func (m *Manager) runGit(ctx context.Context, shadowDir, workTree, indexFile string, stdin []byte, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, m.gitBinary, args...)
-	cmd.Env = m.cleanGitEnv(shadowDir, workTree, indexFile)
-	if workTree != "" {
-		cmd.Dir = workTree
+	cmd, err := policy.SafeGitCommand(ctx, repoRoot, extraEnv, args...)
+	if err != nil {
+		return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
@@ -216,7 +247,7 @@ func (m *Manager) ensureShadowRepo(ctx context.Context, canonicalProject string,
 		if !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
-		if _, err := m.runGit(ctx, "", "", "", nil, "init", "--bare", shadowDir); err != nil {
+		if _, err := m.runGit(ctx, canonicalProject, "", "", "", nil, "init", "--bare", shadowDir); err != nil {
 			return "", err
 		}
 		for _, kv := range [][2]string{
@@ -225,7 +256,7 @@ func (m *Manager) ensureShadowRepo(ctx context.Context, canonicalProject string,
 			{"core.quotepath", "false"},
 			{"gc.auto", "0"},
 		} {
-			if _, err := m.runGit(ctx, shadowDir, "", "", nil, "config", kv[0], kv[1]); err != nil {
+			if _, err := m.runGit(ctx, canonicalProject, shadowDir, "", "", nil, "config", kv[0], kv[1]); err != nil {
 				return "", err
 			}
 		}
@@ -271,7 +302,7 @@ func (m *Manager) writeExcludeFile(shadowDir string, nestedRepoRelDirs []string)
 		return err
 	}
 	var b strings.Builder
-	b.WriteString("# ACtrls Shadow Git excludes\n")
+	b.WriteString("# Hydra Shadow Git excludes\n")
 	b.WriteString(".git\n.git/\n")
 	for _, d := range builtInExcludeDirs {
 		if d == ".git" {
@@ -282,11 +313,13 @@ func (m *Manager) writeExcludeFile(shadowDir string, nestedRepoRelDirs []string)
 	for _, f := range builtInExcludeFiles {
 		b.WriteString(f + "\n")
 	}
-	for _, d := range config.DefaultDeniedDirNames() {
+	for _, d := range fspolicy.DefaultDeniedDirNames() {
 		b.WriteString(toCaseInsensitiveExcludeGlob(d) + "/\n")
 	}
-	for _, pat := range m.secretDenyGlobs {
-		b.WriteString(toCaseInsensitiveExcludeGlob(pat) + "\n")
+	if policy := m.activePolicy(); policy != nil {
+		for _, pat := range policy.SecretDenyGlobs() {
+			b.WriteString(toCaseInsensitiveExcludeGlob(pat) + "\n")
+		}
 	}
 	for _, rel := range nestedRepoRelDirs {
 		clean := strings.Trim(filepath.ToSlash(rel), "/")
@@ -298,13 +331,30 @@ func (m *Manager) writeExcludeFile(shadowDir string, nestedRepoRelDirs []string)
 }
 
 func (m *Manager) isBuiltInIgnoredDir(name string) bool {
+	cmp := name
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		cmp = strings.ToLower(name)
+	}
 	for _, d := range builtInExcludeDirs {
-		if name == d {
+		if cmp == d {
 			return true
 		}
 	}
-	for _, d := range config.DefaultDeniedDirNames() {
-		if name == d {
+	return fspolicy.IsSensitiveDirName(name)
+}
+
+func (m *Manager) isBuiltInIgnoredFile(name string) bool {
+	cmp := name
+	caseInsensitive := runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+	if caseInsensitive {
+		cmp = strings.ToLower(name)
+	}
+	for _, pat := range builtInExcludeFiles {
+		p := pat
+		if caseInsensitive {
+			p = strings.ToLower(pat)
+		}
+		if ok, _ := path.Match(p, cmp); ok {
 			return true
 		}
 	}
@@ -312,37 +362,39 @@ func (m *Manager) isBuiltInIgnoredDir(name string) bool {
 }
 
 func (m *Manager) isSecretPath(relPath string) bool {
-	slash := filepath.ToSlash(strings.TrimPrefix(relPath, "/"))
-	parts := strings.Split(slash, "/")
-	deniedDirs := make(map[string]bool)
-	for _, d := range config.DefaultDeniedDirNames() {
-		deniedDirs[strings.ToLower(d)] = true
+	policy := m.activePolicy()
+	if policy == nil {
+		return true
 	}
-	for _, seg := range parts {
-		if seg == ".git" || deniedDirs[strings.ToLower(seg)] {
+	slash := filepath.ToSlash(strings.TrimPrefix(relPath, "/"))
+	lowerSlash := strings.ToLower(slash)
+	if policy.IsSecretPath(slash) || policy.IsSecretPath(lowerSlash) {
+		return true
+	}
+	for _, sub := range fspolicy.DefaultDeniedSubpaths() {
+		if lowerSlash == sub ||
+			strings.HasPrefix(lowerSlash, sub+"/") ||
+			strings.HasSuffix(lowerSlash, "/"+sub) ||
+			strings.Contains(lowerSlash, "/"+sub+"/") {
 			return true
 		}
 	}
-	base := path.Base(slash)
-	baseLower := strings.ToLower(base)
-	for _, pat := range m.secretDenyGlobs {
-		patLower := strings.ToLower(strings.TrimSpace(pat))
-		if patLower == "" {
+	for _, seg := range strings.Split(slash, "/") {
+		if seg == "" || seg == "." || seg == ".." {
 			continue
 		}
-		if ok, _ := path.Match(patLower, baseLower); ok {
-			return true
-		}
-		if ok, _ := path.Match(patLower, strings.ToLower(slash)); ok {
+		if strings.ToLower(seg) == ".git" || fspolicy.IsSensitiveDirName(seg) {
 			return true
 		}
 	}
 	return false
 }
 
-// preflightWalk checks file count / byte size guardrails and discovers nested sub-repos
-// so nested .git directories never create gitlinks or interfere with snapshotting.
-func (m *Manager) preflightWalk(ctx context.Context, canonicalProject string) (nestedRepos []string, unavailableReason string, err error) {
+// preflightWalk walks canonicalProject in Go, applying fspolicy secret/sensitive filters,
+// built-in dir/file excludes, symlink skipping, nested .git repo skipping, and maxFiles/maxBytes
+// guardrails. Returning the exact stageable file list avoids `git add -A` and prevents
+// project .gitignore negation rules (e.g. `!.env`) from pulling secrets into the shadow index.
+func (m *Manager) preflightWalk(ctx context.Context, canonicalProject string) (filesToStage []string, nestedRepos []string, unavailableReason string, err error) {
 	maxFiles := m.cfg.MaxFiles
 	maxBytes := int64(m.cfg.MaxMB) * 1024 * 1024
 	var fileCount int
@@ -363,19 +415,32 @@ func (m *Manager) preflightWalk(ctx context.Context, canonicalProject string) (n
 			if m.isBuiltInIgnoredDir(name) {
 				return filepath.SkipDir
 			}
+			rel, relErr := filepath.Rel(canonicalProject, p)
+			if relErr != nil || m.isSecretPath(rel) {
+				return filepath.SkipDir
+			}
 			// Detect nested Git repositories (submodules or independent sub-repos).
-			if _, statErr := os.Stat(filepath.Join(p, ".git")); statErr == nil {
-				if rel, relErr := filepath.Rel(canonicalProject, p); relErr == nil && rel != "." {
+			if _, statErr := os.Lstat(filepath.Join(p, ".git")); statErr == nil {
+				if rel != "." {
 					nestedRepos = append(nestedRepos, filepath.ToSlash(rel))
 				}
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if d.Type()&os.ModeSymlink != 0 {
+		if d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() {
 			return nil
 		}
-		if rel, relErr := filepath.Rel(canonicalProject, p); relErr == nil && m.isSecretPath(rel) {
+		if m.isBuiltInIgnoredFile(name) {
+			return nil
+		}
+		rel, relErr := filepath.Rel(canonicalProject, p)
+		if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		policy := m.activePolicy()
+		if m.isSecretPath(relSlash) || policy == nil || policy.IsSecretFile(p, canonicalProject) {
 			return nil
 		}
 		fileCount++
@@ -390,18 +455,19 @@ func (m *Manager) preflightWalk(ctx context.Context, canonicalProject string) (n
 				return errLimitExceeded
 			}
 		}
+		filesToStage = append(filesToStage, relSlash)
 		return nil
 	})
 	if errors.Is(walkErr, errLimitExceeded) {
-		return nestedRepos, unavailableReason, nil
+		return nil, nestedRepos, unavailableReason, nil
 	}
 	if walkErr != nil {
 		if errors.Is(walkErr, context.DeadlineExceeded) {
-			return nil, "workspace checkpoint scan timed out", nil
+			return nil, nil, "workspace checkpoint scan timed out", nil
 		}
-		return nil, "", walkErr
+		return nil, nil, "", walkErr
 	}
-	return nestedRepos, "", nil
+	return filesToStage, nestedRepos, "", nil
 }
 
 var errLimitExceeded = errors.New("checkpoint limit exceeded")
@@ -413,7 +479,7 @@ func (m *Manager) captureLocked(ctx context.Context, canonicalProject, refID str
 	opCtx, cancel := context.WithTimeout(ctx, time.Duration(m.cfg.TimeoutSec)*time.Second)
 	defer cancel()
 
-	nestedRepos, unavailable, err := m.preflightWalk(opCtx, canonicalProject)
+	filesToStage, nestedRepos, unavailable, err := m.preflightWalk(opCtx, canonicalProject)
 	if err != nil {
 		return "", "", err
 	}
@@ -429,13 +495,20 @@ func (m *Manager) captureLocked(ctx context.Context, canonicalProject, refID str
 	tmpIndex := filepath.Join(shadowDir, "index.tmp."+uuid.NewString())
 	defer func() { _ = os.Remove(tmpIndex) }()
 
-	if _, err := m.runGit(opCtx, shadowDir, canonicalProject, tmpIndex, nil, "add", "-A", "--", "."); err != nil {
-		if errors.Is(opCtx.Err(), context.DeadlineExceeded) {
-			return "", "workspace checkpoint timed out", nil
+	if len(filesToStage) > 0 {
+		var stdinBuf bytes.Buffer
+		for _, rel := range filesToStage {
+			stdinBuf.WriteString(rel)
+			stdinBuf.WriteByte(0)
 		}
-		return "", "", err
+		if _, err := m.runGit(opCtx, canonicalProject, shadowDir, canonicalProject, tmpIndex, stdinBuf.Bytes(), "update-index", "--add", "--replace", "-z", "--stdin"); err != nil {
+			if errors.Is(opCtx.Err(), context.DeadlineExceeded) {
+				return "", "workspace checkpoint timed out", nil
+			}
+			return "", "", err
+		}
 	}
-	out, err := m.runGit(opCtx, shadowDir, canonicalProject, tmpIndex, nil, "write-tree")
+	out, err := m.runGit(opCtx, canonicalProject, shadowDir, canonicalProject, tmpIndex, nil, "write-tree")
 	if err != nil {
 		return "", "", err
 	}
@@ -447,7 +520,7 @@ func (m *Manager) captureLocked(ctx context.Context, canonicalProject, refID str
 		if !validRefIDRe.MatchString(refID) {
 			return "", "", fmt.Errorf("invalid checkpoint ref id %q", refID)
 		}
-		if _, err := m.runGit(opCtx, shadowDir, "", "", nil, "update-ref", "refs/actrls/cp/"+refID, treeSHA); err != nil {
+		if _, err := m.runGit(opCtx, canonicalProject, shadowDir, "", "", nil, "update-ref", "refs/actrls/cp/"+refID, treeSHA); err != nil {
 			return "", "", err
 		}
 	}
@@ -530,7 +603,7 @@ func (m *Manager) DiffToWorkingTree(ctx context.Context, projectPath, targetTree
 	opCtx, cancel := context.WithTimeout(ctx, time.Duration(m.cfg.TimeoutSec)*time.Second)
 	defer cancel()
 
-	rawNames, err := m.runGit(opCtx, shadowDir, "", "", nil, "diff-tree", "-r", "-z", "--no-renames", "--name-status", curTree, targetTreeSHA)
+	rawNames, err := m.runGit(opCtx, canonical, shadowDir, "", "", nil, "diff-tree", "-r", "-z", "--no-renames", "--name-status", curTree, targetTreeSHA)
 	if err != nil {
 		return nil, err
 	}
@@ -563,8 +636,8 @@ func (m *Manager) DiffToWorkingTree(ctx context.Context, projectPath, targetTree
 		if end > len(safePaths) {
 			end = len(safePaths)
 		}
-		args := append([]string{"diff", "--no-color", "--no-renames", "--unified=3", curTree, targetTreeSHA, "--"}, safePaths[start:end]...)
-		chunk, err := m.runGit(opCtx, shadowDir, "", "", nil, args...)
+		args := append([]string{"diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--unified=3", curTree, targetTreeSHA, "--"}, safePaths[start:end]...)
+		chunk, err := m.runGit(opCtx, canonical, shadowDir, "", "", nil, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -674,7 +747,7 @@ func (m *Manager) Restore(ctx context.Context, projectPath, targetTreeSHA, preRe
 	opCtx, cancel := context.WithTimeout(ctx, time.Duration(m.cfg.TimeoutSec)*time.Second)
 	defer cancel()
 
-	rawNames, err := m.runGit(opCtx, shadowDir, "", "", nil, "diff-tree", "-r", "-z", "--no-renames", "--name-status", preRestoreTreeSHA, targetTreeSHA)
+	rawNames, err := m.runGit(opCtx, canonical, shadowDir, "", "", nil, "diff-tree", "-r", "-z", "--no-renames", "--name-status", preRestoreTreeSHA, targetTreeSHA)
 	if err != nil {
 		return "", nil, err
 	}
@@ -716,7 +789,7 @@ func (m *Manager) Restore(ctx context.Context, projectPath, targetTreeSHA, preRe
 		tmpIndex := filepath.Join(shadowDir, "index.tmp."+uuid.NewString())
 		defer func() { _ = os.Remove(tmpIndex) }()
 
-		if _, err := m.runGit(opCtx, shadowDir, canonical, tmpIndex, nil, "read-tree", targetTreeSHA); err != nil {
+		if _, err := m.runGit(opCtx, canonical, shadowDir, canonical, tmpIndex, nil, "read-tree", targetTreeSHA); err != nil {
 			return "", nil, err
 		}
 		var stdinBuf bytes.Buffer
@@ -724,7 +797,7 @@ func (m *Manager) Restore(ctx context.Context, projectPath, targetTreeSHA, preRe
 			stdinBuf.WriteString(rel)
 			stdinBuf.WriteByte(0)
 		}
-		if _, err := m.runGit(opCtx, shadowDir, canonical, tmpIndex, stdinBuf.Bytes(), "checkout-index", "-f", "-z", "--stdin"); err != nil {
+		if _, err := m.runGit(opCtx, canonical, shadowDir, canonical, tmpIndex, stdinBuf.Bytes(), "checkout-index", "-f", "-z", "--stdin"); err != nil {
 			return "", nil, err
 		}
 	}
@@ -756,7 +829,7 @@ func (m *Manager) PinRefs(ctx context.Context, projectPath string, refs map[stri
 		if !validRefIDRe.MatchString(id) || !validTreeSHARe.MatchString(sha) {
 			continue
 		}
-		_, _ = m.runGit(opCtx, shadowDir, "", "", nil, "update-ref", "refs/actrls/cp/"+id, sha)
+		_, _ = m.runGit(opCtx, canonical, shadowDir, "", "", nil, "update-ref", "refs/actrls/cp/"+id, sha)
 	}
 }
 
@@ -784,7 +857,7 @@ func (m *Manager) DeleteRefs(ctx context.Context, projectPath string, refIDs []s
 		if !validRefIDRe.MatchString(id) {
 			continue
 		}
-		if _, err := m.runGit(opCtx, shadowDir, "", "", nil, "update-ref", "-d", "refs/actrls/cp/"+id); err == nil {
+		if _, err := m.runGit(opCtx, canonical, shadowDir, "", "", nil, "update-ref", "-d", "refs/actrls/cp/"+id); err == nil {
 			deleted++
 		}
 	}
@@ -800,6 +873,6 @@ func (m *Manager) DeleteRefs(ctx context.Context, projectPath string, refIDs []s
 	m.mu.Unlock()
 
 	if shouldGC {
-		_, _ = m.runGit(opCtx, shadowDir, "", "", nil, "gc", "--prune=now", "--quiet")
+		_, _ = m.runGit(opCtx, canonical, shadowDir, "", "", nil, "gc", "--prune=now", "--quiet")
 	}
 }

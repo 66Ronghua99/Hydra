@@ -348,6 +348,9 @@ func TestIsControlWriteAction(t *testing.T) {
 		ActionTakeoverNative,
 		ActionRewindSession,
 		ActionForkSession,
+		ActionRenameSession,
+		ActionCancelQueuedPrompt,
+		ActionInsertQueuedPrompt,
 	}
 	for _, a := range writeActions {
 		if !IsControlWriteAction(a) {
@@ -360,6 +363,8 @@ func TestIsControlWriteAction(t *testing.T) {
 		ActionReadMessages,
 		ActionMarkRead,
 		ActionSetWatch,
+		ActionSetPin,
+		ActionDismissError,
 		ActionGitDiff,
 		ActionCheckpointDiff,
 		ActionFileTree,
@@ -514,39 +519,5 @@ func TestCanonicalWriteBytesWithAttachmentsParity(t *testing.T) {
 	}
 	if IsControlWriteAction(ActionFileSearch) {
 		t.Fatalf("ActionFileSearch must remain a read-only action")
-	}
-}
-
-func TestTaskHubActionClassification(t *testing.T) {
-	writes := []string{
-		ActionCreateTask,
-		ActionCancelTask,
-		ActionRetryTask,
-		ActionResumeTask,
-		ActionResolveTaskAsk,
-		ActionTrustBot,
-		ActionSetBotEnabled,
-		ActionInitBotPack,
-		ActionCleanupWorktree,
-		ActionSaveBotMemory,
-		ActionArchiveTasks,
-	}
-	for _, a := range writes {
-		if !IsControlWriteAction(a) {
-			t.Fatalf("expected %s to require signed write", a)
-		}
-	}
-	reads := []string{
-		ActionListBots,
-		ActionListTasks,
-		ActionGetTaskDetail,
-		ActionListWorktrees,
-		ActionGetBotMemory,
-		ActionGetTaskMetrics,
-	}
-	for _, a := range reads {
-		if IsControlWriteAction(a) {
-			t.Fatalf("expected %s to be read-only", a)
-		}
 	}
 }

@@ -2,24 +2,47 @@ import type {
   PromptAttachment,
   PromptImageAttachment,
   PromptProjectFileAttachment,
-} from "@actrls/protocol";
+} from "@hydra/protocol";
+import {
+  getFileExtension,
+  inspectImageFileSecurity,
+  isAllowedImageMime,
+  isSelectableImageFile,
+  normalizeMimeType,
+  sniffAllowedImageMime,
+  type AllowedImageMime,
+} from "./imageSecuritySniff.js";
 
-export const ALLOWED_IMAGE_MIMES = [
-  "image/png",
-  "image/jpeg",
-  "image/webp",
-  "image/gif",
-] as const;
+export {
+  isAllowedImageMime,
+  isSelectableImageFile,
+  sniffAllowedImageMime,
+  type AllowedImageMime,
+};
 
-export type AllowedImageMime = (typeof ALLOWED_IMAGE_MIMES)[number];
+/**
+ * Use broad `image/*` on `<input type="file">` so mobile OS pickers (Android Photo Picker /
+ * iOS Photos) open natively instead of falling back to slow generic DocumentsUI browsers
+ * triggered by comma-separated MIME lists.
+ */
+export const IMAGE_FILE_INPUT_ACCEPT = "image/*";
 
 export const MAX_PROMPT_IMAGES = 4;
 export const MAX_SINGLE_IMAGE_BYTES = 2 * 1024 * 1024;
 export const MAX_TOTAL_IMAGE_BYTES = 6 * 1024 * 1024;
 export const MAX_PROMPT_FILES = 10;
 
+/**
+ * Hard safety ceilings before image decode / canvas allocation to protect mobile
+ * browsers against OOM and decompression bombs.
+ */
+export const MAX_RAW_IMAGE_INPUT_BYTES = 25 * 1024 * 1024;
+export const MAX_DECODED_IMAGE_DIMENSION = 16_384;
+export const MAX_DECODED_IMAGE_PIXELS = 64_000_000;
+
 const IMAGE_COMPRESS_THRESHOLD_BYTES = Math.floor(1.5 * 1024 * 1024);
 const IMAGE_MAX_EDGE_PX = 2048;
+const TRANSCODABLE_EXTENSION_RE = /\.(heic|heif|hif|avif|bmp|dib|tif|tiff|ico)$/i;
 
 export interface ComposerImageDraft {
   id: string;
@@ -35,11 +58,6 @@ export interface ComposerFileDraft {
   path: string;
   startLine?: number;
   endLine?: number;
-}
-
-export function isAllowedImageMime(mime: string): mime is AllowedImageMime {
-  const norm = mime.trim().toLowerCase();
-  return (ALLOWED_IMAGE_MIMES as readonly string[]).includes(norm);
 }
 
 export function formatAttachmentBytes(bytes: number): string {
@@ -131,53 +149,114 @@ async function canvasToBlob(
   });
 }
 
-async function maybeCompressImage(
+function preferJpegTranscode(rawMime: string, fileName: string): boolean {
+  const lowerMime = normalizeMimeType(rawMime);
+  const ext = getFileExtension(fileName);
+  return (
+    lowerMime === "image/jpeg" ||
+    lowerMime === "image/jpg" ||
+    lowerMime === "image/pjpeg" ||
+    lowerMime.includes("heic") ||
+    lowerMime.includes("heif") ||
+    ext === ".heic" ||
+    ext === ".heif" ||
+    ext === ".hif" ||
+    ext === ".jpg" ||
+    ext === ".jpeg"
+  );
+}
+
+function normalizeTranscodedFileName(name: string, mimeType: AllowedImageMime): string {
+  const ext = mimeType === "image/jpeg" ? ".jpg" : `.${mimeType.split("/")[1] || "png"}`;
+  const trimmed = name.trim();
+  if (!trimmed) return `image${ext}`;
+  if (TRANSCODABLE_EXTENSION_RE.test(trimmed)) {
+    return trimmed.replace(TRANSCODABLE_EXTENSION_RE, ext);
+  }
+  return trimmed;
+}
+
+async function maybeCompressOrTranscodeImage(
   file: File,
-  originalMime: AllowedImageMime
-): Promise<{ blob: Blob; mimeType: AllowedImageMime }> {
-  // Preserve animated/small GIFs as-is when within the 2 MiB hard cap.
-  if (originalMime === "image/gif") {
+  verifiedMagicMime: AllowedImageMime | null,
+  rawMime: string
+): Promise<{ blob: Blob; mimeType: AllowedImageMime; transcoded: boolean }> {
+  const needsTranscode = verifiedMagicMime === null;
+
+  // Preserve animated/small GIFs as-is ONLY when verified by genuine GIF87a/GIF89a magic bytes.
+  if (!needsTranscode && verifiedMagicMime === "image/gif") {
     if (file.size <= MAX_SINGLE_IMAGE_BYTES) {
-      return { blob: file, mimeType: "image/gif" };
+      return { blob: file, mimeType: "image/gif", transcoded: false };
     }
     throw new Error(`GIF "${file.name || "image"}" exceeds the 2 MB single-image limit.`);
   }
 
   if (typeof document === "undefined") {
+    if (needsTranscode) {
+      throw new Error(
+        `Unsupported image format "${file.type || file.name}". Allowed: PNG, JPEG, WebP, GIF.`
+      );
+    }
     if (file.size > MAX_SINGLE_IMAGE_BYTES) {
       throw new Error(`Image "${file.name || "image"}" exceeds the 2 MB single-image limit.`);
     }
-    return { blob: file, mimeType: originalMime };
+    return { blob: file, mimeType: verifiedMagicMime, transcoded: false };
   }
 
-  const img = await loadImageElement(file);
-  const maxDim = Math.max(img.naturalWidth, img.naturalHeight);
+  let img: HTMLImageElement;
+  try {
+    img = await loadImageElement(file);
+  } catch {
+    throw new Error(
+      `Could not decode image "${file.name || file.type || "file"}". Please choose a PNG, JPEG, WebP, or GIF image.`
+    );
+  }
+
+  const width = img.naturalWidth;
+  const height = img.naturalHeight;
+  const maxDim = Math.max(width, height);
+  if (width <= 0 || height <= 0 || !Number.isFinite(maxDim)) {
+    throw new Error(
+      `Could not decode image "${file.name || file.type || "file"}". Please choose a PNG, JPEG, WebP, or GIF image.`
+    );
+  }
+  if (maxDim > MAX_DECODED_IMAGE_DIMENSION || width * height > MAX_DECODED_IMAGE_PIXELS) {
+    throw new Error(
+      `Image "${file.name || "image"}" dimensions (${width}×${height}) exceed the maximum supported size.`
+    );
+  }
+
   const needsResize = maxDim > IMAGE_MAX_EDGE_PX;
   const needsCompress = file.size > IMAGE_COMPRESS_THRESHOLD_BYTES;
 
-  if (!needsResize && !needsCompress && file.size <= MAX_SINGLE_IMAGE_BYTES) {
-    return { blob: file, mimeType: originalMime };
+  if (!needsTranscode && !needsResize && !needsCompress && file.size <= MAX_SINGLE_IMAGE_BYTES) {
+    return { blob: file, mimeType: verifiedMagicMime, transcoded: false };
   }
 
   const scale = needsResize ? IMAGE_MAX_EDGE_PX / maxDim : 1;
-  const targetW = Math.max(1, Math.round(img.naturalWidth * scale));
-  const targetH = Math.max(1, Math.round(img.naturalHeight * scale));
+  const targetW = Math.max(1, Math.round(width * scale));
+  const targetH = Math.max(1, Math.round(height * scale));
 
   const canvas = document.createElement("canvas");
   canvas.width = targetW;
   canvas.height = targetH;
   const ctx = canvas.getContext("2d");
   if (!ctx) {
-    if (file.size <= MAX_SINGLE_IMAGE_BYTES) {
-      return { blob: file, mimeType: originalMime };
+    if (!needsTranscode && file.size <= MAX_SINGLE_IMAGE_BYTES) {
+      return { blob: file, mimeType: verifiedMagicMime, transcoded: false };
     }
     throw new Error("Canvas 2D context unavailable for image compression.");
   }
   ctx.drawImage(img, 0, 0, targetW, targetH);
 
-  // Try WebP first (good compression + preserves alpha), then JPEG as fallback.
-  const targetMimes: AllowedImageMime[] =
-    originalMime === "image/jpeg" ? ["image/jpeg", "image/webp"] : ["image/webp", "image/jpeg"];
+  // Prefer JPEG for photo-oriented formats (JPEG/HEIC/HEIF) and WebP first for alpha-capable
+  // sources, falling back across both to stay strictly within protocol-allowed MIME types.
+  const targetMimes: AllowedImageMime[] = preferJpegTranscode(
+    verifiedMagicMime ?? rawMime,
+    file.name || ""
+  )
+    ? ["image/jpeg", "image/webp"]
+    : ["image/webp", "image/jpeg"];
   const qualities = [0.85, 0.72, 0.6];
 
   let smallest: { blob: Blob; mimeType: AllowedImageMime } | null = null;
@@ -185,19 +264,19 @@ async function maybeCompressImage(
     for (const q of qualities) {
       const encoded = await canvasToBlob(canvas, candidateMime, q);
       if (!encoded) continue;
-      // Verify browser actually encoded the requested MIME (some browsers fall back to PNG for WebP).
+      // Verify browser actually encoded a protocol-allowed MIME (some browsers fall back to PNG for WebP).
       const actualMime = isAllowedImageMime(encoded.type) ? encoded.type : candidateMime;
       if (!smallest || encoded.size < smallest.blob.size) {
         smallest = { blob: encoded, mimeType: actualMime };
       }
       if (encoded.size <= MAX_SINGLE_IMAGE_BYTES) {
-        return { blob: encoded, mimeType: actualMime };
+        return { blob: encoded, mimeType: actualMime, transcoded: needsTranscode };
       }
     }
   }
 
   if (smallest && smallest.blob.size <= MAX_SINGLE_IMAGE_BYTES) {
-    return smallest;
+    return { ...smallest, transcoded: needsTranscode };
   }
   throw new Error(
     `Image "${file.name || "image"}" is still over 2 MB after compression. Try a smaller image.`
@@ -205,20 +284,32 @@ async function maybeCompressImage(
 }
 
 /**
- * Validates and optionally downscales/compresses an image File for inline base64 transmission.
+ * Validates and optionally downscales/compresses/transcodes an image File for inline base64
+ * transmission. Guarantees the emitted MIME type is strictly one of PNG, JPEG, WebP, or GIF
+ * (verified by magic bytes or canvas re-encoding, never trusting spoofed `file.type`) and
+ * respects raw/decoded/output limits, while tolerating mobile gallery formats (HEIC, HEIF,
+ * AVIF, BMP, `image/jpg`, or empty `file.type`) whenever the browser can decode them.
  */
 export async function processImageFile(file: File): Promise<ComposerImageDraft> {
-  const rawMime = (file.type || "").trim().toLowerCase();
-  if (!isAllowedImageMime(rawMime)) {
+  if (file.size === 0) {
+    throw new Error(`Image "${file.name || "image"}" is empty.`);
+  }
+  if (file.size > MAX_RAW_IMAGE_INPUT_BYTES) {
+    throw new Error(`Image "${file.name || "image"}" exceeds the 25 MB maximum upload size.`);
+  }
+
+  const { rawMime, verifiedMagicMime } = await inspectImageFileSecurity(file);
+
+  const { blob, mimeType, transcoded } = await maybeCompressOrTranscodeImage(
+    file,
+    verifiedMagicMime,
+    rawMime
+  );
+  if (!isAllowedImageMime(mimeType)) {
     throw new Error(
       `Unsupported image format "${file.type || file.name}". Allowed: PNG, JPEG, WebP, GIF.`
     );
   }
-  if (file.size === 0) {
-    throw new Error(`Image "${file.name || "image"}" is empty.`);
-  }
-
-  const { blob, mimeType } = await maybeCompressImage(file, rawMime);
   if (blob.size > MAX_SINGLE_IMAGE_BYTES) {
     throw new Error(`Image "${file.name || "image"}" exceeds the 2 MB limit.`);
   }
@@ -233,9 +324,13 @@ export async function processImageFile(file: File): Promise<ComposerImageDraft> 
       ? crypto.randomUUID()
       : `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
+  const resolvedName = transcoded
+    ? normalizeTranscodedFileName(file.name || "", mimeType)
+    : file.name || `image.${mimeType.split("/")[1] || "png"}`;
+
   return {
     id,
-    name: file.name || `image.${mimeType.split("/")[1] || "png"}`,
+    name: resolvedName,
     mimeType,
     dataBase64,
     sizeBytes: blob.size,

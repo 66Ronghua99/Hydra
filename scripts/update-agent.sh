@@ -3,13 +3,15 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=scripts/lib/service-common.sh
+source "${SCRIPT_DIR}/lib/service-common.sh"
 
 OS_NAME="$(uname -s)"
 AGENT_BIN="${AGENT_BIN:-${ROOT_DIR}/bin/agent-server}"
-CONFIG_DIR="${CONFIG_DIR:-${HOME}/.actrl}"
+CONFIG_DIR="${CONFIG_DIR:-${HOME}/.hydra}"
 LOG_DIR="${LOG_DIR:-${CONFIG_DIR}/logs}"
-SERVICE_LABEL="${SERVICE_LABEL:-com.actrls.agent}"
-SERVICE_NAME="${SERVICE_NAME:-actrls-agent}"
+SERVICE_LABEL="${SERVICE_LABEL:-com.hydra.agent}"
+SERVICE_NAME="${SERVICE_NAME:-hydra-agent}"
 DELAY_SEC="${DELAY_SEC:-3}"
 DO_BUILD=1
 AUTO_INSTALL=0
@@ -91,24 +93,54 @@ if [[ ! "${DELAY_SEC}" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 
-if [[ ! "${SERVICE_LABEL}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-  echo "Error: invalid launchd label '${SERVICE_LABEL}'" >&2
-  exit 1
-fi
+validate_service_identifiers "${SERVICE_LABEL}" "${SERVICE_NAME}"
 
-if [[ ! "${SERVICE_NAME}" =~ ^[A-Za-z0-9@._-]+$ ]]; then
-  echo "Error: invalid systemd service name '${SERVICE_NAME}'" >&2
-  exit 1
-fi
+emit_updater_common_helpers() {
+  local ps_bin="$1"
+  local pgrep_bin="$2"
+  cat <<EOF
+log() {
+  printf '[%s] %s\n' "\$(date '+%Y-%m-%d %H:%M:%S')" "\$*" >> "\${UPDATE_LOG}"
+}
 
-xml_escape() {
-  local s="$1"
-  s="${s//&/&amp;}"
-  s="${s//</&lt;}"
-  s="${s//>/&gt;}"
-  s="${s//\"/&quot;}"
-  s="${s//\'/&apos;}"
-  printf '%s' "$s"
+stop_legacy_unmanaged() {
+  local uid_num="\${UID_NUM:-\$(id -u)}"
+  local pids=()
+  local pid cmd
+  while IFS= read -r pid; do
+    [[ -z "\${pid}" || "\${pid}" == "\$\$" || "\${pid}" == "\${PPID}" ]] && continue
+    cmd="\$("${ps_bin}" -o args= -p "\${pid}" 2>/dev/null || true)"
+    case "\${cmd}" in
+      *agent-server\\ serve*|*agent-server\\ *\\ serve*)
+        pids+=("\${pid}")
+        ;;
+    esac
+  done < <("${pgrep_bin}" -u "\${uid_num}" -f 'agent-server.*serve' 2>/dev/null || true)
+
+  if [[ \${#pids[@]} -eq 0 ]]; then
+    return 0
+  fi
+
+  log "Stopping legacy unmanaged agent-server PID(s): \${pids[*]}"
+  kill -TERM "\${pids[@]}" 2>/dev/null || true
+  for _ in \$(seq 1 40); do
+    local alive=0
+    for pid in "\${pids[@]}"; do
+      if kill -0 "\${pid}" 2>/dev/null; then
+        alive=1
+        break
+      fi
+    done
+    if [[ "\${alive}" == "0" ]]; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  log "Legacy PID(s) still running after 8s; sending SIGKILL"
+  kill -KILL "\${pids[@]}" 2>/dev/null || true
+  sleep 0.5
+}
+EOF
 }
 
 if [[ ! -f "${CONFIG_DIR}/config.yaml" || ! -f "${CONFIG_DIR}/machine.key" ]]; then
@@ -215,52 +247,13 @@ CAN_ROLLBACK=$(printf '%q' "${CAN_ROLLBACK}")
 DOMAIN="gui/\${UID_NUM}"
 TARGET="\${DOMAIN}/\${SERVICE_LABEL}"
 
-log() {
-  printf '[%s] %s\n' "\$(date '+%Y-%m-%d %H:%M:%S')" "\$*" >> "\${UPDATE_LOG}"
-}
+$(emit_updater_common_helpers /bin/ps /usr/bin/pgrep)
 
 cleanup() {
   rm -f "\${RESTART_PLIST}" "\${HELPER_SCRIPT}"
   /bin/launchctl bootout "\${DOMAIN}/\${RESTART_LABEL}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
-
-stop_legacy_unmanaged() {
-  local pids=()
-  local pid cmd
-  while IFS= read -r pid; do
-    [[ -z "\${pid}" || "\${pid}" == "\$\$" || "\${pid}" == "\${PPID}" ]] && continue
-    cmd="\$(/bin/ps -o args= -p "\${pid}" 2>/dev/null || true)"
-    case "\${cmd}" in
-      *agent-server\ serve*|*agent-server\ *\ serve*)
-        pids+=("\${pid}")
-        ;;
-    esac
-  done < <(/usr/bin/pgrep -u "\${UID_NUM}" -f 'agent-server.*serve' 2>/dev/null || true)
-
-  if [[ \${#pids[@]} -eq 0 ]]; then
-    return 0
-  fi
-
-  log "Stopping legacy unmanaged agent-server PID(s): \${pids[*]}"
-  kill -TERM "\${pids[@]}" 2>/dev/null || true
-  for _ in \$(seq 1 40); do
-    local alive=0
-    for pid in "\${pids[@]}"; do
-      if kill -0 "\${pid}" 2>/dev/null; then
-        alive=1
-        break
-      fi
-    done
-    if [[ "\${alive}" == "0" ]]; then
-      return 0
-    fi
-    sleep 0.2
-  done
-  log "Legacy PID(s) still running after 8s; sending SIGKILL"
-  kill -KILL "\${pids[@]}" 2>/dev/null || true
-  sleep 0.5
-}
 
 get_running_pid() {
   local out pid
@@ -285,12 +278,64 @@ verify_stable_running() {
   [[ -n "\${pid1}" && "\${pid1}" == "\${pid2}" ]] && printf '%s' "\${pid2}"
 }
 
+migrate_plist_abandon_process_group() {
+  [[ -f "\${PLIST_PATH}" ]] || return 1
+  if /usr/bin/grep -q '<key>AbandonProcessGroup</key>' "\${PLIST_PATH}" 2>/dev/null; then
+    return 1
+  fi
+  local tmp_plist="\${PLIST_PATH}.migrate.\$\$"
+  if ! cp -pf "\${PLIST_PATH}" "\${tmp_plist}"; then
+    rm -f "\${tmp_plist}"
+    log "WARN: failed copying \${PLIST_PATH} for AbandonProcessGroup migration"
+    return 1
+  fi
+  if ! /usr/libexec/PlistBuddy -c "Add :AbandonProcessGroup bool true" "\${tmp_plist}" >> "\${UPDATE_LOG}" 2>&1 \
+     && ! /usr/libexec/PlistBuddy -c "Set :AbandonProcessGroup true" "\${tmp_plist}" >> "\${UPDATE_LOG}" 2>&1; then
+    rm -f "\${tmp_plist}"
+    log "WARN: PlistBuddy failed adding AbandonProcessGroup to \${PLIST_PATH}"
+    return 1
+  fi
+  if ! /usr/bin/plutil -lint "\${tmp_plist}" >/dev/null 2>&1; then
+    rm -f "\${tmp_plist}"
+    log "WARN: plutil -lint failed after patching \${PLIST_PATH}; leaving original untouched"
+    return 1
+  fi
+  if ! mv -f "\${tmp_plist}" "\${PLIST_PATH}"; then
+    rm -f "\${tmp_plist}"
+    log "WARN: failed atomically replacing \${PLIST_PATH}"
+    return 1
+  fi
+  log "Migrated \${PLIST_PATH}: added AbandonProcessGroup=true"
+  return 0
+}
+
 log "Detached launchd updater started (delay=\${DELAY_SEC}s, target=\${TARGET})"
 if (( DELAY_SEC > 0 )); then
   sleep "\${DELAY_SEC}"
 fi
 
-if /bin/launchctl print "\${TARGET}" >/dev/null 2>&1; then
+if migrate_plist_abandon_process_group; then
+  if /bin/launchctl print "\${TARGET}" >/dev/null 2>&1; then
+    log "Reloading \${TARGET} via bootout/bootstrap to apply AbandonProcessGroup=true"
+    /bin/launchctl bootout "\${TARGET}" >> "\${UPDATE_LOG}" 2>&1 || true
+    for _ in \$(seq 1 25); do
+      if ! /bin/launchctl print "\${TARGET}" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.2
+    done
+  else
+    stop_legacy_unmanaged
+  fi
+  log "Bootstrapping migrated launchd service from \${PLIST_PATH}"
+  if ! /bin/launchctl bootstrap "\${DOMAIN}" "\${PLIST_PATH}" >> "\${UPDATE_LOG}" 2>&1; then
+    sleep 1
+    if ! /bin/launchctl bootstrap "\${DOMAIN}" "\${PLIST_PATH}" >> "\${UPDATE_LOG}" 2>&1; then
+      log "Bootstrap returned non-zero; attempting kickstart fallback"
+      /bin/launchctl kickstart -k -p "\${TARGET}" >> "\${UPDATE_LOG}" 2>&1 || true
+    fi
+  fi
+elif /bin/launchctl print "\${TARGET}" >/dev/null 2>&1; then
   log "Kickstarting managed launchd service \${TARGET}"
   /bin/launchctl kickstart -k -p "\${TARGET}" >> "\${UPDATE_LOG}" 2>&1 || true
 else
@@ -370,6 +415,7 @@ set -uo pipefail
 
 SERVICE_NAME=$(printf '%q' "${SERVICE_NAME}")
 UNIT_FILE=$(printf '%q' "${UNIT_FILE}")
+UNIT_PATH=$(printf '%q' "${UNIT_PATH}")
 HELPER_SCRIPT=$(printf '%q' "${HELPER_SCRIPT}")
 AGENT_BIN=$(printf '%q' "${AGENT_BIN}")
 UPDATE_LOG=$(printf '%q' "${UPDATE_LOG}")
@@ -377,51 +423,12 @@ DELAY_SEC=$(printf '%q' "${DELAY_SEC}")
 CAN_ROLLBACK=$(printf '%q' "${CAN_ROLLBACK}")
 USE_INTERNAL_SLEEP="\${1:-0}"
 
-log() {
-  printf '[%s] %s\n' "\$(date '+%Y-%m-%d %H:%M:%S')" "\$*" >> "\${UPDATE_LOG}"
-}
+$(emit_updater_common_helpers ps pgrep)
 
 cleanup() {
   rm -f "\${HELPER_SCRIPT}"
 }
 trap cleanup EXIT
-
-stop_legacy_unmanaged() {
-  local uid_num="\$(id -u)"
-  local pids=()
-  local pid cmd
-  while IFS= read -r pid; do
-    [[ -z "\${pid}" || "\${pid}" == "\$\$" || "\${pid}" == "\${PPID}" ]] && continue
-    cmd="\$(ps -o args= -p "\${pid}" 2>/dev/null || true)"
-    case "\${cmd}" in
-      *agent-server\ serve*|*agent-server\ *\ serve*)
-        pids+=("\${pid}")
-        ;;
-    esac
-  done < <(pgrep -u "\${uid_num}" -f 'agent-server.*serve' 2>/dev/null || true)
-
-  if [[ \${#pids[@]} -eq 0 ]]; then
-    return 0
-  fi
-
-  log "Stopping legacy unmanaged agent-server PID(s): \${pids[*]}"
-  kill -TERM "\${pids[@]}" 2>/dev/null || true
-  for _ in \$(seq 1 40); do
-    local alive=0
-    for pid in "\${pids[@]}"; do
-      if kill -0 "\${pid}" 2>/dev/null; then
-        alive=1
-        break
-      fi
-    done
-    if [[ "\${alive}" == "0" ]]; then
-      return 0
-    fi
-    sleep 0.2
-  done
-  kill -KILL "\${pids[@]}" 2>/dev/null || true
-  sleep 0.5
-}
 
 verify_stable_active() {
   sleep 2
@@ -435,6 +442,53 @@ verify_stable_active() {
   [[ "\${pid1}" == "\${pid2}" ]] && printf '%s' "\${pid2}"
 }
 
+migrate_unit_kill_mode() {
+  [[ -f "\${UNIT_PATH}" ]] || return 0
+  if grep -Eq '^KillMode=process$' "\${UNIT_PATH}" 2>/dev/null; then
+    return 0
+  fi
+  local tmp_unit="\${UNIT_PATH}.migrate.\$\$"
+  if ! cp -pf "\${UNIT_PATH}" "\${tmp_unit}"; then
+    rm -f "\${tmp_unit}"
+    log "WARN: failed copying \${UNIT_PATH} for KillMode=process migration"
+    return 1
+  fi
+  if awk '
+BEGIN { in_svc = 0; inserted = 0 }
+/^\[Service\][ \t\r]*$/ {
+  in_svc = 1
+  print
+  if (!inserted) {
+    print "KillMode=process"
+    inserted = 1
+  }
+  next
+}
+/^\[.*\][ \t\r]*$/ {
+  in_svc = 0
+  print
+  next
+}
+in_svc && /^[ \t\r]*KillMode=/ {
+  next
+}
+{ print }
+END {
+  if (!inserted) {
+    exit 1
+  }
+}
+' "\${UNIT_PATH}" > "\${tmp_unit}"; then
+    if mv -f "\${tmp_unit}" "\${UNIT_PATH}"; then
+      log "Migrated \${UNIT_PATH}: added KillMode=process"
+      return 0
+    fi
+  fi
+  rm -f "\${tmp_unit}"
+  log "WARN: failed migrating \${UNIT_PATH} to KillMode=process; leaving original untouched"
+  return 1
+}
+
 log "Detached systemd updater started (delay=\${DELAY_SEC}s, unit=\${UNIT_FILE})"
 if [[ "\${USE_INTERNAL_SLEEP}" == "1" ]] && (( DELAY_SEC > 0 )); then
   sleep "\${DELAY_SEC}"
@@ -444,6 +498,7 @@ if ! systemctl --user is-active --quiet "\${UNIT_FILE}"; then
   stop_legacy_unmanaged
 fi
 
+migrate_unit_kill_mode || true
 systemctl --user daemon-reload >> "\${UPDATE_LOG}" 2>&1 || true
 systemctl --user restart "\${UNIT_FILE}" >> "\${UPDATE_LOG}" 2>&1 || true
 
@@ -469,7 +524,7 @@ EOF
     chmod 0700 "${HELPER_SCRIPT}"
 
     if command -v systemd-run >/dev/null 2>&1; then
-      UNIT_JOB="actrls-agent-restart-$(date +%s)"
+      UNIT_JOB="hydra-agent-restart-$(date +%s)"
       systemd-run --user --on-active="${DELAY_SEC}s" --unit="${UNIT_JOB}" --collect "${HELPER_SCRIPT}" 0 >/dev/null
       echo "Scheduled independent systemd-run restart job:"
       echo "  Job:        ${UNIT_JOB}.timer"

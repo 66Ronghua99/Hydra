@@ -1,33 +1,52 @@
 package kimi
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/adapters"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 )
 
 const runningStaleWindow = 5 * time.Minute
 
 var (
-	_ adapters.AgentAdapter   = (*Adapter)(nil)
-	_ adapters.WatchDirFilter = (*Adapter)(nil)
+	_ adapters.AgentAdapter     = (*Adapter)(nil)
+	_ adapters.WatchDirFilter   = (*Adapter)(nil)
+	_ adapters.MetadataParser   = (*Adapter)(nil)
+	_ adapters.CacheInvalidator = (*Adapter)(nil)
 )
 
 type Adapter struct {
-	baseDir string
-	binary  string
-	nowFunc func() time.Time
+	baseDir         string
+	binary          string
+	nowFunc         func() time.Time
+	cache           adapters.FileParseCache[*cachedSession]
+	indexMu         sync.Mutex
+	indexCache      *cachedSessionIndex
+	indexParseCount atomic.Int64
+	parseCount      atomic.Int64
+	fullParseCount  atomic.Int64
+	tailParseCount  atomic.Int64
+}
+
+// InvalidateCaches drops all cached Kimi session index and transcript parse entries.
+func (a *Adapter) InvalidateCaches() {
+	if a == nil {
+		return
+	}
+	a.cache.Clear()
+	a.indexMu.Lock()
+	a.indexCache = nil
+	a.indexMu.Unlock()
 }
 
 func New(baseDir, binary string) *Adapter {
@@ -37,18 +56,25 @@ func New(baseDir, binary string) *Adapter {
 	}
 	baseDir = filepath.Clean(baseDir)
 	if strings.TrimSpace(binary) == "" {
-		candidate := filepath.Join(baseDir, "bin", "kimi")
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
-			binary = candidate
-		} else {
-			binary = "kimi"
-		}
+		binary = defaultKimiBinaryForOS(baseDir, runtime.GOOS)
 	}
 	return &Adapter{baseDir: baseDir, binary: binary}
 }
 
-func (a *Adapter) Name() string        { return "kimi-code" }
-func (a *Adapter) BinaryName() string  { return filepath.Base(a.binary) }
+func defaultKimiBinaryForOS(baseDir, goos string) string {
+	binName := "kimi"
+	if goos == "windows" {
+		binName = "kimi.exe"
+	}
+	candidate := filepath.Join(baseDir, "bin", binName)
+	if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+		return candidate
+	}
+	return "kimi"
+}
+
+func (a *Adapter) Name() string         { return "kimi-code" }
+func (a *Adapter) BinaryName() string   { return filepath.Base(a.binary) }
 func (a *Adapter) WatchRoots() []string { return []string{filepath.Join(a.baseDir, "sessions"), a.baseDir} }
 
 // ShouldWatchDir keeps fsnotify focused on baseDir (session_index.jsonl) and
@@ -70,387 +96,33 @@ func (a *Adapter) ShouldWatchDir(root, dir string) bool {
 	return base != ".git" && base != "node_modules" && base != "cache" && base != "bin"
 }
 
-type indexRow struct {
-	SessionID  string `json:"sessionId"`
-	WorkDir    string `json:"workDir"`
-	SessionDir string `json:"sessionDir"`
-}
+func (a *Adapter) applyStatus(rec *adapters.SessionRecord, entry *cachedSession) {
+	rec.Status = "idle"
+	rec.LastError = ""
+	rec.LastErrorAt = 0
 
-func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapters.SessionRecord, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	idxPath := filepath.Join(a.baseDir, "session_index.jsonl")
-	if !adapters.IsUnderAnyRoot(idxPath, []string{a.baseDir}) {
-		return nil, nil
-	}
-	f, err := os.Open(idxPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer f.Close()
-
-	byID := make(map[string]indexRow)
-	var order []string
-	reader := bufio.NewReaderSize(f, 64*1024)
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
-		if !oversized && len(rawLine) > 0 {
-			line := strings.TrimSpace(string(rawLine))
-			if line != "" {
-				var row indexRow
-				if json.Unmarshal([]byte(line), &row) == nil && strings.TrimSpace(row.SessionID) != "" {
-					if _, exists := byID[row.SessionID]; !exists {
-						order = append(order, row.SessionID)
-					}
-					byID[row.SessionID] = row
-				}
-			}
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return nil, readErr
-		}
-	}
-
-	baseRoots := []string{a.baseDir}
-	var out []adapters.SessionRecord
-	for _, id := range order {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		row := byID[id]
-		if !adapters.IsProjectPathAllowed(row.WorkDir, allowedRoots) {
-			continue
-		}
-
-		sessDir := strings.TrimSpace(row.SessionDir)
-		if sessDir == "" {
-			continue
-		}
-		if !filepath.IsAbs(sessDir) {
-			sessDir = filepath.Join(a.baseDir, sessDir)
-		}
-		sessDir = filepath.Clean(sessDir)
-		if !adapters.IsUnderAnyRoot(sessDir, baseRoots) {
-			continue
-		}
-
-		wirePath := filepath.Join(sessDir, "agents", "main", "wire.jsonl")
-		if !adapters.IsUnderAnyRoot(wirePath, baseRoots) {
-			continue
-		}
-
-		rec, perr := a.ParseSessionFile(wirePath)
-		if perr != nil || rec == nil {
-			continue
-		}
-		rec.SessionID = row.SessionID
-		rec.ProjectPath = row.WorkDir
-		out = append(out, *rec)
-	}
-	return out, nil
-}
-
-func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, error) {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-
-	info, _ := f.Stat()
-	rec := &adapters.SessionRecord{
-		AgentType: "kimi-code",
-		FilePath:  filePath,
-		Status:    "idle",
-	}
-	if info != nil {
-		rec.UpdatedAt = info.ModTime().Unix()
-	}
-
-	reader := bufio.NewReaderSize(f, 64*1024)
-	var seq int64
-	state := &kimiParseState{}
-	for {
-		rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
-		if !oversized && len(rawLine) > 0 {
-			line := strings.TrimSpace(string(rawLine))
-			if line != "" {
-				parseKimiLine(line, rec, &seq, state)
-			}
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return rec, readErr
-		}
-	}
 	now := time.Now()
 	if a.nowFunc != nil {
 		now = a.nowFunc()
 	}
-	if state.hasOpenTurn && !rec.IsAutomated && info != nil && now.Sub(info.ModTime()) <= runningStaleWindow {
+	if entry.hasOpenTurn && !rec.IsAutomated && entry.hasModTime && now.Sub(entry.modTime) <= runningStaleWindow {
 		rec.Status = "running"
-	} else {
-		rec.Status = "idle"
+	} else if entry.hasUnrecoveredErr {
+		rec.Status = "error"
+		rec.LastError = entry.lastErr
+		rec.LastErrorAt = entry.lastErrAt
 	}
-	return rec, nil
-}
-
-type kimiParseState struct {
-	lastTurnPrompt   string
-	lastLoopStepUUID string
-	hasOpenTurn      bool
-}
-
-func parseKimiLine(line string, rec *adapters.SessionRecord, seq *int64, state *kimiParseState) {
-	var row struct {
-		Type    string          `json:"type"`
-		Time    json.RawMessage `json:"time"`
-		Input   json.RawMessage `json:"input"`
-		Message json.RawMessage `json:"message"`
-		Event   json.RawMessage `json:"event"`
-	}
-	if json.Unmarshal([]byte(line), &row) != nil {
-		return
-	}
-	ts := parseKimiTimestamp(row.Time, rec.UpdatedAt)
-
-	switch row.Type {
-	case "turn.prompt":
-		text := extractKimiUserText(row.Input)
-		if text == "" {
-			return
-		}
-		state.lastLoopStepUUID = ""
-		state.lastTurnPrompt = text
-		state.hasOpenTurn = true
-		appendKimiMessage(rec, seq, "user", text, ts)
-
-	case "turn.end", "turn.complete", "turn.aborted", "turn.error":
-		state.hasOpenTurn = false
-
-	case "context.append_message":
-		var msg struct {
-			Role      string            `json:"role"`
-			Content   json.RawMessage   `json:"content"`
-			ToolCalls []json.RawMessage `json:"toolCalls"`
-		}
-		if json.Unmarshal(row.Message, &msg) != nil {
-			return
-		}
-		if msg.Role == "tool" {
-			state.hasOpenTurn = true
-			return // strips tool, system, etc.
-		}
-		if msg.Role != "user" && msg.Role != "assistant" {
-			return // strips system, etc.
-		}
-		if msg.Role == "user" {
-			text := extractKimiUserText(msg.Content)
-			if text == "" {
-				return
-			}
-			state.hasOpenTurn = true
-			if state.lastTurnPrompt != "" && text == state.lastTurnPrompt {
-				state.lastTurnPrompt = ""
-				return // avoid duplicating prompt already emitted by turn.prompt
-			}
-			state.lastTurnPrompt = ""
-			state.lastLoopStepUUID = ""
-			appendKimiMessage(rec, seq, "user", text, ts)
-			return
-		}
-		text := extractKimiText(msg.Content)
-		if len(msg.ToolCalls) > 0 || text == "" {
-			state.hasOpenTurn = true
-		} else {
-			state.hasOpenTurn = false
-		}
-		if text == "" {
-			return
-		}
-		state.lastLoopStepUUID = ""
-		appendKimiMessage(rec, seq, "assistant", text, ts)
-
-	case "context.append_loop_event":
-		var ev struct {
-			Type     string `json:"type"`
-			StepUUID string `json:"stepUuid"`
-			Part     struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"part"`
-		}
-		if json.Unmarshal(row.Event, &ev) != nil {
-			return
-		}
-		switch ev.Type {
-		case "turn.end", "turn.complete", "turn.aborted", "turn.error":
-			state.hasOpenTurn = false
-			return
-		case "tool.call", "tool.result", "step.start":
-			state.hasOpenTurn = true
-			return
-		case "content.part":
-			if ev.Part.Type != "text" {
-				return // strips think / thinking blocks
-			}
-			text := strings.TrimSpace(ev.Part.Text)
-			if text == "" {
-				return
-			}
-			state.lastTurnPrompt = ""
-			if ev.StepUUID != "" && ev.StepUUID == state.lastLoopStepUUID && len(rec.Messages) > 0 && rec.Messages[len(rec.Messages)-1].Role == "assistant" {
-				last := &rec.Messages[len(rec.Messages)-1]
-				last.Markdown = strings.TrimSpace(last.Markdown + "\n\n" + text)
-				last.Timestamp = ts
-				rec.LatestAssistantMarkdown = last.Markdown
-				return
-			}
-			state.lastLoopStepUUID = ev.StepUUID
-			appendKimiMessage(rec, seq, "assistant", text, ts)
-		}
-	}
-}
-
-func appendKimiMessage(rec *adapters.SessionRecord, seq *int64, role, text string, ts int64) {
-	*seq++
-	rec.Messages = append(rec.Messages, protocol.ContentMessage{
-		Seq:       *seq,
-		Role:      role,
-		Markdown:  text,
-		Timestamp: ts,
-		Origin:    "local",
-	})
-	if role == "user" {
-		rec.LatestUserSeq = *seq
-		if rec.Title == "" {
-			rec.Title = adapters.TruncatePreview(text, 60)
-		}
-	} else {
-		rec.LatestAssistantSeq = *seq
-		rec.LatestAssistantMarkdown = text
-	}
-}
-
-var injectedKimiUserPrefixes = []string{
-	"<system-reminder>",
-	"<kimi-skill-loaded",
-	"<bash-input>",
-	"<bash-stdout>",
-	"<bash-stderr>",
-	"User activated the skill ",
-}
-
-func isInjectedKimiUserBlock(text string) bool {
-	trimmed := strings.TrimSpace(text)
-	for _, prefix := range injectedKimiUserPrefixes {
-		if strings.HasPrefix(trimmed, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-func extractKimiUserText(raw json.RawMessage) string {
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		s = strings.TrimSpace(s)
-		if s == "" || isInjectedKimiUserBlock(s) {
-			return ""
-		}
-		return s
-	}
-	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if json.Unmarshal(raw, &blocks) != nil {
-		return ""
-	}
-	var parts []string
-	imageCount := 0
-	for _, b := range blocks {
-		switch b.Type {
-		case "text":
-			t := strings.TrimSpace(b.Text)
-			if t != "" && !isInjectedKimiUserBlock(t) {
-				parts = append(parts, t)
-			}
-		case "image", "image_url", "input_image":
-			imageCount++
-		}
-	}
-	return adapters.AppendImageMarker(strings.Join(parts, "\n\n"), imageCount)
-}
-
-func parseKimiTimestamp(raw json.RawMessage, fallback int64) int64 {
-	if len(raw) == 0 {
-		return fallback
-	}
-	var n float64
-	if json.Unmarshal(raw, &n) == nil {
-		ts := int64(n)
-		for ts > 1_000_000_000_000 {
-			ts /= 1000
-		}
-		if ts > 0 {
-			return ts
-		}
-	}
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(s)); err == nil {
-			return t.Unix()
-		}
-	}
-	return fallback
-}
-
-func extractKimiText(raw json.RawMessage) string {
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return strings.TrimSpace(s)
-	}
-	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if json.Unmarshal(raw, &blocks) != nil {
-		return ""
-	}
-	var parts []string
-	for _, b := range blocks {
-		if b.Type == "text" {
-			if t := strings.TrimSpace(b.Text); t != "" {
-				parts = append(parts, t)
-			}
-		}
-	}
-	return strings.TrimSpace(strings.Join(parts, "\n\n"))
 }
 
 func (a *Adapter) permArgs(opts adapters.PromptOptions) []string {
-	perm := strings.TrimSpace(opts.PermissionMode)
+	perm := strings.ToLower(strings.TrimSpace(opts.PermissionMode))
 	if perm == "" {
-		perm = strings.TrimSpace(opts.Policy.DefaultPermission)
+		perm = strings.ToLower(strings.TrimSpace(opts.Policy.DefaultPermission))
 	}
 	if perm == "full-access" && opts.Policy.AllowFullAccess {
 		return []string{"--yolo"}
 	}
-	// kimi CLI forbids combining --auto with --prompt (-p), so default mode omits --auto.
+	// kimi CLI forbids combining --auto with --prompt (-p), so default/read-only/workspace-write omit --auto.
 	return nil
 }
 
@@ -486,7 +158,13 @@ func (a *Adapter) RunFollowUp(ctx context.Context, rec adapters.SessionRecord, p
 	args := []string{"-S", rec.SessionID}
 	args = append(args, a.permArgs(opts)...)
 	args = append(args, "--output-format", "stream-json", "-p="+prompt)
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd, err := procutil.PrepareCommandContext(ctx, bin, args, procutil.LaunchOptions{
+		AgentType:        a.Name(),
+		AllowCmdFallback: false,
+	})
+	if err != nil {
+		return nil, err
+	}
 	cmd.Dir = rec.ProjectPath
 	return cmd, nil
 }
@@ -504,7 +182,13 @@ func (a *Adapter) RunNewSession(ctx context.Context, projectPath, prompt string,
 	}
 	args := a.permArgs(opts)
 	args = append(args, "--output-format", "stream-json", "-p="+prompt)
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd, err := procutil.PrepareCommandContext(ctx, bin, args, procutil.LaunchOptions{
+		AgentType:        a.Name(),
+		AllowCmdFallback: false,
+	})
+	if err != nil {
+		return nil, err
+	}
 	cmd.Dir = projectPath
 	return cmd, nil
 }

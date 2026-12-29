@@ -1,0 +1,49 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "ignoreExportsUsedInFile": true,
+  "workspaces": {
+    ".": {
+      "entry": [],
+      "project": []
+    },
+    "packages/protocol-ts": {
+      "project": [
+        "src/**/*.ts"
+      ]
+    },
+    "web": {
+      "entry": [
+        "src/main.tsx"
+      ],
+      "project": [
+        "src/**/*.{ts,tsx,css}"
+      ]
+    },
+    "desktop": {
+      "entry": [
+        "src/main.tsx",
+        "src/utils/tauriApi.ts"
+      ],
+      "project": [
+        "src/**/*.{ts,tsx}"
+      ],
+      "ignoreDependencies": [
+        "@tauri-apps/cli"
+      ],
+      "ignoreBinaries": [
+        "vite",
+        "vitest",
+        "tauri"
+      ]
+    },
+    "e2e": {
+      "project": [
+        "src/**/*.ts",
+        "tests/**/*.ts"
+      ],
+      "ignoreBinaries": [
+        "sqlite3"
+      ]
+    }
+  }
+}

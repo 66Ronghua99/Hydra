@@ -1,0 +1,29 @@
+packages:
+  - path: "github.com/66Ronghua99/Hydra/internal/protocol"
+    output_path: "packages/protocol-ts/src/generated/protocol.gen.ts"
+    fallback_type: "unknown"
+    type_mappings:
+      json.RawMessage: "unknown"
+    exclude_files:
+      - "sanitize.go"
+      - "raw_file.go"
+      - "media_stream.go"
+    frontmatter: |
+      /* eslint-disable */
+      // AUTO-GENERATED from internal/protocol/ by `bash scripts/gen-protocol.sh`.
+      // DO NOT EDIT BY HAND.
+
+      export interface PromptImageAttachment {
+        type: "image";
+        mime_type: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+        data_base64?: string;
+        name?: string;
+        size_bytes?: number;
+      }
+
+      export interface PromptProjectFileAttachment {
+        type: "project_file";
+        path: string;
+        start_line?: number;
+        end_line?: number;
+      }

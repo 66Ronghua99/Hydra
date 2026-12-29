@@ -1,0 +1,99 @@
+name: Sign & Package Core darwin-arm64 OTA Tarballs
+description: Sign and notarize darwin-arm64 hub/agent-server/hydra binaries and emit OTA tarballs + SHA-256 checksums.
+
+inputs:
+  sidecars-dir:
+    description: Directory containing compiled darwin-arm64 sidecar binaries
+    required: false
+    default: "dist/sidecars"
+  out-dir:
+    description: Output directory for signed Core OTA tarballs and checksums
+    required: false
+    default: "dist/core-darwin"
+  apple-certificate:
+    description: Base64-encoded Apple Developer ID Application .p12 certificate
+    required: false
+    default: ""
+  apple-certificate-password:
+    description: Password for the Apple Developer ID .p12 certificate
+    required: false
+    default: ""
+  apple-signing-identity:
+    description: Optional explicit Apple signing identity
+    required: false
+    default: ""
+  apple-api-key:
+    description: Base64-encoded App Store Connect API .p8 key
+    required: false
+    default: ""
+  apple-api-key-id:
+    description: App Store Connect API Key ID
+    required: false
+    default: ""
+  apple-api-issuer:
+    description: App Store Connect API Issuer ID
+    required: false
+    default: ""
+  apple-id:
+    description: Optional Apple ID fallback for notarization
+    required: false
+    default: ""
+  apple-password:
+    description: Optional app-specific password fallback for notarization
+    required: false
+    default: ""
+  apple-team-id:
+    description: Optional Apple Team ID fallback for notarization
+    required: false
+    default: ""
+
+outputs:
+  signed_core_darwin:
+    description: "'true' if signed darwin-arm64 Core OTA tarballs were produced, else 'false'"
+    value: ${{ steps.sign.outputs.signed_core_darwin }}
+
+runs:
+  using: composite
+  steps:
+    - name: Sign, notarize, and package signed Core darwin-arm64 OTA tarballs
+      id: sign
+      shell: bash
+      env:
+        SIDECARS_DIR: ${{ inputs.sidecars-dir }}
+        OUT_DIR: ${{ inputs.out-dir }}
+        APPLE_CERTIFICATE: ${{ inputs.apple-certificate }}
+        APPLE_CERTIFICATE_PASSWORD: ${{ inputs.apple-certificate-password }}
+        APPLE_SIGNING_IDENTITY: ${{ inputs.apple-signing-identity }}
+        APPLE_API_KEY: ${{ inputs.apple-api-key }}
+        APPLE_API_KEY_ID: ${{ inputs.apple-api-key-id }}
+        APPLE_API_ISSUER: ${{ inputs.apple-api-issuer }}
+        APPLE_ID: ${{ inputs.apple-id }}
+        APPLE_PASSWORD: ${{ inputs.apple-password }}
+        APPLE_TEAM_ID: ${{ inputs.apple-team-id }}
+      run: |
+        set -euo pipefail
+        if [[ -z "${APPLE_CERTIFICATE:-}" ]]; then
+          echo "signed_core_darwin=false" >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
+
+        STAGE_DIR="dist/core-darwin-stage"
+        rm -rf "${STAGE_DIR}" "${OUT_DIR}"
+        mkdir -p "${STAGE_DIR}/hub" "${STAGE_DIR}/agent" "${OUT_DIR}"
+        cp -f "${SIDECARS_DIR}/hydra-hub-aarch64-apple-darwin" "${STAGE_DIR}/hub/hub"
+        cp -f "${SIDECARS_DIR}/hydra-agent-server-aarch64-apple-darwin" "${STAGE_DIR}/agent/agent-server"
+        cp -f "${SIDECARS_DIR}/hydra-aarch64-apple-darwin" "${STAGE_DIR}/agent/hydra"
+        chmod 0755 "${STAGE_DIR}/hub/hub" "${STAGE_DIR}/agent/agent-server" "${STAGE_DIR}/agent/hydra"
+
+        ./scripts/macos-sign-and-notarize.sh --sign-binaries \
+          "${STAGE_DIR}/hub/hub" \
+          "${STAGE_DIR}/agent/agent-server" \
+          "${STAGE_DIR}/agent/hydra"
+
+        COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/hydra-hub-darwin-arm64.tar.gz" -C "${STAGE_DIR}/hub" hub
+        COPYFILE_DISABLE=1 tar -czf "${OUT_DIR}/hydra-agent-darwin-arm64.tar.gz" -C "${STAGE_DIR}/agent" agent-server hydra
+        (
+          cd "${OUT_DIR}"
+          shasum -a 256 hydra-agent-darwin-arm64.tar.gz hydra-hub-darwin-arm64.tar.gz > checksums-core-darwin-arm64.sha256
+        )
+        echo "signed_core_darwin=true" >> "${GITHUB_OUTPUT}"

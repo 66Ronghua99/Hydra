@@ -7,9 +7,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 // ValidateRegistry checks task types, CLI policies, cron schedules, and cycle/max_hops safety.
@@ -67,22 +67,32 @@ func ValidateRegistry(reg *ScopeRegistry, cfg *config.Config) ValidationReport {
 			}
 		}
 		switch bot.Workspace.Mode {
-		case WorkspaceNone, WorkspaceReadOnly, WorkspaceWorktree, WorkspaceDirect:
+		case WorkspaceNone, WorkspaceReadOnly, WorkspaceInheritWorktree, WorkspaceWorktree, WorkspaceBranchWorktree, WorkspaceDirect:
 		default:
 			addBotErr(id, fmt.Sprintf("invalid workspace.mode %q", bot.Workspace.Mode))
 		}
-		if bot.Workspace.Mode == WorkspaceWorktree && reg.ScopeRoot != "" && !reg.IsGitRepo {
-			addBotErr(id, "workspace.mode=worktree requires a Git repository project")
+		if (bot.Workspace.Mode == WorkspaceWorktree || bot.Workspace.Mode == WorkspaceInheritWorktree || bot.Workspace.Mode == WorkspaceBranchWorktree) && reg.ScopeRoot != "" && !reg.IsGitRepo {
+			addBotErr(id, fmt.Sprintf("workspace.mode=%s requires a Git repository project", bot.Workspace.Mode))
+		}
+		if bot.Workspace.BranchField != "" {
+			if err := ValidateFieldIdentifier(bot.Workspace.BranchField); err != nil {
+				addBotErr(id, fmt.Sprintf("workspace.branch_field: %v", err))
+			}
+		}
+		if bot.Workspace.CreateFromField != "" {
+			if err := ValidateFieldIdentifier(bot.Workspace.CreateFromField); err != nil {
+				addBotErr(id, fmt.Sprintf("workspace.create_from_field: %v", err))
+			}
 		}
 		switch bot.Permissions.CLIPermission {
-		case "default", "workspace-write", "full-access":
+		case CLIPermReadOnly, CLIPermDefault, CLIPermWorkspaceWrite, CLIPermFullAccess:
 		default:
 			addBotErr(id, fmt.Sprintf("invalid cli_permission %q", bot.Permissions.CLIPermission))
 		}
 		cli := strings.TrimSpace(bot.Runtime.CLI)
 		if cli == "" {
 			addBotErr(id, "runtime.cli is required")
-		} else if cfg != nil && len(enabledCLIs) > 0 && !enabledCLIs[cli] {
+		} else if cfg != nil && !enabledCLIs[cli] {
 			addBotErr(id, fmt.Sprintf("runtime.cli %q is not in agent-server enabled_clis", cli))
 		}
 		if cfg != nil && cli != "" {
@@ -90,7 +100,7 @@ func ValidateRegistry(reg *ScopeRegistry, cfg *config.Config) ValidationReport {
 			if bot.Permissions.CLIPermission == "full-access" && !pol.AllowFullAccess {
 				addBotErr(id, fmt.Sprintf("cli_permission=full-access disallowed by cli_policies[%q]", cli))
 			}
-			if bot.Runtime.AgentMode != "" && guard.IsFullAccessAgentMode(bot.Runtime.AgentMode) && !pol.AllowFullAccess {
+			if bot.Runtime.AgentMode != "" && clidesc.IsPrivilegedAgentMode(cli, bot.Runtime.AgentMode) && !pol.AllowFullAccess {
 				addBotErr(id, fmt.Sprintf("runtime.agent_mode %q requires allow_full_access in cli_policies[%q]", bot.Runtime.AgentMode, cli))
 			}
 			if bot.Runtime.Model != "" && len(pol.AllowedModels) > 0 {
@@ -104,6 +114,19 @@ func ValidateRegistry(reg *ScopeRegistry, cfg *config.Config) ValidationReport {
 				if !allowed {
 					addBotErr(id, fmt.Sprintf("runtime.model %q is not in cli_policies[%q].allowed_models", bot.Runtime.Model, cli))
 				}
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(bot.Budget.RetryStrategy)) {
+		case "", RetryStrategyResume, RetryStrategyFresh:
+		default:
+			addBotErr(id, fmt.Sprintf("invalid budget.retry_strategy %q (expected resume | fresh)", bot.Budget.RetryStrategy))
+		}
+		for i, lk := range bot.Budget.Locks {
+			if err := ValidateLockTemplate(lk.Key); err != nil {
+				addBotErr(id, fmt.Sprintf("budget.locks[%d]: %v", i, err))
+			}
+			if lk.Limit < 0 {
+				addBotErr(id, fmt.Sprintf("budget.locks[%d]: limit must be >= 0 (got %d)", i, lk.Limit))
 			}
 		}
 		for _, tr := range bot.Triggers {

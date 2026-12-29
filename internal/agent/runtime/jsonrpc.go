@@ -10,11 +10,15 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	goruntime "runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
+
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime/broker"
 )
 
 const (
@@ -49,6 +53,7 @@ type NotificationHandler func(method string, params json.RawMessage)
 type rpcHandlers struct {
 	OnRequest      ServerRequestHandler
 	OnNotification NotificationHandler
+	OnStderrLine   func(line string)
 	OnExit         func(conn *jsonrpcConn, err error)
 }
 
@@ -65,13 +70,25 @@ type pendingCall struct {
 	ch chan rpcEnvelope
 }
 
-// jsonrpcConn manages a bidirectional NDJSON JSON-RPC 2.0 connection over a child process's stdio.
+// jsonrpcConn manages a bidirectional NDJSON JSON-RPC 2.0 connection over a child process's stdio
+// or over a detached runtime broker Unix domain socket client.
 type jsonrpcConn struct {
 	cmd    *exec.Cmd
+	pg     *procutil.ProcessGroup
 	pid    int
 	stdin  io.WriteCloser
 	stdout io.ReadCloser
 	stderr io.ReadCloser
+
+	brokerClient      *broker.Client
+	brokerProcID      string
+	brokerBot         bool
+	initialIDFloor    int64
+	detached          atomic.Bool
+	lastSeq           atomic.Uint64
+	ackedSeq          atomic.Uint64
+	dispatchingSeq    atomic.Uint64
+	lastDroppedFrames atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -79,9 +96,10 @@ type jsonrpcConn struct {
 	writeMu sync.Mutex
 	nextID  atomic.Int64
 
-	pendingMu sync.Mutex
-	pending   map[int64]*pendingCall
-	closed    bool
+	pendingMu        sync.Mutex
+	pending          map[int64]*pendingCall
+	activeServerReqs map[string]struct{}
+	closed           bool
 
 	stderrMu  sync.Mutex
 	stderrBuf bytes.Buffer
@@ -90,6 +108,7 @@ type jsonrpcConn struct {
 
 	reqWG     sync.WaitGroup
 	done      chan struct{}
+	termOnce  sync.Once
 	exitMu    sync.Mutex
 	exitErr   error
 	closeOnce sync.Once
@@ -103,18 +122,37 @@ func startJSONRPCProcess(
 	env []string,
 	handlers rpcHandlers,
 ) (*jsonrpcConn, error) {
+	return startJSONRPCProcessForAgent(parentCtx, "", bin, args, dir, env, handlers)
+}
+
+func startJSONRPCProcessForAgent(
+	parentCtx context.Context,
+	agentType string,
+	bin string,
+	args []string,
+	dir string,
+	env []string,
+	handlers rpcHandlers,
+) (*jsonrpcConn, error) {
 	if strings.TrimSpace(bin) == "" {
 		return nil, fmt.Errorf("binary path is required")
 	}
 	ctx, cancel := context.WithCancel(parentCtx)
-	cmd := exec.Command(bin, args...)
+	cmd, err := procutil.PrepareCommand(bin, args, procutil.LaunchOptions{
+		AgentType:        agentType,
+		AllowCmdFallback: true,
+	})
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("prepare %s: %w", bin, err)
+	}
 	if strings.TrimSpace(dir) != "" {
 		cmd.Dir = dir
 	}
-	if len(env) > 0 {
-		cmd.Env = append(os.Environ(), env...)
+	guardrails := agentGuardrailOverrides(agentType)
+	if len(env) > 0 || len(guardrails) > 0 || (goruntime.GOOS == "windows" && strings.EqualFold(strings.TrimSpace(agentType), "agy")) {
+		cmd.Env = applyAgentGuardrailEnv(agentType, os.Environ(), env, goruntime.GOOS)
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -135,7 +173,8 @@ func startJSONRPCProcess(
 		return nil, fmt.Errorf("stderr pipe: %w", err)
 	}
 
-	if err := cmd.Start(); err != nil {
+	pg, err := procutil.StartProcessGroup(cmd)
+	if err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
 		_ = stderr.Close()
@@ -144,16 +183,18 @@ func startJSONRPCProcess(
 	}
 
 	c := &jsonrpcConn{
-		cmd:      cmd,
-		pid:      cmd.Process.Pid,
-		stdin:    stdin,
-		stdout:   stdout,
-		stderr:   stderr,
-		ctx:      ctx,
-		cancel:   cancel,
-		pending:  make(map[int64]*pendingCall),
-		handlers: handlers,
-		done:     make(chan struct{}),
+		cmd:              cmd,
+		pg:               pg,
+		pid:              pg.PID(),
+		stdin:            stdin,
+		stdout:           stdout,
+		stderr:           stderr,
+		ctx:              ctx,
+		cancel:           cancel,
+		pending:          make(map[int64]*pendingCall),
+		activeServerReqs: make(map[string]struct{}),
+		handlers:         handlers,
+		done:             make(chan struct{}),
 	}
 
 	go c.readStderrLoop()
@@ -171,8 +212,178 @@ func startJSONRPCProcess(
 	return c, nil
 }
 
+// newBrokerJSONRPCConn creates a jsonrpcConn backed by a detached broker-managed CLI process.
+// nextIDFloor initializes the JSON-RPC ID counter so the next NextID() returns nextIDFloor + 1.
+func newBrokerJSONRPCConn(
+	parentCtx context.Context,
+	client *broker.Client,
+	procID, initialStderrTail string,
+	nextIDFloor int64,
+	handlers rpcHandlers,
+) *jsonrpcConn {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if nextIDFloor < 0 {
+		nextIDFloor = 0
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
+	c := &jsonrpcConn{
+		brokerClient:     client,
+		brokerProcID:     procID,
+		initialIDFloor:   nextIDFloor,
+		ctx:              ctx,
+		cancel:           cancel,
+		pending:          make(map[int64]*pendingCall),
+		activeServerReqs: make(map[string]struct{}),
+		handlers:         handlers,
+		done:             make(chan struct{}),
+	}
+	if nextIDFloor > 0 {
+		c.nextID.Store(nextIDFloor)
+	}
+	if tail := strings.TrimSpace(initialStderrTail); tail != "" {
+		if len(tail) > maxStderrTailSize {
+			tail = tail[len(tail)-maxStderrTailSize:]
+		}
+		c.stderrBuf.WriteString(tail)
+	}
+	return c
+}
+
+// mergeEnv merges override KEY=VALUE entries onto base, replacing any existing
+// entries with the exact same key so child processes never receive duplicate
+// environment variable keys (while keeping distinct-case keys like HTTP_PROXY
+// and http_proxy intact).
+func mergeEnv(base, overrides []string) []string {
+	return procutil.MergeEnv(base, overrides)
+}
+
 func (c *jsonrpcConn) Done() <-chan struct{} {
 	return c.done
+}
+
+func (c *jsonrpcConn) IsBrokerBacked() bool {
+	return c != nil && c.brokerClient != nil
+}
+
+func (c *jsonrpcConn) IsBotBroker() bool {
+	return c != nil && c.brokerBot
+}
+
+func unregisterBrokerConn(conn *jsonrpcConn, humanUnreg, botUnreg func(string, *jsonrpcConn)) {
+	if conn == nil || !conn.IsBrokerBacked() {
+		return
+	}
+	if conn.IsBotBroker() {
+		if botUnreg != nil {
+			botUnreg(conn.BrokerProcID(), conn)
+		}
+		return
+	}
+	if humanUnreg != nil {
+		humanUnreg(conn.BrokerProcID(), conn)
+	}
+}
+
+func (c *jsonrpcConn) BrokerClient() *broker.Client {
+	if c == nil {
+		return nil
+	}
+	return c.brokerClient
+}
+
+func (c *jsonrpcConn) BrokerProcID() string {
+	if c == nil {
+		return ""
+	}
+	return c.brokerProcID
+}
+
+func (c *jsonrpcConn) InitialIDFloor() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.initialIDFloor
+}
+
+func (c *jsonrpcConn) IsDetached() bool {
+	return c != nil && c.detached.Load()
+}
+
+func (c *jsonrpcConn) isDone() bool {
+	if c == nil {
+		return true
+	}
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *jsonrpcConn) AckedSeq() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.ackedSeq.Load()
+}
+
+func (c *jsonrpcConn) noteAckedSeq(seq uint64) {
+	if c == nil || seq == 0 {
+		return
+	}
+	for {
+		cur := c.ackedSeq.Load()
+		if seq <= cur {
+			return
+		}
+		if c.ackedSeq.CompareAndSwap(cur, seq) {
+			return
+		}
+	}
+}
+
+func (c *jsonrpcConn) LastDroppedFrames() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.lastDroppedFrames.Load()
+}
+
+func (c *jsonrpcConn) SetLastDroppedFrames(dropped uint64) {
+	if c == nil {
+		return
+	}
+	for {
+		cur := c.lastDroppedFrames.Load()
+		if dropped <= cur {
+			return
+		}
+		if c.lastDroppedFrames.CompareAndSwap(cur, dropped) {
+			return
+		}
+	}
+}
+
+func (c *jsonrpcConn) noteSeq(seq uint64) bool {
+	if seq == 0 {
+		return true
+	}
+	for {
+		cur := c.lastSeq.Load()
+		if seq <= cur {
+			return false
+		}
+		if c.lastSeq.CompareAndSwap(cur, seq) {
+			return true
+		}
+	}
+}
+
+func (c *jsonrpcConn) NextID() int64 {
+	return c.nextID.Add(1)
 }
 
 func (c *jsonrpcConn) Err() error {
@@ -187,20 +398,222 @@ func (c *jsonrpcConn) StderrTail() string {
 	return strings.TrimSpace(c.stderrBuf.String())
 }
 
+// AppendStderrLine records a stderr line from a broker-hosted process and notifies OnStderrLine.
+func (c *jsonrpcConn) AppendStderrLine(line string) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return
+	}
+	c.stderrMu.Lock()
+	if c.stderrBuf.Len() > 0 {
+		c.stderrBuf.WriteByte('\n')
+	}
+	c.stderrBuf.WriteString(trimmed)
+	if c.stderrBuf.Len() > maxStderrTailSize {
+		excess := c.stderrBuf.Len() - maxStderrTailSize
+		c.stderrBuf.Next(excess)
+	}
+	c.stderrMu.Unlock()
+
+	if !c.detached.Load() && c.handlers.OnStderrLine != nil {
+		c.handlers.OnStderrLine(trimmed)
+	}
+}
+
+// DispatchingSeq returns the broker sequence number of the frame currently being
+// synchronously dispatched on this connection, or 0 when idle.
+func (c *jsonrpcConn) DispatchingSeq() uint64 {
+	return c.dispatchingSeq.Load()
+}
+
+// InjectIncomingLine feeds a single JSON-RPC stdout line received from the broker into dispatch.
+func (c *jsonrpcConn) InjectIncomingLine(line []byte) {
+	c.injectIncomingLine(line, false)
+}
+
+// InjectIncomingLineWaitReady feeds a single JSON-RPC stdout line received from the broker into dispatch,
+// waiting until any spawned server-request handler signals that its interaction has been registered.
+func (c *jsonrpcConn) InjectIncomingLineWaitReady(line []byte) bool {
+	return c.injectIncomingLine(line, true)
+}
+
+func (c *jsonrpcConn) injectIncomingLine(line []byte, waitReady bool) bool {
+	if c.detached.Load() || c.isDone() {
+		return false
+	}
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return !c.detached.Load() && !c.isDone()
+	}
+	return c.handleIncomingLine(trimmed, waitReady)
+}
+
+// InjectIncomingLineWithSeq deduplicates sequenced broker frames and feeds new frames into dispatch.
+// It returns true when the frame was newly accepted and dispatched.
+func (c *jsonrpcConn) InjectIncomingLineWithSeq(seq uint64, line []byte) bool {
+	return c.injectIncomingLineWithSeq(seq, line, false)
+}
+
+// InjectIncomingLineWithSeqWaitReady deduplicates sequenced broker frames, dispatches them,
+// and waits for any spawned server-request handler to finish registering its PendingInteraction.
+func (c *jsonrpcConn) InjectIncomingLineWithSeqWaitReady(seq uint64, line []byte) bool {
+	return c.injectIncomingLineWithSeq(seq, line, true)
+}
+
+func (c *jsonrpcConn) injectIncomingLineWithSeq(seq uint64, line []byte, waitReady bool) bool {
+	if c.detached.Load() || c.isDone() {
+		return false
+	}
+	if seq > 0 && !c.noteSeq(seq) {
+		return false
+	}
+	if seq > 0 {
+		c.dispatchingSeq.Store(seq)
+		defer c.dispatchingSeq.Store(0)
+	}
+	if !c.injectIncomingLine(line, waitReady) {
+		return false
+	}
+	if c.detached.Load() || c.isDone() {
+		return false
+	}
+	if seq > 0 {
+		c.noteAckedSeq(seq)
+	}
+	return true
+}
+
+// isPostAttachClientResponse reports whether line is a JSON-RPC response (no method)
+// whose numeric integer id is strictly greater than floor.
+func isPostAttachClientResponse(line []byte, floor int64) bool {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var hdr struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+	}
+	if json.Unmarshal(trimmed, &hdr) != nil {
+		return false
+	}
+	if strings.TrimSpace(hdr.Method) != "" || !hasNonNullID(hdr.ID) {
+		return false
+	}
+	idRaw := bytes.TrimSpace(hdr.ID)
+	if len(idRaw) == 0 || idRaw[0] == '"' {
+		return false
+	}
+	id, err := strconv.ParseInt(string(idRaw), 10, 64)
+	if err != nil {
+		return false
+	}
+	return id > floor
+}
+
+// RegisterPendingCall pre-registers a waiter for a JSON-RPC response matching id (used on re-attach).
+func (c *jsonrpcConn) RegisterPendingCall(id int64) (<-chan rpcEnvelope, func()) {
+	pc := &pendingCall{ch: make(chan rpcEnvelope, 1)}
+	c.pendingMu.Lock()
+	if c.closed {
+		c.pendingMu.Unlock()
+		close(pc.ch)
+		return pc.ch, func() {}
+	}
+	c.pending[id] = pc
+	c.pendingMu.Unlock()
+
+	var once sync.Once
+	cleanup := func() {
+		once.Do(func() {
+			c.pendingMu.Lock()
+			if cur, ok := c.pending[id]; ok && cur == pc {
+				delete(c.pending, id)
+			}
+			c.pendingMu.Unlock()
+		})
+	}
+	return pc.ch, cleanup
+}
+
+// TriggerRemoteExit transitions a broker-backed connection into exited state and fires OnExit.
+func (c *jsonrpcConn) TriggerRemoteExit(err error) {
+	if c.detached.Load() {
+		return
+	}
+	if err == nil {
+		err = io.EOF
+	}
+	c.finishRemote(err, true)
+}
+
+// Detach stops local goroutines and closes c.done WITHOUT killing the remote CLI process
+// and WITHOUT firing OnExit as a crash.
+func (c *jsonrpcConn) Detach() {
+	c.detached.Store(true)
+	c.finishRemote(nil, false)
+}
+
+func (c *jsonrpcConn) finishRemote(err error, emitExit bool) {
+	ran := false
+	c.termOnce.Do(func() {
+		ran = true
+		if err != nil {
+			c.exitMu.Lock()
+			c.exitErr = err
+			c.exitMu.Unlock()
+		}
+		c.cancel()
+		c.failAllPending()
+		c.reqWG.Wait()
+		close(c.done)
+	})
+	if ran && emitExit && !c.detached.Load() && c.handlers.OnExit != nil {
+		c.handlers.OnExit(c, err)
+	}
+}
+
 func (c *jsonrpcConn) readStderrLoop() {
+	const maxStderrLineBytes = 2048
 	buf := make([]byte, 4096)
+	var lineBuf []byte
+	emitLine := func() {
+		if c.handlers.OnStderrLine == nil || len(lineBuf) == 0 {
+			lineBuf = lineBuf[:0]
+			return
+		}
+		line := strings.TrimSpace(string(lineBuf))
+		lineBuf = lineBuf[:0]
+		if line != "" {
+			c.handlers.OnStderrLine(line)
+		}
+	}
 	for {
 		n, err := c.stderr.Read(buf)
 		if n > 0 {
+			chunk := buf[:n]
 			c.stderrMu.Lock()
-			c.stderrBuf.Write(buf[:n])
+			c.stderrBuf.Write(chunk)
 			if c.stderrBuf.Len() > maxStderrTailSize {
 				excess := c.stderrBuf.Len() - maxStderrTailSize
 				c.stderrBuf.Next(excess)
 			}
 			c.stderrMu.Unlock()
+
+			if c.handlers.OnStderrLine != nil {
+				for _, b := range chunk {
+					if b == '\n' || b == '\r' {
+						emitLine()
+						continue
+					}
+					if len(lineBuf) < maxStderrLineBytes {
+						lineBuf = append(lineBuf, b)
+					}
+				}
+			}
 		}
 		if err != nil {
+			emitLine()
 			return
 		}
 	}
@@ -214,7 +627,7 @@ func (c *jsonrpcConn) readStdoutLoop() {
 		if !oversized && len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 && trimmed[0] == '{' {
-				c.handleIncomingLine(trimmed)
+				c.handleIncomingLine(trimmed, false)
 			}
 		}
 		if err != nil {
@@ -226,6 +639,7 @@ func (c *jsonrpcConn) readStdoutLoop() {
 	}
 
 	waitErr := c.cmd.Wait()
+	_ = c.pg.Close()
 	finalErr := waitErr
 	if finalErr == nil {
 		finalErr = readErr
@@ -238,14 +652,7 @@ func (c *jsonrpcConn) readStdoutLoop() {
 	c.exitErr = finalErr
 	c.exitMu.Unlock()
 
-	c.cancel()
-	c.failAllPending()
-	c.reqWG.Wait()
-	close(c.done)
-
-	if c.handlers.OnExit != nil {
-		c.handlers.OnExit(c, finalErr)
-	}
+	c.finishRemote(finalErr, true)
 }
 
 func readLineLimited(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
@@ -284,10 +691,38 @@ func hasNonNullID(raw json.RawMessage) bool {
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
-func (c *jsonrpcConn) handleIncomingLine(line []byte) {
+func canonicalJSONID(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			if norm, err := json.Marshal(s); err == nil {
+				return string(norm)
+			}
+		}
+	}
+	if trimmed[0] != '"' {
+		if n, err := strconv.ParseInt(string(trimmed), 10, 64); err == nil {
+			return strconv.FormatInt(n, 10)
+		}
+	}
+	var compacted bytes.Buffer
+	if err := json.Compact(&compacted, trimmed); err == nil {
+		return compacted.String()
+	}
+	return string(trimmed)
+}
+
+func (c *jsonrpcConn) handleIncomingLine(line []byte, waitReady bool) bool {
+	if c.detached.Load() || c.isDone() {
+		return false
+	}
 	var env rpcEnvelope
 	if err := json.Unmarshal(line, &env); err != nil {
-		return
+		return !c.detached.Load() && !c.isDone()
 	}
 
 	hasID := hasNonNullID(env.ID)
@@ -297,27 +732,79 @@ func (c *jsonrpcConn) handleIncomingLine(line []byte) {
 	case hasMethod && hasID:
 		// Server-initiated request: run asynchronously so blocking approvals never stall stdout reads.
 		reqID := append(json.RawMessage(nil), env.ID...)
+		reqKey := canonicalJSONID(reqID)
 		method := env.Method
 		params := append(json.RawMessage(nil), env.Params...)
+		c.pendingMu.Lock()
+		if c.closed || c.detached.Load() {
+			c.pendingMu.Unlock()
+			return false
+		}
+		if reqKey != "" {
+			if _, dup := c.activeServerReqs[reqKey]; dup {
+				c.pendingMu.Unlock()
+				return true
+			}
+			c.activeServerReqs[reqKey] = struct{}{}
+		}
 		c.reqWG.Add(1)
+		c.pendingMu.Unlock()
+
+		var readyCh chan struct{}
+		var markReady func()
+		if waitReady {
+			readyCh = make(chan struct{})
+			var readyOnce sync.Once
+			markReady = func() {
+				readyOnce.Do(func() {
+					close(readyCh)
+				})
+			}
+		}
+
 		go func() {
-			defer c.reqWG.Done()
-			c.handleServerRequest(reqID, method, params)
+			defer func() {
+				if markReady != nil {
+					markReady()
+				}
+				if reqKey != "" {
+					c.pendingMu.Lock()
+					delete(c.activeServerReqs, reqKey)
+					c.pendingMu.Unlock()
+				}
+				c.reqWG.Done()
+			}()
+			c.handleServerRequest(reqID, method, params, markReady)
 		}()
+		if waitReady {
+			select {
+			case <-readyCh:
+			case <-c.done:
+			}
+		}
+		return !c.detached.Load()
 
 	case hasMethod && !hasID:
 		// Notification.
+		if c.detached.Load() {
+			return false
+		}
 		if c.handlers.OnNotification != nil {
 			c.handlers.OnNotification(env.Method, env.Params)
 		}
+		return !c.detached.Load() && !c.isDone()
 
 	case !hasMethod && hasID:
 		// Response to an earlier client Call.
 		var id int64
 		if err := json.Unmarshal(env.ID, &id); err != nil {
-			return
+			return !c.detached.Load() && !c.isDone()
 		}
 		c.pendingMu.Lock()
+		if c.closed || c.detached.Load() {
+			c.pendingMu.Unlock()
+			return false
+		}
 		pc, ok := c.pending[id]
 		if ok {
 			delete(c.pending, id)
@@ -329,15 +816,63 @@ func (c *jsonrpcConn) handleIncomingLine(line []byte) {
 			default:
 			}
 		}
+		return !c.detached.Load() && !c.isDone()
+	}
+	return !c.detached.Load() && !c.isDone()
+}
+
+type serverRequestIDContextKey struct{}
+
+func withServerRequestID(ctx context.Context, rawID json.RawMessage) context.Context {
+	if len(rawID) == 0 {
+		return ctx
+	}
+	cp := append(json.RawMessage(nil), rawID...)
+	return context.WithValue(ctx, serverRequestIDContextKey{}, cp)
+}
+
+func serverRequestIDFromContext(ctx context.Context) json.RawMessage {
+	if ctx == nil {
+		return nil
+	}
+	raw, _ := ctx.Value(serverRequestIDContextKey{}).(json.RawMessage)
+	if len(raw) == 0 {
+		return nil
+	}
+	return append(json.RawMessage(nil), raw...)
+}
+
+type serverRequestReadyContextKey struct{}
+
+func withServerRequestReady(ctx context.Context, ready func()) context.Context {
+	if ready == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, serverRequestReadyContextKey{}, ready)
+}
+
+func signalServerRequestReady(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if ready, ok := ctx.Value(serverRequestReadyContextKey{}).(func()); ok && ready != nil {
+		ready()
 	}
 }
 
-func (c *jsonrpcConn) handleServerRequest(rawID json.RawMessage, method string, params json.RawMessage) {
+func (c *jsonrpcConn) handleServerRequest(rawID json.RawMessage, method string, params json.RawMessage, markReady func()) {
+	if c.detached.Load() {
+		return
+	}
 	if c.handlers.OnRequest == nil {
 		_ = c.writeErrorResponse(rawID, -32601, "method not found: "+method)
 		return
 	}
-	res, err := c.handlers.OnRequest(c.ctx, method, params)
+	reqCtx := withServerRequestReady(withServerRequestID(c.ctx, rawID), markReady)
+	res, err := c.handlers.OnRequest(reqCtx, method, params)
+	if c.detached.Load() {
+		return
+	}
 	if err != nil {
 		if errors.Is(err, ErrRPCMethodNotFound) {
 			_ = c.writeErrorResponse(rawID, -32601, "method not found: "+method)
@@ -388,9 +923,20 @@ func (c *jsonrpcConn) writeErrorResponse(rawID json.RawMessage, code int, msg st
 }
 
 func (c *jsonrpcConn) writeJSONLine(v any) error {
+	if c.detached.Load() {
+		return fmt.Errorf("jsonrpc connection detached")
+	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
+	}
+	if c.brokerClient != nil {
+		select {
+		case <-c.done:
+			return fmt.Errorf("jsonrpc connection closed")
+		default:
+		}
+		return c.brokerClient.SendStdin(c.brokerProcID, b)
 	}
 	b = append(b, '\n')
 	c.writeMu.Lock()
@@ -403,21 +949,31 @@ func (c *jsonrpcConn) writeJSONLine(v any) error {
 
 // Call sends a JSON-RPC request and waits for the matching response or ctx cancellation.
 func (c *jsonrpcConn) Call(ctx context.Context, method string, params any, out any) error {
-	id := c.nextID.Add(1)
+	return c.CallWithID(ctx, c.NextID(), method, params, out)
+}
+
+// sendRequestWithID registers a pending call for id and synchronously writes the JSON-RPC
+// request line, returning the response channel and cleanup callback.
+func (c *jsonrpcConn) sendRequestWithID(id int64, method string, params any) (<-chan rpcEnvelope, func(), error) {
 	pc := &pendingCall{ch: make(chan rpcEnvelope, 1)}
 
 	c.pendingMu.Lock()
 	if c.closed {
 		c.pendingMu.Unlock()
-		return fmt.Errorf("jsonrpc connection closed")
+		return nil, nil, fmt.Errorf("jsonrpc connection closed")
 	}
 	c.pending[id] = pc
 	c.pendingMu.Unlock()
 
+	var once sync.Once
 	cleanup := func() {
-		c.pendingMu.Lock()
-		delete(c.pending, id)
-		c.pendingMu.Unlock()
+		once.Do(func() {
+			c.pendingMu.Lock()
+			if cur, ok := c.pending[id]; ok && cur == pc {
+				delete(c.pending, id)
+			}
+			c.pendingMu.Unlock()
+		})
 	}
 
 	req := struct {
@@ -433,11 +989,26 @@ func (c *jsonrpcConn) Call(ctx context.Context, method string, params any, out a
 	}
 	if err := c.writeJSONLine(req); err != nil {
 		cleanup()
-		return fmt.Errorf("write %s: %w", method, err)
+		return nil, nil, fmt.Errorf("write %s: %w", method, err)
 	}
+	return pc.ch, cleanup, nil
+}
 
+// CallWithID sends a JSON-RPC request using an explicit caller-allocated id and waits for the matching response.
+func (c *jsonrpcConn) CallWithID(ctx context.Context, id int64, method string, params any, out any) error {
+	ch, cleanup, err := c.sendRequestWithID(id, method, params)
+	if err != nil {
+		return err
+	}
+	return c.waitResponse(ctx, method, ch, cleanup, out)
+}
+
+func (c *jsonrpcConn) waitResponse(ctx context.Context, method string, ch <-chan rpcEnvelope, cleanup func(), out any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	select {
-	case env, ok := <-pc.ch:
+	case env, ok := <-ch:
 		if !ok {
 			if tail := c.StderrTail(); tail != "" {
 				return fmt.Errorf("%s failed: process exited (%s)", method, tail)
@@ -489,8 +1060,36 @@ func (c *jsonrpcConn) failAllPending() {
 	c.pendingMu.Unlock()
 }
 
-// Close terminates the child process group gracefully (stdin close -> SIGINT -> SIGTERM -> SIGKILL).
+// Close terminates the child process group gracefully (stdin close -> SIGINT -> SIGTERM -> SIGKILL),
+// or asks the detached runtime broker to kill the managed process when broker-backed.
 func (c *jsonrpcConn) Close(ctx context.Context) error {
+	if c.brokerClient != nil {
+		if c.detached.Load() {
+			return nil
+		}
+		select {
+		case <-c.done:
+			return nil
+		default:
+		}
+		var killErr error
+		c.closeOnce.Do(func() {
+			c.cancel()
+			killCtx := ctx
+			var cancel context.CancelFunc
+			if killCtx == nil {
+				killCtx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+			} else if _, hasDeadline := killCtx.Deadline(); !hasDeadline {
+				killCtx, cancel = context.WithTimeout(killCtx, 5*time.Second)
+				defer cancel()
+			}
+			killErr = c.brokerClient.KillProc(killCtx, c.brokerProcID)
+			c.finishRemote(io.EOF, true)
+		})
+		return killErr
+	}
+
 	c.closeOnce.Do(func() {
 		c.cancel()
 		c.writeMu.Lock()
@@ -511,20 +1110,20 @@ func (c *jsonrpcConn) Close(ctx context.Context) error {
 		if waitGrace(800 * time.Millisecond) {
 			return
 		}
-		if c.pid > 0 {
-			_ = syscall.Kill(-c.pid, syscall.SIGINT)
+		if c.pg != nil {
+			_ = c.pg.Interrupt()
 		}
 		if waitGrace(1500 * time.Millisecond) {
 			return
 		}
-		if c.pid > 0 {
-			_ = syscall.Kill(-c.pid, syscall.SIGTERM)
+		if c.pg != nil {
+			_ = c.pg.Terminate()
 		}
 		if waitGrace(1500 * time.Millisecond) {
 			return
 		}
-		if c.pid > 0 {
-			_ = syscall.Kill(-c.pid, syscall.SIGKILL)
+		if c.pg != nil {
+			_ = c.pg.Kill()
 		}
 		killTimer := time.NewTimer(2 * time.Second)
 		defer killTimer.Stop()

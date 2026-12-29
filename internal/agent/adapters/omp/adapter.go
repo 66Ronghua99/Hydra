@@ -1,34 +1,46 @@
 package omp
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/adapters"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 )
 
 const runningStaleWindow = 5 * time.Minute
 
 var (
-	_ adapters.AgentAdapter   = (*Adapter)(nil)
-	_ adapters.WatchDirFilter = (*Adapter)(nil)
+	_ adapters.AgentAdapter     = (*Adapter)(nil)
+	_ adapters.WatchDirFilter   = (*Adapter)(nil)
+	_ adapters.MetadataParser   = (*Adapter)(nil)
+	_ adapters.CacheInvalidator = (*Adapter)(nil)
 )
 
 type Adapter struct {
-	sessionsRoot string
-	binary       string
-	nowFunc      func() time.Time
+	sessionsRoot   string
+	binary         string
+	nowFunc        func() time.Time
+	cache          adapters.FileParseCache[*cachedSession]
+	parseCount     atomic.Int64
+	fullParseCount atomic.Int64
+	tailParseCount atomic.Int64
+}
+
+// InvalidateCaches drops all cached parsed OMP session entries.
+func (a *Adapter) InvalidateCaches() {
+	if a == nil {
+		return
+	}
+	a.cache.Clear()
 }
 
 func New(sessionsRoot, binary string) *Adapter {
@@ -58,27 +70,50 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 	}
 	if _, err := os.Stat(a.sessionsRoot); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			a.cache.Clear()
 			return nil, nil
 		}
 		return nil, err
 	}
 
+	seenPaths := make(map[string]struct{})
+	pathMatcher := adapters.NewAllowedPathMatcher(ctx, allowedRoots)
+	walkIncomplete := false
 	var out []adapters.SessionRecord
 	walkErr := filepath.WalkDir(a.sessionsRoot, func(path string, d fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
-		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".jsonl") {
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				walkIncomplete = true
+			}
 			return nil
 		}
-		if !adapters.IsUnderAnyRoot(path, []string{a.sessionsRoot}) {
+		if d == nil || d.IsDir() || !strings.HasSuffix(path, ".jsonl") {
 			return nil
 		}
-		rec, perr := a.ParseSessionFile(path)
+		if d.Type()&os.ModeSymlink != 0 {
+			if !adapters.IsUnderAnyRoot(path, []string{a.sessionsRoot}) {
+				a.cache.Delete(filepath.Clean(path))
+				return nil
+			}
+		} else if !d.Type().IsRegular() {
+			a.cache.Delete(filepath.Clean(path))
+			return nil
+		}
+		var statInfo os.FileInfo
+		if d.Type()&os.ModeSymlink == 0 {
+			statInfo, _ = d.Info()
+		}
+		rec, perr := a.parseSessionFileWithStat(path, statInfo, false)
+		if !errors.Is(perr, os.ErrNotExist) && !errors.Is(perr, os.ErrPermission) {
+			seenPaths[filepath.Clean(path)] = struct{}{}
+		}
 		if perr != nil || rec == nil || strings.TrimSpace(rec.SessionID) == "" {
 			return nil
 		}
-		if !adapters.IsProjectPathAllowed(rec.ProjectPath, allowedRoots) {
+		if !pathMatcher.Allowed(rec.ProjectPath) {
 			return nil
 		}
 		out = append(out, *rec)
@@ -87,213 +122,34 @@ func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapte
 	if walkErr != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	if ctx.Err() == nil && walkErr == nil && !walkIncomplete {
+		a.cache.Prune(seenPaths)
+	}
 	return out, nil
 }
 
-func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, error) {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
+func (a *Adapter) applyStatus(rec *adapters.SessionRecord, entry *cachedSession) {
+	rec.Status = "idle"
+	rec.LastError = ""
+	rec.LastErrorAt = 0
 
-	info, _ := f.Stat()
-	rec := &adapters.SessionRecord{
-		AgentType: "omp",
-		FilePath:  filePath,
-		Status:    "idle",
-	}
-	if info != nil {
-		rec.UpdatedAt = info.ModTime().Unix()
-	}
-
-	reader := bufio.NewReaderSize(f, 64*1024)
-	var seq int64
-	hasOpenTurn := false
-	for {
-		rawLine, oversized, readErr := adapters.ReadLineCapped(reader, adapters.MaxJSONLLineBytes)
-		if !oversized && len(rawLine) > 0 {
-			line := strings.TrimSpace(string(rawLine))
-			if line != "" {
-				parseOMPLine(line, rec, &seq, &hasOpenTurn)
-			}
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return rec, readErr
-		}
-	}
 	now := time.Now()
 	if a.nowFunc != nil {
 		now = a.nowFunc()
 	}
-	if hasOpenTurn && !rec.IsAutomated && info != nil && now.Sub(info.ModTime()) <= runningStaleWindow {
+	if entry.hasOpenTurn && !rec.IsAutomated && entry.hasModTime && now.Sub(entry.modTime) <= runningStaleWindow {
 		rec.Status = "running"
-	} else {
-		rec.Status = "idle"
+	} else if entry.hasUnrecoveredErr {
+		rec.Status = "error"
+		rec.LastError = entry.lastErr
+		rec.LastErrorAt = entry.lastErrAt
 	}
-	return rec, nil
-}
-
-func parseOMPLine(line string, rec *adapters.SessionRecord, seq *int64, hasOpenTurn *bool) {
-	var row struct {
-		Type      string          `json:"type"`
-		ID        string          `json:"id"`
-		CWD       string          `json:"cwd"`
-		Title     string          `json:"title"`
-		Timestamp json.RawMessage `json:"timestamp"`
-		Message   json.RawMessage `json:"message"`
-	}
-	if json.Unmarshal([]byte(line), &row) != nil {
-		return
-	}
-
-	switch row.Type {
-	case "session":
-		if row.ID != "" {
-			rec.SessionID = row.ID
-		}
-		if row.CWD != "" {
-			rec.ProjectPath = row.CWD
-		}
-	case "title":
-		if row.Title != "" {
-			rec.Title = row.Title
-		}
-	case "message":
-		var msg struct {
-			Role       string          `json:"role"`
-			StopReason string          `json:"stopReason"`
-			Content    json.RawMessage `json:"content"`
-		}
-		if json.Unmarshal(row.Message, &msg) != nil {
-			return
-		}
-		if msg.Role == "toolResult" || msg.Role == "bashExecution" {
-			*hasOpenTurn = true
-			return // strips toolResult, bashExecution, system, etc.
-		}
-		if msg.Role != "user" && msg.Role != "assistant" {
-			return // strips system, etc.
-		}
-		text, hasToolCall := inspectOMPContent(msg.Content, msg.Role == "user")
-		if msg.Role == "assistant" {
-			stopReason := strings.ToLower(strings.TrimSpace(msg.StopReason))
-			switch stopReason {
-			case "tooluse", "tool_use":
-				*hasOpenTurn = true
-			case "stop", "end_turn", "aborted", "error", "length":
-				*hasOpenTurn = false
-			default:
-				*hasOpenTurn = hasToolCall || text == ""
-			}
-		} else if text != "" {
-			*hasOpenTurn = true
-		}
-		if text == "" {
-			return
-		}
-		*seq++
-		ts := parseTimestamp(row.Timestamp, rec.UpdatedAt)
-		rec.Messages = append(rec.Messages, protocol.ContentMessage{
-			Seq:       *seq,
-			Role:      msg.Role,
-			Markdown:  text,
-			Timestamp: ts,
-			Origin:    "local",
-		})
-		if msg.Role == "user" {
-			rec.LatestUserSeq = *seq
-			if rec.Title == "" {
-				rec.Title = adapters.TruncatePreview(text, 60)
-			}
-		} else {
-			rec.LatestAssistantSeq = *seq
-			rec.LatestAssistantMarkdown = text
-		}
-	}
-}
-
-func parseTimestamp(raw json.RawMessage, fallback int64) int64 {
-	if len(raw) == 0 {
-		return fallback
-	}
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(s)); err == nil {
-			return t.Unix()
-		}
-	}
-	var n float64
-	if json.Unmarshal(raw, &n) == nil {
-		ts := int64(n)
-		for ts > 1_000_000_000_000 {
-			ts /= 1000
-		}
-		if ts > 0 {
-			return ts
-		}
-	}
-	return fallback
-}
-
-func isInjectedOMPUserBlock(text string) bool {
-	trimmed := strings.TrimSpace(text)
-	for _, prefix := range []string{"<system-reminder>", "<environment_context>"} {
-		if strings.HasPrefix(trimmed, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-func inspectOMPContent(raw json.RawMessage, filterUserInjections bool) (string, bool) {
-	var str string
-	if json.Unmarshal(raw, &str) == nil {
-		str = strings.TrimSpace(str)
-		if filterUserInjections && isInjectedOMPUserBlock(str) {
-			return "", false
-		}
-		return str, false
-	}
-	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
-	if json.Unmarshal(raw, &blocks) != nil {
-		return "", false
-	}
-	var parts []string
-	hasToolCall := false
-	imageCount := 0
-	for _, b := range blocks {
-		switch b.Type {
-		case "text":
-			t := strings.TrimSpace(b.Text)
-			if t != "" && (!filterUserInjections || !isInjectedOMPUserBlock(t)) {
-				parts = append(parts, t)
-			}
-		case "image", "input_image":
-			if filterUserInjections {
-				imageCount++
-			}
-		case "toolCall", "tool_use":
-			hasToolCall = true
-		}
-	}
-	joined := strings.TrimSpace(strings.Join(parts, "\n\n"))
-	if filterUserInjections {
-		joined = adapters.AppendImageMarker(joined, imageCount)
-	}
-	return joined, hasToolCall
 }
 
 func (a *Adapter) approvalMode(opts adapters.PromptOptions) string {
-	perm := strings.TrimSpace(opts.PermissionMode)
+	perm := strings.ToLower(strings.TrimSpace(opts.PermissionMode))
 	if perm == "" {
-		perm = strings.TrimSpace(opts.Policy.DefaultPermission)
+		perm = strings.ToLower(strings.TrimSpace(opts.Policy.DefaultPermission))
 	}
 	if perm == "full-access" && opts.Policy.AllowFullAccess {
 		return "yolo"
@@ -331,7 +187,13 @@ func (a *Adapter) RunFollowUp(ctx context.Context, rec adapters.SessionRecord, p
 		bin = opts.Policy.BinaryPath
 	}
 	args := []string{"-p", "--mode=json", "--approval-mode=" + a.approvalMode(opts), "-r", rec.SessionID, "--cwd=" + rec.ProjectPath, "--", prompt}
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd, err := procutil.PrepareCommandContext(ctx, bin, args, procutil.LaunchOptions{
+		AgentType:        a.Name(),
+		AllowCmdFallback: false,
+	})
+	if err != nil {
+		return nil, err
+	}
 	cmd.Dir = rec.ProjectPath
 	return cmd, nil
 }
@@ -348,7 +210,13 @@ func (a *Adapter) RunNewSession(ctx context.Context, projectPath, prompt string,
 		bin = opts.Policy.BinaryPath
 	}
 	args := []string{"-p", "--mode=json", "--approval-mode=" + a.approvalMode(opts), "--cwd=" + projectPath, "--", prompt}
-	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd, err := procutil.PrepareCommandContext(ctx, bin, args, procutil.LaunchOptions{
+		AgentType:        a.Name(),
+		AllowCmdFallback: false,
+	})
+	if err != nil {
+		return nil, err
+	}
 	cmd.Dir = projectPath
 	return cmd, nil
 }

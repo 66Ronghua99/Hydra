@@ -1,0 +1,23 @@
+package main
+
+import (
+	"path/filepath"
+	"testing"
+)
+
+func TestDefaultSockPathPrecedence(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("HYDRA_SOCK", "")
+
+	wantHydra := filepath.Join(home, ".hydra", "run", "control.sock")
+	if got := defaultSockPath(); got != wantHydra {
+		t.Fatalf("defaultSockPath() = %q, want %q", got, wantHydra)
+	}
+
+	// HYDRA_SOCK overrides the default socket path.
+	t.Setenv("HYDRA_SOCK", "/tmp/hydra.sock")
+	if got := defaultSockPath(); got != "/tmp/hydra.sock" {
+		t.Fatalf("HYDRA_SOCK override = %q, want /tmp/hydra.sock", got)
+	}
+}

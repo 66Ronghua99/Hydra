@@ -1,0 +1,44 @@
+name: Setup Hydra Workspace
+description: Install Go, pnpm 10, Node.js 22, and optionally workspace JS dependencies.
+
+inputs:
+  setup-go:
+    description: Set up Go from go.mod
+    required: false
+    default: "true"
+  setup-node:
+    description: Set up pnpm 10 and Node.js 22
+    required: false
+    default: "true"
+  install-deps:
+    description: Run pnpm install --frozen-lockfile
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Go
+      if: inputs.setup-go == 'true'
+      uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+        cache: true
+
+    - name: Set up pnpm
+      if: inputs.setup-node == 'true'
+      uses: pnpm/action-setup@v4
+      with:
+        version: 10
+
+    - name: Set up Node.js
+      if: inputs.setup-node == 'true'
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+        cache: pnpm
+
+    - name: Install workspace dependencies
+      if: inputs.setup-node == 'true' && inputs.install-deps == 'true'
+      shell: bash
+      run: pnpm install --frozen-lockfile

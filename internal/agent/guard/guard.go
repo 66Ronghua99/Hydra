@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 const (
@@ -21,19 +24,25 @@ const (
 	MaxNonceEntries = 10000
 )
 
+var effortPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+
 type Guard struct {
-	mu           sync.Mutex
-	auditMu      sync.Mutex
-	machineID    string
-	ownerPub     ed25519.PublicKey
-	mode         string
-	onModeChange func(mode string) error
-	enabledCLIs  map[string]bool
-	cliPolicies  map[string]config.CLIPolicy
-	allowedRoots []string
-	nonces       map[string]int64
-	maxNonces    int
-	auditPath    string
+	mu              sync.Mutex
+	modeOpMu        sync.Mutex
+	auditMu         sync.Mutex
+	machineID       string
+	ownerPub        ed25519.PublicKey
+	mode            string
+	onModeChange    func(mode string) error
+	afterModeChange func(mode string)
+	enabledCLIs     map[string]bool
+	cliPolicies     map[string]config.CLIPolicy
+	fsPolicy        *fspolicy.Policy
+	homeDir         string
+	worktreeDir     string
+	nonces          map[string]int64
+	maxNonces       int
+	auditPath       string
 }
 
 func New(cfg *config.Config, auditPath string) (*Guard, error) {
@@ -71,66 +80,33 @@ func New(cfg *config.Config, auditPath string) (*Guard, error) {
 		}
 	}
 
-	roots := make([]string, 0, len(cfg.AllowedRoots))
-	seenRoots := make(map[string]struct{}, len(cfg.AllowedRoots))
-	for _, r := range cfg.AllowedRoots {
-		resolved, err := resolveRootPath(r)
-		if err != nil {
-			continue
-		}
-		if _, dup := seenRoots[resolved]; dup {
-			continue
-		}
-		seenRoots[resolved] = struct{}{}
-		roots = append(roots, resolved)
+	homeDir, _ := os.UserHomeDir()
+	var worktreeDir string
+	if strings.TrimSpace(auditPath) != "" {
+		worktreeDir = filepath.Join(filepath.Dir(auditPath), "worktrees")
+	} else {
+		worktreeDir = filepath.Join(config.DefaultConfigDir(), "worktrees")
 	}
+	policy := fspolicy.New(fspolicy.Options{
+		AllowedRoots:    cfg.AllowedRoots,
+		SecretDenyGlobs: cfg.SecretDenyGlobs,
+		HomeDir:         homeDir,
+		WorktreeDir:     worktreeDir,
+	})
 
 	return &Guard{
-		machineID:    machineID,
-		ownerPub:     pub,
-		mode:         mode,
-		enabledCLIs:  clis,
-		cliPolicies:  policies,
-		allowedRoots: roots,
-		nonces:       make(map[string]int64),
-		maxNonces:    MaxNonceEntries,
-		auditPath:    auditPath,
+		machineID:   machineID,
+		ownerPub:    pub,
+		mode:        mode,
+		enabledCLIs: clis,
+		cliPolicies: policies,
+		fsPolicy:    policy,
+		homeDir:     homeDir,
+		worktreeDir: worktreeDir,
+		nonces:      make(map[string]int64),
+		maxNonces:   MaxNonceEntries,
+		auditPath:   auditPath,
 	}, nil
-}
-
-func resolveRootPath(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", fmt.Errorf("empty root path")
-	}
-	abs, err := filepath.Abs(trimmed)
-	if err != nil {
-		return "", err
-	}
-	abs = filepath.Clean(abs)
-	if eval, err := filepath.EvalSymlinks(abs); err == nil {
-		return filepath.Clean(eval), nil
-	}
-	// Resolve deepest existing ancestor so symlinked prefixes (e.g. /var -> /private/var)
-	// still normalize cleanly if the root directory is created later.
-	cur := abs
-	var tail []string
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return abs, nil
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-		if eval, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := make([]string, 0, len(tail)+1)
-			parts = append(parts, eval)
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
-			}
-			return filepath.Clean(filepath.Join(parts...)), nil
-		}
-	}
 }
 
 func (g *Guard) Mode() string {
@@ -147,35 +123,116 @@ func (g *Guard) SetOnModeChange(fn func(mode string) error) {
 	g.mu.Unlock()
 }
 
+// SetAfterModeChange registers an optional post-commit callback invoked
+// synchronously by SetMode AFTER g.mode is updated and g.mu is released.
+// Concurrent SetMode calls are serialized so post-commit notifications always
+// execute in the exact order mode transitions were committed.
+func (g *Guard) SetAfterModeChange(fn func(mode string)) {
+	g.mu.Lock()
+	g.afterModeChange = fn
+	g.mu.Unlock()
+}
+
 func (g *Guard) SetMode(mode string) error {
 	if mode != config.ModeControl && mode != config.ModeReadOnly {
 		return fmt.Errorf("invalid mode %q", mode)
 	}
+	g.modeOpMu.Lock()
+	defer g.modeOpMu.Unlock()
+
 	g.mu.Lock()
-	if g.onModeChange != nil {
-		if err := g.onModeChange(mode); err != nil {
-			g.mu.Unlock()
+	onChange := g.onModeChange
+	g.mu.Unlock()
+
+	// Invoke persistence callback WITHOUT holding g.mu (g.modeOpMu already
+	// serializes all SetMode calls). This maintains a strict acyclic lock order
+	// (modeOpMu -> cfgMgr.mu -> g.mu) and avoids blocking VerifyWrite during I/O.
+	if onChange != nil {
+		if err := onChange(mode); err != nil {
 			g.RecordAudit("set_machine_mode", "failed", "mode="+mode)
 			return fmt.Errorf("persist mode %q: %w", mode, err)
 		}
 	}
+
+	g.mu.Lock()
 	g.mode = mode
+	afterFn := g.afterModeChange
 	g.mu.Unlock()
+
 	g.RecordAudit("set_machine_mode", "ok", "mode="+mode)
+	if afterFn != nil {
+		afterFn(mode)
+	}
 	return nil
+}
+
+// ApplyConfig atomically hot-reloads enabled_clis, cli_policies, and fsPolicy
+// (allowed_roots + secret_deny_globs) without disturbing active sessions or nonce state.
+func (g *Guard) ApplyConfig(next *config.Config) {
+	if g == nil || next == nil {
+		return
+	}
+	clis := make(map[string]bool, len(next.EnabledCLIs))
+	for _, c := range next.EnabledCLIs {
+		c = strings.TrimSpace(c)
+		if c != "" {
+			clis[c] = true
+		}
+	}
+	policies := make(map[string]config.CLIPolicy, len(next.CLIPolicies))
+	for k, v := range next.CLIPolicies {
+		k = strings.TrimSpace(k)
+		if k != "" {
+			cp := v
+			if v.AllowedModels != nil {
+				cp.AllowedModels = append([]string(nil), v.AllowedModels...)
+			}
+			policies[k] = cp
+		}
+	}
+	policy := fspolicy.New(fspolicy.Options{
+		AllowedRoots:    next.AllowedRoots,
+		SecretDenyGlobs: next.SecretDenyGlobs,
+		HomeDir:         g.homeDir,
+		WorktreeDir:     g.worktreeDir,
+	})
+
+	g.mu.Lock()
+	g.enabledCLIs = clis
+	g.cliPolicies = policies
+	g.fsPolicy = policy
+	g.mu.Unlock()
+}
+
+// FSPolicy returns the unified filesystem policy constructed for this Guard.
+func (g *Guard) FSPolicy() *fspolicy.Policy {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	p := g.fsPolicy
+	g.mu.Unlock()
+	return p
 }
 
 // AllowedRoots returns a defensive copy of the resolved workspace allowlist roots.
 func (g *Guard) AllowedRoots() []string {
-	out := make([]string, len(g.allowedRoots))
-	copy(out, g.allowedRoots)
-	return out
+	p := g.FSPolicy()
+	if p == nil {
+		return nil
+	}
+	return p.AllowedRoots()
 }
 
 // AllowFullAccess reports whether the configured CLI policy explicitly permits
 // full-access permission mode for agentType.
 func (g *Guard) AllowFullAccess(agentType string) bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
 	p, ok := g.cliPolicies[agentType]
+	g.mu.Unlock()
 	return ok && p.AllowFullAccess
 }
 
@@ -189,11 +246,17 @@ func (g *Guard) ValidateModel(agentType, model string) *protocol.RPCError {
 	if strings.ContainsAny(model, "\x00\r\n") || len(model) > 256 {
 		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid model identifier"}
 	}
+	g.mu.Lock()
 	p, ok := g.cliPolicies[agentType]
-	if !ok || len(p.AllowedModels) == 0 {
+	var allowedModels []string
+	if ok && len(p.AllowedModels) > 0 {
+		allowedModels = append([]string(nil), p.AllowedModels...)
+	}
+	g.mu.Unlock()
+	if !ok || len(allowedModels) == 0 {
 		return nil
 	}
-	for _, allowed := range p.AllowedModels {
+	for _, allowed := range allowedModels {
 		if strings.TrimSpace(allowed) == model {
 			return nil
 		}
@@ -201,8 +264,137 @@ func (g *Guard) ValidateModel(agentType, model string) *protocol.RPCError {
 	return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "model not in local allowed_models policy: " + model}
 }
 
+// ValidateEffort verifies that effort (when non-empty) is a safe, bounded
+// identifier matching ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$ (max 64 bytes, no
+// control characters, whitespace, quotes, or path/shell metacharacters).
+// It intentionally avoids a hardcoded enum so CLI-specific levels such as
+// none, minimal, max, ultra, or auto remain valid.
+func ValidateEffort(effort string) *protocol.RPCError {
+	if effort == "" {
+		return nil
+	}
+	if len(effort) > 64 || !effortPattern.MatchString(effort) {
+		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid effort identifier"}
+	}
+	return nil
+}
+
+// ValidateEffort delegates to the package-level ValidateEffort guard check.
+func (g *Guard) ValidateEffort(effort string) *protocol.RPCError {
+	return ValidateEffort(effort)
+}
+
+// PromptConfig carries optional per-session / per-prompt runtime overrides
+// validated against local CLI policy rules.
+type PromptConfig struct {
+	PermissionMode *string
+	Model          *string
+	Effort         *string
+	AgentMode      *string
+}
+
+// ValidatePromptConfig validates optional permission_mode, model, effort, and
+// agent_mode overrides against a single CLI's local policy.
+func ValidatePromptConfig(agentType string, policy config.CLIPolicy, cfg PromptConfig) *protocol.RPCError {
+	effectivePM := ""
+	if cfg.PermissionMode != nil {
+		pm := strings.ToLower(strings.TrimSpace(*cfg.PermissionMode))
+		if pm != "" && !protocol.IsValidPermissionMode(pm) {
+			return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid permission_mode: " + pm}
+		}
+		if pm == protocol.PermissionModeFullAccess && !policy.AllowFullAccess {
+			return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "full-access permission mode is disabled by local machine policy"}
+		}
+		effectivePM = pm
+	}
+	if cfg.Model != nil {
+		model := strings.TrimSpace(*cfg.Model)
+		if model != "" {
+			if strings.ContainsAny(model, "\x00\r\n") || len(model) > 256 {
+				return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid model identifier"}
+			}
+			if len(policy.AllowedModels) > 0 {
+				allowed := false
+				for _, am := range policy.AllowedModels {
+					if strings.TrimSpace(am) == model {
+						allowed = true
+						break
+					}
+				}
+				if !allowed {
+					return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "model not in local allowed_models policy: " + model}
+				}
+			}
+		}
+	}
+	if cfg.Effort != nil {
+		if rpcErr := ValidateEffort(*cfg.Effort); rpcErr != nil {
+			return rpcErr
+		}
+	}
+	if cfg.AgentMode != nil {
+		mode := strings.TrimSpace(*cfg.AgentMode)
+		if mode != "" {
+			if strings.ContainsAny(mode, "\x00\r\n") || len(mode) > 128 {
+				return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid agent_mode identifier"}
+			}
+			if effectivePM == protocol.PermissionModeReadOnly && clidesc.IsPrivilegedAgentMode(agentType, mode) {
+				return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "privileged agent_mode is not allowed with read-only permission_mode"}
+			}
+			if clidesc.IsPrivilegedAgentMode(agentType, mode) && !policy.AllowFullAccess {
+				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "auto-approval agent_mode is disabled by local machine policy"}
+			}
+		}
+	}
+	return nil
+}
+
+// ValidatePromptPolicyFromConfig validates machine read-only mode, CLI allowlist,
+// and per-CLI prompt overrides directly against a config snapshot when no Guard
+// instance is attached (e.g. unit tests).
+func ValidatePromptPolicyFromConfig(cfg *config.Config, agentType string, promptCfg PromptConfig) *protocol.RPCError {
+	var policy config.CLIPolicy
+	if cfg != nil {
+		if cfg.Mode == config.ModeReadOnly {
+			return &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}
+		}
+		if agentType != "" {
+			enabled := false
+			for _, c := range cfg.EnabledCLIs {
+				if strings.TrimSpace(c) == agentType {
+					enabled = true
+					break
+				}
+			}
+			if !enabled {
+				return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "cli not in allowlist: " + agentType}
+			}
+		}
+		policy = cfg.CLIPolicies[agentType]
+	}
+	return ValidatePromptConfig(agentType, policy, promptCfg)
+}
+
+// ValidatePromptPolicy re-verifies machine read-only mode, CLI/path allowlists,
+// and per-CLI prompt configuration overrides against the Guard's active config.
+func (g *Guard) ValidatePromptPolicy(agentType, projectPath string, promptCfg PromptConfig) *protocol.RPCError {
+	if g.Mode() == config.ModeReadOnly {
+		return &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}
+	}
+	if rpcErr := g.ValidateCLIAndPath(agentType, projectPath); rpcErr != nil {
+		return rpcErr
+	}
+	g.mu.Lock()
+	p := g.cliPolicies[agentType]
+	if len(p.AllowedModels) > 0 {
+		p.AllowedModels = append([]string(nil), p.AllowedModels...)
+	}
+	g.mu.Unlock()
+	return ValidatePromptConfig(agentType, p, promptCfg)
+}
+
 // ValidateAgentMode verifies that agentMode (when non-empty) is well-formed and does not
-// bypass allow_full_access=false by selecting an auto-approval CLI mode (e.g. "auto", "yolo").
+// bypass allow_full_access=false by selecting a privileged/auto-approval CLI mode.
 func (g *Guard) ValidateAgentMode(agentType, mode string) *protocol.RPCError {
 	mode = strings.TrimSpace(mode)
 	if mode == "" {
@@ -211,21 +403,10 @@ func (g *Guard) ValidateAgentMode(agentType, mode string) *protocol.RPCError {
 	if strings.ContainsAny(mode, "\x00\r\n") || len(mode) > 128 {
 		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "invalid agent_mode identifier"}
 	}
-	if IsFullAccessAgentMode(mode) && !g.AllowFullAccess(agentType) {
+	if clidesc.IsPrivilegedAgentMode(agentType, mode) && !g.AllowFullAccess(agentType) {
 		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "auto-approval agent_mode is disabled by local machine policy"}
 	}
 	return nil
-}
-
-// IsFullAccessAgentMode reports whether an agent workflow mode bypasses confirmation prompts.
-func IsFullAccessAgentMode(mode string) bool {
-	norm := strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.ToLower(strings.TrimSpace(mode)))
-	switch norm {
-	case "auto", "yolo", "bypass", "bypasspermissions", "fullaccess", "neverask":
-		return true
-	default:
-		return false
-	}
 }
 
 func (g *Guard) VerifyWrite(env protocol.SignedWriteEnvelope, now time.Time) *protocol.RPCError {
@@ -277,57 +458,48 @@ func (g *Guard) VerifyWrite(env protocol.SignedWriteEnvelope, now time.Time) *pr
 		g.RecordAudit(env.Action, "rejected", "machine_readonly")
 		return &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: "machine is in read-only kill-switch mode"}
 	}
-	g.RecordAudit(env.Action, "accepted", "req_id="+env.ReqID)
+	// Keep audit detail strictly redacted by default (especially for sensitive
+	// write actions such as submit_cli_login_code — never log raw payloads or codes).
+	detail := "req_id=" + env.ReqID
+	if env.Action == protocol.ActionSelfUpdate {
+		var req protocol.SelfUpdateRequest
+		if err := json.Unmarshal(env.Payload, &req); err == nil {
+			detail = fmt.Sprintf("req_id=%s channel=%s version=%s commit=%s sha256=%s",
+				env.ReqID,
+				strings.TrimSpace(req.Channel),
+				strings.TrimSpace(req.Version),
+				strings.TrimSpace(req.Commit),
+				strings.TrimSpace(req.SHA256),
+			)
+		}
+	}
+	g.RecordAudit(env.Action, "accepted", detail)
 	return nil
 }
 
 func (g *Guard) ValidateCLIAndPath(agentType, projectPath string) *protocol.RPCError {
-	if agentType != "" && !g.enabledCLIs[agentType] {
+	g.mu.Lock()
+	enabled := agentType == "" || g.enabledCLIs[agentType]
+	p := g.fsPolicy
+	g.mu.Unlock()
+	if !enabled {
 		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "cli not in allowlist: " + agentType}
 	}
 	if projectPath == "" {
 		return nil
 	}
-	if !g.IsPathAllowed(projectPath) {
+	if p == nil || !p.IsPathAllowed(projectPath) {
 		return &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "project path outside allowed_roots"}
 	}
 	return nil
 }
 
 func (g *Guard) IsPathAllowed(target string) bool {
-	trimmed := strings.TrimSpace(target)
-	if len(g.allowedRoots) == 0 || trimmed == "" || !filepath.IsAbs(trimmed) {
+	p := g.FSPolicy()
+	if p == nil {
 		return false
 	}
-	abs := filepath.Clean(trimmed)
-	if config.IsSensitivePath(abs) {
-		return false
-	}
-	resolved, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return false
-	}
-	resolved = filepath.Clean(resolved)
-	if config.IsSensitivePath(resolved) {
-		return false
-	}
-	for _, root := range g.allowedRoots {
-		if isWithinRoot(resolved, root) {
-			return true
-		}
-	}
-	return false
-}
-
-func isWithinRoot(resolved, root string) bool {
-	if resolved == root {
-		return true
-	}
-	sep := string(filepath.Separator)
-	if root == sep {
-		return strings.HasPrefix(resolved, sep)
-	}
-	return strings.HasPrefix(resolved, root+sep)
+	return p.IsPathAllowed(target)
 }
 
 func (g *Guard) RecordAudit(action, status, detail string) {

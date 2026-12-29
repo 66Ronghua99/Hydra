@@ -5,13 +5,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/store"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/store"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 type fakeDriver struct {
@@ -29,6 +30,8 @@ type fakeDriver struct {
 	canceled   []string
 	closed     []string
 	evictCalls int
+	openFn     func(ctx context.Context, req OpenSessionRequest) (*ActiveSessionSnapshot, error)
+	updateFn   func(ctx context.Context, sessionID string, patch ConfigPatch, policy config.CLIPolicy) (*protocol.SessionConfigState, error)
 }
 
 func newFakeDriver(agent string) *fakeDriver {
@@ -73,7 +76,10 @@ func (f *fakeDriver) ListCatalog(_ context.Context, _ config.CLIPolicy, projectP
 	return &cp, nil
 }
 
-func (f *fakeDriver) OpenSession(_ context.Context, req OpenSessionRequest) (*ActiveSessionSnapshot, error) {
+func (f *fakeDriver) OpenSession(ctx context.Context, req OpenSessionRequest) (*ActiveSessionSnapshot, error) {
+	if f.openFn != nil {
+		return f.openFn(ctx, req)
+	}
 	f.mu.Lock()
 	delay := f.openDelay
 	f.mu.Unlock()
@@ -111,7 +117,10 @@ func (f *fakeDriver) OpenSession(_ context.Context, req OpenSessionRequest) (*Ac
 	return &ActiveSessionSnapshot{SessionID: sid, Config: cfg, Commands: cloneSlashCommands(f.catalog.Commands)}, nil
 }
 
-func (f *fakeDriver) UpdateConfig(_ context.Context, sessionID string, patch ConfigPatch, _ config.CLIPolicy) (*protocol.SessionConfigState, error) {
+func (f *fakeDriver) UpdateConfig(ctx context.Context, sessionID string, patch ConfigPatch, policy config.CLIPolicy) (*protocol.SessionConfigState, error) {
+	if f.updateFn != nil {
+		return f.updateFn(ctx, sessionID, patch, policy)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	cfg := f.sessions[sessionID]
@@ -239,8 +248,8 @@ func TestManagerLifecycleInteractionsPolicyAndEviction(t *testing.T) {
 
 	// 2. Streaming delta & pending interaction (waiting_input) + warm re-attach.
 	key := SessionKey{AgentType: "codex", SessionID: sid}
-	drv.cb.OnContentDelta(key, "t1", "Hello ")
-	drv.cb.OnContentDelta(key, "t1", "world")
+	drv.cb.OnContentDelta(key, "t1", "", "Hello ")
+	drv.cb.OnContentDelta(key, "t1", "", "world")
 	drv.cb.OnInteractionRequested(key, protocol.PendingInteraction{
 		InteractionID: "int-1",
 		Kind:          "approval",
@@ -258,7 +267,7 @@ func TestManagerLifecycleInteractionsPolicyAndEviction(t *testing.T) {
 	if rpcErr != nil {
 		t.Fatalf("GetSessionLiveState: %v", rpcErr)
 	}
-	if live.Status != "waiting_input" || len(live.PendingInteractions) != 1 || live.StreamingMarkdown != "Hello world" {
+	if live.Status != "waiting_input" || len(live.PendingInteractions) != 1 || liveStateMarkdown(live) != "Hello world" || live.StreamingMarkdown != "" {
 		t.Fatalf("unexpected warm re-attach live state: %+v", live)
 	}
 
@@ -277,9 +286,9 @@ func TestManagerLifecycleInteractionsPolicyAndEviction(t *testing.T) {
 	}
 
 	// 4. Finish turn -> status idle, streaming cleared.
-	drv.cb.OnTurnFinished(key, "t1", nil)
+	drv.cb.OnTurnFinished(key, TurnOutcomeFromError("t1", nil))
 	live, _ = mgr.GetSessionLiveState(ctx, "codex", sid, "/proj", false)
-	if live.Status != "idle" || live.StreamingMarkdown != "" {
+	if live.Status != "idle" || liveStateMarkdown(live) != "" {
 		t.Fatalf("expected idle & cleared stream after turn finish, got %+v", live)
 	}
 
@@ -409,8 +418,8 @@ func TestManagerSecurityHardeningSingleFlightAndCancel(t *testing.T) {
 }
 
 func TestLiveCLICatalogSmoke(t *testing.T) {
-	if os.Getenv("ACTRLS_LIVE_CLI_SMOKE") != "1" {
-		t.Skip("set ACTRLS_LIVE_CLI_SMOKE=1 to run live CLI catalog smoke test")
+	if os.Getenv("HYDRA_LIVE_CLI_SMOKE") != "1" && os.Getenv("ACTRLS_LIVE_CLI_SMOKE") != "1" {
+		t.Skip("set HYDRA_LIVE_CLI_SMOKE=1 to run live CLI catalog smoke test")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -527,5 +536,597 @@ func TestManagerSlashCommandsLiveStateAndBroadcast(t *testing.T) {
 	afterBad, _ := mgr.GetSessionLiveState(ctx, "codex", "s-active", "/workspace/proj-a", false)
 	if afterBad.Status != "idle" {
 		t.Fatalf("expected session status to remain idle after ERR_BAD_REQUEST, got %q", afterBad.Status)
+	}
+}
+
+func TestManagerCancelTurnSuppressesTrailingDeltasTimersAndActivities(t *testing.T) {
+	drv := newFakeDriver("agy")
+	var evMu sync.Mutex
+	var liveEvents []protocol.SessionLiveUpdateEvent
+	var activityListenerCalls int
+
+	mgr := NewManager(&config.Config{
+		MachineID: "m-cancel",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy": {DefaultPermission: "default", AllowFullAccess: true},
+		},
+	}, nil, []Driver{drv}, ManagerCallbacks{
+		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+			evMu.Lock()
+			liveEvents = append(liveEvents, ev)
+			evMu.Unlock()
+		},
+	})
+	mgr.streamThrottle = 30 * time.Millisecond
+	mgr.AddActivityListener(func(_ SessionKey, _ protocol.LiveActivity) {
+		evMu.Lock()
+		activityListenerCalls++
+		evMu.Unlock()
+	})
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+	key := SessionKey{AgentType: "agy", SessionID: "s-cancel"}
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-cancel", "/proj", PromptInput{Text: "long task"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt: %v", rpcErr)
+	}
+
+	// First delta emits immediately; second delta arms streamTimer & sets streamDirty=true.
+	drv.cb.OnContentDelta(key, "t1", "", "Hello ")
+	drv.cb.OnContentDelta(key, "t1", "", "world")
+
+	evMu.Lock()
+	beforeCancelCount := len(liveEvents)
+	evMu.Unlock()
+
+	// CancelTurn while running must stop pending streamTimer, emit ResetStream, and enter cancelling state.
+	if rpcErr := mgr.CancelTurn(ctx, "agy", "s-cancel"); rpcErr != nil {
+		t.Fatalf("CancelTurn: %v", rpcErr)
+	}
+
+	evMu.Lock()
+	cancelResetEvents := append([]protocol.SessionLiveUpdateEvent(nil), liveEvents[beforeCancelCount:]...)
+	afterCancelInitCount := len(liveEvents)
+	evMu.Unlock()
+	if len(cancelResetEvents) != 1 || !cancelResetEvents[0].ResetStream || cancelResetEvents[0].Status != "cancelling" {
+		t.Fatalf("expected single ResetStream cancelling live_update from CancelTurn, got %+v", cancelResetEvents)
+	}
+
+	// Trailing activity, delta, and interaction while cancellation is in flight must be suppressed.
+	drv.cb.OnActivity(key, protocol.LiveActivity{Phase: "tool", Label: "Running trailing tool"})
+	drv.cb.OnContentDelta(key, "t1", "", " trailing chunk")
+	drv.cb.OnInteractionRequested(key, protocol.PendingInteraction{
+		InteractionID: "int-trailing",
+		Kind:          "approval",
+		Title:         "Trailing approval",
+	})
+
+	// Wait past streamThrottle to prove the cancelled timer never flushes a stale streaming update.
+	time.Sleep(60 * time.Millisecond)
+
+	evMu.Lock()
+	afterCancelEvents := append([]protocol.SessionLiveUpdateEvent(nil), liveEvents[afterCancelInitCount:]...)
+	actCount := activityListenerCalls
+	evMu.Unlock()
+
+	if len(afterCancelEvents) != 0 {
+		t.Fatalf("expected zero trailing live updates after CancelTurn before turn completion, got %+v", afterCancelEvents)
+	}
+	if actCount != 0 {
+		t.Fatalf("expected trailing activity listener calls suppressed, got %d", actCount)
+	}
+
+	live, rpcErr := mgr.GetSessionLiveState(ctx, "agy", "s-cancel", "/proj", false)
+	if rpcErr != nil {
+		t.Fatalf("GetSessionLiveState: %v", rpcErr)
+	}
+	if liveStateMarkdown(live) != "" || live.Activity != nil || len(live.PendingInteractions) != 0 {
+		t.Fatalf("expected cleared stream/activity/interactions while cancelling, got %+v", live)
+	}
+
+	// Turn completion clears cancelling and transitions cleanly to idle (even if driver reports cancel error).
+	drv.cb.OnTurnFinished(key, TurnOutcomeFromError("t1", errors.New("context canceled")))
+
+	liveAfterDone, _ := mgr.GetSessionLiveState(ctx, "agy", "s-cancel", "/proj", false)
+	if liveAfterDone.Status != "idle" || liveAfterDone.LastError != "" {
+		t.Fatalf("expected clean idle status after cancelled turn finishes, got %+v", liveAfterDone)
+	}
+
+	evMu.Lock()
+	afterIdleCount := len(liveEvents)
+	evMu.Unlock()
+
+	// Trailing updates while idle must also be suppressed.
+	drv.cb.OnActivity(key, protocol.LiveActivity{Phase: "thinking", Label: "Ghost thinking"})
+	drv.cb.OnContentDelta(key, "t1", "", "ghost delta")
+
+	evMu.Lock()
+	if len(liveEvents) != afterIdleCount {
+		t.Fatalf("expected no live updates while idle, got %+v", liveEvents[afterIdleCount:])
+	}
+	evMu.Unlock()
+
+	// A new turn clears any cancelling state and resumes normal streaming/activity delivery.
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-cancel", "/proj", PromptInput{Text: "next turn"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("second SendPrompt: %v", rpcErr)
+	}
+	drv.cb.OnActivity(key, protocol.LiveActivity{Phase: "tool", Label: "New turn tool"})
+	drv.cb.OnContentDelta(key, "t2", "", "Fresh reply")
+
+	liveNext, _ := mgr.GetSessionLiveState(ctx, "agy", "s-cancel", "/proj", false)
+	if liveNext.Status != "running" || liveStateMarkdown(liveNext) != "Fresh reply" || liveNext.StreamingMarkdown != "" {
+		t.Fatalf("expected second turn to stream normally, got %+v", liveNext)
+	}
+
+	// Trailing interaction request for a closed/unknown session must not resurrect a ghost session.
+	drv.cb.OnInteractionRequested(SessionKey{AgentType: "agy", SessionID: "s-closed"}, protocol.PendingInteraction{
+		InteractionID: "int-ghost",
+		Kind:          "approval",
+		Title:         "Ghost approval",
+	})
+	if _, exists := mgr.OverlaySummary("agy", "s-closed"); exists {
+		t.Fatalf("expected closed session not to be resurrected by trailing interaction")
+	}
+}
+
+func TestClearSessionErrorClearsErrorWithoutInterruptingActiveSessions(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{MachineID: "m-clear-err"}
+	drv := newFakeDriver("agy")
+	var evMu sync.Mutex
+	var liveEvents []protocol.SessionLiveUpdateEvent
+	mgr := NewManager(cfg, st, []Driver{drv}, ManagerCallbacks{
+		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+			evMu.Lock()
+			liveEvents = append(liveEvents, ev)
+			evMu.Unlock()
+		},
+	})
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+	now := time.Unix(1_700_000_500, 0)
+	mgr.nowFunc = func() time.Time { return now }
+
+	// 1. Session fails -> enters error state with error LiveActivity.
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-err", "/proj", PromptInput{Text: "go"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt: %+v", rpcErr)
+	}
+	drv.cb.OnTurnFinished(SessionKey{AgentType: "agy", SessionID: "s-err"}, TurnOutcomeFromError("t1", errors.New("upstream 502")))
+
+	ovErr, ok := mgr.OverlaySummary("agy", "s-err")
+	if !ok || ovErr.Status != "error" || !strings.Contains(ovErr.LastError, "502") || ovErr.LastErrorAt != now.Unix() {
+		t.Fatalf("expected error overlay, got %+v ok=%v", ovErr, ok)
+	}
+
+	evMu.Lock()
+	beforeClear := len(liveEvents)
+	evMu.Unlock()
+
+	prevErrAt, cleared := mgr.ClearSessionError(ctx, "agy", "s-err")
+	if !cleared || prevErrAt != now.Unix() {
+		t.Fatalf("expected cleared=true prevErrAt=%d, got cleared=%v prevErrAt=%d", now.Unix(), cleared, prevErrAt)
+	}
+
+	ovIdle, ok := mgr.OverlaySummary("agy", "s-err")
+	if !ok || ovIdle.Status != "idle" || ovIdle.LastError != "" || ovIdle.LastErrorAt != 0 {
+		t.Fatalf("expected clean idle overlay after ClearSessionError, got %+v", ovIdle)
+	}
+	liveIdle, _ := mgr.GetSessionLiveState(ctx, "agy", "s-err", "/proj", false)
+	if liveIdle.Status != "idle" || liveIdle.LastError != "" || liveIdle.LastErrorAt != 0 || liveIdle.Activity != nil {
+		t.Fatalf("expected clean live state after ClearSessionError, got %+v", liveIdle)
+	}
+	evMu.Lock()
+	clearEvents := append([]protocol.SessionLiveUpdateEvent(nil), liveEvents[beforeClear:]...)
+	evMu.Unlock()
+	if len(clearEvents) != 1 || clearEvents[0].Activity == nil || clearEvents[0].Activity.Phase != "idle" {
+		t.Fatalf("expected idle live_update after clearing error activity, got %+v", clearEvents)
+	}
+
+	// 2. Active running session must NEVER be interrupted by ClearSessionError.
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-run", "/proj", PromptInput{Text: "run"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt running: %+v", rpcErr)
+	}
+	if _, clearedRun := mgr.ClearSessionError(ctx, "agy", "s-run"); clearedRun {
+		t.Fatalf("ClearSessionError must not modify running session")
+	}
+	ovRun, _ := mgr.OverlaySummary("agy", "s-run")
+	if ovRun.Status != "running" {
+		t.Fatalf("expected running status preserved, got %+v", ovRun)
+	}
+
+	// 3. Active waiting_input session must NEVER be interrupted by ClearSessionError.
+	drv.cb.OnInteractionRequested(SessionKey{AgentType: "agy", SessionID: "s-run"}, protocol.PendingInteraction{
+		InteractionID: "int-1",
+		Kind:          "approval",
+		Title:         "Approve?",
+	})
+	if _, clearedWait := mgr.ClearSessionError(ctx, "agy", "s-run"); clearedWait {
+		t.Fatalf("ClearSessionError must not modify waiting_input session")
+	}
+	ovWait, _ := mgr.OverlaySummary("agy", "s-run")
+	if ovWait.Status != "waiting_input" || ovWait.PendingInteractionCount != 1 {
+		t.Fatalf("expected waiting_input status and pending interaction preserved, got %+v", ovWait)
+	}
+}
+
+func TestManagerHandleTurnFinishedFlushesDirtyThrottledStreamingDelta(t *testing.T) {
+	drv := newFakeDriver("agy")
+	var evMu sync.Mutex
+	var liveEvents []protocol.SessionLiveUpdateEvent
+
+	mgr := NewManager(&config.Config{
+		MachineID: "m-flush",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy": {DefaultPermission: "default", AllowFullAccess: true},
+		},
+	}, nil, []Driver{drv}, ManagerCallbacks{
+		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+			evMu.Lock()
+			liveEvents = append(liveEvents, ev)
+			evMu.Unlock()
+		},
+	})
+	mgr.streamThrottle = 500 * time.Millisecond
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+	key := SessionKey{AgentType: "agy", SessionID: "s-flush"}
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-flush", "/proj", PromptInput{Text: "go"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt: %v", rpcErr)
+	}
+
+	// Simulate rapid replay / fast turn completion within streamThrottle:
+	// part1- emits immediately; part2 is throttled (streamDirty=true); turn finishes immediately.
+	drv.cb.OnContentDelta(key, "t1", "", "part1-")
+	drv.cb.OnContentDelta(key, "t1", "", "part2")
+	drv.cb.OnTurnFinished(key, TurnOutcomeFromError("t1", nil))
+
+	evMu.Lock()
+	snapshot := append([]protocol.SessionLiveUpdateEvent(nil), liveEvents...)
+	evMu.Unlock()
+
+	part2Idx := -1
+	resetIdx := -1
+	for i, ev := range snapshot {
+		if strings.Contains(liveEventMarkdown(ev), "part2") {
+			part2Idx = i
+		}
+		if ev.ResetStream {
+			resetIdx = i
+		}
+	}
+	if part2Idx == -1 {
+		t.Fatalf("expected handleTurnFinished to flush throttled part2 delta before ResetStream, got events: %+v", snapshot)
+	}
+	if resetIdx == -1 || part2Idx >= resetIdx {
+		t.Fatalf("expected part2 flush (idx=%d) strictly before ResetStream (idx=%d), got events: %+v", part2Idx, resetIdx, snapshot)
+	}
+}
+
+func TestManagerPendingInteractionsPreservesOrderAndClearsOnResolve(t *testing.T) {
+	var nilMgr *Manager
+	if got := nilMgr.PendingInteractions("agy", "s-1"); len(got) != 0 {
+		t.Fatalf("nil Manager.PendingInteractions should return empty, got %+v", got)
+	}
+
+	drv := newFakeDriver("agy")
+	mgr := NewManager(&config.Config{
+		MachineID: "m-pending",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy": {DefaultPermission: "default", AllowFullAccess: true},
+		},
+	}, nil, []Driver{drv}, ManagerCallbacks{})
+	defer mgr.Shutdown(context.Background())
+
+	if got := mgr.PendingInteractions("agy", "missing"); len(got) != 0 {
+		t.Fatalf("unknown session should return empty, got %+v", got)
+	}
+
+	ctx := context.Background()
+	key := SessionKey{AgentType: "agy", SessionID: "s-pending"}
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-pending", "/proj", PromptInput{Text: "go"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt: %v", rpcErr)
+	}
+
+	drv.cb.OnInteractionRequested(key, protocol.PendingInteraction{InteractionID: "int-b", Kind: "question", Title: "Second-alpha"})
+	drv.cb.OnInteractionRequested(key, protocol.PendingInteraction{InteractionID: "int-a", Kind: "approval", Title: "First-alpha"})
+
+	got := mgr.PendingInteractions("agy", "s-pending")
+	if len(got) != 2 || got[0].InteractionID != "int-b" || got[1].InteractionID != "int-a" {
+		t.Fatalf("expected arrival-ordered [int-b, int-a], got %+v", got)
+	}
+
+	if rpcErr := mgr.RespondInteraction(ctx, "agy", "s-pending", InteractionResponse{
+		InteractionID: "int-b",
+		Decision:      "cancel",
+	}); rpcErr != nil {
+		t.Fatalf("RespondInteraction(int-b): %v", rpcErr)
+	}
+	got2 := mgr.PendingInteractions("agy", "s-pending")
+	if len(got2) != 1 || got2[0].InteractionID != "int-a" {
+		t.Fatalf("expected remaining [int-a], got %+v", got2)
+	}
+
+	if rpcErr := mgr.CancelTurn(ctx, "agy", "s-pending"); rpcErr != nil {
+		t.Fatalf("CancelTurn: %v", rpcErr)
+	}
+	if got3 := mgr.PendingInteractions("agy", "s-pending"); len(got3) != 0 {
+		t.Fatalf("expected empty pending interactions after CancelTurn, got %+v", got3)
+	}
+}
+
+func TestRuntimeManagerEffortValidationAndCatalogDefaultModelFiltering(t *testing.T) {
+	drv := newFakeDriver("agy")
+	drv.catalog = &protocol.CLICatalog{
+		AgentType:       "agy",
+		NativeSupported: true,
+		DefaultModel:    "model-b", // disallowed by AllowedModels below!
+		DefaultEffort:   "medium",
+		Models: []protocol.ModelOption{
+			{ID: "model-a", Name: "Model A", SupportedEfforts: []string{"none", "minimal", "max"}, DefaultEffort: "minimal"},
+			{ID: "model-b", Name: "Model B", SupportedEfforts: []string{"low", "high"}, DefaultEffort: "high"},
+		},
+		Efforts: []string{"low", "medium", "high"},
+	}
+
+	cfg := &config.Config{
+		MachineID: "m-cat-def",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy": {
+				DefaultPermission: "default",
+				AllowFullAccess:   false,
+				AllowedModels:     []string{"model-a"},
+			},
+		},
+	}
+	mgr := NewManager(cfg, nil, []Driver{drv}, ManagerCallbacks{})
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+
+	// 1. ListCatalog must clear DefaultModel & DefaultEffort and recompute Efforts union when AllowedModels filters out DefaultModel.
+	drv.catalog.Models = append(drv.catalog.Models, protocol.ModelOption{
+		ID:               "model-c",
+		Name:             "Model C",
+		SupportedEfforts: []string{"minimal", "ultra"},
+		DefaultEffort:    "ultra",
+	})
+	cfg.CLIPolicies["agy"] = config.CLIPolicy{
+		DefaultPermission: "default",
+		AllowFullAccess:   false,
+		AllowedModels:     []string{"model-a", "model-c"},
+	}
+	cat, rpcErr := mgr.ListCatalog(ctx, "agy", "")
+	if rpcErr != nil {
+		t.Fatalf("ListCatalog: %v", rpcErr)
+	}
+	if len(cat.Models) != 2 || cat.Models[0].ID != "model-a" || cat.Models[1].ID != "model-c" {
+		t.Fatalf("expected model-a and model-c, got %+v", cat.Models)
+	}
+	if cat.DefaultModel != "" {
+		t.Fatalf("expected disallowed DefaultModel to be cleared, got %q", cat.DefaultModel)
+	}
+	if cat.DefaultEffort != "" {
+		t.Fatalf("expected DefaultEffort cleared when per-model DefaultModel filtered out, got %q", cat.DefaultEffort)
+	}
+	wantUnion := []string{"none", "minimal", "max", "ultra"}
+	if strings.Join(cat.Efforts, ",") != strings.Join(wantUnion, ",") {
+		t.Fatalf("expected deduplicated order-preserving Efforts union %v, got %v", wantUnion, cat.Efforts)
+	}
+
+	// 1b. When AllowedModels filters out ALL models, DefaultModel, DefaultEffort, and Efforts must all be cleared.
+	drvEmpty := newFakeDriver("omp")
+	drvEmpty.catalog = &protocol.CLICatalog{
+		AgentType:       "omp",
+		NativeSupported: true,
+		DefaultModel:    "model-x",
+		DefaultEffort:   "high",
+		Models: []protocol.ModelOption{
+			{ID: "model-x", Name: "Model X", SupportedEfforts: []string{"low", "high"}, DefaultEffort: "high"},
+		},
+		Efforts: []string{"low", "high"},
+	}
+	mgrEmpty := NewManager(&config.Config{
+		MachineID: "m-cat-empty",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"omp": {AllowedModels: []string{"nonexistent-model"}},
+		},
+	}, nil, []Driver{drvEmpty}, ManagerCallbacks{})
+	defer mgrEmpty.Shutdown(context.Background())
+
+	catEmpty, rpcErr := mgrEmpty.ListCatalog(ctx, "omp", "")
+	if rpcErr != nil {
+		t.Fatalf("ListCatalog(omp): %v", rpcErr)
+	}
+	if len(catEmpty.Models) != 0 || catEmpty.DefaultModel != "" || catEmpty.DefaultEffort != "" || len(catEmpty.Efforts) != 0 {
+		t.Fatalf("expected empty Models/DefaultModel/DefaultEffort/Efforts when all models filtered out, got %+v", catEmpty)
+	}
+
+	// 1c. When remaining models have no per-model SupportedEfforts (e.g. agy), keep catalog Efforts and only clear DefaultEffort if absent from Efforts.
+	drvCLIWide := newFakeDriver("kimi-code")
+	drvCLIWide.catalog = &protocol.CLICatalog{
+		AgentType:       "kimi-code",
+		NativeSupported: true,
+		DefaultModel:    "disallowed-default",
+		DefaultEffort:   "medium",
+		Models: []protocol.ModelOption{
+			{ID: "allowed-kimi", Name: "Allowed Kimi"},
+			{ID: "disallowed-default", Name: "Disallowed Default"},
+		},
+		Efforts: []string{"low", "medium", "high"},
+	}
+	mgrCLIWide := NewManager(&config.Config{
+		MachineID: "m-cat-wide",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"kimi-code": {AllowedModels: []string{"allowed-kimi"}},
+		},
+	}, nil, []Driver{drvCLIWide}, ManagerCallbacks{})
+	defer mgrCLIWide.Shutdown(context.Background())
+
+	catWide, rpcErr := mgrCLIWide.ListCatalog(ctx, "kimi-code", "")
+	if rpcErr != nil {
+		t.Fatalf("ListCatalog(kimi-code): %v", rpcErr)
+	}
+	if catWide.DefaultModel != "" || catWide.DefaultEffort != "medium" || strings.Join(catWide.Efforts, ",") != "low,medium,high" {
+		t.Fatalf("expected CLI-wide Efforts and valid DefaultEffort preserved, got %+v", catWide)
+	}
+
+	drvCLIWideStale := newFakeDriver("kimi-code")
+	drvCLIWideStale.catalog = &protocol.CLICatalog{
+		AgentType:       "kimi-code",
+		NativeSupported: true,
+		DefaultModel:    "disallowed-default",
+		DefaultEffort:   "ultra", // not in Efforts
+		Models: []protocol.ModelOption{
+			{ID: "allowed-kimi", Name: "Allowed Kimi"},
+		},
+		Efforts: []string{"low", "medium"},
+	}
+	mgrCLIWideStale := NewManager(&config.Config{
+		MachineID: "m-cat-wide-stale",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"kimi-code": {AllowedModels: []string{"allowed-kimi"}},
+		},
+	}, nil, []Driver{drvCLIWideStale}, ManagerCallbacks{})
+	defer mgrCLIWideStale.Shutdown(context.Background())
+
+	catWideStale, rpcErr := mgrCLIWideStale.ListCatalog(ctx, "kimi-code", "")
+	if rpcErr != nil {
+		t.Fatalf("ListCatalog(kimi-code stale): %v", rpcErr)
+	}
+	if catWideStale.DefaultEffort != "" || strings.Join(catWideStale.Efforts, ",") != "low,medium" {
+		t.Fatalf("expected stale DefaultEffort cleared while keeping CLI-wide Efforts, got %+v", catWideStale)
+	}
+
+	// 2. When DefaultModel IS in AllowedModels, ListCatalog keeps it intact.
+	drvAllowed := newFakeDriver("codex")
+	drvAllowed.catalog = &protocol.CLICatalog{
+		AgentType:       "codex",
+		NativeSupported: true,
+		DefaultModel:    "model-a",
+		Models: []protocol.ModelOption{
+			{ID: "model-a", Name: "Model A"},
+			{ID: "model-b", Name: "Model B"},
+		},
+	}
+	mgr2 := NewManager(&config.Config{
+		MachineID: "m-cat-ok",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"codex": {AllowedModels: []string{"model-a"}},
+		},
+	}, nil, []Driver{drvAllowed}, ManagerCallbacks{})
+	defer mgr2.Shutdown(context.Background())
+
+	cat2, rpcErr := mgr2.ListCatalog(ctx, "codex", "")
+	if rpcErr != nil {
+		t.Fatalf("ListCatalog(codex): %v", rpcErr)
+	}
+	if cat2.DefaultModel != "model-a" {
+		t.Fatalf("expected allowed DefaultModel=model-a to be preserved, got %q", cat2.DefaultModel)
+	}
+
+	// 3. validatePatch rejects invalid effort and accepts non-4-level effort values.
+	for _, bad := range []string{"high\n", "high;id", " high", "../bad", strings.Repeat("x", 65)} {
+		b := bad
+		if rpcErr := mgr.validatePatch("agy", ConfigPatch{Effort: &b}); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+			t.Fatalf("validatePatch(effort=%q) = %+v, want ERR_BAD_REQUEST", bad, rpcErr)
+		}
+	}
+	for _, good := range []string{"", "none", "minimal", "max", "ultra", "auto"} {
+		g := good
+		if rpcErr := mgr.validatePatch("agy", ConfigPatch{Effort: &g}); rpcErr != nil {
+			t.Fatalf("validatePatch(effort=%q) unexpected error: %+v", good, rpcErr)
+		}
+	}
+}
+
+func TestManagerPersistsNormalizedModelAndEffortToStateDB(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	drv := newFakeDriver("agy")
+	// Simulate ACPDriver normalizing a legacy composite ID into pure model + inferred effort.
+	drv.openFn = func(_ context.Context, req OpenSessionRequest) (*ActiveSessionSnapshot, error) {
+		sid := req.SessionID
+		if sid == "" {
+			sid = "agy-norm-1"
+		}
+		cfg := protocol.SessionConfigState{
+			PermissionMode: "default",
+			CurrentModel:   "gemini-4-neon",
+			CurrentEffort:  "high",
+			AvailableModels: []protocol.ModelOption{
+				{ID: "gemini-4-neon", Name: "Gemini Neon", SupportedEfforts: []string{"low", "medium", "high", "xhigh"}},
+				{ID: "claude-opus-5-5", Name: "Claude Opus 5.5", SupportedEfforts: []string{"low", "medium", "high"}},
+			},
+			AvailableEfforts: []string{"low", "medium", "high", "xhigh"},
+			RuntimeActive:    true,
+		}
+		return &ActiveSessionSnapshot{SessionID: sid, Config: cfg}, nil
+	}
+	drv.updateFn = func(_ context.Context, _ string, patch ConfigPatch, _ config.CLIPolicy) (*protocol.SessionConfigState, error) {
+		curModel := "gemini-4-neon"
+		curEffort := "high"
+		if patch.Model != nil && strings.HasPrefix(*patch.Model, "claude-opus-5-5") {
+			curModel = "claude-opus-5-5"
+			curEffort = "medium"
+		}
+		if patch.Effort != nil && *patch.Effort != "" {
+			curEffort = *patch.Effort
+		}
+		return &protocol.SessionConfigState{
+			PermissionMode: "default",
+			CurrentModel:   curModel,
+			CurrentEffort:  curEffort,
+			RuntimeActive:  true,
+		}, nil
+	}
+
+	mgr := NewManager(&config.Config{
+		MachineID: "m-norm-state",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy": {DefaultPermission: "default"},
+		},
+	}, st, []Driver{drv}, ManagerCallbacks{})
+	defer mgr.Shutdown(context.Background())
+
+	// 1. CreateSession with legacy composite ID persists pure model + effort to state.db.
+	dirtyCreate := "gemini-4-neon-high"
+	sid, _, rpcErr := mgr.CreateSession(ctx, "agy", t.TempDir(), PromptInput{Text: "hello"}, ConfigPatch{Model: &dirtyCreate})
+	if rpcErr != nil {
+		t.Fatalf("CreateSession: %+v", rpcErr)
+	}
+	sc, err := st.Get("agy", sid)
+	if err != nil || sc == nil {
+		t.Fatalf("Get after create: sc=%+v err=%v", sc, err)
+	}
+	if sc.Model != "gemini-4-neon" || sc.Effort != "high" {
+		t.Fatalf("state.db after CreateSession = {Model:%q, Effort:%q}, want {gemini-4-neon, high}", sc.Model, sc.Effort)
+	}
+
+	// 2. SetSessionConfig with composite Model and nil Effort persists normalized Model without clobbering stored Effort.
+	dirtyUpdate := "claude-opus-5-5-medium"
+	if _, rpcErr := mgr.SetSessionConfig(ctx, "agy", sid, t.TempDir(), ConfigPatch{Model: &dirtyUpdate}); rpcErr != nil {
+		t.Fatalf("SetSessionConfig: %+v", rpcErr)
+	}
+	sc2, err := st.Get("agy", sid)
+	if err != nil || sc2 == nil {
+		t.Fatalf("Get after update: sc=%+v err=%v", sc2, err)
+	}
+	if sc2.Model != "claude-opus-5-5" {
+		t.Fatalf("state.db Model after SetSessionConfig = %q, want normalized \"claude-opus-5-5\"", sc2.Model)
+	}
+	if sc2.Effort != "high" {
+		t.Fatalf("expected nil Effort patch to preserve existing persisted Effort=\"high\", got %q", sc2.Effort)
 	}
 }

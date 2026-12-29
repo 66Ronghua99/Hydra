@@ -7,15 +7,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
-	"github.com/cory/actrls/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 	_ "modernc.org/sqlite"
 )
 
 // ErrNotFound indicates the target record does not exist (or is no longer active).
 var ErrNotFound = errors.New("not found")
+
+// ErrOwnerAlreadyInitialized is returned when InitOwner is called on a Hub
+// database that already contains an owner_auth record.
+var ErrOwnerAlreadyInitialized = errors.New("hub owner is already initialized")
 
 type OwnerAuth struct {
 	PasswordHash   string
@@ -63,31 +69,91 @@ func isFileDBPath(dbPath string) bool {
 }
 
 func Open(dbPath string) (*Store, error) {
+	return openStore(dbPath, true)
+}
+
+// OpenExisting opens an already-existing, non-empty Hub SQLite database without
+// creating missing files or mutating schema. Used by short-lived local CLI
+// commands (e.g. `hub pair-local`) that must fail closed on uninitialized paths
+// and never silently create an empty hub.db.
+func OpenExisting(dbPath string) (*Store, error) {
+	return openStore(dbPath, false)
+}
+
+func openStore(dbPath string, allowCreate bool) (*Store, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, fmt.Errorf("db path must not be empty")
+	}
+	if !allowCreate && !isFileDBPath(dbPath) {
+		return nil, fmt.Errorf("existing db path must be a regular filesystem path")
 	}
 
 	created := false
 	if isFileDBPath(dbPath) {
-		dir := filepath.Dir(dbPath)
-		if dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o700); err != nil {
-				return nil, fmt.Errorf("create db directory: %w", err)
+		if runtime.GOOS == "windows" {
+			if err := fssec.ValidateWindowsPathSyntax(dbPath); err != nil {
+				if relErr := fssec.ValidateWindowsRelPathSyntax(dbPath); relErr != nil {
+					return nil, fmt.Errorf("unsafe db path: %w", err)
+				}
+			}
+		} else if err := fssec.ValidateHostPathSyntax(dbPath); err != nil {
+			return nil, fmt.Errorf("unsafe db path: %w", err)
+		}
+		if info, lerr := os.Lstat(dbPath); lerr == nil {
+			if fssec.IsReparseOrSymlink(info) {
+				return nil, fmt.Errorf("refusing to open symlink or reparse point db %q", dbPath)
+			}
+			if !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("db path %q is not a regular file", dbPath)
+			}
+			if !allowCreate && info.Size() <= 0 {
+				return nil, fmt.Errorf("db file %q is empty", dbPath)
+			}
+		} else if !allowCreate {
+			return nil, fmt.Errorf("stat existing db file: %w", lerr)
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return nil, fmt.Errorf("stat db file: %w", lerr)
+		}
+
+		if allowCreate {
+			dir := filepath.Dir(dbPath)
+			if dir != "" && dir != "." {
+				if err := fssec.EnsurePrivateDir(dir); err != nil {
+					return nil, fmt.Errorf("create db directory: %w", err)
+				}
+			}
+			f, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+			if err == nil {
+				created = true
+				if closeErr := f.Close(); closeErr != nil {
+					_ = os.Remove(dbPath)
+					return nil, fmt.Errorf("close new db file: %w", closeErr)
+				}
+				if aclErr := fssec.RestrictFile(dbPath); aclErr != nil {
+					_ = os.Remove(dbPath)
+					return nil, fmt.Errorf("restrict new db file: %w", aclErr)
+				}
+			} else if !errors.Is(err, os.ErrExist) {
+				return nil, fmt.Errorf("create db file: %w", err)
+			} else {
+				if aclErr := fssec.RestrictFile(dbPath); aclErr != nil {
+					return nil, fmt.Errorf("restrict existing db file: %w", aclErr)
+				}
+			}
+		} else {
+			f, err := os.OpenFile(dbPath, os.O_RDWR, 0o600)
+			if err != nil {
+				return nil, fmt.Errorf("open existing db file: %w", err)
+			}
+			if closeErr := f.Close(); closeErr != nil {
+				return nil, fmt.Errorf("close existing db probe: %w", closeErr)
+			}
+			if aclErr := fssec.RestrictFile(dbPath); aclErr != nil {
+				return nil, fmt.Errorf("restrict existing db file: %w", aclErr)
 			}
 		}
-		f, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
-		if err == nil {
-			created = true
-			if closeErr := f.Close(); closeErr != nil {
-				_ = os.Remove(dbPath)
-				return nil, fmt.Errorf("close new db file: %w", closeErr)
-			}
-			if chmodErr := os.Chmod(dbPath, 0o600); chmodErr != nil {
-				_ = os.Remove(dbPath)
-				return nil, fmt.Errorf("chmod new db file: %w", chmodErr)
-			}
-		} else if !errors.Is(err, os.ErrExist) {
-			return nil, fmt.Errorf("create db file: %w", err)
+		if err := restrictSQLiteSidecars(dbPath); err != nil {
+			return nil, err
 		}
 	}
 
@@ -107,30 +173,82 @@ func Open(dbPath string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;`); err != nil {
+	// Security Invariant [LM-PAIR-2]: busy_timeout MUST be set BEFORE journal_mode=WAL
+	// so short-lived concurrent processes (e.g. `hub pair-local`) wait cleanly instead
+	// of failing immediately with SQLITE_BUSY against a live Hub connection.
+	if _, err := db.Exec(`PRAGMA busy_timeout=5000;`); err != nil {
+		_ = db.Close()
+		cleanupOnErr()
+		return nil, err
+	}
+
+	// Security Invariant [S3-1]: hub.db stores owner auth, TOTP, recovery hashes,
+	// machine enrollment keys, and device revocations; synchronous MUST stay FULL.
+	if _, err := db.Exec(`
+		PRAGMA journal_mode=WAL;
+		PRAGMA synchronous=FULL;
+		PRAGMA foreign_keys=ON;
+		PRAGMA cache_size=-8000;
+		PRAGMA temp_store=MEMORY;
+		PRAGMA journal_size_limit=33554432;
+	`); err != nil {
 		_ = db.Close()
 		cleanupOnErr()
 		return nil, err
 	}
 	s := &Store{db: db}
-	if err := s.migrate(); err != nil {
-		_ = db.Close()
-		cleanupOnErr()
-		return nil, err
+	if allowCreate {
+		if err := s.migrate(); err != nil {
+			_ = db.Close()
+			cleanupOnErr()
+			return nil, err
+		}
+	}
+	if dbPath != ":memory:" {
+		if err := restrictSQLiteSidecars(dbPath); err != nil {
+			_ = db.Close()
+			cleanupOnErr()
+			return nil, err
+		}
 	}
 	return s, nil
+}
+
+func restrictSQLiteSidecars(dbPath string) error {
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		sib := dbPath + suffix
+		if info, lerr := os.Lstat(sib); lerr == nil {
+			if fssec.IsReparseOrSymlink(info) {
+				return fmt.Errorf("refusing to open symlink or reparse point db sidecar %q", sib)
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("db sidecar %q is not a regular file", sib)
+			}
+			if aclErr := fssec.RestrictFile(sib); aclErr != nil {
+				return fmt.Errorf("restrict db sidecar %q: %w", sib, aclErr)
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return fmt.Errorf("stat db sidecar %q: %w", sib, lerr)
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
+	// Best-effort planner optimization: transient SQLITE_BUSY under concurrent
+	// WAL writers (e.g. `hub pair-local`) must never mask caller success or skip
+	// closing the underlying DB handle.
+	_, _ = s.db.Exec(`PRAGMA optimize;`)
 	return s.db.Close()
 }
 
 func (s *Store) migrate() error {
-	// Pure Relay Hub invariant: ONLY these 6 minimal tables may exist.
-	// Never store session lists, transcripts, project names, or file contents.
+	// Pure Relay Hub invariant: ONLY these 7 minimal tables may exist.
+	// hub_settings stores ONLY Hub operational configuration (e.g. network_accel),
+	// NEVER session lists, transcripts, project names, or file contents.
 	const schema = `
 CREATE TABLE IF NOT EXISTS owner_auth (
 	id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -178,6 +296,11 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 	detail TEXT NOT NULL,
 	ip TEXT NOT NULL,
 	created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hub_settings (
+	key TEXT PRIMARY KEY,
+	value_json TEXT NOT NULL,
+	updated_at INTEGER NOT NULL
 );`
 	_, err := s.db.Exec(schema)
 	return err
@@ -208,11 +331,22 @@ func (s *Store) InitOwner(o OwnerAuth) error {
 	if err != nil {
 		return err
 	}
+	var existing int
+	if err := s.db.QueryRow(`SELECT COUNT(1) FROM owner_auth WHERE id = 1`).Scan(&existing); err != nil {
+		return err
+	}
+	if existing > 0 {
+		return ErrOwnerAlreadyInitialized
+	}
+
 	_, err = s.db.Exec(
 		`INSERT INTO owner_auth (id, password_hash, totp_secret, vault_salt, owner_pubkey, recovery_hashes_json, jwt_secret)
 		 VALUES (1, ?, ?, ?, ?, ?, ?)`,
 		o.PasswordHash, o.TOTPSecret, o.VaultSalt, o.OwnerPubKey, string(recJSON), o.JWTSecret,
 	)
+	if err != nil && strings.Contains(strings.ToLower(err.Error()), "unique") {
+		return ErrOwnerAlreadyInitialized
+	}
 	return err
 }
 
@@ -448,6 +582,19 @@ func (s *Store) ConsumePairingToken(tokenHash string, now int64) (bool, error) {
 	return n == 1, nil
 }
 
+// PrunePairingTokens removes pairing tokens that are already used or expired
+// (expires_at < now), preserving active tokens including the expires_at == now boundary.
+func (s *Store) PrunePairingTokens(now int64) (int64, error) {
+	res, err := s.db.Exec(
+		`DELETE FROM pairing_tokens WHERE used = 1 OR expires_at < ?`,
+		now,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 func (s *Store) RegisterMachine(m MachineRecord) error {
 	if strings.TrimSpace(m.ID) == "" {
 		return fmt.Errorf("machine id must not be empty")
@@ -511,6 +658,30 @@ func (s *Store) TouchMachine(id string, ts int64) error {
 		return fmt.Errorf("machine id must not be empty")
 	}
 	res, err := s.db.Exec(`UPDATE machines SET last_seen_at = ? WHERE id = ? AND revoked = 0`, ts, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("machine not found or revoked: %w", ErrNotFound)
+	}
+	return nil
+}
+
+// UpdateMachineName updates the display name of an enrolled, non-revoked machine
+// in the existing machines registry table (Pure Relay: no config/session data stored).
+func (s *Store) UpdateMachineName(id, name string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("machine id must not be empty")
+	}
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return fmt.Errorf("machine name must not be empty")
+	}
+	res, err := s.db.Exec(`UPDATE machines SET name = ? WHERE id = ? AND revoked = 0`, trimmed, id)
 	if err != nil {
 		return err
 	}
@@ -599,6 +770,46 @@ func (s *Store) AppendAudit(actor, event, detail, ip string) error {
 	_, err := s.db.Exec(
 		`INSERT INTO audit_logs (actor, event, detail, ip, created_at) VALUES (?, ?, ?, ?, ?)`,
 		actor, event, detail, ip, time.Now().Unix(),
+	)
+	return err
+}
+
+// GetHubSetting retrieves a Hub operational setting by key from hub_settings.
+// Pure Relay Hub invariant: hub_settings stores ONLY Hub operational configuration
+// (e.g. network_accel), NEVER session lists, transcripts, project names, or file contents.
+func (s *Store) GetHubSetting(key string) (valueJSON string, updatedAt int64, found bool, err error) {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return "", 0, false, nil
+	}
+	err = s.db.QueryRow(
+		`SELECT value_json, updated_at FROM hub_settings WHERE key = ?`, k,
+	).Scan(&valueJSON, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, false, nil
+	}
+	if err != nil {
+		return "", 0, false, err
+	}
+	return valueJSON, updatedAt, true, nil
+}
+
+// SetHubSetting upserts a Hub operational JSON setting in hub_settings.
+// Pure Relay Hub invariant: hub_settings stores ONLY Hub operational configuration
+// (e.g. network_accel), NEVER session lists, transcripts, project names, or file contents.
+func (s *Store) SetHubSetting(key, valueJSON string, updatedAt int64) error {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return fmt.Errorf("hub setting key must not be empty")
+	}
+	v := strings.TrimSpace(valueJSON)
+	if v == "" || !json.Valid([]byte(v)) {
+		return fmt.Errorf("hub setting value must be valid JSON")
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO hub_settings (key, value_json, updated_at) VALUES (?, ?, ?)
+		 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+		k, v, updatedAt,
 	)
 	return err
 }

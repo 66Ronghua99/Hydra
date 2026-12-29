@@ -6,26 +6,28 @@ import (
 	"encoding/base64"
 	"errors"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/cory/actrls/internal/agent/adapters"
-	"github.com/cory/actrls/internal/agent/adapters/agy"
-	"github.com/cory/actrls/internal/agent/adapters/codex"
-	"github.com/cory/actrls/internal/agent/adapters/kimi"
-	"github.com/cory/actrls/internal/agent/config"
-	"github.com/cory/actrls/internal/agent/files"
-	"github.com/cory/actrls/internal/agent/guard"
-	"github.com/cory/actrls/internal/agent/runtime"
-	"github.com/cory/actrls/internal/agent/store"
-	"github.com/cory/actrls/internal/agent/tmux"
-	"github.com/cory/actrls/internal/crypto"
-	"github.com/cory/actrls/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters/agy"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters/codex"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters/kimi"
+	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/files"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
+	"github.com/66Ronghua99/Hydra/internal/agent/store"
+	"github.com/66Ronghua99/Hydra/internal/agent/tmux"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/fsnotify/fsnotify"
 	_ "modernc.org/sqlite"
 )
@@ -579,6 +581,7 @@ func TestWatcherSendPromptBusyLockAndAbort(t *testing.T) {
 	}
 	rec := &eventRecorder{}
 	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{codex.New(sessDir, binPath)}, rec.emit)
+	defer mgr.Stop()
 	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
 
 	mgr.scanAll(context.Background(), true)
@@ -610,6 +613,9 @@ func TestWatcherSendPromptBusyLockAndAbort(t *testing.T) {
 	waitForCondition(t, 5*time.Second, func() bool {
 		return !mgr.runs.IsRunning(key)
 	}, "managed run to stop after AbortSession")
+	// Drain the managed run's onExit callback (which invokes scanAll) before
+	// mutating cfg.AllowedRoots so it cannot race on cfg or evict the cached session.
+	mgr.bgWG.Wait()
 
 	// Disallowed project root must be rejected even if cached.
 	cfg.AllowedRoots = []string{t.TempDir()}
@@ -797,6 +803,7 @@ func TestWatcherPrunesDisappearedSessionsAndTmuxRouting(t *testing.T) {
 	if err := os.Remove(fpath); err != nil {
 		t.Fatal(err)
 	}
+	mgr.TriggerScan(context.Background())
 	list, err = mgr.ListSessions(context.Background())
 	if err != nil {
 		t.Fatalf("ListSessions after remove: %v", err)
@@ -1097,7 +1104,7 @@ func TestWatcherGraceWindowLastContentSeqAlignment(t *testing.T) {
 		// text at seq 3 so rec.LatestAssistantSeq == 3 while st.LastContentSeq remains 2.
 		key := mgr.runs.Key("codex", "seq1")
 		appendLine(t, fpath, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Repeated reply"}]}}`)
-		if _, _, err := st.SyncSessionBaselineOrUpdate("codex", "seq1", 2, "Repeated reply", 1, false); err != nil {
+		if _, _, err := st.SyncSessionBaselineOrUpdate("codex", "seq1", 2, "Repeated reply", 1, false, 0); err != nil {
 			t.Fatal(err)
 		}
 		mgr.mu.Lock()
@@ -1162,7 +1169,7 @@ func TestWatcherGraceWindowLastContentSeqAlignment(t *testing.T) {
 
 		key := mgr.runs.Key("codex", "seq2")
 		appendLine(t, fpath, `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Repeated reply"}]}}`)
-		if _, _, err := st.SyncSessionBaselineOrUpdate("codex", "seq2", 2, "Repeated reply", 1, false); err != nil {
+		if _, _, err := st.SyncSessionBaselineOrUpdate("codex", "seq2", 2, "Repeated reply", 1, false, 0); err != nil {
 			t.Fatal(err)
 		}
 		mgr.mu.Lock()
@@ -1493,18 +1500,18 @@ func TestWatcherSyncAndResyncPrunesDeletedDirs(t *testing.T) {
 
 	roots := []string{filepath.Clean(root)}
 	watched := make(map[string]struct{})
-	addWatchTree(fw, root, roots, watched)
+	addWatchTreeWithFilter(fw, root, roots, watched, nil)
 
 	cleanSub := filepath.Clean(sub)
 	if _, ok := watched[cleanSub]; !ok {
 		t.Fatalf("expected %s to be watched", cleanSub)
 	}
 
-	// Remove subdir and verify syncWatchTrees prunes the dead entry.
+	// Remove subdir and verify syncWatchTreesWithFilter prunes the dead entry.
 	if err := os.RemoveAll(filepath.Join(root, "2026")); err != nil {
 		t.Fatal(err)
 	}
-	syncWatchTrees(fw, roots, watched)
+	syncWatchTreesWithFilter(fw, roots, watched, nil)
 	if _, ok := watched[cleanSub]; ok {
 		t.Fatalf("expected deleted dir %s to be pruned from watched map", cleanSub)
 	}
@@ -1512,11 +1519,11 @@ func TestWatcherSyncAndResyncPrunesDeletedDirs(t *testing.T) {
 		t.Fatalf("expected existing root %s to remain watched", root)
 	}
 
-	// Recreate subdir and verify resyncWatchTrees re-adds it cleanly.
+	// Recreate subdir and verify resyncWatchTreesWithFilter re-adds it cleanly.
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	resyncWatchTrees(fw, roots, watched)
+	resyncWatchTreesWithFilter(fw, roots, watched, nil)
 	if _, ok := watched[cleanSub]; !ok {
 		t.Fatalf("expected recreated dir %s to be re-watched after resync", cleanSub)
 	}
@@ -1585,6 +1592,29 @@ func TestWatcherAutomatedSuppressionEverRemoteExemptionAndPinned(t *testing.T) {
 
 	if got := rec.countAction("session.turn_completed"); got != 1 {
 		t.Fatalf("expected exactly 1 turn_completed (only for remote-exec-1), got %d", got)
+	}
+
+	// 3. CustomTitle overrides disk title in buildSummary & NotifySessionStateChanged,
+	//    and clearing it reverts cleanly to the disk title.
+	diskTitle := rem.Title
+	if err := st.SetCustomTitle("codex", "remote-exec-1", "Custom DB Title"); err != nil {
+		t.Fatalf("SetCustomTitle: %v", err)
+	}
+	if !mgr.NotifySessionStateChanged(ctx, "codex", "remote-exec-1") {
+		t.Fatalf("expected NotifySessionStateChanged to find cached session")
+	}
+	sumCustom, ok := mgr.GetSessionSummary("codex", "remote-exec-1")
+	if !ok || sumCustom.Title != "Custom DB Title" {
+		t.Fatalf("expected custom title in summary, got ok=%v title=%q", ok, sumCustom.Title)
+	}
+
+	if err := st.SetCustomTitle("codex", "remote-exec-1", ""); err != nil {
+		t.Fatalf("SetCustomTitle(clear): %v", err)
+	}
+	mgr.NotifySessionStateChanged(ctx, "codex", "remote-exec-1")
+	sumReverted, ok := mgr.GetSessionSummary("codex", "remote-exec-1")
+	if !ok || sumReverted.Title != diskTitle {
+		t.Fatalf("expected disk title %q after clearing custom_title, got ok=%v title=%q", diskTitle, ok, sumReverted.Title)
 	}
 }
 
@@ -2162,7 +2192,9 @@ func TestWatcherStaleDiskRunningReconciledByRuntimeAndAbort(t *testing.T) {
 		},
 		OnTurnFinished: func(ctx context.Context, agentType, sessionID string, turnErr error) {
 			if turnErr != nil {
-				mgr.MarkNativeTurnFailed(ctx, agentType, sessionID)
+				mgr.MarkNativeTurnFailed(ctx, agentType, sessionID, turnErr.Error())
+			} else {
+				mgr.ClearNativeTurnError(agentType, sessionID)
 			}
 			mgr.TriggerScan(ctx)
 		},
@@ -2194,7 +2226,7 @@ func TestWatcherStaleDiskRunningReconciledByRuntimeAndAbort(t *testing.T) {
 	if _, rpcErr := mgr.SendPrompt(ctx, "codex", "stale-1", "next prompt", nil, runtime.ConfigPatch{}); rpcErr != nil {
 		t.Fatalf("SendPrompt after stale abort failed: %+v", rpcErr)
 	}
-	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "stale-1"}, "t1", nil)
+	drv.cb.OnTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: "stale-1"}, runtime.TurnOutcomeFromError("t1", nil))
 	mgr.scanAll(ctx, false)
 	list2, _ := mgr.ListSessions(ctx)
 	if len(list2) != 1 || list2[0].Status != "idle" {
@@ -2441,8 +2473,8 @@ func TestBotAndACPChildSessionInboxIsolation(t *testing.T) {
 		if len(sessions) != 1 {
 			t.Fatalf("expected 1 session, got %d", len(sessions))
 		}
-		if !sessions[0].IsAutomated {
-			t.Fatalf("expected bot session IsAutomated=true even when active in runtime, got %+v", sessions[0])
+		if !sessions[0].IsAutomated || !sessions[0].IsBot {
+			t.Fatalf("expected bot session IsAutomated=true and IsBot=true even when active in runtime, got %+v", sessions[0])
 		}
 		if sessions[0].HasUnread {
 			t.Fatalf("expected bot session HasUnread=false, got %+v", sessions[0])
@@ -2456,8 +2488,8 @@ func TestBotAndACPChildSessionInboxIsolation(t *testing.T) {
 			t.Fatalf("expected 0 session.turn_completed for bot session, got %d", got)
 		}
 		sessions, _ = mgr.ListSessions(ctx)
-		if !sessions[0].IsAutomated || sessions[0].HasUnread {
-			t.Fatalf("expected bot session to remain automated & read after reply, got %+v", sessions[0])
+		if !sessions[0].IsAutomated || !sessions[0].IsBot || sessions[0].HasUnread {
+			t.Fatalf("expected bot session to remain automated, is_bot=true & read after reply, got %+v", sessions[0])
 		}
 	})
 
@@ -2514,11 +2546,11 @@ func TestBotAndACPChildSessionInboxIsolation(t *testing.T) {
 		if parent == nil || child == nil {
 			t.Fatalf("expected both parent and child sessions, got %+v", sessions)
 		}
-		if parent.IsAutomated {
-			t.Fatalf("expected parent session IsAutomated=false, got true")
+		if parent.IsAutomated || parent.IsBot {
+			t.Fatalf("expected parent session IsAutomated=false and IsBot=false, got %+v", parent)
 		}
-		if !child.IsAutomated {
-			t.Fatalf("expected child CLI session spawned during active native turn to have IsAutomated=true, got %+v", child)
+		if !child.IsAutomated || child.IsBot {
+			t.Fatalf("expected child CLI session spawned during active native turn to have IsAutomated=true and IsBot=false, got %+v", child)
 		}
 		if child.HasUnread {
 			t.Fatalf("expected child CLI session HasUnread=false, got %+v", child)
@@ -2529,7 +2561,627 @@ func TestBotAndACPChildSessionInboxIsolation(t *testing.T) {
 	})
 }
 
+type blockingMockAdapter struct {
+	name          string
+	watchRoots    []string
+	records       []adapters.SessionRecord
+	discoverCalls atomic.Int32
+	onDiscover    func(ctx context.Context, call int32) ([]adapters.SessionRecord, error)
+}
 
+func (a *blockingMockAdapter) Name() string         { return a.name }
+func (a *blockingMockAdapter) BinaryName() string   { return a.name }
+func (a *blockingMockAdapter) WatchRoots() []string { return a.watchRoots }
+func (a *blockingMockAdapter) Discover(ctx context.Context, _ []string) ([]adapters.SessionRecord, error) {
+	call := a.discoverCalls.Add(1)
+	if a.onDiscover != nil {
+		return a.onDiscover(ctx, call)
+	}
+	return append([]adapters.SessionRecord(nil), a.records...), nil
+}
+func (a *blockingMockAdapter) ParseSessionFile(string) (*adapters.SessionRecord, error) {
+	return nil, errors.New("not implemented")
+}
+func (a *blockingMockAdapter) RunFollowUp(context.Context, adapters.SessionRecord, string, adapters.PromptOptions) (*exec.Cmd, error) {
+	return nil, errors.New("not implemented")
+}
+func (a *blockingMockAdapter) RunNewSession(context.Context, string, string, adapters.PromptOptions) (*exec.Cmd, error) {
+	return nil, errors.New("not implemented")
+}
 
+func TestWatcherListSessionsNonBlockingDuringSlowScan(t *testing.T) {
+	projDir := t.TempDir()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
 
+	var slowEnterOnce sync.Once
+	slowEntered := make(chan struct{})
+	slowRelease := make(chan struct{})
+	baseRec := adapters.SessionRecord{
+		AgentType:               "codex",
+		SessionID:               "snap-1",
+		Title:                   "Snapshot Session",
+		ProjectPath:             projDir,
+		Status:                  "idle",
+		UpdatedAt:               time.Now().Unix(),
+		LatestUserSeq:           1,
+		LatestAssistantSeq:      2,
+		LatestAssistantMarkdown: "ready",
+	}
+	adp := &blockingMockAdapter{
+		name:    "codex",
+		records: []adapters.SessionRecord{baseRec},
+		onDiscover: func(ctx context.Context, call int32) ([]adapters.SessionRecord, error) {
+			if call == 1 {
+				return []adapters.SessionRecord{baseRec}, nil
+			}
+			slowEnterOnce.Do(func() { close(slowEntered) })
+			select {
+			case <-slowRelease:
+				return []adapters.SessionRecord{baseRec}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		},
+	}
 
+	cfg := &config.Config{
+		MachineID:    "m-nonblock",
+		MachineName:  "dev-box",
+		AllowedRoots: []string{projDir},
+		EnabledCLIs:  []string{"codex"},
+	}
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{adp}, nil)
+	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
+
+	// 1. Complete initial baseline scan.
+	mgr.InitBaseline(context.Background())
+	if !mgr.isBaselined() {
+		t.Fatalf("expected manager to be baselined after InitBaseline")
+	}
+
+	// 2. Start a slow background scan that holds the scan lock until slowRelease is closed.
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		mgr.TriggerScan(context.Background())
+	}()
+
+	select {
+	case <-slowEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for slow background scan to acquire scan lock")
+	}
+
+	// 3. ListSessions must serve from the in-memory snapshot in milliseconds without blocking on scanSem or calling Discover.
+	start := time.Now()
+	listCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	list, err := mgr.ListSessions(listCtx)
+	elapsed := time.Since(start)
+	if err != nil {
+		close(slowRelease)
+		<-scanDone
+		t.Fatalf("ListSessions during slow scan failed: %v", err)
+	}
+	if elapsed > 100*time.Millisecond {
+		close(slowRelease)
+		<-scanDone
+		t.Fatalf("ListSessions blocked during slow scan: took %v", elapsed)
+	}
+	if len(list) != 1 || list[0].SessionID != "snap-1" {
+		close(slowRelease)
+		<-scanDone
+		t.Fatalf("unexpected snapshot sessions: %+v", list)
+	}
+	if calls := adp.discoverCalls.Load(); calls != 2 {
+		close(slowRelease)
+		<-scanDone
+		t.Fatalf("expected ListSessions not to trigger an extra Discover call (want 2, got %d)", calls)
+	}
+
+	// 4. Pre-cancelled ctx on a baselined manager still returns ctx.Err() immediately.
+	cancelledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if _, err := mgr.ListSessions(cancelledCtx); !errors.Is(err, context.Canceled) {
+		close(slowRelease)
+		<-scanDone
+		t.Fatalf("expected context.Canceled for pre-cancelled ctx, got %v", err)
+	}
+
+	close(slowRelease)
+	select {
+	case <-scanDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("slow background scan did not exit after release")
+	}
+}
+
+func TestWatcherUnbaselinedListSessionsCtxCancelAndNoLeak(t *testing.T) {
+	t.Run("waiting behind another goroutine slow baseline cancels promptly", func(t *testing.T) {
+		projDir := t.TempDir()
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		var baselineEnterOnce sync.Once
+		baselineEntered := make(chan struct{})
+		baselineRelease := make(chan struct{})
+		rec := adapters.SessionRecord{
+			AgentType:               "codex",
+			SessionID:               "base-1",
+			Title:                   "Baseline Session",
+			ProjectPath:             projDir,
+			Status:                  "idle",
+			UpdatedAt:               time.Now().Unix(),
+			LatestUserSeq:           1,
+			LatestAssistantSeq:      2,
+			LatestAssistantMarkdown: "done",
+		}
+		adp := &blockingMockAdapter{
+			name: "codex",
+			onDiscover: func(ctx context.Context, _ int32) ([]adapters.SessionRecord, error) {
+				baselineEnterOnce.Do(func() { close(baselineEntered) })
+				select {
+				case <-baselineRelease:
+					return []adapters.SessionRecord{rec}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+		}
+		cfg := &config.Config{
+			MachineID:    "m-unbase",
+			MachineName:  "dev-box",
+			AllowedRoots: []string{projDir},
+			EnabledCLIs:  []string{"codex"},
+		}
+		mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{adp}, nil)
+		mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
+
+		// Kick off slow initial baseline in background.
+		initDone := make(chan struct{})
+		go func() {
+			defer close(initDone)
+			mgr.InitBaseline(context.Background())
+		}()
+
+		select {
+		case <-baselineEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for baseline scan to start")
+		}
+
+		// Concurrent ListSessions with short timeout must return DeadlineExceeded promptly without leaking a goroutine.
+		type listResult struct {
+			list []protocol.SessionSummary
+			err  error
+		}
+		resCh := make(chan listResult, 1)
+		start := time.Now()
+		go func() {
+			shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+			defer cancel()
+			list, err := mgr.ListSessions(shortCtx)
+			resCh <- listResult{list: list, err: err}
+		}()
+
+		select {
+		case res := <-resCh:
+			elapsed := time.Since(start)
+			if !errors.Is(res.err, context.DeadlineExceeded) {
+				close(baselineRelease)
+				<-initDone
+				t.Fatalf("expected context.DeadlineExceeded, got list=%+v err=%v", res.list, res.err)
+			}
+			if elapsed > 500*time.Millisecond {
+				close(baselineRelease)
+				<-initDone
+				t.Fatalf("ListSessions did not return promptly on timeout: %v", elapsed)
+			}
+		case <-time.After(1 * time.Second):
+			close(baselineRelease)
+			<-initDone
+			t.Fatalf("ListSessions leaked/hung while waiting for unbaselined scan")
+		}
+
+		// Release baseline; subsequent ListSessions must succeed immediately.
+		close(baselineRelease)
+		select {
+		case <-initDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("InitBaseline did not finish after release")
+		}
+
+		list, err := mgr.ListSessions(context.Background())
+		if err != nil {
+			t.Fatalf("ListSessions after baseline completed failed: %v", err)
+		}
+		if len(list) != 1 || list[0].SessionID != "base-1" {
+			t.Fatalf("expected base-1 after baseline, got %+v", list)
+		}
+	})
+
+	t.Run("cancelled initial baseline does not mark manager baselined", func(t *testing.T) {
+		projDir := t.TempDir()
+		st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		rec := adapters.SessionRecord{
+			AgentType:               "codex",
+			SessionID:               "retry-1",
+			Title:                   "Retry Baseline",
+			ProjectPath:             projDir,
+			Status:                  "idle",
+			UpdatedAt:               time.Now().Unix(),
+			LatestUserSeq:           1,
+			LatestAssistantSeq:      2,
+			LatestAssistantMarkdown: "ok",
+		}
+		adp := &blockingMockAdapter{
+			name: "codex",
+			onDiscover: func(ctx context.Context, call int32) ([]adapters.SessionRecord, error) {
+				if call == 1 {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				return []adapters.SessionRecord{rec}, nil
+			},
+		}
+		cfg := &config.Config{
+			MachineID:    "m-retry",
+			MachineName:  "dev-box",
+			AllowedRoots: []string{projDir},
+			EnabledCLIs:  []string{"codex"},
+		}
+		mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{adp}, nil)
+		mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
+
+		// First ListSessions times out during Discover; must return DeadlineExceeded and stay unbaselined.
+		shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		list, err := mgr.ListSessions(shortCtx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded on cancelled first baseline, got list=%+v err=%v", list, err)
+		}
+		if time.Since(start) > 500*time.Millisecond {
+			t.Fatalf("first ListSessions did not abort promptly: %v", time.Since(start))
+		}
+		if mgr.isBaselined() {
+			t.Fatalf("manager must NOT be marked baselined when initial baseline was cancelled")
+		}
+		select {
+		case <-mgr.baselineDone:
+			t.Fatalf("baselineDone channel must NOT be closed after cancelled baseline")
+		default:
+		}
+
+		// Subsequent ListSessions must run baseline to completion and mark baselined.
+		list, err = mgr.ListSessions(context.Background())
+		if err != nil {
+			t.Fatalf("second ListSessions failed: %v", err)
+		}
+		if !mgr.isBaselined() {
+			t.Fatalf("expected manager to be baselined after successful ListSessions")
+		}
+		if len(list) != 1 || list[0].SessionID != "retry-1" {
+			t.Fatalf("expected retry-1 after successful baseline, got %+v", list)
+		}
+	})
+}
+
+func TestWatcherScanLockCtxCancelPromptly(t *testing.T) {
+	projDir := t.TempDir()
+	st, err := store.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	scanEntered := make(chan struct{})
+	scanRelease := make(chan struct{})
+	adp := &blockingMockAdapter{
+		name: "codex",
+		onDiscover: func(ctx context.Context, call int32) ([]adapters.SessionRecord, error) {
+			if call == 1 {
+				close(scanEntered)
+				select {
+				case <-scanRelease:
+					return nil, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return nil, nil
+		},
+	}
+	cfg := &config.Config{
+		MachineID:    "m-scanlock",
+		MachineName:  "dev-box",
+		AllowedRoots: []string{projDir},
+		EnabledCLIs:  []string{"codex"},
+	}
+	mgr := NewManager(cfg, st, &mockTmux{}, []adapters.AgentAdapter{adp}, nil)
+	mgr.sampleDesktopIdle = func(context.Context) (int64, bool) { return 0, false }
+
+	holderDone := make(chan struct{})
+	go func() {
+		defer close(holderDone)
+		mgr.scanAll(context.Background(), false)
+	}()
+
+	select {
+	case <-scanEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for holder scan to enter Discover")
+	}
+
+	// Concurrent scanAll(ctx, false), TriggerScan(ctx), and scanAllOrBaseline(ctx) must all exit promptly on ctx cancel.
+	var wg sync.WaitGroup
+	waiters := []struct {
+		name string
+		fn   func(ctx context.Context)
+	}{
+		{"scanAll", func(ctx context.Context) { mgr.scanAll(ctx, false) }},
+		{"TriggerScan", func(ctx context.Context) { mgr.TriggerScan(ctx) }},
+		{"scanAllOrBaseline", func(ctx context.Context) { mgr.scanAllOrBaseline(ctx) }},
+	}
+
+	for _, w := range waiters {
+		wg.Add(1)
+		go func(name string, fn func(context.Context)) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			fn(ctx)
+			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+				t.Errorf("%s blocked too long after ctx cancellation: %v", name, elapsed)
+			}
+		}(w.name, w.fn)
+	}
+
+	waitersDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(waitersDone)
+	}()
+
+	select {
+	case <-waitersDone:
+	case <-time.After(1 * time.Second):
+		close(scanRelease)
+		<-holderDone
+		t.Fatalf("one or more scan waiters stayed stuck after ctx cancellation")
+	}
+
+	// Release holder and verify clean exit.
+	close(scanRelease)
+	select {
+	case <-holderDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("holder scan did not exit after release")
+	}
+
+	// Also verify zero-value Manager initializes scan lock lazily and race-free.
+	var zeroMgr Manager
+	var zWG sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		zWG.Add(1)
+		go func() {
+			defer zWG.Done()
+			if zeroMgr.acquireScanLock(context.Background()) {
+				zeroMgr.releaseScanLock()
+			}
+		}()
+	}
+	zWG.Wait()
+}
+
+func TestWatcherNewManagerEmptyEnabledCLIsFailClosed(t *testing.T) {
+	adapter := &blockingMockAdapter{name: "codex"}
+	mgr := NewManager(&config.Config{
+		MachineID:   "m-empty",
+		EnabledCLIs: nil,
+	}, nil, &mockTmux{}, []adapters.AgentAdapter{adapter}, nil)
+	if len(mgr.adapters) != 0 {
+		t.Fatalf("expected empty enabled_clis to fail closed with 0 adapters, got %d", len(mgr.adapters))
+	}
+}
+
+func TestWatcherDeduplicatesCollidingSessionIDsWithoutUnreadPingPong(t *testing.T) {
+	base := t.TempDir()
+	projDir := filepath.Join(base, "Sasiki")
+	outsideDir := filepath.Join(base, "Outside")
+	for _, d := range []string{projDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	st, err := store.Open(filepath.Join(base, "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// Intentionally put the disallowed and automated colliding records BEFORE the human root record
+	// to verify deduplication filters allowed paths first and deterministically prefers the human record.
+	collidingRecs := []adapters.SessionRecord{
+		{
+			AgentType:               "codex",
+			SessionID:               "dup-1",
+			ProjectPath:             outsideDir,
+			FilePath:                filepath.Join(base, "0-outside.jsonl"),
+			Status:                  "idle",
+			UpdatedAt:               9999999999,
+			LatestUserSeq:           1,
+			LatestAssistantSeq:      2,
+			LatestAssistantMarkdown: "Outside reply",
+		},
+		{
+			AgentType:               "codex",
+			SessionID:               "dup-1",
+			ProjectPath:             projDir,
+			FilePath:                filepath.Join(base, "1-subagent.jsonl"),
+			Status:                  "idle",
+			IsAutomated:             true,
+			UpdatedAt:               2000,
+			LatestUserSeq:           1,
+			LatestAssistantSeq:      2,
+			LatestAssistantMarkdown: "Subagent conflicting reply",
+		},
+		{
+			AgentType:               "codex",
+			SessionID:               "dup-1",
+			ProjectPath:             projDir,
+			FilePath:                filepath.Join(base, "2-root.jsonl"),
+			Status:                  "idle",
+			IsAutomated:             false,
+			UpdatedAt:               1000,
+			LatestUserSeq:           1,
+			LatestAssistantSeq:      2,
+			LatestAssistantMarkdown: "Root human reply",
+		},
+	}
+
+	adapter := &blockingMockAdapter{
+		name: "codex",
+		onDiscover: func(_ context.Context, _ int32) ([]adapters.SessionRecord, error) {
+			out := make([]adapters.SessionRecord, len(collidingRecs))
+			copy(out, collidingRecs)
+			return out, nil
+		},
+	}
+
+	var emittedMu sync.Mutex
+	var emitted []string
+	mgr := NewManager(&config.Config{
+		MachineID:    "m-dup",
+		EnabledCLIs:  []string{"codex"},
+		AllowedRoots: []string{projDir},
+	}, st, &mockTmux{}, []adapters.AgentAdapter{adapter}, func(_ context.Context, action string, _ any) error {
+		emittedMu.Lock()
+		emitted = append(emitted, action)
+		emittedMu.Unlock()
+		return nil
+	})
+
+	ctx := context.Background()
+	mgr.scanAll(ctx, true)
+	for i := 0; i < 3; i++ {
+		mgr.scanAll(ctx, false)
+	}
+
+	emittedMu.Lock()
+	eventCount := len(emitted)
+	emittedMu.Unlock()
+	if eventCount != 0 {
+		t.Fatalf("expected 0 session.updated events across repeated scans with colliding records, got %d", eventCount)
+	}
+
+	key := mgr.runs.Key("codex", "dup-1")
+	mgr.mu.RLock()
+	cs, ok := mgr.sessions[key]
+	mgr.mu.RUnlock()
+	if !ok {
+		t.Fatalf("expected session %q in cache", key)
+	}
+	if cs.rec.FilePath != filepath.Join(base, "2-root.jsonl") {
+		t.Fatalf("expected human root record to win deduplication, got FilePath=%q", cs.rec.FilePath)
+	}
+	if cs.effectiveAutomated || cs.hasUnread {
+		t.Fatalf("expected effectiveAutomated=false hasUnread=false, got auto=%v unread=%v", cs.effectiveAutomated, cs.hasUnread)
+	}
+
+	// Verify ScanSessionNow picks the exact same canonical allowed human record when cache is empty.
+	mgr.mu.Lock()
+	delete(mgr.sessions, key)
+	mgr.mu.Unlock()
+	mgr.ScanSessionNow(ctx, "codex", "dup-1")
+	mgr.mu.RLock()
+	cs2, ok := mgr.sessions[key]
+	mgr.mu.RUnlock()
+	if !ok {
+		t.Fatalf("expected ScanSessionNow to populate %q", key)
+	}
+	if cs2.rec.FilePath != filepath.Join(base, "2-root.jsonl") {
+		t.Fatalf("ScanSessionNow picked wrong record: got FilePath=%q", cs2.rec.FilePath)
+	}
+}
+
+func TestPreferDiscoveredRecordTieBreakers(t *testing.T) {
+	base := adapters.SessionRecord{
+		AgentType:          "codex",
+		SessionID:          "s1",
+		IsAutomated:        false,
+		UpdatedAt:          100,
+		LatestAssistantSeq: 5,
+		LatestUserSeq:      4,
+		FilePath:           "/tmp/b.jsonl",
+	}
+
+	cases := []struct {
+		name string
+		a    adapters.SessionRecord
+		b    adapters.SessionRecord
+		want bool
+	}{
+		{
+			name: "non-automated beats automated",
+			a:    base,
+			b:    func() adapters.SessionRecord { r := base; r.IsAutomated = true; r.UpdatedAt = 999; return r }(),
+			want: true,
+		},
+		{
+			name: "primary root beats isolated AppDataDir",
+			a:    base,
+			b:    func() adapters.SessionRecord { r := base; r.AppDataDir = "/tmp/orca"; r.UpdatedAt = 999; return r }(),
+			want: true,
+		},
+		{
+			name: "newer UpdatedAt wins",
+			a:    func() adapters.SessionRecord { r := base; r.UpdatedAt = 200; return r }(),
+			b:    base,
+			want: true,
+		},
+		{
+			name: "higher LatestAssistantSeq wins on equal UpdatedAt",
+			a:    func() adapters.SessionRecord { r := base; r.LatestAssistantSeq = 6; return r }(),
+			b:    base,
+			want: true,
+		},
+		{
+			name: "non-empty FilePath beats empty FilePath",
+			a:    base,
+			b:    func() adapters.SessionRecord { r := base; r.FilePath = ""; return r }(),
+			want: true,
+		},
+		{
+			name: "lexicographically smaller non-empty FilePath breaks full tie",
+			a:    func() adapters.SessionRecord { r := base; r.FilePath = "/tmp/a.jsonl"; return r }(),
+			b:    base,
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := preferDiscoveredRecord(tc.a, tc.b); got != tc.want {
+				t.Fatalf("preferDiscoveredRecord(a, b) = %v, want %v", got, tc.want)
+			}
+			if got := preferDiscoveredRecord(tc.b, tc.a); got == tc.want {
+				t.Fatalf("expected antisymmetry for preferDiscoveredRecord(b, a): got %v", got)
+			}
+		})
+	}
+}

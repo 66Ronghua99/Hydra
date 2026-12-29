@@ -1,3 +1,5 @@
+import type { WorkroomWorkspaceMount } from "@hydra/protocol";
+
 export type PaneId = "primary" | "secondary";
 
 export type WorkbenchTab =
@@ -9,6 +11,11 @@ export type WorkbenchTab =
   | {
       id: string;
       kind: "tasks";
+      title: string;
+    }
+  | {
+      id: string;
+      kind: "coworkers";
       title: string;
     }
   | {
@@ -40,6 +47,9 @@ export type WorkbenchTab =
       filePath: string;
       highlightStart?: number;
       highlightEnd?: number;
+      initialEditMode?: boolean;
+      workroomId?: string;
+      mountAccess?: "rw" | "ro";
       title: string;
     }
   | {
@@ -70,4 +80,43 @@ export interface ActiveProjectContext {
   projectPath: string;
   projectName: string;
   projectId?: string;
+  roomId?: string;
+  roomTitle?: string;
+  mountId?: string;
+  mountAccess?: "rw" | "ro";
+  isPrimaryMount?: boolean;
+  isIsolatedWorktree?: boolean;
+  branch?: string;
+  sourcePath?: string;
+}
+
+export interface CoworkersContextSnapshot {
+  machineId: string;
+  subView: "workrooms" | "roster";
+  roomId: string | null;
+  roomTitle: string;
+  mounts: WorkroomWorkspaceMount[];
+  primaryMountId: string | null;
+}
+
+export type RightFileTreeContextSource = "workroom" | "session" | "tab" | "manual";
+
+export type RightFileTreeEmptyReason =
+  | "workroom_no_workspace"
+  | "roster_view"
+  | "no_focused_project";
+
+export interface ResolvedRightFileTreeContext {
+  project: ActiveProjectContext | null;
+  source: RightFileTreeContextSource | null;
+  autoProject: ActiveProjectContext | null;
+  autoSource: Exclude<RightFileTreeContextSource, "manual"> | null;
+  activeWorkroom: {
+    machineId: string;
+    roomId: string;
+    roomTitle: string;
+    mounts: WorkroomWorkspaceMount[];
+    selectedMountId: string | null;
+  } | null;
+  emptyReason: RightFileTreeEmptyReason | null;
 }

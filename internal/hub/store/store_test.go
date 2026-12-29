@@ -6,12 +6,15 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
-	"github.com/cory/actrls/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/crypto"
 )
 
 func openTestStore(t *testing.T) *Store {
@@ -49,19 +52,23 @@ func TestOpenPermissionsAndPureRelaySchema(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stat dir: %v", err)
 	}
-	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
-		t.Fatalf("expected db parent dir mode 0700, got %04o", perm)
+	if runtime.GOOS != "windows" {
+		if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+			t.Fatalf("expected db parent dir mode 0700, got %04o", perm)
+		}
 	}
 
 	fileInfo, err := os.Stat(dbPath)
 	if err != nil {
 		t.Fatalf("Stat db file: %v", err)
 	}
-	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected db file mode 0600, got %04o", perm)
+	if runtime.GOOS != "windows" {
+		if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("expected db file mode 0600, got %04o", perm)
+		}
 	}
 
-	// Pure Relay Hub invariant: ONLY the 6 minimal tables may exist.
+	// Pure Relay Hub invariant: ONLY the 7 minimal tables may exist.
 	rows, err := s.db.Query(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC`)
 	if err != nil {
 		t.Fatalf("query sqlite_master: %v", err)
@@ -83,6 +90,7 @@ func TestOpenPermissionsAndPureRelaySchema(t *testing.T) {
 	want := []string{
 		"audit_logs",
 		"client_devices",
+		"hub_settings",
 		"machines",
 		"notifiers",
 		"owner_auth",
@@ -648,5 +656,328 @@ func TestAppendAudit(t *testing.T) {
 	}
 	if got[1].id != 2 || got[1].actor != "machine:m1" || got[1].event != "machine_enrolled" || got[1].detail != "name=box" || got[1].ip != "10.0.0.6" || got[1].createdAt <= 0 {
 		t.Fatalf("unexpected second audit row: %+v", got[1])
+	}
+}
+
+func TestHubSettingsRoundTripOverwriteAndValidation(t *testing.T) {
+	s := openTestStore(t)
+
+	// Missing and empty keys return found=false without error.
+	if val, ts, found, err := s.GetHubSetting("network_accel"); err != nil || found || val != "" || ts != 0 {
+		t.Fatalf("GetHubSetting missing: got (%q, %d, %v, %v), want (\"\", 0, false, nil)", val, ts, found, err)
+	}
+	if val, ts, found, err := s.GetHubSetting("   "); err != nil || found || val != "" || ts != 0 {
+		t.Fatalf("GetHubSetting empty: got (%q, %d, %v, %v), want (\"\", 0, false, nil)", val, ts, found, err)
+	}
+
+	// Reject empty key and empty/invalid JSON.
+	if err := s.SetHubSetting("", `{"mode":"direct"}`, 100); err == nil {
+		t.Fatalf("expected error for empty hub setting key")
+	}
+	if err := s.SetHubSetting("   ", `{"mode":"direct"}`, 100); err == nil {
+		t.Fatalf("expected error for whitespace hub setting key")
+	}
+	if err := s.SetHubSetting("network_accel", "", 100); err == nil {
+		t.Fatalf("expected error for empty hub setting JSON")
+	}
+	if err := s.SetHubSetting("network_accel", "{not-json", 100); err == nil {
+		t.Fatalf("expected error for invalid hub setting JSON")
+	}
+	if err := s.SetHubSetting("network_accel", `{"mode":"direct"} trailing`, 100); err == nil {
+		t.Fatalf("expected error for trailing non-JSON data")
+	}
+
+	// Round-trip insert and read.
+	firstVal := `{"mode":"proxy","proxy_url":"http://127.0.0.1:17890"}`
+	if err := s.SetHubSetting("network_accel", firstVal, 1700000100); err != nil {
+		t.Fatalf("SetHubSetting initial: %v", err)
+	}
+	gotVal, gotTS, found, err := s.GetHubSetting("network_accel")
+	if err != nil || !found {
+		t.Fatalf("GetHubSetting after insert: got (%q, %d, %v, %v)", gotVal, gotTS, found, err)
+	}
+	if gotVal != firstVal || gotTS != 1700000100 {
+		t.Fatalf("GetHubSetting mismatch: got (%q, %d), want (%q, %d)", gotVal, gotTS, firstVal, 1700000100)
+	}
+
+	// Overwrite updates value_json and updated_at cleanly.
+	secondVal := `{"mode":"mirror","mirror_url":"https://ghproxy.example.com"}`
+	if err := s.SetHubSetting("network_accel", secondVal, 1700000200); err != nil {
+		t.Fatalf("SetHubSetting overwrite: %v", err)
+	}
+	gotVal, gotTS, found, err = s.GetHubSetting("network_accel")
+	if err != nil || !found {
+		t.Fatalf("GetHubSetting after overwrite: got (%q, %d, %v, %v)", gotVal, gotTS, found, err)
+	}
+	if gotVal != secondVal || gotTS != 1700000200 {
+		t.Fatalf("GetHubSetting overwrite mismatch: got (%q, %d), want (%q, %d)", gotVal, gotTS, secondVal, 1700000200)
+	}
+}
+
+func TestHubStoreEnforcesSynchronousFullAndForeignKeys(t *testing.T) {
+	s := openTestStore(t)
+
+	var syncMode int
+	if err := s.db.QueryRow(`PRAGMA synchronous`).Scan(&syncMode); err != nil {
+		t.Fatalf("PRAGMA synchronous: %v", err)
+	}
+	if syncMode != 2 { // FULL = 2
+		t.Fatalf("security invariant [S3-1]: hub.db MUST maintain synchronous=FULL (2), got %d", syncMode)
+	}
+
+	var fk int
+	if err := s.db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil {
+		t.Fatalf("PRAGMA foreign_keys: %v", err)
+	}
+	if fk != 1 {
+		t.Fatalf("expected hub.db foreign_keys=ON (1), got %d", fk)
+	}
+}
+
+func TestOpenRejectsSymlinkSidecarsAndRestrictsWAL(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink sidecar test uses Unix os.Symlink")
+	}
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		t.Run("rejects_symlink_"+suffix, func(t *testing.T) {
+			dir := t.TempDir()
+			dbPath := filepath.Join(dir, "hub.db")
+			decoy := filepath.Join(dir, "decoy.txt")
+			if err := os.WriteFile(decoy, []byte("x"), 0o600); err != nil {
+				t.Fatalf("WriteFile decoy: %v", err)
+			}
+			if err := os.Symlink(decoy, dbPath+suffix); err != nil {
+				t.Fatalf("Symlink %s: %v", suffix, err)
+			}
+			if s, err := Open(dbPath); err == nil {
+				_ = s.Close()
+				t.Fatalf("expected Open to reject symlink sidecar %s", suffix)
+			}
+		})
+	}
+
+	// Newly opened DB restricts created WAL/SHM sidecars to 0600 on Unix.
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "hub.db")
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer s.Close()
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if info, err := os.Stat(dbPath + suffix); err == nil {
+			if perm := info.Mode().Perm(); perm != 0o600 {
+				t.Fatalf("expected %s mode 0600, got %04o", suffix, perm)
+			}
+		}
+	}
+}
+
+func TestPrunePairingTokens(t *testing.T) {
+	s := openTestStore(t)
+
+	usedHash := crypto.HashToken("actrl_pair_used")
+	expiredHash := crypto.HashToken("actrl_pair_expired")
+	boundaryHash := crypto.HashToken("actrl_pair_boundary")
+	activeHash := crypto.HashToken("actrl_pair_active")
+
+	if err := s.CreatePairingToken(usedHash, 2000); err != nil {
+		t.Fatalf("CreatePairingToken used: %v", err)
+	}
+	if ok, err := s.ConsumePairingToken(usedHash, 1500); err != nil || !ok {
+		t.Fatalf("ConsumePairingToken used: got (%v, %v)", ok, err)
+	}
+	if err := s.CreatePairingToken(expiredHash, 1499); err != nil {
+		t.Fatalf("CreatePairingToken expired: %v", err)
+	}
+	if err := s.CreatePairingToken(boundaryHash, 1500); err != nil {
+		t.Fatalf("CreatePairingToken boundary: %v", err)
+	}
+	if err := s.CreatePairingToken(activeHash, 1600); err != nil {
+		t.Fatalf("CreatePairingToken active: %v", err)
+	}
+
+	deleted, err := s.PrunePairingTokens(1500)
+	if err != nil {
+		t.Fatalf("PrunePairingTokens: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("PrunePairingTokens deleted = %d, want 2", deleted)
+	}
+
+	// Boundary and active tokens must remain intact and consumable once.
+	if ok, err := s.ConsumePairingToken(boundaryHash, 1500); err != nil || !ok {
+		t.Fatalf("boundary token should remain consumable after prune, got (%v, %v)", ok, err)
+	}
+	if ok, err := s.ConsumePairingToken(activeHash, 1500); err != nil || !ok {
+		t.Fatalf("active token should remain consumable after prune, got (%v, %v)", ok, err)
+	}
+}
+
+func TestOpenExistingFailClosed(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. Nonexistent path fails closed and NEVER creates hub.db.
+	missingPath := filepath.Join(dir, "missing.db")
+	if s, err := OpenExisting(missingPath); err == nil {
+		_ = s.Close()
+		t.Fatalf("expected OpenExisting on missing file to fail")
+	}
+	if _, err := os.Lstat(missingPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("OpenExisting must not create missing db file, stat err=%v", err)
+	}
+
+	// 2. Empty 0-byte file fails closed.
+	emptyPath := filepath.Join(dir, "empty.db")
+	if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+		t.Fatalf("WriteFile empty: %v", err)
+	}
+	if s, err := OpenExisting(emptyPath); err == nil {
+		_ = s.Close()
+		t.Fatalf("expected OpenExisting on empty file to fail")
+	}
+
+	// 3. Directory fails closed.
+	subDir := filepath.Join(dir, "adir")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if s, err := OpenExisting(subDir); err == nil {
+		_ = s.Close()
+		t.Fatalf("expected OpenExisting on directory to fail")
+	}
+
+	// 4. Non-file SQLite specs (:memory:, file:) fail closed.
+	for _, spec := range []string{"", "   ", ":memory:", "file:test.db?mode=memory"} {
+		if s, err := OpenExisting(spec); err == nil {
+			_ = s.Close()
+			t.Fatalf("expected OpenExisting(%q) to fail", spec)
+		}
+	}
+
+	// 5. Symlink DB and symlink sidecars fail closed on Unix.
+	if runtime.GOOS != "windows" {
+		realPath := filepath.Join(dir, "real.db")
+		s, err := Open(realPath)
+		if err != nil {
+			t.Fatalf("Open real: %v", err)
+		}
+		_ = s.Close()
+
+		linkPath := filepath.Join(dir, "link.db")
+		if err := os.Symlink(realPath, linkPath); err != nil {
+			t.Fatalf("Symlink db: %v", err)
+		}
+		if s, err := OpenExisting(linkPath); err == nil {
+			_ = s.Close()
+			t.Fatalf("expected OpenExisting on symlink db to fail")
+		}
+
+		decoy := filepath.Join(dir, "decoy.txt")
+		if err := os.WriteFile(decoy, []byte("x"), 0o600); err != nil {
+			t.Fatalf("WriteFile decoy: %v", err)
+		}
+		if err := os.Symlink(decoy, realPath+"-wal"); err != nil {
+			t.Fatalf("Symlink -wal: %v", err)
+		}
+		if s, err := OpenExisting(realPath); err == nil {
+			_ = s.Close()
+			t.Fatalf("expected OpenExisting with symlink -wal to fail")
+		}
+	}
+}
+
+func TestWALConcurrentPairingTokenWriteAndImmediateConsume(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "hub.db")
+
+	// Simulate a live Hub process holding an open WAL store.
+	hubStore, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open hubStore: %v", err)
+	}
+	defer hubStore.Close()
+
+	var busyTimeout int
+	if err := hubStore.db.QueryRow(`PRAGMA busy_timeout`).Scan(&busyTimeout); err != nil {
+		t.Fatalf("PRAGMA busy_timeout: %v", err)
+	}
+	if busyTimeout != 5000 {
+		t.Fatalf("busy_timeout = %d, want 5000", busyTimeout)
+	}
+	var journalMode string
+	if err := hubStore.db.QueryRow(`PRAGMA journal_mode`).Scan(&journalMode); err != nil {
+		t.Fatalf("PRAGMA journal_mode: %v", err)
+	}
+	if !strings.EqualFold(journalMode, "wal") {
+		t.Fatalf("journal_mode = %q, want wal", journalMode)
+	}
+
+	if err := hubStore.InitOwner(validOwnerAuth(nil)); err != nil {
+		t.Fatalf("InitOwner: %v", err)
+	}
+
+	// Hold a brief write transaction on the live Hub connection so the second
+	// store must genuinely wait via busy_timeout (set BEFORE journal_mode=WAL)
+	// rather than failing immediately with SQLITE_BUSY.
+	tx, err := hubStore.db.Begin()
+	if err != nil {
+		t.Fatalf("Begin tx on hubStore: %v", err)
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO audit_logs (actor, event, detail, ip, created_at) VALUES (?, ?, ?, ?, ?)`,
+		"hub", "concurrent_write_probe", "hold_lock", "127.0.0.1", time.Now().Unix(),
+	); err != nil {
+		_ = tx.Rollback()
+		t.Fatalf("tx insert: %v", err)
+	}
+
+	releaseDone := make(chan error, 1)
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		releaseDone <- tx.Commit()
+	}()
+
+	// Concurrently open a second Store handle (simulating `hub pair-local`),
+	// prune + write a pairing token + audit log, and close cleanly.
+	now := time.Now().Unix()
+	tokenHash := crypto.HashToken("actrl_pair_live_wal_concurrent")
+
+	cliStore, err := OpenExisting(dbPath)
+	if err != nil {
+		_ = <-releaseDone
+		t.Fatalf("OpenExisting while hubStore holds write tx: %v", err)
+	}
+	if _, err := cliStore.PrunePairingTokens(now); err != nil {
+		_ = cliStore.Close()
+		_ = <-releaseDone
+		t.Fatalf("PrunePairingTokens: %v", err)
+	}
+	if err := cliStore.CreatePairingToken(tokenHash, now+120); err != nil {
+		_ = cliStore.Close()
+		_ = <-releaseDone
+		t.Fatalf("CreatePairingToken: %v", err)
+	}
+	if err := cliStore.AppendAudit("local-cli", "local_pairing_token_issued", "ttl=120s", "127.0.0.1"); err != nil {
+		_ = cliStore.Close()
+		_ = <-releaseDone
+		t.Fatalf("AppendAudit: %v", err)
+	}
+	if err := cliStore.Close(); err != nil {
+		_ = <-releaseDone
+		t.Fatalf("cliStore.Close: %v", err)
+	}
+	if commitErr := <-releaseDone; commitErr != nil {
+		t.Fatalf("hubStore tx.Commit: %v", commitErr)
+	}
+
+	// Live Hub store must immediately see and consume the pairing token once,
+	// and reject a replay attempt.
+	ok, err := hubStore.ConsumePairingToken(tokenHash, now)
+	if err != nil || !ok {
+		t.Fatalf("hubStore.ConsumePairingToken first attempt: got (%v, %v), want (true, nil)", ok, err)
+	}
+	okReplay, err := hubStore.ConsumePairingToken(tokenHash, now)
+	if err != nil || okReplay {
+		t.Fatalf("hubStore.ConsumePairingToken replay: got (%v, %v), want (false, nil)", okReplay, err)
 	}
 }
