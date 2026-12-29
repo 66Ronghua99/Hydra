@@ -8,6 +8,7 @@ import {
   type WireFrame,
 } from "@hydra/protocol";
 import type { TaskApprovalToastItem } from "../components/TaskApprovalToast.js";
+export type { TaskApprovalToastItem };
 import {
   APPROVAL_TOAST_TTL_MS,
   computeNeedsYouCount,

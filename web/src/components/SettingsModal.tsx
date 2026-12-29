@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import {
   ArrowUpCircle,
+  Bell,
   ChevronRight,
   KeyRound,
   Palette,
@@ -21,6 +22,7 @@ import type {
   VaultKeyManager,
 } from "@hydra/protocol";
 import { AppearanceSection } from "./AppearanceSection.js";
+import { NotificationsSettingsSection } from "./settings/NotificationsSettingsSection.js";
 import {
   MachineSkillsSection,
   type MachineSkillsSubTab,
@@ -189,6 +191,13 @@ export function SettingsModal({
       hasDot: false,
     },
     {
+      id: "notifications",
+      label: t("settings.nav.notifications"),
+      summary: t("settings.mobileSummary.notifications"),
+      icon: <Bell className="h-3.5 w-3.5 shrink-0" />,
+      hasDot: false,
+    },
+    {
       id: "mobile_tailscale",
       label: t("settings.nav.mobileTailscale"),
       summary: t("settings.mobileSummary.mobileTailscale"),
@@ -227,6 +236,8 @@ export function SettingsModal({
   const sectionSubtitle =
     section === "appearance"
       ? t("settings.subtitle.appearance")
+      : section === "notifications"
+      ? t("settings.subtitle.notifications")
       : section === "mobile_tailscale"
       ? t("settings.subtitle.mobileTailscale")
       : section === "machine_skills"
@@ -242,6 +253,9 @@ export function SettingsModal({
   const renderSectionContent = (compactMobileHeader: boolean) => {
     if (section === "appearance") {
       return <AppearanceSection />;
+    }
+    if (section === "notifications") {
+      return <NotificationsSettingsSection compactMobileHeader={compactMobileHeader} />;
     }
     if (section === "mobile_tailscale") {
       return <MobileTailscaleSection hubOriginOverride={mobileHubOriginOverride} />;

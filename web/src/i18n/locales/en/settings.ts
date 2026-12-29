@@ -904,8 +904,61 @@ export const EN_SETTINGS = {
   // Mobile Phase 3: Full-Screen 2-Level Settings Navigation
   "settings.mobileBackToIndexAria": "Back to settings",
   "settings.mobileSummary.appearance": "Theme, density & language",
+  "settings.mobileSummary.notifications": "Desktop alerts, focus rules & test",
   "settings.mobileSummary.mobileTailscale": "PWA install, QR link & Tailscale",
   "settings.mobileSummary.machineSkills": "Paths, CLI engines & platform skills",
   "settings.mobileSummary.accounts": "OAuth accounts, API keys & Claude providers",
   "settings.mobileSummary.systemUpdates": "Hub, agent fleet & Coding CLI updates",
+
+  // Browser & Desktop PWA Notifications Settings
+  "notifications.headerTitle": "Desktop & Browser Notifications",
+  "notifications.headerDesc": "Native OS alerts for high-signal escalations, approvals, and task updates.",
+  "notifications.status.default": "Not Enabled",
+  "notifications.status.granted": "Enabled",
+  "notifications.status.denied": "Blocked by Browser",
+  "notifications.status.unsupported": "Unsupported",
+  "notifications.permissionCardTitle": "Browser Permission",
+  "notifications.permissionCardDesc":
+    "Hydra only requests notification permission when you click Enable below.",
+  "notifications.enablePermissionBtn": "Enable Desktop Notifications",
+  "notifications.requestingPermission": "Requesting Permission...",
+  "notifications.deniedTitle": "Notifications are blocked for this site",
+  "notifications.deniedGuide":
+    "Open your browser's site settings (lock or tune icon next to the address bar), set Notifications to Allow, then return to this tab.",
+  "notifications.unsupportedTitle": "Desktop notifications are unavailable here",
+  "notifications.unsupportedInsecure":
+    "Browser notifications require a secure context (HTTPS such as Tailscale MagicDNS or localhost).",
+  "notifications.unsupportedNoApi":
+    "This browser or webview does not expose the Web Notifications API.",
+  "notifications.sendTestBtn": "Send Test Notification",
+  "notifications.testTitle": "Hydra Desktop Notifications",
+  "notifications.testBody": "Desktop notifications are active on this device.",
+  "notifications.testSentSuccess": "Test notification sent.",
+  "notifications.testErrNotGranted": "Grant browser notification permission before sending a test.",
+  "notifications.testErrUnsupported": "Browser Notification API is unavailable.",
+  "notifications.testErrGeneric": "Unknown browser error",
+  "notifications.testErrWithReason": "Could not show test notification: {{reason}}",
+  "notifications.behaviorHeading": "Delivery Behavior",
+  "notifications.masterSwitchTitle": "Enable desktop notifications",
+  "notifications.masterSwitchDesc":
+    "Show native system notifications on this browser when permission is granted.",
+  "notifications.unfocusedSwitchTitle": "Only notify when tab is in background or unfocused",
+  "notifications.unfocusedSwitchDesc":
+    "Suppress desktop popups while you are actively viewing Hydra in the foreground.",
+  "notifications.categoriesHeading": "Notification Categories",
+  "notifications.categoriesDesc":
+    "Only high-signal events notify; routine internal coworker messages stay silent.",
+  "notifications.category.coworkersTitle": "Coworkers @you & escalations",
+  "notifications.category.coworkersDesc":
+    "Workroom escalations, fuse pauses, and events requiring Owner attention.",
+  "notifications.category.sessionsTitle": "Session approvals & completions",
+  "notifications.category.sessionsDesc":
+    "Interactive approval requests, questions, and completed agent turns.",
+  "notifications.category.tasksTitle": "Bot task alerts",
+  "notifications.category.tasksDesc":
+    "Task Needs You asks, pending task group approvals, and completed task chains.",
+  "notifications.deliveryFallbackNote":
+    "Real-time desktop notifications work while Hydra is open in a browser or PWA window (including backgrounded or minimized tabs). After closing the browser completely, your configured offline push channels (ntfy, Bark, or Webhook) handle delivery.",
+  "notifications.footerNote":
+    "Notification toggles are saved locally in this browser; zero message content is stored.",
 } as const;

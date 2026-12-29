@@ -78,6 +78,7 @@ describe("Mobile-APP Phase 3: Full-Screen 2-Level Settings, Compact Roster & Tas
     expect(html).toContain('role="tablist"');
     for (const id of [
       "appearance",
+      "notifications",
       "mobile_tailscale",
       "machine_skills",
       "accounts",

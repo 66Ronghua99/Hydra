@@ -5,6 +5,7 @@ import {
   useMobileBackLayer,
 } from "../components/mobile/MobileBackStackContext.js";
 import { useNavigationStore } from "../stores/navigationStore.js";
+import { useUiModalStore } from "../stores/uiModalStore.js";
 import { sessionCompositeKey } from "../views/sorting.js";
 import {
   serializeNavToHash,
@@ -201,6 +202,7 @@ export function useAppNavigation({
   }, []);
 
   const selectMachine = useCallback((id: string) => {
+    useUiModalStore.getState().clearPendingWorkroomTargetIfOtherMachine(id);
     useNavigationStore.getState().selectMachine(id);
   }, []);
 
