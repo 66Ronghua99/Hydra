@@ -558,6 +558,59 @@ describe("SettingsModal — System Updates section", () => {
     expect(html).toContain("ERR_UPDATE_NOT_SUPPORTED: service not installed");
     expect(html).toContain("Pending");
   });
+
+  it("hides settings/tab yellow dots and shows Up to date when only an ineligible Windows machine is behind", () => {
+    const windowsIneligibleReason = "self-update on Windows is managed by Hydra Desktop";
+    const windowsOnlyBehind: SystemUpdatesResponse = {
+      ...releaseResponse,
+      hub: { ...releaseResponse.hub, version: "v0.2.0", update_available: false },
+      machines: [
+        { ...releaseResponse.machines[0]!, version: "v0.2.0", update_available: false },
+        {
+          role: "agent",
+          machine_id: "m-win",
+          name: "Windows Workstation",
+          online: true,
+          mode: "control",
+          version: "v0.1.0",
+          channel: "release",
+          os: "windows",
+          arch: "amd64",
+          update_available: true,
+          eligible: false,
+          ineligible_reason: windowsIneligibleReason,
+          artifact: undefined,
+        },
+      ],
+    };
+
+    const releaseUpdateAvail = hasFleetUpdateAvailable(windowsOnlyBehind);
+    expect(releaseUpdateAvail).toBe(false);
+
+    const html = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault()}
+        machines={[mockMachine]}
+        activeMachine={mockMachine}
+        sessions={[]}
+        initialSection="system_updates"
+        initialUpdatesTab="release"
+        initialReleaseData={windowsOnlyBehind}
+        releaseUpdateAvailable={releaseUpdateAvail}
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+
+    expect(html).not.toContain("bg-warning-solid");
+    expect(html).toContain("Up to date");
+    expect(html).not.toContain("Update Available");
+    expect(html).toContain("Windows Workstation");
+    expect(html).toContain("v0.1.0");
+    expect(html).toContain(windowsIneligibleReason);
+  });
 });
 
 describe("System updates orchestration & Ed25519 signing helpers", () => {
@@ -573,6 +626,86 @@ describe("System updates orchestration & Ed25519 signing helpers", () => {
     expect(hasFleetUpdateAvailable({ ...releaseResponse, available: false, manifest: undefined })).toBe(
       false
     );
+
+    const allUpToDateHub = { ...releaseResponse.hub, version: "v0.2.0", update_available: false };
+    const upToDateMac = { ...releaseResponse.machines[0]!, version: "v0.2.0", update_available: false };
+
+    // Only an online ineligible Windows node behind -> false.
+    expect(
+      hasFleetUpdateAvailable({
+        ...releaseResponse,
+        hub: allUpToDateHub,
+        machines: [
+          upToDateMac,
+          {
+            role: "agent",
+            machine_id: "m-win",
+            name: "Win Desktop",
+            online: true,
+            mode: "control",
+            version: "v0.1.0",
+            channel: "release",
+            os: "windows",
+            arch: "amd64",
+            update_available: true,
+            eligible: false,
+            ineligible_reason: "self-update on Windows is managed by Hydra Desktop",
+          },
+        ],
+      })
+    ).toBe(false);
+
+    // Only a readonly ineligible node behind -> false.
+    expect(
+      hasFleetUpdateAvailable({
+        ...releaseResponse,
+        hub: allUpToDateHub,
+        machines: [upToDateMac, releaseResponse.machines[1]!],
+      })
+    ).toBe(false);
+
+    // Hub itself ineligible (e.g., Windows Local Standalone Hub) -> false.
+    expect(
+      hasFleetUpdateAvailable({
+        ...releaseResponse,
+        hub: {
+          ...releaseResponse.hub,
+          os: "windows",
+          update_available: true,
+          eligible: false,
+          ineligible_reason: "self-update on Windows is managed by Hydra Desktop",
+          artifact: undefined,
+        },
+        machines: [upToDateMac],
+      })
+    ).toBe(false);
+
+    // Eligible node missing artifact metadata -> false.
+    expect(
+      hasFleetUpdateAvailable({
+        ...releaseResponse,
+        hub: allUpToDateHub,
+        machines: [{ ...releaseResponse.machines[0]!, artifact: undefined }],
+      })
+    ).toBe(false);
+
+    // At least one online eligible machine with valid artifact behind -> true.
+    expect(
+      hasFleetUpdateAvailable({
+        ...releaseResponse,
+        hub: allUpToDateHub,
+        machines: [releaseResponse.machines[0]!, releaseResponse.machines[1]!],
+      })
+    ).toBe(true);
+
+    // Eligible Hub with valid artifact behind (all machines up to date) -> true.
+    expect(
+      hasFleetUpdateAvailable({
+        ...releaseResponse,
+        hub: releaseResponse.hub,
+        machines: [upToDateMac],
+      })
+    ).toBe(true);
 
     expect(defaultFleetSelection(releaseResponse)).toEqual({
       selectHub: true,
