@@ -7,7 +7,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20Mobile%20PWA-0f172a" alt="Platforms" />
-  <a href="https://github.com/66Ronghua99/Hydra/releases"><img src="https://img.shields.io/github/v/release/66Ronghua99/Hydra?include_prereleases&label=release" alt="Release" /></a>
+  <a href="https://github.com/66Ronghua99/Hydra/releases"><img src="https://img.shields.io/github/v/release/66Ronghua99/Hydra?label=release" alt="Release" /></a>
 </p>
 
 <p align="center">
@@ -71,24 +71,22 @@ Connect multi-user Linux and GPU servers even when you don't have `sudo`. Hydra 
 
 ### Desktop App (Recommended — macOS, Windows & Linux)
 Download **Hydra Companion** (everything included):
-- [macOS Apple Silicon (.dmg)](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-companion-darwin-arm64.dmg)
-- [Windows x64 (.exe)](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-windows-amd64-setup.exe)
-- [Linux x64 (.deb)](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-companion-linux-amd64.deb)
+- [macOS Apple Silicon (.dmg)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-companion-darwin-arm64.dmg)
+- [Windows x64 (.exe)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-windows-amd64-setup.exe)
+- [Linux x64 (.deb)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-companion-linux-amd64.deb)
 - [All releases](https://github.com/66Ronghua99/Hydra/releases)
 
 > [!NOTE]
-> **First-time launch (unsigned open-source builds)**
-> - **macOS** (*"Hydra Companion is damaged and can't be opened"* or *"Apple could not verify"*):
->   - **Fastest (Terminal)**: Drag **Hydra Companion.app** into `/Applications`, then run `xattr -cr "/Applications/Hydra Companion.app"` (or run `xattr -cr ~/Downloads/hydra-companion-darwin-arm64.dmg` before opening the DMG).
->   - **System Settings (incl. macOS Sequoia)**: Open **System Settings → Privacy & Security → Open Anyway**.
-> - **Windows** (*"Windows protected your PC"*): Click **More info → Run anyway** (you can verify the installer's SHA-256 against `hydra-companion-checksums.txt` on the GitHub Release page first).
+> **First-time launch & code signing**
+> - **macOS**: Official releases are signed with an Apple Developer ID certificate and notarized by Apple, so they open directly under Gatekeeper. Only unsigned local or fork builds require clearing quarantine (`xattr -cr "/Applications/Hydra Companion.app"`) or allowing via **System Settings → Privacy & Security → Open Anyway**.
+> - **Windows**: The open-source installer is not yet EV code-signed, so SmartScreen may show *"Windows protected your PC"*—click **More info → Run anyway** (you can verify its SHA-256 against `hydra-companion-checksums.txt` on the GitHub Release page first).
 > - [Full installation & troubleshooting guide →](docs/getting-started.md#troubleshooting-app-wont-open-after-installing)
 
 Open **Hydra Companion**, choose **Local Standalone**, set your credentials and workspace folder, and launch Hydra in your browser—no terminal or Tailscale required. When you want phone access or additional machines, switch to **Tailscale Remote** in one click from the Companion dashboard. [Getting Started →](docs/getting-started.md)
 
 ### CLI / Headless Servers (macOS & Linux)
 ```bash
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash
 ```
 
 Ideal for headless hosts and shared Linux servers without `sudo`. See the [Getting Started Guide](docs/getting-started.md) for Tailscale setup, proxy/mirrors, and uninstall.

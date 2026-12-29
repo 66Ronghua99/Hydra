@@ -7,7 +7,7 @@
 <p align="center">
   <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20Mobile%20PWA-0f172a" alt="Platforms" />
-  <a href="https://github.com/66Ronghua99/Hydra/releases"><img src="https://img.shields.io/github/v/release/66Ronghua99/Hydra?include_prereleases&label=release" alt="Release" /></a>
+  <a href="https://github.com/66Ronghua99/Hydra/releases"><img src="https://img.shields.io/github/v/release/66Ronghua99/Hydra?label=release" alt="Release" /></a>
 </p>
 
 <p align="center">
@@ -71,24 +71,22 @@
 
 ### 桌面应用（推荐 — macOS、Windows & Linux）
 下载一体化 **Hydra Companion** 安装包（内置全部运行组件）：
-- [macOS Apple Silicon (.dmg)](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-companion-darwin-arm64.dmg)
-- [Windows x64 (.exe)](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-windows-amd64-setup.exe)
-- [Linux x64 (.deb)](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-companion-linux-amd64.deb)
+- [macOS Apple Silicon (.dmg)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-companion-darwin-arm64.dmg)
+- [Windows x64 (.exe)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-windows-amd64-setup.exe)
+- [Linux x64 (.deb)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-companion-linux-amd64.deb)
 - [全部版本](https://github.com/66Ronghua99/Hydra/releases)
 
 > [!NOTE]
-> **首次启动说明（开源未签名构建）**
-> - **macOS**（提示「已损坏，无法打开」或「Apple 无法验证」）：
->   - **方式一（推荐，终端一行命令）**：将 **Hydra Companion.app** 拖入「应用程序」后执行 `xattr -cr "/Applications/Hydra Companion.app"`（或在打开 DMG 前先执行 `xattr -cr ~/Downloads/hydra-companion-darwin-arm64.dmg`）。
->   - **方式二（系统设置，兼容 macOS Sequoia）**：打开 **系统设置 → 隐私与安全性 → 仍要打开**。
-> - **Windows**（SmartScreen 提示「Windows 已保护你的电脑」）：点击 **「更多信息」→「仍要运行」**（可先对照 GitHub Release 页面附带的 `hydra-companion-checksums.txt` 校验 SHA-256）。
+> **首次启动与签名说明**
+> - **macOS**：官方发布包已使用 Apple Developer ID 签名并通过 Apple 公证，可直接打开。仅未签名的本地或 Fork 构建需要执行 `xattr -cr "/Applications/Hydra Companion.app"` 或在 **系统设置 → 隐私与安全性 → 仍要打开** 中放行。
+> - **Windows**：安装包尚未购买 EV 代码签名证书，SmartScreen 可能提示「Windows 已保护你的电脑」——点击 **「更多信息」→「仍要运行」** 即可（可先对照 GitHub Release 页面的 `hydra-companion-checksums.txt` 校验 SHA-256）。
 > - [完整安装与排查指南 →](getting-started.md#troubleshooting-app-wont-open-after-installing)
 
 打开 **Hydra Companion**，选择 **本地单机模式**，设置凭据与工作区目录即可在浏览器启动工作台——无需命令行，也无需提前安装 Tailscale。后续需要手机访问或接入其他电脑时，可在桌面伴侣内一键切换为 **Tailscale 远程/多机模式**。[快速上手 →](getting-started.md)
 
 ### 命令行安装 / 无界面服务器（macOS & Linux）
 ```bash
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/dev/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash
 ```
 
 适合无图形界面的服务器或无 `sudo` 权限的多人共享 Linux 主机；Tailscale 配置、代理/镜像加速与安全卸载请参阅 [快速上手指南](getting-started.md)。
