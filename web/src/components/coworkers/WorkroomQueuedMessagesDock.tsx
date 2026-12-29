@@ -74,14 +74,20 @@ export function WorkroomQueuedMessagesDock({
   onDismissNotice,
   onLoadWithdrawnIntoDraft,
 }: WorkroomQueuedMessagesDockProps) {
+  const scrollListRef = useRef<HTMLDivElement | null>(null);
+  const editingItemRef = useRef<HTMLDivElement | null>(null);
   const editInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     if (editingMessageId === null) return;
-    requestAnimationFrame(() => {
+    const rafId = requestAnimationFrame(() => {
       const el = editInputRef.current;
       if (el) {
-        el.focus();
+        try {
+          el.focus({ preventScroll: true });
+        } catch {
+          el.focus();
+        }
         const len = el.value.length;
         try {
           el.setSelectionRange(len, len);
@@ -89,7 +95,21 @@ export function WorkroomQueuedMessagesDock({
           // ignore unsupported environments
         }
       }
+      const itemEl = editingItemRef.current;
+      const listEl = scrollListRef.current;
+      if (itemEl && listEl) {
+        const itemRect = itemEl.getBoundingClientRect();
+        const listRect = listEl.getBoundingClientRect();
+        if (itemRect.bottom > listRect.bottom) {
+          listEl.scrollTop += itemRect.bottom - listRect.bottom;
+        } else if (itemRect.top < listRect.top) {
+          listEl.scrollTop -= listRect.top - itemRect.top;
+        }
+      } else if (itemEl && typeof itemEl.scrollIntoView === "function") {
+        itemEl.scrollIntoView({ block: "nearest" });
+      }
     });
+    return () => cancelAnimationFrame(rafId);
   }, [editingMessageId]);
 
   if (items.length === 0 && !withdrawNotice && !dockError) {
@@ -180,7 +200,11 @@ export function WorkroomQueuedMessagesDock({
             </div>
           </div>
 
-          <div className="divide-y divide-line-subtle max-h-44 overflow-y-auto">
+          <div
+            ref={scrollListRef}
+            data-testid="workroom-queued-list"
+            className="divide-y divide-line-subtle max-h-44 overflow-y-auto"
+          >
             {items.map((item, idx) => {
               const { message, canInterrupt } = item;
               const isEditing = editingMessageId === message.id;
@@ -197,6 +221,7 @@ export function WorkroomQueuedMessagesDock({
               return (
                 <div
                   key={message.id}
+                  ref={isEditing ? editingItemRef : undefined}
                   data-testid={`workroom-queued-item-${message.id}`}
                   className="px-2.5 sm:px-3 py-2 bg-surface hover:bg-hover/60 transition flex flex-col gap-1.5"
                 >
@@ -360,7 +385,9 @@ export function WorkroomQueuedMessagesDock({
                           data-testid={`workroom-queued-edit-cancel-${message.id}`}
                           disabled={isBusy}
                           onClick={onCancelEdit}
-                          className="inline-flex items-center gap-1 rounded-md border border-line bg-elevated hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary disabled:opacity-40 transition"
+                          className={`inline-flex items-center gap-1 rounded-md border border-line bg-elevated hover:bg-hover font-medium text-fg-secondary disabled:opacity-40 transition ${
+                            isMobile ? "min-h-[32px] px-3 text-xs" : "px-2 py-1 text-[11px]"
+                          }`}
                         >
                           <span>{t("feed.queuedDock.cancel")}</span>
                         </button>
@@ -372,7 +399,9 @@ export function WorkroomQueuedMessagesDock({
                             (editingDraft.trim().length === 0 && !hasAttachments)
                           }
                           onClick={() => onSaveEdit(message)}
-                          className="inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover px-2.5 py-1 text-[11px] font-medium text-accent-fg disabled:opacity-45 transition"
+                          className={`inline-flex items-center gap-1 rounded-md bg-accent hover:bg-accent-hover font-medium text-accent-fg disabled:opacity-45 transition ${
+                            isMobile ? "min-h-[32px] px-3 text-xs" : "px-2.5 py-1 text-[11px]"
+                          }`}
                         >
                           {isBusy ? (
                             <Loader2 className="h-3 w-3 animate-spin" />

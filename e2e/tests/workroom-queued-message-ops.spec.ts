@@ -169,6 +169,44 @@ test.describe("Workroom Queued Message Controls E2E", () => {
       "",
     );
 
+    // 4a. Mobile 390x844 regression check: expanding inline edit on the 2nd queued item
+    // must scroll the entire edit form (including Cancel / Save buttons) into the max-h-44 dock viewport.
+    const originalViewport = page.viewportSize() ?? { width: 1440, height: 900 };
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: /^Coworkers/i }).first().click();
+    await expect(page.getByTestId("mobile-workrooms-list")).toBeVisible();
+    await page.getByTestId("mobile-workrooms-list").getByText("Queued Controls Room").first().click();
+    await expect(page.getByTestId(`msg-card-edit-${msgBId}`)).toBeVisible();
+    await page.getByTestId(`msg-card-edit-${msgBId}`).click();
+    const editFormB = page.getByTestId(`workroom-queued-edit-form-${msgBId}`);
+    const cancelBtnB = page.getByTestId(`workroom-queued-edit-cancel-${msgBId}`);
+    const saveBtnB = page.getByTestId(`workroom-queued-edit-save-${msgBId}`);
+    await expect(editFormB).toBeVisible();
+    await expect(saveBtnB).toBeVisible();
+    await expect(cancelBtnB).toBeVisible();
+
+    await expect
+      .poll(async () => {
+        const listBox = await page.getByTestId("workroom-queued-list").boundingBox();
+        const saveBox = await saveBtnB.boundingBox();
+        const cancelBox = await cancelBtnB.boundingBox();
+        if (!listBox || !saveBox || !cancelBox) return false;
+        return (
+          saveBox.y >= listBox.y - 1 &&
+          saveBox.y + saveBox.height <= listBox.y + listBox.height + 1 &&
+          cancelBox.y >= listBox.y - 1 &&
+          cancelBox.y + cancelBox.height <= listBox.y + listBox.height + 1 &&
+          saveBox.height >= 30 &&
+          cancelBox.height >= 30
+        );
+      })
+      .toBe(true);
+
+    await cancelBtnB.click();
+    await expect(editFormB).toBeHidden();
+    await page.setViewportSize(originalViewport);
+    await openCoworkersView(page);
+
     const feedInput = page.getByLabel("Workroom message input");
     await expect(feedInput).toHaveValue("");
     await page.getByTestId(`workroom-queued-withdraw-${msgBId}`).click();
