@@ -708,4 +708,116 @@ describe("SystemUpdatesSection — fresh dev manifest before signing", () => {
     expect(submitted.channel).toBe("release");
     expect(submitted.version).toBe("v0.2.0");
   });
+
+  it("reports onReleaseStatusChange(false) and omits Release tab dot when only ineligible Windows node is behind", async () => {
+    const baseRelease = makeReleaseResponse();
+    const windowsOnlyBehind: SystemUpdatesResponse = {
+      ...baseRelease,
+      hub: { ...baseRelease.hub, version: "v0.2.0", update_available: false },
+      machines: [
+        { ...baseRelease.machines[0]!, version: "v0.2.0", update_available: false },
+        {
+          role: "agent",
+          machine_id: "m-win",
+          name: "Windows Box",
+          online: true,
+          mode: "control",
+          version: "v0.1.0",
+          channel: "release",
+          os: "windows",
+          arch: "amd64",
+          update_available: true,
+          eligible: false,
+          ineligible_reason: "self-update on Windows is managed by Hydra Desktop",
+          artifact: undefined,
+        },
+      ],
+    };
+
+    const onReleaseStatusChange = vi.fn();
+    const client = makeStubClient({
+      getSystemUpdates: vi.fn().mockResolvedValue(windowsOnlyBehind),
+    });
+    const vault = makeStubVault();
+    const props: SystemUpdatesSectionProps = {
+      client,
+      vault,
+      machines: [mockMachine],
+      sessions: [],
+      onRequestUnlock: vi.fn(),
+      onReleaseStatusChange,
+      initialTab: "release",
+    };
+
+    renderHarness(() => SystemUpdatesSection(props));
+    await flushMicrotasks();
+
+    expect(client.getSystemUpdates).toHaveBeenCalledWith("release", false);
+    expect(onReleaseStatusChange).toHaveBeenCalledWith(false, windowsOnlyBehind);
+
+    const tree = renderHarness(() => SystemUpdatesSection(props));
+    const releaseTab = findElements(
+      tree,
+      (el) => el.type === "button" && el.props.role === "tab" && extractText(el).includes("Release")
+    )[0]!;
+    const tabDots = findElements(
+      releaseTab,
+      (el) =>
+        el.type === "span" &&
+        typeof el.props.className === "string" &&
+        el.props.className.includes("bg-warning-solid")
+    );
+    expect(tabDots).toHaveLength(0);
+
+    const details = findElements(tree, (el) => el.type === UpdateChannelDetails)[0]!;
+    expect(details.props.releaseUpdateAvailable).toBe(false);
+
+    const checklist = findElements(tree, (el) => el.type === FleetTargetsChecklist)[0]!;
+    expect(checklist.props.selection).toEqual({ selectHub: false, selectedMachineIds: [] });
+    expect((checklist.props.machines as SystemUpdatesResponse["machines"]).map((m) => m.machine_id)).toContain(
+      "m-win"
+    );
+  });
+
+  it("reports onReleaseStatusChange(true) and renders Release tab dot when an eligible node has an update", async () => {
+    const eligibleBehind = makeReleaseResponse();
+    eligibleBehind.hub = { ...eligibleBehind.hub, version: "v0.2.0", update_available: false };
+
+    const onReleaseStatusChange = vi.fn();
+    const client = makeStubClient({
+      getSystemUpdates: vi.fn().mockResolvedValue(eligibleBehind),
+    });
+    const vault = makeStubVault();
+    const props: SystemUpdatesSectionProps = {
+      client,
+      vault,
+      machines: [mockMachine],
+      sessions: [],
+      onRequestUnlock: vi.fn(),
+      onReleaseStatusChange,
+      initialTab: "release",
+    };
+
+    renderHarness(() => SystemUpdatesSection(props));
+    await flushMicrotasks();
+
+    expect(onReleaseStatusChange).toHaveBeenCalledWith(true, eligibleBehind);
+
+    const tree = renderHarness(() => SystemUpdatesSection(props));
+    const releaseTab = findElements(
+      tree,
+      (el) => el.type === "button" && el.props.role === "tab" && extractText(el).includes("Release")
+    )[0]!;
+    const tabDots = findElements(
+      releaseTab,
+      (el) =>
+        el.type === "span" &&
+        typeof el.props.className === "string" &&
+        el.props.className.includes("bg-warning-solid")
+    );
+    expect(tabDots).toHaveLength(1);
+
+    const details = findElements(tree, (el) => el.type === UpdateChannelDetails)[0]!;
+    expect(details.props.releaseUpdateAvailable).toBe(true);
+  });
 });

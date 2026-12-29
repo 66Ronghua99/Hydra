@@ -60,8 +60,10 @@ export function isValidExternalHttpUrl(raw: string | undefined): boolean {
 
 export function hasFleetUpdateAvailable(resp: SystemUpdatesResponse | null | undefined): boolean {
   if (!resp || !resp.available || !resp.manifest) return false;
-  if (resp.hub?.update_available) return true;
-  return (resp.machines ?? []).some((m) => m.online && m.update_available);
+  if (isNodeSelectable(resp.hub) && resp.hub?.update_available) return true;
+  return (resp.machines ?? []).some(
+    (m) => m.online && isNodeSelectable(m) && m.update_available
+  );
 }
 
 export function isNodeSelectable(node: UpdateNodeStatus | undefined): boolean {
