@@ -197,33 +197,72 @@ test.describe("Suite 2: Session Chat, Streaming, Content-Only Sync & Inbox", () 
     expect(coldMetrics.scrollHeight - coldMetrics.clientHeight).toBeGreaterThan(2000);
     expect(coldMetrics.distanceFromBottom).toBeLessThanOrEqual(4);
 
-    // Keep-alive tab switch while scrolled mid-history: scroll to ~2800px, let virtualizer
-    // settle measurements, switch to Inbox, then switch back -> ZERO manual scroll must show
-    // visible content at the same mid-history position (neither blank nor yanked to bottom).
+    // Keep-alive tab switch while scrolled mid-history: scroll to ~2800px, wait for
+    // above-viewport overscan ResizeObserver measurements & scroll anchor compensation
+    // to fully settle via rAF polling, then switch to Inbox and back -> ZERO manual
+    // scroll must keep the exact same visual anchor message visible at the same scrollTop.
     await timeline.evaluate((el) => {
       el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
       el.scrollTop = 2800;
       el.dispatchEvent(new Event("scroll", { bubbles: false }));
     });
-    await expect
-      .poll(async () =>
-        timeline.evaluate((el) => {
-          const cRect = el.getBoundingClientRect();
-          const items = Array.from(el.querySelectorAll("[data-index]"));
-          return items.filter((item) => {
-            const r = item.getBoundingClientRect();
-            return r.bottom > cRect.top + 8 && r.top < cRect.bottom - 8;
-          }).length;
-        }),
-      )
-      .toBeGreaterThan(0);
 
-    const beforeHideMetrics = await timeline.evaluate((el) => ({
-      scrollTop: el.scrollTop,
-      distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
-    }));
-    expect(beforeHideMetrics.scrollTop).toBeGreaterThan(500);
-    expect(beforeHideMetrics.distanceFromBottom).toBeGreaterThan(500);
+    const sampleSessionViewport = () =>
+      timeline.evaluate(
+        (el) =>
+          new Promise<{
+            settled: boolean;
+            scrollTop: number;
+            scrollHeight: number;
+            distanceFromBottom: number;
+            anchorIndex: string | null;
+            visibleIndices: string[];
+          }>((resolve) => {
+            const read = () => {
+              const cRect = el.getBoundingClientRect();
+              const visibleIndices = Array.from(el.querySelectorAll("[data-index]"))
+                .filter((item) => {
+                  const r = item.getBoundingClientRect();
+                  return r.bottom > cRect.top + 8 && r.top < cRect.bottom - 8;
+                })
+                .map((item) => item.getAttribute("data-index") ?? "")
+                .filter(Boolean);
+              return {
+                scrollTop: Math.round(el.scrollTop),
+                scrollHeight: Math.round(el.scrollHeight),
+                distanceFromBottom: Math.round(el.scrollHeight - el.scrollTop - el.clientHeight),
+                anchorIndex: visibleIndices[0] ?? null,
+                visibleIndices,
+              };
+            };
+            const first = read();
+            requestAnimationFrame(() => {
+              requestAnimationFrame(() => {
+                const second = read();
+                resolve({
+                  settled:
+                    second.visibleIndices.length > 0 &&
+                    second.anchorIndex !== null &&
+                    second.anchorIndex === first.anchorIndex &&
+                    Math.abs(second.scrollTop - first.scrollTop) <= 1 &&
+                    Math.abs(second.scrollHeight - first.scrollHeight) <= 1,
+                  ...second,
+                });
+              });
+            });
+          }),
+      );
+
+    let beforeHide = await sampleSessionViewport();
+    await expect
+      .poll(async () => {
+        beforeHide = await sampleSessionViewport();
+        return beforeHide.settled;
+      })
+      .toBe(true);
+    expect(beforeHide.anchorIndex).not.toBeNull();
+    expect(beforeHide.scrollTop).toBeGreaterThan(500);
+    expect(beforeHide.distanceFromBottom).toBeGreaterThan(500);
 
     // Hide session tab by switching to Inbox, then switch back to the keep-alive session tab.
     await page.getByRole("button", { name: "Inbox" }).first().click();
@@ -231,28 +270,18 @@ test.describe("Suite 2: Session Chat, Streaming, Content-Only Sync & Inbox", () 
     await page.getByText(seedTurn).first().click();
     await expect(timeline).toBeVisible();
 
-    // Zero manual scroll after returning to keep-alive tab: viewport must NOT be blank and
-    // scrollTop must remain at the mid-history reading position (not yanked back to bottom).
+    // Zero manual scroll after returning to keep-alive tab: the exact same visual anchor
+    // message must remain visible in the viewport (no blank paint, no drift, no yank to bottom).
+    let restored = await sampleSessionViewport();
     await expect
-      .poll(async () =>
-        timeline.evaluate((el) => {
-          const cRect = el.getBoundingClientRect();
-          return Array.from(el.querySelectorAll("[data-index]")).filter((item) => {
-            const r = item.getBoundingClientRect();
-            return r.bottom > cRect.top + 8 && r.top < cRect.bottom - 8;
-          }).length;
-        }),
-      )
-      .toBeGreaterThan(0);
+      .poll(async () => {
+        restored = await sampleSessionViewport();
+        return restored.settled && restored.visibleIndices.includes(beforeHide.anchorIndex!);
+      })
+      .toBe(true);
 
-    const restoredMetrics = await timeline.evaluate((el) => ({
-      scrollTop: el.scrollTop,
-      distanceFromBottom: el.scrollHeight - el.scrollTop - el.clientHeight,
-    }));
-    expect(Math.abs(restoredMetrics.scrollTop - beforeHideMetrics.scrollTop)).toBeLessThanOrEqual(
-      120,
-    );
-    expect(restoredMetrics.scrollTop).toBeGreaterThan(500);
-    expect(restoredMetrics.distanceFromBottom).toBeGreaterThan(500);
+    expect(Math.abs(restored.scrollTop - beforeHide.scrollTop)).toBeLessThanOrEqual(80);
+    expect(restored.scrollTop).toBeGreaterThan(500);
+    expect(restored.distanceFromBottom).toBeGreaterThan(500);
   });
 });

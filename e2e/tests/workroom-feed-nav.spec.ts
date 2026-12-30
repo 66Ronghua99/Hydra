@@ -683,55 +683,90 @@ test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick
     expect(coldMetrics.scrollHeight - coldMetrics.clientHeight).toBeGreaterThan(2000);
     expect(coldMetrics.distanceFromBottom).toBeLessThanOrEqual(4);
 
-    // Scroll mid-history (2600px), switch to Inbox tab (keep-alive hides Coworkers), then switch back.
+    // Scroll mid-history (2600px), wait for above-viewport overscan ResizeObserver measurements
+    // & anchor compensation to fully settle via rAF polling, then switch to Inbox and back.
     await timeline.evaluate((el) => {
       el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
       el.scrollTop = 2600;
       el.dispatchEvent(new Event("scroll", { bubbles: false }));
     });
-    await expect
-      .poll(async () =>
-        timeline.evaluate((el) => {
-          const cRect = el.getBoundingClientRect();
-          return Array.from(el.querySelectorAll('article[data-testid^="workroom-message-"]')).filter(
-            (card) => {
-              const r = card.getBoundingClientRect();
-              return r.bottom > cRect.top + 8 && r.top < cRect.bottom - 8;
-            },
-          ).length;
-        }),
-      )
-      .toBeGreaterThan(0);
 
-    const beforeHideMetrics = await getTimelineScrollMetrics(timeline);
-    expect(beforeHideMetrics.scrollTop).toBeGreaterThan(500);
-    expect(beforeHideMetrics.distanceFromBottom).toBeGreaterThan(500);
+    const sampleRoomViewport = () =>
+      timeline.evaluate(
+        (el) =>
+          new Promise<{
+            settled: boolean;
+            scrollTop: number;
+            scrollHeight: number;
+            distanceFromBottom: number;
+            anchorMsgId: string | null;
+            visibleMsgIds: string[];
+          }>((resolve) => {
+            const read = () => {
+              const cRect = el.getBoundingClientRect();
+              const visibleMsgIds = Array.from(
+                el.querySelectorAll('article[data-testid^="workroom-message-"]'),
+              )
+                .filter((card) => {
+                  const r = card.getBoundingClientRect();
+                  return r.bottom > cRect.top + 8 && r.top < cRect.bottom - 8;
+                })
+                .map((card) => card.getAttribute("data-workroom-msg-id") ?? "")
+                .filter(Boolean);
+              return {
+                scrollTop: Math.round(el.scrollTop),
+                scrollHeight: Math.round(el.scrollHeight),
+                distanceFromBottom: Math.round(el.scrollHeight - el.scrollTop - el.clientHeight),
+                anchorMsgId: visibleMsgIds[0] ?? null,
+                visibleMsgIds,
+              };
+            };
+            const first = read();
+            requestAnimationFrame(() => {
+              requestAnimationFrame(() => {
+                const second = read();
+                resolve({
+                  settled:
+                    second.visibleMsgIds.length > 0 &&
+                    second.anchorMsgId !== null &&
+                    second.anchorMsgId === first.anchorMsgId &&
+                    Math.abs(second.scrollTop - first.scrollTop) <= 1 &&
+                    Math.abs(second.scrollHeight - first.scrollHeight) <= 1,
+                  ...second,
+                });
+              });
+            });
+          }),
+      );
+
+    let beforeHide = await sampleRoomViewport();
+    await expect
+      .poll(async () => {
+        beforeHide = await sampleRoomViewport();
+        return beforeHide.settled;
+      })
+      .toBe(true);
+    expect(beforeHide.anchorMsgId).not.toBeNull();
+    expect(beforeHide.scrollTop).toBeGreaterThan(500);
+    expect(beforeHide.distanceFromBottom).toBeGreaterThan(500);
 
     await page.getByRole("button", { name: "Inbox" }).first().click();
     await expect(page.getByRole("heading", { name: "Inbox" })).toBeVisible();
     await page.getByRole("button", { name: /Coworkers/i }).first().click();
     await expect(timeline).toBeVisible();
 
-    // ZERO manual scroll: viewport must immediately show visible cards and keep scrollTop near beforeHideMetrics!
+    // ZERO manual scroll: the exact same visual anchor card must remain visible in viewport
+    // with zero blank paint, zero drift, and zero yank to bottom!
+    let restored = await sampleRoomViewport();
     await expect
-      .poll(async () =>
-        timeline.evaluate((el) => {
-          const cRect = el.getBoundingClientRect();
-          return Array.from(el.querySelectorAll('article[data-testid^="workroom-message-"]')).filter(
-            (card) => {
-              const r = card.getBoundingClientRect();
-              return r.bottom > cRect.top + 8 && r.top < cRect.bottom - 8;
-            },
-          ).length;
-        }),
-      )
-      .toBeGreaterThan(0);
+      .poll(async () => {
+        restored = await sampleRoomViewport();
+        return restored.settled && restored.visibleMsgIds.includes(beforeHide.anchorMsgId!);
+      })
+      .toBe(true);
 
-    const restoredMetrics = await getTimelineScrollMetrics(timeline);
-    expect(Math.abs(restoredMetrics.scrollTop - beforeHideMetrics.scrollTop)).toBeLessThanOrEqual(
-      120,
-    );
-    expect(restoredMetrics.scrollTop).toBeGreaterThan(500);
-    expect(restoredMetrics.distanceFromBottom).toBeGreaterThan(500);
+    expect(Math.abs(restored.scrollTop - beforeHide.scrollTop)).toBeLessThanOrEqual(80);
+    expect(restored.scrollTop).toBeGreaterThan(500);
+    expect(restored.distanceFromBottom).toBeGreaterThan(500);
   });
 });
