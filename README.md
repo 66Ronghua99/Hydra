@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20Mobile%20PWA-0f172a" alt="Platforms" />
+  <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-0f172a" alt="Platforms" />
   <a href="https://github.com/66Ronghua99/Hydra/releases"><img src="https://img.shields.io/github/v/release/66Ronghua99/Hydra?label=release" alt="Release" /></a>
 </p>
 
@@ -14,15 +14,15 @@
   <strong>English</strong> · <a href="docs/README.zh-CN.md">中文</a>
 </p>
 
-<h2 align="center">Control your coding agents from anywhere.</h2>
+<h2 align="center">One desktop workspace for all your coding agents.</h2>
 
 <p align="center">
-  Bring your own Codex, Antigravity, OMP, or Kimi Code on your Mac, Windows PC, Linux workstation, or shared server.<br />
-  Start locally on one computer in seconds, or steer agents and autonomous bot teams across machines from your phone—without putting your code in the cloud.
+  Drive Codex, Antigravity, OMP, Kimi Code, Claude Code, OpenCode, and Qwen Code across your Mac, Windows PC, and Linux servers.<br />
+  Open Hydra and start locally in seconds—zero login, zero cloud—then pair other machines over LAN or Tailscale with a 6-digit code.
 </p>
 
 <h3 align="center">
-  <a href="#install">Download</a> · <a href="docs/getting-started.md">Docs →</a> · <a href="docs/bots-guide.md">Bots →</a>
+  <a href="#install">Download</a> · <a href="docs/getting-started.md">Getting Started →</a> · <a href="docs/bots-guide.md">Bots →</a>
 </h3>
 
 <p align="center">
@@ -33,8 +33,8 @@
 
 ## Features
 
-### Drive Native Agents Anywhere
-Unify every coding agent running on your Mac, workstation, or remote servers into one clean desktop and mobile workspace. Chat natively, browse files, inspect live Git diffs, and approve tool calls in one tap—without giving up your CLI's own models, skills, or permissions. [Getting Started →](docs/getting-started.md)
+### Open & Use Immediately (Direct P2P)
+Launch **Hydra** on macOS, Windows, or Linux to work with your local coding agents immediately—no setup wizard, no login screen, and no separate server to deploy. When you want to steer another laptop, desktop, or headless Linux box, click **+ Add Device** to discover peers on your LAN or Tailnet and connect with a 6-digit pairing code. [Getting Started →](docs/getting-started.md)
 
 ### Autonomous Bot Teams & Workrooms
 Describe the workflow you want and let your AI team work in parallel across isolated Git worktrees—coding, reviewing, and verifying automatically. Hydra notifies you only when human judgment is needed, with one-tap approval for plans, merges, and escalations. [Bots Guide →](docs/bots-guide.md)
@@ -44,62 +44,66 @@ Describe the workflow you want and let your AI team work in parallel across isol
 </p>
 
 ### Private by Default, Zero Cloud Storage
-Start locally on your own computer with zero cloud setup, and expand to your private Tailscale network whenever you want mobile or multi-machine access—never exposed to the public internet. Your Hub relays streams strictly in memory, stores zero source code or transcripts on disk, and every write action is independently verified locally before it runs. [Security →](docs/security.md)
+Your code and transcripts never leave your machines. Peer connections use mutual Ed25519 TLS 1.3 certificate pinning, every write action is independently verified locally by `ControlGuard`, and switching machines in **Settings** keeps every host's configuration and credentials isolated. [Security →](docs/security.md)
 
-### Runs on Shared Servers Too
-Connect multi-user Linux and GPU servers even when you don't have `sudo`. Hydra runs entirely in user space with no local proxy ports opened and least-privilege network isolation out of the box. [Shared Linux →](docs/shared-linux.md)
+### In-App Updates & Live Session Continuity
+Upgrade **Hydra** directly inside **Settings → System Updates** with automatic SHA-256 verification and rollback. On macOS and Linux, `runtime-broker` keeps running local coding sessions alive across app restarts so active turns are never interrupted.
 
 **Also in the box:**
-- **Mobile PWA & Push Alerts** — Add your workspace to your iOS or Android home screen and get notified via Bark, ntfy, or webhooks when an agent needs you.
-- **Native Hydra Desktop App (Direct P2P)** — All-in-one macOS, Windows, and Linux desktop app. Open and start coding locally with zero login or cloud setup, and pair your other devices directly over LAN or Tailscale using a 6-digit code.
-- **Built-In OTA Updates** — Upgrade Hydra Desktop, your Hub, and connected machines with automatic SHA-256 verification and rollback.
-- **Read-Only File & Git Diff Viewer** — Inspect project trees, rendered files, and branch diffs safely from your phone.
-- **Offline QR Pairing** — Scan a locally generated QR code to open your private Hub on mobile in seconds.
+- **Multi-Machine Workbench** — Switch between your local device and paired remote machines seamlessly, with live file browsing, controlled editing, media previews, and Git diffs.
+- **Shared Linux Servers Without `sudo`** — Connect headless multi-user Linux and GPU servers cleanly in user space. [Shared Linux →](docs/shared-linux.md)
 - **Live Session Controls** — Hot-swap models, reasoning effort, and permission modes mid-conversation, or take over a local `tmux` session.
+- **Optional Self-Hosted Server Hub & Mobile PWA** — Need browser access from a phone or VPS? Run the independent **Hydra Server Hub** with Tailscale HTTPS or Caddy. [Self-Hosting →](docs/self-hosting.md)
 
 ---
 
 ## Supported Agents
 
 <p>
-  <kbd>Codex</kbd> · <kbd>Antigravity (agy)</kbd> · <kbd>OMP</kbd> · <kbd>Kimi Code</kbd> · <kbd>OpenCode</kbd> · <kbd>Qwen Code</kbd> · <kbd>Claude Code</kbd>
+  <kbd>Codex</kbd> · <kbd>Antigravity (agy)</kbd> · <kbd>OMP</kbd> · <kbd>Kimi Code</kbd> · <kbd>Claude Code</kbd> · <kbd>OpenCode</kbd> · <kbd>Qwen Code</kbd>
 </p>
 
 ---
 
 ## Install
 
-### Desktop App — Direct P2P (Recommended — macOS, Windows & Linux)
-Download **Hydra** (self-contained, everything included):
+### 1. Hydra Desktop App (Recommended — macOS, Windows & Linux)
+Download **Hydra** (everything bundled, ready to use out of the box):
 - [macOS Apple Silicon (.dmg)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-darwin-arm64.dmg)
 - [Windows x64 (.exe)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-windows-amd64-setup.exe)
 - [Linux x64 (.deb)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-linux-amd64.deb)
-- [All releases](https://github.com/66Ronghua99/Hydra/releases)
+- [All releases & checksums](https://github.com/66Ronghua99/Hydra/releases)
 
 > [!NOTE]
-> **First-time launch & code signing**
-> - **macOS**: Official releases are signed with an Apple Developer ID certificate and notarized by Apple, so they open directly under Gatekeeper. Only unsigned local or fork builds require clearing quarantine (`xattr -cr "/Applications/Hydra.app"`) or allowing via **System Settings → Privacy & Security → Open Anyway**.
-> - **Windows**: The open-source installer is not yet EV code-signed, so SmartScreen may show *"Windows protected your PC"*—click **More info → Run anyway** (you can verify its SHA-256 against `hydra-desktop-checksums.txt` on the GitHub Release page first).
-> - [Full installation & troubleshooting guide →](docs/getting-started.md#troubleshooting-app-wont-open-after-installing)
+> **Signing & first launch**
+> - **macOS**: Official releases are signed with an Apple Developer ID certificate and notarized by Apple, so they open directly under Gatekeeper. *(Only unsigned local or fork builds need `xattr -cr "/Applications/Hydra.app"`.)*
+> - **Windows**: Open-source builds are not yet EV code-signed, so SmartScreen may prompt *"Windows protected your PC"*—click **More info → Run anyway** (you can verify SHA-256 against `hydra-desktop-checksums.txt` on the release page).
+> - [Installation & troubleshooting →](docs/getting-started.md#troubleshooting-app-wont-open-after-installing)
 
-Open **Hydra** to start using your local coding agents right away—no terminal, login, or cloud server required. To control another Mac, Windows PC, or Linux server directly, click **Add Device** and enter its 6-digit pairing code (run `hydra pair` on headless Linux). [Getting Started →](docs/getting-started.md)
+Open **Hydra** to start using your local machine immediately. To connect another computer running Hydra, click **Pair** on the target machine and enter the 6-digit code in **+ Add Device**.
 
-### Hydra Server Hub & Headless Servers (Remote Web & Mobile PWA)
+### 2. Connect a Headless Linux Server (No Hub Required)
+Install the lightweight P2P node on any Linux server and display a 6-digit pairing code:
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role peer
+hydra pair --wait
 ```
 
-Install an independent **Hydra Server Hub** for remote browser & mobile PWA access over Tailscale (or enroll headless / shared Linux servers without `sudo`). Scan the Hub's QR code on iOS or Android and tap **Add to Home Screen** for a full-screen mobile PWA. [Getting Started →](docs/getting-started.md)
+Then open **Hydra** on your desktop, click **+ Add Device**, and enter the 6-digit code.
+
+### 3. Self-Hosted Server Hub (Optional — Remote Web & Mobile PWA)
+If you want phone PWA access, push alerts, or a dedicated server behind Tailscale HTTPS or a public VPS domain, deploy the independent **Hydra Server Hub**. [Self-Hosting Guide →](docs/self-hosting.md)
 
 ---
 
 ## Documentation
 
-- [Getting Started](docs/getting-started.md) — One-click local desktop install, Tailscale remote upgrade, mobile PWA, updates, and uninstall
+- [Getting Started](docs/getting-started.md) — Desktop P2P setup, pairing devices & headless Linux servers, in-app updates, and uninstall
 - [Bots & Workrooms](docs/bots-guide.md) — Parallel worktree Bot teams, verification gates, and approvals
 - [Shared Linux Servers](docs/shared-linux.md) — No-`sudo` setup, private networking, and least-privilege ACLs
-- [Security Model](docs/security.md) — Pure relay architecture, local signature verification, and threat model
-- [Self-Hosting & Building from Source](docs/self-hosting.md) — Public VPS with Caddy, local-only mode, and building from source
+- [Security Model](docs/security.md) — P2P TLS pinning, local Ed25519 verification, Pure Relay Hub, and threat model
+- [Self-Hosting & Building from Source](docs/self-hosting.md) — Hydra Server Hub (Tailscale / VPS + Caddy), Mobile PWA, and source builds
 
 ---
 

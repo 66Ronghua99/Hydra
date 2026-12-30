@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="../LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux%20%C2%B7%20Mobile%20PWA-0f172a" alt="Platforms" />
+  <img src="https://img.shields.io/badge/platforms-macOS%20%C2%B7%20Windows%20%C2%B7%20Linux-0f172a" alt="Platforms" />
   <a href="https://github.com/66Ronghua99/Hydra/releases"><img src="https://img.shields.io/github/v/release/66Ronghua99/Hydra?label=release" alt="Release" /></a>
 </p>
 
@@ -14,11 +14,11 @@
   <a href="../README.md">English</a> · <strong>中文</strong>
 </p>
 
-<h2 align="center">随时随地，掌控你的本地编码 Agent。</h2>
+<h2 align="center">一个桌面工作台，掌控你所有机器上的编码 Agent。</h2>
 
 <p align="center">
-  连接运行在你 Mac、Windows 电脑、Linux 工作站或共享服务器上的 Codex、Antigravity、OMP 与 Kimi Code。<br />
-  单机开箱即用，也可随时一键扩展至手机与多机协作——代码始终留在你自己的机器上，绝不上云。
+  在 Mac、Windows 电脑与 Linux 服务器上统一驱动 Codex、Antigravity、OMP、Kimi Code、Claude Code、OpenCode 与 Qwen Code。<br />
+  打开 Hydra 即可直接操作本机——零配置、零登录、零上云；同一局域网或 Tailscale 下用 6 位配对码直连其他设备。
 </p>
 
 <h3 align="center">
@@ -33,8 +33,8 @@
 
 ## 核心能力
 
-### 随时随地驱动原生 Agent
-将 Mac、工作站和远程服务器上的本地 CLI 编码代理统一汇入清爽的桌面与移动端工作台。原生对话、浏览文件、查看实时 Git Diff、一键审批工具调用，完整保留 CLI 原有的模型、技能与权限体验。[快速上手 →](getting-started.md)
+### 打开即用，P2P 多机直连
+在 macOS、Windows 或 Linux 上打开 **Hydra** 即可立刻驱动本机编码 Agent——无需命令行、无需登录页，也无需单独部署中枢服务器。需要管理其他电脑或无界面 Linux 服务器时，点击 **+ 添加设备** 即可在局域网或 Tailscale 中自动发现，输入 6 位配对码秒级直连。[快速上手 →](getting-started.md)
 
 ### 自主 Bot 团队与 Workrooms
 用自然语言描述你想要的工作流，让 AI 团队在隔离的 Git Worktree 中并行开发、代码审查并自动验证。只在真正需要你拍板时推送提醒，一键审批方案、合并与升级请求。[Bot 团队指南 →](bots-guide.md)
@@ -44,62 +44,66 @@
 </p>
 
 ### 默认私密，数据零上云
-从你自己的单台电脑本地起步，零云端配置；需要手机访问或多机管理时，随时一键接入私有 Tailscale 网络，无需暴露公网端口。Hub 仅在内存中转发数据流，磁盘零源码、零对话落盘；每一次写操作都会在目标机器本地独立验签后才执行。[安全架构 →](security.md)
+源码与会话记录始终留在你自己的机器上。设备间采用双向 Ed25519 TLS 1.3 证书钉扎直连，每一次写操作都在目标机器本地由 `ControlGuard` 独立验签，设置内多机切换彼此严格隔离。[安全架构 →](security.md)
 
-### 共享服务器同样开箱即用
-即使是没有 `sudo` 权限的多人共享 Linux 或 GPU 服务器也能安全接入。全程用户态运行，不开放任何本地代理端口，开箱提供最小权限网络隔离。[共享 Linux 指南 →](shared-linux.md)
+### 应用内一键更新，会话不中断
+直接在 **设置 → 系统更新** 中升级本机 **Hydra** 桌面端与已配对的远端节点，全程自动校验 SHA-256。macOS 与 Linux 下由 `runtime-broker` 保活正在运行的本地会话，更新重启期间不中断活跃任务。
 
 **更多开箱即用的体验：**
-- **手机 PWA 与离线推送** — 在 iOS / Android 上添加到主屏幕即得全屏体验，需要你处理时通过 Bark、ntfy 或 Webhook 及时提醒。
-- **原生 Hydra 桌面端（直连 P2P）** — 原生支持 macOS、Windows 与 Linux。打开即用本机编码 Agent，无需登录或配置服务器；局域网与 Tailscale 自动发现其他设备，输入 6 位配对码即可加密直连。
-- **内置一键更新** — 直接升级 Hydra 桌面端、Server Hub 与受控节点，全程自动校验 SHA-256，异常自动回滚。
-- **只读文件树与 Git Diff** — 在手机上安全浏览项目目录、查看文件内容与分支改动。
-- **离线扫码接入** — 扫描本地生成的二维码，几秒钟即可在手机上打开你的私有工作台。
+- **多机统一工作台** — 在本机与远端节点间无缝切换，支持文件树浏览、受控编辑、图片/PDF/视频预览与实时 Git Diff。
+- **共享 Linux 服务器免 `sudo` 接入** — 纯用户态运行，轻松接入多人共享 Linux 与 GPU 服务器。[共享 Linux 指南 →](shared-linux.md)
 - **会话实时调控** — 对话中途随时切换模型、推理强度与权限模式，或一键接管本地 `tmux` 会话。
+- **可选独立自托管 Server Hub 与手机 PWA** — 如需手机端访问、离线推送或公网 VPS 部署，可单独运行 **Hydra Server Hub**。[自托管指南 →](self-hosting.md)
 
 ---
 
 ## 支持的编码 Agent
 
 <p>
-  <kbd>Codex</kbd> · <kbd>Antigravity (agy)</kbd> · <kbd>OMP</kbd> · <kbd>Kimi Code</kbd> · <kbd>OpenCode</kbd> · <kbd>Qwen Code</kbd> · <kbd>Claude Code</kbd>
+  <kbd>Codex</kbd> · <kbd>Antigravity (agy)</kbd> · <kbd>OMP</kbd> · <kbd>Kimi Code</kbd> · <kbd>Claude Code</kbd> · <kbd>OpenCode</kbd> · <kbd>Qwen Code</kbd>
 </p>
 
 ---
 
 ## 安装
 
-### 桌面客户端 — 直连 P2P（推荐 — macOS、Windows & Linux）
-下载一体化 **Hydra** 桌面安装包（内置全部运行组件）：
+### 1. Hydra 桌面客户端（推荐 — macOS、Windows & Linux）
+下载一体化 **Hydra** 安装包（内置全部运行组件，打开即用）：
 - [macOS Apple Silicon (.dmg)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-darwin-arm64.dmg)
 - [Windows x64 (.exe)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-windows-amd64-setup.exe)
 - [Linux x64 (.deb)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-linux-amd64.deb)
-- [全部版本](https://github.com/66Ronghua99/Hydra/releases)
+- [全部版本与校验文件](https://github.com/66Ronghua99/Hydra/releases)
 
 > [!NOTE]
 > **首次启动与签名说明**
-> - **macOS**：官方发布包已使用 Apple Developer ID 签名并通过 Apple 公证，可直接打开。仅未签名的本地或 Fork 构建需要执行 `xattr -cr "/Applications/Hydra.app"` 或在 **系统设置 → 隐私与安全性 → 仍要打开** 中放行。
-> - **Windows**：安装包尚未购买 EV 代码签名证书，SmartScreen 可能提示「Windows 已保护你的电脑」——点击 **「更多信息」→「仍要运行」** 即可（可先对照 GitHub Release 页面的 `hydra-desktop-checksums.txt` 校验 SHA-256）。
+> - **macOS**：官方发布包已使用 Apple Developer ID 签名并通过 Apple 公证，可直接打开。（仅未签名的本地或 Fork 构建需要执行 `xattr -cr "/Applications/Hydra.app"`。）
+> - **Windows**：开源构建尚未购买 EV 代码签名证书，SmartScreen 可能提示「Windows 已保护你的电脑」——点击 **「更多信息」→「仍要运行」** 即可（可先对照 Release 页的 `hydra-desktop-checksums.txt` 校验 SHA-256）。
 > - [完整安装与排查指南 →](getting-started.md#troubleshooting-app-wont-open-after-installing)
 
-打开 **Hydra** 即可零配置直接使用本机编码 Agent，无需命令行、登录或中转服务器。需要连接其他 Mac、Windows 或 Linux 设备时，点击 **添加设备** 并输入对端 6 位配对码（无界面 Linux 运行 `hydra pair`）即可完成加密直连。[快速上手 →](getting-started.md)
+打开 **Hydra** 即可立即操作本机。如需添加另一台安装了 Hydra 的电脑，在目标设备点击顶栏 **配对** 获取 6 位配对码，在当前桌面端点击 **+ 添加设备** 输入即可。
 
-### Hydra Server Hub 与无界面服务器（远程 Web / 手机 PWA）
+### 2. 连接无界面 Linux 服务器（无需部署 Hub）
+在 Linux 服务器上运行两行命令安装 P2P 节点并显示 6 位配对码：
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role peer
+hydra pair --wait
 ```
 
-通过命令行独立部署 **Hydra Server Hub**（支持 Tailscale 远程浏览器与 iOS/Android 手机 PWA 扫码接入），或接入无 `sudo` 权限的共享 Linux 服务器。[快速上手指南 →](getting-started.md)
+随后在桌面端 **Hydra** 点击 **+ 添加设备**，输入终端显示的 6 位数字即可直连。
+
+### 3. 独立自托管 Hydra Server Hub（可选 — Remote Web 与手机 PWA）
+如果你希望通过手机浏览器/PWA 远程使用、接收离线推送或部署在公网 VPS 上，请参阅 [自托管与源码构建指南 →](self-hosting.md)。
 
 ---
 
 ## 文档导航
 
-- [快速上手](getting-started.md) — 桌面端一键本地安装、一键升级 Tailscale 远程/多机、手机 PWA、自动更新与安全卸载
+- [快速上手](getting-started.md) — 桌面端 P2P 安装、多机与无头 Linux 配对、应用内更新与安全卸载
 - [Bot 团队与 Workrooms](bots-guide.md) — 并行 Worktree 自主开发、验证门禁与人工审批
 - [共享 Linux 服务器](shared-linux.md) — 无 `sudo` 接入、私有网络隔离与最小权限 ACL
-- [安全架构](security.md) — 纯内存转发中枢、本地独立验签与威胁模型
-- [自托管与源码构建](self-hosting.md) — 公网 VPS + Caddy 部署、本地单机模式与源码编译
+- [安全架构](security.md) — P2P TLS 证书钉扎、本地独立验签、纯内存 Hub 与威胁模型
+- [自托管与源码构建](self-hosting.md) — 独立 Hydra Server Hub（Tailscale / VPS + Caddy）、手机 PWA 与源码编译
 
 ---
 
