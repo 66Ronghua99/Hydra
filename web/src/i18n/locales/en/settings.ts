@@ -719,7 +719,7 @@ export const EN_SETTINGS = {
   "machineConfig.restartBtn": "Restart Agent",
   "machineConfig.restartBtnTitle": "Safely restart agent-server via OS service manager",
   "machineConfig.restartReadOnlyReason": "Machine is in read-only mode. Switch to Control Mode to restart the agent.",
-  "machineConfig.restartUnsupportedDefault": "Detached OS service restart is unavailable on this machine. Restart via Hydra Companion or your terminal.",
+  "machineConfig.restartUnsupportedDefault": "Detached OS service restart is unavailable on this machine. Restart via Hydra Desktop or your terminal.",
   "machineConfig.restartCooldownReason": "Restart cooldown active ({{sec}}s remaining).",
   "machineConfig.restartConfirmTitle": "Restart agent-server on {{name}}?",
   "machineConfig.restartConfirmDesc": "This schedules a detached agent-server restart in 3 seconds via the OS service manager. If startup fails, the previous config backup (.bak) will be restored automatically.",

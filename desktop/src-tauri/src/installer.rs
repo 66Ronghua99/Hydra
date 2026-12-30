@@ -23,11 +23,11 @@ use crate::security::{
 };
 
 pub fn embedded_companion_version() -> &'static str {
-    env!("HYDRA_COMPANION_VERSION")
+    env!("HYDRA_DESKTOP_VERSION")
 }
 
 pub fn embedded_companion_commit() -> &'static str {
-    env!("HYDRA_COMPANION_COMMIT")
+    env!("HYDRA_DESKTOP_COMMIT")
 }
 
 pub const DEFAULT_GITHUB_REPO: &str = "66Ronghua99/Hydra";
@@ -109,7 +109,7 @@ impl InstallerRuntimeConfig {
             "windows" => "windows".to_string(),
             other => {
                 return Err(format!(
-                    "Hydra Companion installer supports macOS, Linux, and Windows (got '{other}')"
+                    "Hydra Desktop installer supports macOS, Linux, and Windows (got '{other}')"
                 ))
             }
         };
@@ -183,7 +183,7 @@ fn is_app_bundle_writable(bundle_dir: &Path) -> bool {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let probe = parent.join(format!(
-        ".hydra-companion-write-probe.{}.{}",
+        ".hydra-desktop-write-probe.{}.{}",
         std::process::id(),
         stamp
     ));
@@ -368,7 +368,7 @@ fn build_secure_http_client(
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(180))
         .redirect(policy)
-        .user_agent(format!("hydra-companion/{}", env!("CARGO_PKG_VERSION")));
+        .user_agent(format!("hydra-desktop/{}", env!("CARGO_PKG_VERSION")));
 
     // Pin pre-validated public IPs for custom mirror hosts to prevent DNS-rebinding TOCTOU.
     if let Some((host, addrs)) = pinned_mirror_addrs {
@@ -501,7 +501,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Strictly parses a SHA-256 `checksums.txt` / `hydra-companion-checksums.txt`.
+/// Strictly parses a SHA-256 `checksums.txt` / `hydra-desktop-checksums.txt`.
 /// Every accepted hash must be exactly 64 lowercase hex characters; filenames must be flat safe basenames.
 pub fn parse_checksums_file(raw: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
@@ -854,16 +854,16 @@ fn companion_strategy_and_asset(rt: &InstallerRuntimeConfig) -> Result<(&'static
             if let Some((_, true)) = &rt.current_app_bundle {
                 Ok((
                     "macos_self_replace",
-                    "hydra-companion-darwin-arm64.app.tar.gz",
+                    "hydra-darwin-arm64.app.tar.gz",
                 ))
             } else {
-                Ok(("macos_dmg_download", "hydra-companion-darwin-arm64.dmg"))
+                Ok(("macos_dmg_download", "hydra-darwin-arm64.dmg"))
             }
         }
-        ("linux", "amd64") => Ok(("linux_deb_download", "hydra-companion-linux-amd64.deb")),
+        ("linux", "amd64") => Ok(("linux_deb_download", "hydra-linux-amd64.deb")),
         ("windows", "amd64") => Ok(("windows_nsis_installer", "hydra-windows-amd64-setup.exe")),
         (os, arch) => Err(format!(
-            "Companion packaged updates are not available for {os}-{arch}"
+            "Hydra Desktop packaged updates are not available for {os}-{arch}"
         )),
     }
 }
@@ -912,11 +912,11 @@ fn is_safe_version_label(s: &str) -> bool {
 
 /// Fetches optional `desktop-builds.json` via the existing secure HTTP client (`<= 64 KiB`) and
 /// cryptographically cross-verifies the entry for `platform_key` against the already-fetched
-/// `hydra-companion-checksums.txt` map and `expected_sha` for `asset_name`.
+/// `hydra-desktop-checksums.txt` map and `expected_sha` for `asset_name`.
 ///
 /// Any missing file (404), parse failure, schema mismatch, invalid field, or SHA-256 mismatch
 /// returns `None` (fail-closed: `desktop-builds.json` can NEVER bypass or downgrade
-/// `hydra-companion-checksums.txt`).
+/// `hydra-desktop-checksums.txt`).
 fn fetch_verified_desktop_build_entry(
     client: &Client,
     download_base: &str,
@@ -949,7 +949,7 @@ fn fetch_verified_desktop_build_entry(
     {
         return None;
     }
-    // Primary asset hash in desktop-builds.json MUST match hydra-companion-checksums.txt.
+    // Primary asset hash in desktop-builds.json MUST match hydra-desktop-checksums.txt.
     if checksums.get(entry_asset).map(String::as_str) != Some(entry_sha.as_str()) {
         return None;
     }
@@ -1020,7 +1020,7 @@ fn prepare_companion_update_session(
     let (strategy, asset_name) = companion_strategy_and_asset(rt)?;
     let fetch_checksums_and_expected = |base: &str| -> Result<(BTreeMap<String, String>, String), String> {
         let checksums_url = apply_mirror_url(
-            &format!("{base}/hydra-companion-checksums.txt"),
+            &format!("{base}/hydra-desktop-checksums.txt"),
             mirror_url.as_ref(),
         );
         let checksums_raw = fetch_bounded_text(
@@ -1031,7 +1031,7 @@ fn prepare_companion_update_session(
         )?;
         let checksums = parse_checksums_file(&checksums_raw);
         let expected = checksums.get(asset_name).cloned().ok_or_else(|| {
-            format!("hydra-companion-checksums.txt is missing SHA-256 entry for '{asset_name}'")
+            format!("hydra-desktop-checksums.txt is missing SHA-256 entry for '{asset_name}'")
         })?;
         Ok((checksums, expected))
     };
@@ -1275,12 +1275,12 @@ fn verify_symlink_stays_inside_bundle(
     ))
 }
 
-/// Two-phase safe extraction for macOS `Hydra Companion.app` tar.gz archives:
+/// Two-phase safe extraction for macOS `Hydra.app` tar.gz archives:
 /// - Phase 1: Extracts ONLY `Directory` and `Regular` entries (rejecting duplicates, parent symlinks,
 ///   traversal, and cumulative uncompressed size > 256 MiB); buffers `Symlink` entries.
 /// - Phase 2: Creates buffered relative symlinks only under verified non-symlink real parent dirs
 ///   at unoccupied paths, then physically canonicalizes and verifies EVERY symlink stays strictly
-///   inside `canonicalize(extract_dir/Hydra Companion.app)` (blocking chained symlink escapes).
+///   inside `canonicalize(extract_dir/Hydra.app)` (blocking chained symlink escapes).
 pub fn extract_verified_macos_app_bundle(
     tarball_path: &Path,
     extract_dir: &Path,
@@ -1344,9 +1344,9 @@ pub(crate) fn extract_verified_macos_app_bundle_with_limit(
         if clean_parts.is_empty() {
             continue;
         }
-        if clean_parts[0] != "Hydra Companion.app" {
+        if clean_parts[0] != "Hydra.app" {
             return Err(format!(
-                "Refusing archive entry outside 'Hydra Companion.app': '{raw_str}'"
+                "Refusing archive entry outside 'Hydra.app': '{raw_str}'"
             ));
         }
 
@@ -1444,7 +1444,7 @@ pub(crate) fn extract_verified_macos_app_bundle_with_limit(
                         }
                     }
                 }
-                if depth_stack.first().map(String::as_str) != Some("Hydra Companion.app") {
+                if depth_stack.first().map(String::as_str) != Some("Hydra.app") {
                     return Err(format!(
                         "Refusing symlink outside app bundle '{raw_str}' -> '{target_str}'"
                     ));
@@ -1461,16 +1461,16 @@ pub(crate) fn extract_verified_macos_app_bundle_with_limit(
 
     if !found_macos_exec {
         return Err(
-            "Invalid macOS app archive: missing executable under 'Hydra Companion.app/Contents/MacOS/'"
+            "Invalid macOS app archive: missing executable under 'Hydra.app/Contents/MacOS/'"
                 .to_string(),
         );
     }
 
-    let bundle_dir = extract_dir.join("Hydra Companion.app");
+    let bundle_dir = extract_dir.join("Hydra.app");
     let bundle_meta = fs::symlink_metadata(&bundle_dir)
         .map_err(|e| format!("Inspect extracted app bundle: {e}"))?;
     if bundle_meta.file_type().is_symlink() || !bundle_meta.is_dir() {
-        return Err("Extracted 'Hydra Companion.app' is not a regular directory".to_string());
+        return Err("Extracted 'Hydra.app' is not a regular directory".to_string());
     }
     #[cfg(unix)]
     let canon_bundle_root = fs::canonicalize(&bundle_dir)
@@ -1519,7 +1519,7 @@ pub(crate) fn apply_companion_update_with_runtime(
     let session = prepare_companion_update_session(&opts, rt)?;
     let check = session.check;
 
-    let staging_dir = create_private_staging_dir("hydra-companion-upd")?;
+    let staging_dir = create_private_staging_dir("hydra-desktop-upd")?;
     let asset_path = staging_dir.join(&check.asset_name);
     let asset_url = apply_mirror_url(
         &format!("{}/{}", session.download_base, check.asset_name),
@@ -1566,7 +1566,7 @@ pub(crate) fn apply_companion_update_with_runtime(
                     .map(|d| d.as_nanos())
                     .unwrap_or(0);
                 let sibling_stage = parent_dir.join(format!(
-                    ".hydra-companion-stage.{}.{stamp}",
+                    ".hydra-desktop-stage.{}.{stamp}",
                     std::process::id()
                 ));
                 fs::create_dir_all(&sibling_stage).map_err(|e| {
@@ -1591,7 +1591,7 @@ pub(crate) fn apply_companion_update_with_runtime(
                 };
 
                 let backup_app = parent_dir.join(format!(
-                    ".Hydra Companion.app.bak.{}.{stamp}",
+                    ".Hydra.app.bak.{}.{stamp}",
                     std::process::id()
                 ));
 
@@ -1621,7 +1621,7 @@ pub(crate) fn apply_companion_update_with_runtime(
                     target_path: current_app.to_string_lossy().into_owned(),
                     restarted: false,
                     install_command: None,
-                    message: "Updated Hydra Companion bundle on disk. Ready to restart into the new version."
+                    message: "Updated Hydra bundle on disk. Ready to restart into the new version."
                         .to_string(),
                 })
             }
@@ -1638,7 +1638,7 @@ pub(crate) fn apply_companion_update_with_runtime(
                     restarted: false,
                     install_command: None,
                     message: format!(
-                        "Verified DMG saved to {target_str}. Open it and drag Hydra Companion.app to Applications."
+                        "Verified DMG saved to {target_str}. Open it and drag Hydra.app to Applications."
                     ),
                 })
             }
@@ -1661,7 +1661,7 @@ pub(crate) fn apply_companion_update_with_runtime(
                 })
             }
             "windows_nsis_installer" => {
-                // [W-UPD-1]: SHA-256 verified against hydra-companion-checksums.txt; NEVER touch
+                // [W-UPD-1]: SHA-256 verified against hydra-desktop-checksums.txt; NEVER touch
                 // Zone.Identifier ADS or attempt SmartScreen bypass; caller gracefully shuts down
                 // embedded sidecars before launching directly (no cmd.exe).
                 let installed =
@@ -2000,16 +2000,16 @@ mod tests {
     #[test]
     fn test_companion_update_macos_self_replace_dmg_fallback_and_linux_deb() {
         let app_tar = build_tar_gz(&[
-            ("Hydra Companion.app", EntryType::Directory, b"", None),
-            ("Hydra Companion.app/Contents", EntryType::Directory, b"", None),
+            ("Hydra.app", EntryType::Directory, b"", None),
+            ("Hydra.app/Contents", EntryType::Directory, b"", None),
             (
-                "Hydra Companion.app/Contents/MacOS",
+                "Hydra.app/Contents/MacOS",
                 EntryType::Directory,
                 b"",
                 None,
             ),
             (
-                "Hydra Companion.app/Contents/MacOS/hydra-companion",
+                "Hydra.app/Contents/MacOS/hydra-desktop",
                 EntryType::Regular,
                 b"new-binary-v0.2.0",
                 None,
@@ -2019,26 +2019,26 @@ mod tests {
         let deb_bytes = b"fake-debian-pkg-v0.2.0".to_vec();
 
         let checksums = format!(
-            "{}  hydra-companion-darwin-arm64.app.tar.gz\n{}  hydra-companion-darwin-arm64.dmg\n{}  hydra-companion-linux-amd64.deb\n",
+            "{}  hydra-darwin-arm64.app.tar.gz\n{}  hydra-darwin-arm64.dmg\n{}  hydra-linux-amd64.deb\n",
             sha256_bytes(&app_tar),
             sha256_bytes(&dmg_bytes),
             sha256_bytes(&deb_bytes)
         );
         let mut routes = BTreeMap::new();
         routes.insert(
-            "/hydra-companion-checksums.txt".to_string(),
+            "/hydra-desktop-checksums.txt".to_string(),
             (200, vec![], checksums.into_bytes()),
         );
         routes.insert(
-            "/hydra-companion-darwin-arm64.app.tar.gz".to_string(),
+            "/hydra-darwin-arm64.app.tar.gz".to_string(),
             (200, vec![], app_tar),
         );
         routes.insert(
-            "/hydra-companion-darwin-arm64.dmg".to_string(),
+            "/hydra-darwin-arm64.dmg".to_string(),
             (200, vec![], dmg_bytes),
         );
         routes.insert(
-            "/hydra-companion-linux-amd64.deb".to_string(),
+            "/hydra-linux-amd64.deb".to_string(),
             (200, vec![], deb_bytes),
         );
         let (base_url, _srv) = spawn_mock_http_server(routes);
@@ -2047,10 +2047,10 @@ mod tests {
 
         // 1. macOS writable .app -> self-replace atomically, restarted == false in test mode.
         let apps_dir = stage.join("Applications");
-        let existing_app = apps_dir.join("Hydra Companion.app");
+        let existing_app = apps_dir.join("Hydra.app");
         fs::create_dir_all(existing_app.join("Contents/MacOS")).unwrap();
         fs::write(
-            existing_app.join("Contents/MacOS/hydra-companion"),
+            existing_app.join("Contents/MacOS/hydra-desktop"),
             b"old-binary-v0.1.0",
         )
         .unwrap();
@@ -2082,7 +2082,7 @@ mod tests {
         assert_eq!(applied.strategy, "macos_self_replace");
         assert!(!applied.restarted);
         assert_eq!(
-            fs::read(existing_app.join("Contents/MacOS/hydra-companion")).unwrap(),
+            fs::read(existing_app.join("Contents/MacOS/hydra-desktop")).unwrap(),
             b"new-binary-v0.2.0"
         );
 
@@ -2118,9 +2118,9 @@ mod tests {
 
         // 4. Reject macOS app tar containing escaping symlink.
         let evil_app_tar = build_tar_gz(&[
-            ("Hydra Companion.app", EntryType::Directory, b"", None),
+            ("Hydra.app", EntryType::Directory, b"", None),
             (
-                "Hydra Companion.app/Contents/escape",
+                "Hydra.app/Contents/escape",
                 EntryType::Symlink,
                 b"",
                 Some("../../../etc/passwd"),
@@ -2138,35 +2138,35 @@ mod tests {
         {
             for chained_entries in [
                 vec![
-                    ("Hydra Companion.app", EntryType::Directory, b"".as_slice(), None),
-                    ("Hydra Companion.app/Contents", EntryType::Directory, b"".as_slice(), None),
-                    ("Hydra Companion.app/Contents/MacOS", EntryType::Directory, b"".as_slice(), None),
+                    ("Hydra.app", EntryType::Directory, b"".as_slice(), None),
+                    ("Hydra.app/Contents", EntryType::Directory, b"".as_slice(), None),
+                    ("Hydra.app/Contents/MacOS", EntryType::Directory, b"".as_slice(), None),
                     (
-                        "Hydra Companion.app/Contents/MacOS/hydra-companion",
+                        "Hydra.app/Contents/MacOS/hydra-desktop",
                         EntryType::Regular,
                         b"bin".as_slice(),
                         None,
                     ),
-                    ("Hydra Companion.app/A", EntryType::Directory, b"".as_slice(), None),
-                    ("Hydra Companion.app/A/B", EntryType::Symlink, b"".as_slice(), Some("../..")),
-                    ("Hydra Companion.app/A/B/escape", EntryType::Symlink, b"".as_slice(), Some("../..")),
-                    ("Hydra Companion.app/A/B/escape/pwned", EntryType::Regular, b"pwned".as_slice(), None),
+                    ("Hydra.app/A", EntryType::Directory, b"".as_slice(), None),
+                    ("Hydra.app/A/B", EntryType::Symlink, b"".as_slice(), Some("../..")),
+                    ("Hydra.app/A/B/escape", EntryType::Symlink, b"".as_slice(), Some("../..")),
+                    ("Hydra.app/A/B/escape/pwned", EntryType::Regular, b"pwned".as_slice(), None),
                 ],
                 vec![
-                    ("Hydra Companion.app", EntryType::Directory, b"".as_slice(), None),
-                    ("Hydra Companion.app/Contents", EntryType::Directory, b"".as_slice(), None),
-                    ("Hydra Companion.app/Contents/MacOS", EntryType::Directory, b"".as_slice(), None),
+                    ("Hydra.app", EntryType::Directory, b"".as_slice(), None),
+                    ("Hydra.app/Contents", EntryType::Directory, b"".as_slice(), None),
+                    ("Hydra.app/Contents/MacOS", EntryType::Directory, b"".as_slice(), None),
                     (
-                        "Hydra Companion.app/Contents/MacOS/hydra-companion",
+                        "Hydra.app/Contents/MacOS/hydra-desktop",
                         EntryType::Regular,
                         b"bin".as_slice(),
                         None,
                     ),
-                    ("Hydra Companion.app/A", EntryType::Directory, b"".as_slice(), None),
-                    ("Hydra Companion.app/A/B", EntryType::Directory, b"".as_slice(), None),
-                    ("Hydra Companion.app/A/B/C", EntryType::Symlink, b"".as_slice(), Some("../..")),
-                    ("Hydra Companion.app/A/B/C/escape", EntryType::Symlink, b"".as_slice(), Some("../..")),
-                    ("Hydra Companion.app/A/B/C/escape/pwned", EntryType::Regular, b"pwned".as_slice(), None),
+                    ("Hydra.app/A", EntryType::Directory, b"".as_slice(), None),
+                    ("Hydra.app/A/B", EntryType::Directory, b"".as_slice(), None),
+                    ("Hydra.app/A/B/C", EntryType::Symlink, b"".as_slice(), Some("../..")),
+                    ("Hydra.app/A/B/C/escape", EntryType::Symlink, b"".as_slice(), Some("../..")),
+                    ("Hydra.app/A/B/C/escape/pwned", EntryType::Regular, b"pwned".as_slice(), None),
                 ],
             ] {
                 let chained_tar = build_tar_gz(&chained_entries);
@@ -2187,18 +2187,18 @@ mod tests {
 
             // Legitimate internal relative symlink inside macOS bundle must still succeed.
             let valid_sym_tar = build_tar_gz(&[
-                ("Hydra Companion.app", EntryType::Directory, b"", None),
-                ("Hydra Companion.app/Contents", EntryType::Directory, b"", None),
-                ("Hydra Companion.app/Contents/MacOS", EntryType::Directory, b"", None),
+                ("Hydra.app", EntryType::Directory, b"", None),
+                ("Hydra.app/Contents", EntryType::Directory, b"", None),
+                ("Hydra.app/Contents/MacOS", EntryType::Directory, b"", None),
                 (
-                    "Hydra Companion.app/Contents/MacOS/hydra-companion",
+                    "Hydra.app/Contents/MacOS/hydra-desktop",
                     EntryType::Regular,
                     b"bin",
                     None,
                 ),
-                ("Hydra Companion.app/Contents/Resources", EntryType::Directory, b"", None),
-                ("Hydra Companion.app/Contents/Resources/v1", EntryType::Regular, b"ok", None),
-                ("Hydra Companion.app/Contents/Resources/current", EntryType::Symlink, b"", Some("v1")),
+                ("Hydra.app/Contents/Resources", EntryType::Directory, b"", None),
+                ("Hydra.app/Contents/Resources/v1", EntryType::Regular, b"ok", None),
+                ("Hydra.app/Contents/Resources/current", EntryType::Symlink, b"", Some("v1")),
             ]);
             let valid_sym_path = stage.join("valid-sym.tar.gz");
             fs::write(&valid_sym_path, &valid_sym_tar).unwrap();
@@ -2210,11 +2210,11 @@ mod tests {
         // 6. Enforce cumulative uncompressed byte limit (gzip bomb mitigation).
         let big_payload = vec![b'A'; 4096];
         let app_bomb = build_tar_gz(&[
-            ("Hydra Companion.app", EntryType::Directory, b"", None),
-            ("Hydra Companion.app/Contents", EntryType::Directory, b"", None),
-            ("Hydra Companion.app/Contents/MacOS", EntryType::Directory, b"", None),
+            ("Hydra.app", EntryType::Directory, b"", None),
+            ("Hydra.app/Contents", EntryType::Directory, b"", None),
+            ("Hydra.app/Contents/MacOS", EntryType::Directory, b"", None),
             (
-                "Hydra Companion.app/Contents/MacOS/hydra-companion",
+                "Hydra.app/Contents/MacOS/hydra-desktop",
                 EntryType::Regular,
                 &big_payload,
                 None,
@@ -2240,7 +2240,7 @@ mod tests {
 
         let mut routes = BTreeMap::new();
         routes.insert(
-            "/hydra-companion-checksums.txt".to_string(),
+            "/hydra-desktop-checksums.txt".to_string(),
             (200, vec![], checksums.into_bytes()),
         );
         routes.insert(
@@ -2274,7 +2274,7 @@ mod tests {
         // Corrupted SHA-256 must fail closed and NOT overwrite target.
         let mut bad_routes = BTreeMap::new();
         bad_routes.insert(
-            "/hydra-companion-checksums.txt".to_string(),
+            "/hydra-desktop-checksums.txt".to_string(),
             (200, vec![], format!("{}  hydra-windows-amd64-setup.exe\n", "0".repeat(64)).into_bytes()),
         );
         bad_routes.insert(
@@ -2298,17 +2298,17 @@ mod tests {
         let win_payload = b"MZ-dev-latest-windows-installer";
         let win_sha = sha256_bytes(win_payload);
         let legacy_release_checksums =
-            format!("{}  hydra-companion-darwin-arm64.dmg\n", "a".repeat(64));
+            format!("{}  hydra-darwin-arm64.dmg\n", "a".repeat(64));
         let dev_checksums = format!("{win_sha}  hydra-windows-amd64-setup.exe\n");
         let dev_release_meta = r#"{"tag_name":"dev-latest","name":"Hydra Dev Build (dev-20261224-1108da0)","target_commitish":"dev","html_url":"https://github.com/66Ronghua99/Hydra/releases/tag/dev-latest"}"#;
 
         let mut routes = BTreeMap::new();
         routes.insert(
-            "/release/hydra-companion-checksums.txt".to_string(),
+            "/release/hydra-desktop-checksums.txt".to_string(),
             (200, vec![], legacy_release_checksums.into_bytes()),
         );
         routes.insert(
-            "/dev/hydra-companion-checksums.txt".to_string(),
+            "/dev/hydra-desktop-checksums.txt".to_string(),
             (200, vec![], dev_checksums.into_bytes()),
         );
         routes.insert(
@@ -2434,9 +2434,9 @@ mod tests {
         let win_sha = sha256_bytes(b"win-nsis-v2");
 
         let checksums_txt = format!(
-            "{mac_app_sha}  hydra-companion-darwin-arm64.app.tar.gz\n\
-             {mac_dmg_sha}  hydra-companion-darwin-arm64.dmg\n\
-             {linux_sha}  hydra-companion-linux-amd64.deb\n\
+            "{mac_app_sha}  hydra-darwin-arm64.app.tar.gz\n\
+             {mac_dmg_sha}  hydra-darwin-arm64.dmg\n\
+             {linux_sha}  hydra-linux-amd64.deb\n\
              {win_sha}  hydra-windows-amd64-setup.exe\n"
         );
 
@@ -2452,10 +2452,10 @@ mod tests {
       "version": "dev-20261223-aaaaaaa",
       "commit": "aaaaaaa",
       "sha256": "{mac_app_sha}",
-      "asset": "hydra-companion-darwin-arm64.app.tar.gz",
+      "asset": "hydra-darwin-arm64.app.tar.gz",
       "assets": {{
-        "hydra-companion-darwin-arm64.app.tar.gz": "{mac_app_sha}",
-        "hydra-companion-darwin-arm64.dmg": "{mac_dmg_sha}"
+        "hydra-darwin-arm64.app.tar.gz": "{mac_app_sha}",
+        "hydra-darwin-arm64.dmg": "{mac_dmg_sha}"
       }},
       "built_at": "2026-12-23T10:00:00Z"
     }},
@@ -2463,9 +2463,9 @@ mod tests {
       "version": "dev-20261223-aaaaaaa",
       "commit": "aaaaaaa",
       "sha256": "{linux_sha}",
-      "asset": "hydra-companion-linux-amd64.deb",
+      "asset": "hydra-linux-amd64.deb",
       "assets": {{
-        "hydra-companion-linux-amd64.deb": "{linux_sha}"
+        "hydra-linux-amd64.deb": "{linux_sha}"
       }},
       "built_at": "2026-12-23T10:00:00Z"
     }},
@@ -2492,7 +2492,7 @@ mod tests {
       "version": "dev-20261223-aaaaaaa",
       "commit": "aaaaaaa",
       "sha256": "{}",
-      "asset": "hydra-companion-darwin-arm64.app.tar.gz",
+      "asset": "hydra-darwin-arm64.app.tar.gz",
       "built_at": "2026-12-23T10:00:00Z"
     }}
   }}
@@ -2503,7 +2503,7 @@ mod tests {
         let mut routes = BTreeMap::new();
         for prefix in ["/valid", "/tampered", "/missing"] {
             routes.insert(
-                format!("{prefix}/hydra-companion-checksums.txt"),
+                format!("{prefix}/hydra-desktop-checksums.txt"),
                 (200, vec![], checksums_txt.as_bytes().to_vec()),
             );
         }
@@ -2567,11 +2567,11 @@ mod tests {
         assert_eq!(win_upd.expected_sha256, win_sha);
 
         // 3. Tampered/drifted sha256 in desktop-builds.json -> entry MUST be rejected/ignored
-        //    (falls back to hydra-companion-checksums.txt + global release metadata, never trusts
+        //    (falls back to hydra-desktop-checksums.txt + global release metadata, never trusts
         //    unverified JSON).
         let rt_tampered = InstallerRuntimeConfig {
             dev_base_override: Some(format!("{base_url}/tampered")),
-            current_app_bundle: Some((stage.join("Hydra Companion.app"), true)),
+            current_app_bundle: Some((stage.join("Hydra.app"), true)),
             ..rt_mac_dmg.clone()
         };
         let tampered = check_companion_update_with_runtime(
@@ -2647,13 +2647,13 @@ mod tests {
                 .arg("printf '%s|%s' \"$1\" \"$2\"")
                 .arg("hydra-relaunch")
                 .arg("4242")
-                .arg("/Applications/Hydra Companion.app")
+                .arg("/Applications/Hydra.app")
                 .output()
                 .expect("spawn /bin/sh positional check");
             assert!(check.status.success());
             assert_eq!(
                 String::from_utf8_lossy(&check.stdout),
-                "4242|/Applications/Hydra Companion.app"
+                "4242|/Applications/Hydra.app"
             );
         }
     }
@@ -2661,7 +2661,7 @@ mod tests {
     #[test]
     fn test_macos_relaunch_input_guards_and_sandbox_rejection() {
         let stage = create_private_staging_dir("hydra-macos-relaunch-guard").unwrap();
-        let real_app = stage.join("Hydra Companion.app");
+        let real_app = stage.join("Hydra.app");
         fs::create_dir_all(real_app.join("Contents/MacOS")).unwrap();
 
         // 1. Valid non-symlink .app directory passes when NOT sandboxed.
@@ -2679,14 +2679,14 @@ mod tests {
 
         // 4. Relative path rejected.
         assert!(validate_macos_relaunch_inputs_with_sandbox(
-            Path::new("Hydra Companion.app"),
+            Path::new("Hydra.app"),
             12345,
             false
         )
         .is_err());
 
         // 5. Non-.app directory rejected.
-        let not_app = stage.join("Hydra Companion");
+        let not_app = stage.join("Hydra");
         fs::create_dir_all(&not_app).unwrap();
         assert!(validate_macos_relaunch_inputs_with_sandbox(&not_app, 12345, false).is_err());
 

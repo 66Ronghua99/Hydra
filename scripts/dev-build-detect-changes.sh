@@ -145,16 +145,16 @@ BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 core_present="$(all_assets_present checksums.txt manifest.json uninstall.sh)"
 darwin_present="$(all_assets_present \
-  hydra-companion-checksums.txt \
+  hydra-desktop-checksums.txt \
   desktop-builds.json \
-  hydra-companion-darwin-arm64.dmg \
-  hydra-companion-darwin-arm64.app.tar.gz)"
+  hydra-darwin-arm64.dmg \
+  hydra-darwin-arm64.app.tar.gz)"
 linux_present="$(all_assets_present \
-  hydra-companion-checksums.txt \
+  hydra-desktop-checksums.txt \
   desktop-builds.json \
-  hydra-companion-linux-amd64.deb)"
+  hydra-linux-amd64.deb)"
 win_present="$(all_assets_present \
-  hydra-companion-checksums.txt \
+  hydra-desktop-checksums.txt \
   desktop-builds.json \
   hydra-windows-amd64-setup.exe)"
 

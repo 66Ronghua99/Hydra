@@ -471,5 +471,5 @@ fi
 echo ""
 echo "Hydra uninstall complete."
 if [[ "${OS_RAW}" == "Darwin" ]]; then
-  echo "Note: If you installed Hydra Companion.app, drag /Applications/Hydra Companion.app to Trash to remove the desktop app."
+  echo "Note: If you installed Hydra.app, drag /Applications/Hydra.app to Trash to remove the desktop app."
 fi

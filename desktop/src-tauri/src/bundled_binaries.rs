@@ -152,7 +152,7 @@ pub fn resolve_bundled_binary_in_dir(
     let bin_path = base_dir.join(sidecar_name);
     let bin_meta = assert_not_reparse_or_symlink(&bin_path).map_err(|_| {
         format!(
-            "Bundled binary '{}' not found or invalid alongside Hydra Companion executable",
+            "Bundled binary '{}' not found or invalid alongside Hydra executable",
             sidecar_name
         )
     })?;

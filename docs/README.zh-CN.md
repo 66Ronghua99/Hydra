@@ -51,8 +51,8 @@
 
 **更多开箱即用的体验：**
 - **手机 PWA 与离线推送** — 在 iOS / Android 上添加到主屏幕即得全屏体验，需要你处理时通过 Bark、ntfy 或 Webhook 及时提醒。
-- **一体化 Hydra Companion 桌面应用** — 原生支持 macOS、Windows 与 Linux。单机开箱即用，无需终端或 Tailscale；准备好后可在界面内一键切换至 Tailscale 远程与多机模式。
-- **内置一键更新** — 在界面内直接升级 Hub、受控节点与桌面伴侣，全程自动校验 SHA-256，异常自动回滚。
+- **原生 Hydra 桌面端（直连 P2P）** — 原生支持 macOS、Windows 与 Linux。打开即用本机编码 Agent，无需登录或配置服务器；局域网与 Tailscale 自动发现其他设备，输入 6 位配对码即可加密直连。
+- **内置一键更新** — 直接升级 Hydra 桌面端、Server Hub 与受控节点，全程自动校验 SHA-256，异常自动回滚。
 - **只读文件树与 Git Diff** — 在手机上安全浏览项目目录、查看文件内容与分支改动。
 - **离线扫码接入** — 扫描本地生成的二维码，几秒钟即可在手机上打开你的私有工作台。
 - **会话实时调控** — 对话中途随时切换模型、推理强度与权限模式，或一键接管本地 `tmux` 会话。
@@ -69,30 +69,27 @@
 
 ## 安装
 
-### 桌面应用（推荐 — macOS、Windows & Linux）
-下载一体化 **Hydra Companion** 安装包（内置全部运行组件）：
-- [macOS Apple Silicon (.dmg)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-companion-darwin-arm64.dmg)
+### 桌面客户端 — 直连 P2P（推荐 — macOS、Windows & Linux）
+下载一体化 **Hydra** 桌面安装包（内置全部运行组件）：
+- [macOS Apple Silicon (.dmg)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-darwin-arm64.dmg)
 - [Windows x64 (.exe)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-windows-amd64-setup.exe)
-- [Linux x64 (.deb)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-companion-linux-amd64.deb)
+- [Linux x64 (.deb)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-linux-amd64.deb)
 - [全部版本](https://github.com/66Ronghua99/Hydra/releases)
 
 > [!NOTE]
 > **首次启动与签名说明**
-> - **macOS**：官方发布包已使用 Apple Developer ID 签名并通过 Apple 公证，可直接打开。仅未签名的本地或 Fork 构建需要执行 `xattr -cr "/Applications/Hydra Companion.app"` 或在 **系统设置 → 隐私与安全性 → 仍要打开** 中放行。
-> - **Windows**：安装包尚未购买 EV 代码签名证书，SmartScreen 可能提示「Windows 已保护你的电脑」——点击 **「更多信息」→「仍要运行」** 即可（可先对照 GitHub Release 页面的 `hydra-companion-checksums.txt` 校验 SHA-256）。
+> - **macOS**：官方发布包已使用 Apple Developer ID 签名并通过 Apple 公证，可直接打开。仅未签名的本地或 Fork 构建需要执行 `xattr -cr "/Applications/Hydra.app"` 或在 **系统设置 → 隐私与安全性 → 仍要打开** 中放行。
+> - **Windows**：安装包尚未购买 EV 代码签名证书，SmartScreen 可能提示「Windows 已保护你的电脑」——点击 **「更多信息」→「仍要运行」** 即可（可先对照 GitHub Release 页面的 `hydra-desktop-checksums.txt` 校验 SHA-256）。
 > - [完整安装与排查指南 →](getting-started.md#troubleshooting-app-wont-open-after-installing)
 
-打开 **Hydra Companion**，选择 **本地单机模式**，设置凭据与工作区目录即可在浏览器启动工作台——无需命令行，也无需提前安装 Tailscale。后续需要手机访问或接入其他电脑时，可在桌面伴侣内一键切换为 **Tailscale 远程/多机模式**。[快速上手 →](getting-started.md)
+打开 **Hydra** 即可零配置直接使用本机编码 Agent，无需命令行、登录或中转服务器。需要连接其他 Mac、Windows 或 Linux 设备时，点击 **添加设备** 并输入对端 6 位配对码（无界面 Linux 运行 `hydra pair`）即可完成加密直连。[快速上手 →](getting-started.md)
 
-### 命令行安装 / 无界面服务器（macOS & Linux）
+### Hydra Server Hub 与无界面服务器（远程 Web / 手机 PWA）
 ```bash
 curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash
 ```
 
-适合无图形界面的服务器或无 `sudo` 权限的多人共享 Linux 主机；Tailscale 配置、代理/镜像加速与安全卸载请参阅 [快速上手指南](getting-started.md)。
-
-### 手机端（iOS & Android）
-在 Hydra Companion 中开启 **Tailscale 远程模式** 后，用手机扫描二维码并选择 **添加到主屏幕**，即可获得全屏 PWA 体验。[手机端配置 →](getting-started.md#mobile-pwa)
+通过命令行独立部署 **Hydra Server Hub**（支持 Tailscale 远程浏览器与 iOS/Android 手机 PWA 扫码接入），或接入无 `sudo` 权限的共享 Linux 服务器。[快速上手指南 →](getting-started.md)
 
 ---
 

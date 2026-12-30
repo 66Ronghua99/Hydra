@@ -284,16 +284,16 @@ cat > "${ASSETS_ALL}" <<'EOF'
 checksums.txt
 manifest.json
 uninstall.sh
-hydra-companion-checksums.txt
+hydra-desktop-checksums.txt
 desktop-builds.json
-hydra-companion-darwin-arm64.dmg
-hydra-companion-darwin-arm64.app.tar.gz
-hydra-companion-linux-amd64.deb
+hydra-darwin-arm64.dmg
+hydra-darwin-arm64.app.tar.gz
+hydra-linux-amd64.deb
 hydra-windows-amd64-setup.exe
 EOF
 
 ASSETS_NO_LINUX="${TMP_ROOT}/assets-no-linux.txt"
-grep -v "hydra-companion-linux-amd64.deb" "${ASSETS_ALL}" > "${ASSETS_NO_LINUX}"
+grep -v "hydra-linux-amd64.deb" "${ASSETS_ALL}" > "${ASSETS_NO_LINUX}"
 
 write_meta() {
   local core_sha="$1"
@@ -464,7 +464,7 @@ import sys
 METADATA_FILES = {
     "checksums.txt",
     "manifest.json",
-    "hydra-companion-checksums.txt",
+    "hydra-desktop-checksums.txt",
     "desktop-builds.json",
 }
 BINARY_SUFFIXES = (".tar.gz", ".dmg", ".deb", ".exe", ".sh")

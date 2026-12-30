@@ -689,7 +689,7 @@ export const ZH_CN_SETTINGS = {
   "machineConfig.restartBtn": "重启 Agent",
   "machineConfig.restartBtnTitle": "通过系统服务管理器安全脱离重启 agent-server",
   "machineConfig.restartReadOnlyReason": "当前主机处于只读模式，请先切换为控制模式后再重启 Agent。",
-  "machineConfig.restartUnsupportedDefault": "当前主机不支持系统服务脱离重启，请通过 Hydra Companion 或终端手动重启。",
+  "machineConfig.restartUnsupportedDefault": "当前主机不支持系统服务脱离重启，请通过 Hydra 桌面端或终端手动重启。",
   "machineConfig.restartCooldownReason": "重启冷却中（剩余 {{sec}} 秒）。",
   "machineConfig.restartConfirmTitle": "确定重启 {{name}} 上的 agent-server？",
   "machineConfig.restartConfirmDesc": "系统将在 3 秒后通过服务管理器执行脱离进程组重启；若重启后健康检查失败，将自动使用 .bak 备份回滚配置。",

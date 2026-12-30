@@ -1497,7 +1497,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "hydra-companion"
+name = "hydra-desktop"
 version = "0.1.0"
 dependencies = [
  "flate2",

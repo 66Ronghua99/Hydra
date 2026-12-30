@@ -22,12 +22,12 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
 
-Build and package self-contained Hydra Companion desktop installers with normalized release names:
-  - macOS (arm64/amd64):   hydra-companion-darwin-<arch>.dmg
-                           hydra-companion-darwin-<arch>.app.tar.gz
+Build and package self-contained Hydra desktop installers with normalized release names:
+  - macOS (arm64/amd64):   hydra-darwin-<arch>.dmg
+                           hydra-darwin-<arch>.app.tar.gz
                            checksums-darwin-<arch>.sha256
                            (embeds hydra-hub, hydra-agent-server, hydra)
-  - Linux (amd64/arm64):   hydra-companion-linux-<arch>.deb
+  - Linux (amd64/arm64):   hydra-linux-<arch>.deb
                            checksums-linux-<arch>.sha256
                            (embeds hydra-hub, hydra-agent-server, hydra)
   - Windows (amd64):       hydra-windows-amd64-setup.exe
@@ -480,10 +480,10 @@ case "${OS_ID}" in
 
     if [[ "${SKIP_BUILD}" == "0" ]]; then
       if [[ "${MACOS_SIGNED}" == "1" ]]; then
-        echo "Building self-contained Hydra Companion for ${PLATFORM} (bundles: app; DMG built after signing & notarization)..."
+        echo "Building self-contained Hydra desktop app for ${PLATFORM} (bundles: app; DMG built after signing & notarization)..."
         run_darwin_tauri_build --bundles app
       else
-        echo "Building self-contained Hydra Companion for ${PLATFORM} (bundles: dmg,app)..."
+        echo "Building self-contained Hydra desktop app for ${PLATFORM} (bundles: dmg,app)..."
         run_darwin_tauri_build --bundles dmg,app
       fi
     fi
@@ -509,8 +509,8 @@ case "${OS_ID}" in
       fi
     done
 
-    DMG_OUT="${OUT_DIR}/hydra-companion-${PLATFORM}.dmg"
-    APP_TAR_OUT="${OUT_DIR}/hydra-companion-${PLATFORM}.app.tar.gz"
+    DMG_OUT="${OUT_DIR}/hydra-${PLATFORM}.dmg"
+    APP_TAR_OUT="${OUT_DIR}/hydra-${PLATFORM}.app.tar.gz"
 
     if [[ "${MACOS_SIGNED}" == "1" ]]; then
       "${SCRIPT_DIR}/macos-sign-and-notarize.sh" --sign-app-and-build-dmg "${APP_SRC}" "${DMG_OUT}"
@@ -535,7 +535,7 @@ case "${OS_ID}" in
 
   linux)
     if [[ "${SKIP_BUILD}" == "0" ]]; then
-      echo "Building self-contained Hydra Companion for ${PLATFORM} (bundles: deb)..."
+      echo "Building self-contained Hydra desktop app for ${PLATFORM} (bundles: deb)..."
       CI="${CI:-true}" pnpm --dir "${DESKTOP_DIR}" tauri build \
         --config src-tauri/tauri.unix.conf.json \
         --bundles deb
@@ -563,7 +563,7 @@ case "${OS_ID}" in
       done
     fi
 
-    DEB_OUT="${OUT_DIR}/hydra-companion-${PLATFORM}.deb"
+    DEB_OUT="${OUT_DIR}/hydra-${PLATFORM}.deb"
 
     cp -f "${DEB_SRC}" "${DEB_OUT}"
     record_artifact "${DEB_OUT}"

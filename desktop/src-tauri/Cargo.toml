@@ -1,13 +1,13 @@
 [package]
-name = "hydra-companion"
+name = "hydra-desktop"
 version = "0.1.0"
-description = "Hydra minimal desktop tray and settings companion (Tauri v2)"
+description = "Hydra desktop client (Tauri v2)"
 authors = ["Hydra Contributors"]
 edition = "2021"
 rust-version = "1.77"
 
 [lib]
-name = "hydra_companion_lib"
+name = "hydra_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

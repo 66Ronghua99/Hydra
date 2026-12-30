@@ -51,8 +51,8 @@ Connect multi-user Linux and GPU servers even when you don't have `sudo`. Hydra 
 
 **Also in the box:**
 - **Mobile PWA & Push Alerts** — Add your workspace to your iOS or Android home screen and get notified via Bark, ntfy, or webhooks when an agent needs you.
-- **All-in-One Hydra Companion App** — Native macOS, Windows, and Linux desktop app. Start locally on one computer with no terminal or Tailscale required, and switch to Tailscale remote & multi-machine mode in one click whenever you're ready.
-- **Built-In OTA Updates** — Upgrade your Hub, connected machines, and Companion app directly with automatic SHA-256 verification and rollback.
+- **Native Hydra Desktop App (Direct P2P)** — All-in-one macOS, Windows, and Linux desktop app. Open and start coding locally with zero login or cloud setup, and pair your other devices directly over LAN or Tailscale using a 6-digit code.
+- **Built-In OTA Updates** — Upgrade Hydra Desktop, your Hub, and connected machines with automatic SHA-256 verification and rollback.
 - **Read-Only File & Git Diff Viewer** — Inspect project trees, rendered files, and branch diffs safely from your phone.
 - **Offline QR Pairing** — Scan a locally generated QR code to open your private Hub on mobile in seconds.
 - **Live Session Controls** — Hot-swap models, reasoning effort, and permission modes mid-conversation, or take over a local `tmux` session.
@@ -69,30 +69,27 @@ Connect multi-user Linux and GPU servers even when you don't have `sudo`. Hydra 
 
 ## Install
 
-### Desktop App (Recommended — macOS, Windows & Linux)
-Download **Hydra Companion** (everything included):
-- [macOS Apple Silicon (.dmg)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-companion-darwin-arm64.dmg)
+### Desktop App — Direct P2P (Recommended — macOS, Windows & Linux)
+Download **Hydra** (self-contained, everything included):
+- [macOS Apple Silicon (.dmg)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-darwin-arm64.dmg)
 - [Windows x64 (.exe)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-windows-amd64-setup.exe)
-- [Linux x64 (.deb)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-companion-linux-amd64.deb)
+- [Linux x64 (.deb)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-linux-amd64.deb)
 - [All releases](https://github.com/66Ronghua99/Hydra/releases)
 
 > [!NOTE]
 > **First-time launch & code signing**
-> - **macOS**: Official releases are signed with an Apple Developer ID certificate and notarized by Apple, so they open directly under Gatekeeper. Only unsigned local or fork builds require clearing quarantine (`xattr -cr "/Applications/Hydra Companion.app"`) or allowing via **System Settings → Privacy & Security → Open Anyway**.
-> - **Windows**: The open-source installer is not yet EV code-signed, so SmartScreen may show *"Windows protected your PC"*—click **More info → Run anyway** (you can verify its SHA-256 against `hydra-companion-checksums.txt` on the GitHub Release page first).
+> - **macOS**: Official releases are signed with an Apple Developer ID certificate and notarized by Apple, so they open directly under Gatekeeper. Only unsigned local or fork builds require clearing quarantine (`xattr -cr "/Applications/Hydra.app"`) or allowing via **System Settings → Privacy & Security → Open Anyway**.
+> - **Windows**: The open-source installer is not yet EV code-signed, so SmartScreen may show *"Windows protected your PC"*—click **More info → Run anyway** (you can verify its SHA-256 against `hydra-desktop-checksums.txt` on the GitHub Release page first).
 > - [Full installation & troubleshooting guide →](docs/getting-started.md#troubleshooting-app-wont-open-after-installing)
 
-Open **Hydra Companion**, choose **Local Standalone**, set your credentials and workspace folder, and launch Hydra in your browser—no terminal or Tailscale required. When you want phone access or additional machines, switch to **Tailscale Remote** in one click from the Companion dashboard. [Getting Started →](docs/getting-started.md)
+Open **Hydra** to start using your local coding agents right away—no terminal, login, or cloud server required. To control another Mac, Windows PC, or Linux server directly, click **Add Device** and enter its 6-digit pairing code (run `hydra pair` on headless Linux). [Getting Started →](docs/getting-started.md)
 
-### CLI / Headless Servers (macOS & Linux)
+### Hydra Server Hub & Headless Servers (Remote Web & Mobile PWA)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash
 ```
 
-Ideal for headless hosts and shared Linux servers without `sudo`. See the [Getting Started Guide](docs/getting-started.md) for Tailscale setup, proxy/mirrors, and uninstall.
-
-### Mobile (iOS & Android)
-Enable **Tailscale Remote** in Hydra Companion, scan the QR code on your phone, and tap **Add to Home Screen** to use Hydra as a full-screen PWA. [Mobile setup →](docs/getting-started.md#mobile-pwa)
+Install an independent **Hydra Server Hub** for remote browser & mobile PWA access over Tailscale (or enroll headless / shared Linux servers without `sudo`). Scan the Hub's QR code on iOS or Android and tap **Add to Home Screen** for a full-screen mobile PWA. [Getting Started →](docs/getting-started.md)
 
 ---
 

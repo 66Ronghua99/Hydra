@@ -5,7 +5,7 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>Hydra Companion discovers and connects to your other Hydra devices on the local network.</string>
+    <string>Hydra discovers and connects to your other Hydra devices on the local network.</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_hydra-peer._tcp</string>

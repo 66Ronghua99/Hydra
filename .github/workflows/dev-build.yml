@@ -121,7 +121,7 @@ jobs:
         uses: ./.github/actions/verify-go-ts
 
   build-desktop-darwin:
-    name: Build Desktop Companion (darwin-arm64)
+    name: Build Hydra Desktop (darwin-arm64)
     needs: [changes]
     if: needs.changes.outputs.desktop_darwin == 'true'
     runs-on: macos-latest
@@ -166,18 +166,18 @@ jobs:
       - name: Rust clippy (-D warnings)
         env:
           HYDRA_NO_SERVICE_CTL: "1"
-          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+          HYDRA_DESKTOP_COMMIT: ${{ needs.changes.outputs.commit_sha }}
         run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust unit tests
         env:
           HYDRA_NO_SERVICE_CTL: "1"
-          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+          HYDRA_DESKTOP_COMMIT: ${{ needs.changes.outputs.commit_sha }}
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
-      - name: Package self-contained desktop companion (darwin-arm64)
+      - name: Package self-contained Hydra desktop app (darwin-arm64)
         env:
-          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+          HYDRA_DESKTOP_COMMIT: ${{ needs.changes.outputs.commit_sha }}
           SHORT_SHA: ${{ needs.changes.outputs.short_sha }}
           VERSION: ${{ needs.changes.outputs.build_version }}
           BUILT_AT: ${{ needs.changes.outputs.build_time }}
@@ -192,7 +192,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          export HYDRA_COMPANION_VERSION="${VERSION}"
+          export HYDRA_DESKTOP_VERSION="${VERSION}"
           ./scripts/package-desktop.sh --binaries-from dist/sidecars --out dist/desktop
           node -e 'console.log(JSON.stringify({ platform: "darwin-arm64", version: process.env.VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
             > dist/desktop/build-meta-darwin-arm64.json
@@ -211,10 +211,10 @@ jobs:
           apple-password: ${{ secrets.APPLE_PASSWORD }}
           apple-team-id: ${{ secrets.APPLE_TEAM_ID }}
 
-      - name: Upload macOS desktop companion artifact
+      - name: Upload macOS Hydra desktop artifact
         uses: actions/upload-artifact@v4
         with:
-          name: desktop-companion-darwin-arm64
+          name: hydra-desktop-darwin-arm64
           path: dist/desktop/
           if-no-files-found: error
           retention-days: 1
@@ -229,7 +229,7 @@ jobs:
           retention-days: 1
 
   build-desktop-linux:
-    name: Build Desktop Companion (linux-amd64)
+    name: Build Hydra Desktop (linux-amd64)
     needs: [changes]
     if: needs.changes.outputs.desktop_linux == 'true'
     runs-on: ubuntu-24.04
@@ -273,32 +273,32 @@ jobs:
       - name: Rust clippy (-D warnings)
         env:
           HYDRA_NO_SERVICE_CTL: "1"
-          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+          HYDRA_DESKTOP_COMMIT: ${{ needs.changes.outputs.commit_sha }}
         run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust unit tests
         env:
           HYDRA_NO_SERVICE_CTL: "1"
-          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+          HYDRA_DESKTOP_COMMIT: ${{ needs.changes.outputs.commit_sha }}
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
-      - name: Package self-contained desktop companion (linux-amd64)
+      - name: Package self-contained Hydra desktop app (linux-amd64)
         env:
-          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+          HYDRA_DESKTOP_COMMIT: ${{ needs.changes.outputs.commit_sha }}
           SHORT_SHA: ${{ needs.changes.outputs.short_sha }}
           VERSION: ${{ needs.changes.outputs.build_version }}
           BUILT_AT: ${{ needs.changes.outputs.build_time }}
         run: |
           set -euo pipefail
-          export HYDRA_COMPANION_VERSION="${VERSION}"
+          export HYDRA_DESKTOP_VERSION="${VERSION}"
           ./scripts/package-desktop.sh --binaries-from dist/sidecars --out dist/desktop
           node -e 'console.log(JSON.stringify({ platform: "linux-amd64", version: process.env.VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
             > dist/desktop/build-meta-linux-amd64.json
 
-      - name: Upload Linux desktop companion artifact
+      - name: Upload Linux Hydra desktop artifact
         uses: actions/upload-artifact@v4
         with:
-          name: desktop-companion-linux-amd64
+          name: hydra-desktop-linux-amd64
           path: dist/desktop/
           if-no-files-found: error
           retention-days: 1
@@ -372,24 +372,24 @@ jobs:
       - name: Rust clippy (-D warnings)
         env:
           HYDRA_NO_SERVICE_CTL: "1"
-          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+          HYDRA_DESKTOP_COMMIT: ${{ needs.changes.outputs.commit_sha }}
         run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Rust unit tests
         env:
           HYDRA_NO_SERVICE_CTL: "1"
-          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+          HYDRA_DESKTOP_COMMIT: ${{ needs.changes.outputs.commit_sha }}
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
       - name: Package self-contained Windows NSIS installer
         env:
-          HYDRA_COMPANION_COMMIT: ${{ needs.changes.outputs.commit_sha }}
+          HYDRA_DESKTOP_COMMIT: ${{ needs.changes.outputs.commit_sha }}
           SHORT_SHA: ${{ needs.changes.outputs.short_sha }}
           VERSION: ${{ needs.changes.outputs.build_version }}
           BUILT_AT: ${{ needs.changes.outputs.build_time }}
         run: |
           set -euo pipefail
-          export HYDRA_COMPANION_VERSION="${VERSION}"
+          export HYDRA_DESKTOP_VERSION="${VERSION}"
           ./scripts/package-desktop.sh --out dist/desktop
           node -e 'console.log(JSON.stringify({ platform: "windows-amd64", version: process.env.VERSION, commit: process.env.SHORT_SHA, built_at: process.env.BUILT_AT }, null, 2))' \
             > dist/desktop/build-meta-windows-amd64.json
@@ -397,7 +397,7 @@ jobs:
       - name: Upload Windows desktop artifact
         uses: actions/upload-artifact@v4
         with:
-          name: desktop-companion-windows-amd64
+          name: hydra-desktop-windows-amd64
           path: dist/desktop/
           if-no-files-found: error
           retention-days: 1
@@ -521,21 +521,21 @@ jobs:
         if: needs.build-desktop-darwin.result == 'success'
         uses: actions/download-artifact@v4
         with:
-          name: desktop-companion-darwin-arm64
+          name: hydra-desktop-darwin-arm64
           path: dist/desktop-in/darwin-arm64
 
       - name: Download Linux desktop artifact
         if: needs.build-desktop-linux.result == 'success'
         uses: actions/download-artifact@v4
         with:
-          name: desktop-companion-linux-amd64
+          name: hydra-desktop-linux-amd64
           path: dist/desktop-in/linux-amd64
 
       - name: Download Windows desktop artifact
         if: needs.build-desktop-windows.result == 'success'
         uses: actions/download-artifact@v4
         with:
-          name: desktop-companion-windows-amd64
+          name: hydra-desktop-windows-amd64
           path: dist/desktop-in/windows-amd64
 
       - name: Assemble, verify, and safely merge per-platform checksums & desktop-builds.json
@@ -554,11 +554,20 @@ jobs:
           EXISTING_CHECKSUMS=""
           EXISTING_BUILDS=""
           if [[ "${BUILT_DARWIN}" != "true" || "${BUILT_LINUX}" != "true" || "${BUILT_WINDOWS}" != "true" ]]; then
-            gh release download dev-latest \
-              --repo "${REPO_SLUG}" \
-              --pattern hydra-companion-checksums.txt \
-              --output dist/desktop-existing/hydra-companion-checksums.txt
-            EXISTING_CHECKSUMS="dist/desktop-existing/hydra-companion-checksums.txt"
+            # Gracefully handle first cutover when dev-latest does not yet have hydra-desktop-checksums.txt.
+            if printf '%s\n' "${EXISTING_ASSETS}" | grep -Fxq "hydra-desktop-checksums.txt"; then
+              gh release download dev-latest \
+                --repo "${REPO_SLUG}" \
+                --pattern hydra-desktop-checksums.txt \
+                --output dist/desktop-existing/hydra-desktop-checksums.txt
+              EXISTING_CHECKSUMS="dist/desktop-existing/hydra-desktop-checksums.txt"
+            elif printf '%s\n' "${EXISTING_ASSETS}" | grep -Fxq "hydra-companion-checksums.txt"; then
+              gh release download dev-latest \
+                --repo "${REPO_SLUG}" \
+                --pattern hydra-companion-checksums.txt \
+                --output dist/desktop-existing/hydra-desktop-checksums.txt
+              EXISTING_CHECKSUMS="dist/desktop-existing/hydra-desktop-checksums.txt"
+            fi
 
             if printf '%s\n' "${EXISTING_ASSETS}" | grep -Fxq "desktop-builds.json"; then
               gh release download dev-latest \
@@ -587,19 +596,19 @@ jobs:
               "darwin-arm64": {
                   "built": os.environ.get("BUILT_DARWIN") == "true",
                   "assets": [
-                      "hydra-companion-darwin-arm64.dmg",
-                      "hydra-companion-darwin-arm64.app.tar.gz",
+                      "hydra-darwin-arm64.dmg",
+                      "hydra-darwin-arm64.app.tar.gz",
                   ],
-                  "primary": "hydra-companion-darwin-arm64.app.tar.gz",
+                  "primary": "hydra-darwin-arm64.app.tar.gz",
                   "checksums": "checksums-darwin-arm64.sha256",
                   "meta": "build-meta-darwin-arm64.json",
               },
               "linux-amd64": {
                   "built": os.environ.get("BUILT_LINUX") == "true",
                   "assets": [
-                      "hydra-companion-linux-amd64.deb",
+                      "hydra-linux-amd64.deb",
                   ],
-                  "primary": "hydra-companion-linux-amd64.deb",
+                  "primary": "hydra-linux-amd64.deb",
                   "checksums": "checksums-linux-amd64.sha256",
                   "meta": "build-meta-linux-amd64.json",
               },
@@ -613,6 +622,9 @@ jobs:
                   "meta": "build-meta-windows-amd64.json",
               },
           }
+
+          all_required_assets = [a for spec in PLATFORMS.values() for a in spec["assets"]]
+          allowed_asset_set = set(all_required_assets)
 
           line_re = re.compile(r"^([0-9a-f]{64})  (\S+)$")
           commit_re = re.compile(r"^[0-9a-f]{7,40}$")
@@ -643,7 +655,9 @@ jobs:
 
           checksum_entries = {}
           if existing_checksums_path:
-              checksum_entries.update(load_checksums(existing_checksums_path))
+              for fname, digest in load_checksums(existing_checksums_path).items():
+                  if fname in allowed_asset_set:
+                      checksum_entries[fname] = digest
 
           builds_platforms = {}
           if existing_builds_path:
@@ -726,19 +740,18 @@ jobs:
           if built_count == 0:
               raise SystemExit("Refusing to publish: zero desktop platforms were built")
 
-          all_required_assets = [a for spec in PLATFORMS.values() for a in spec["assets"]]
           missing = [a for a in all_required_assets if a not in checksum_entries]
           if missing:
-              raise SystemExit(f"Merged hydra-companion-checksums.txt missing required entries: {missing}")
+              raise SystemExit(f"Merged hydra-desktop-checksums.txt missing required entries: {missing}")
 
           for plat_key, entry in list(builds_platforms.items()):
               primary = entry.get("asset")
               if primary not in checksum_entries or entry.get("sha256") != checksum_entries[primary]:
                   raise SystemExit(
-                      f"desktop-builds.json invariant violation for '{plat_key}': sha256 does not match hydra-companion-checksums.txt"
+                      f"desktop-builds.json invariant violation for '{plat_key}': sha256 does not match hydra-desktop-checksums.txt"
                   )
 
-          checksums_out = os.path.join(out_root, "hydra-companion-checksums.txt")
+          checksums_out = os.path.join(out_root, "hydra-desktop-checksums.txt")
           with open(checksums_out, "w", encoding="utf-8", newline="\n") as out:
               for name in sorted(checksum_entries.keys()):
                   out.write(f"{checksum_entries[name]}  {name}\n")
@@ -761,14 +774,14 @@ jobs:
                   out.write(f"{path}\n")
           PYEOF
 
-          echo "=== Merged hydra-companion-checksums.txt ==="
-          cat dist/desktop-out/hydra-companion-checksums.txt
+          echo "=== Merged hydra-desktop-checksums.txt ==="
+          cat dist/desktop-out/hydra-desktop-checksums.txt
           echo "=== Merged desktop-builds.json ==="
           cat dist/desktop-out/desktop-builds.json
           echo "=== Verified binaries queued for upload ==="
           cat dist/desktop-out/upload-list.txt
 
-      - name: Upload Desktop Companion installers & metadata to dev-latest
+      - name: Upload Hydra Desktop installers & metadata to dev-latest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO_SLUG: ${{ github.repository }}
@@ -785,6 +798,6 @@ jobs:
             --clobber
           gh release upload dev-latest \
             --repo "${REPO_SLUG}" \
-            dist/desktop-out/hydra-companion-checksums.txt \
+            dist/desktop-out/hydra-desktop-checksums.txt \
             dist/desktop-out/desktop-builds.json \
             --clobber
