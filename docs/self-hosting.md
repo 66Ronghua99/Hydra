@@ -1,12 +1,47 @@
 # Self-Hosting & Building from Source
 
-In addition to private Tailscale hosting ([Getting Started](getting-started.md)), Hydra supports public VPS deployments with Caddy, local single-machine setups, and building from source.
+For everyday desktop and multi-machine use, start with the zero-config **Hydra** desktop app ([Getting Started](getting-started.md)). Use this guide when you want to run an independent **Hydra Server Hub** (Remote Web, Mobile PWA, Tailscale Serve HTTPS, or Public VPS with Caddy) or build Hydra from source.
 
 ---
 
-## Public VPS + Caddy Reverse Proxy
+## 1. Private Tailscale Server Hub & Mobile PWA
 
-Deploy Hydra Hub on any Linux VPS with a domain pointed at it. `scripts/install-hub.sh` downloads the SHA-256 verified prebuilt Hub release archive (with embedded Web UI—no Go or Node.js required on the server), initializes your Owner account and Vault, installs and configures **Caddy** for automatic Let's Encrypt HTTPS/WSS, and registers a persistent `systemd` service:
+Deploy **Hydra Server Hub** on a dedicated single-owner machine (Mac mini, home Linux box, NAS, or Raspberry Pi) inside your private Tailnet—never exposed to the public internet.
+
+> **Dedicated Single-Owner Machine Only:** Never run Central Hub on a shared multi-user Linux host (`install.sh --role hub --rootless` is hard-blocked).
+
+### Prepare Tailscale
+1. Install Tailscale on your Hub machine, desktops, and phone: https://tailscale.com/download
+2. Enable **MagicDNS** and **HTTPS Certificates** in the Tailscale Admin Console: https://login.tailscale.com/admin/dns
+3. Keep **Tailscale Funnel** disabled—Hydra Hub fails closed with HTTP `403` on any `Tailscale-Funnel-Request` header.
+
+### Install Server Hub
+```bash
+# Dedicated Tailscale Central Hub + also enroll this host as a local Worker:
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role hub --with-worker
+```
+
+Optional flags: `--channel auto|release|dev`, `--https-port <port>`, `--addr <host:port>`, `--allowed-tailscale-users <csv>`, `--proxy <url>`, `--mirror <https://...>`.
+
+### Enroll Remote Workers
+Open `https://<hostname>.<tailnet>.ts.net`, go to **Settings → Machines → Enroll Machine**, and run on each remote Mac/Linux host:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- --role worker
+```
+
+For shared no-`sudo` Linux servers, see [Shared Linux Servers](shared-linux.md).
+
+### Mobile PWA (iOS & Android)
+1. Open **Settings → Mobile & Tailscale** in your Hub Web UI and scan the locally generated QR code on your phone (it encodes only your Hub origin—zero tokens or credentials).
+2. Sign in with Owner Password + TOTP and add Hydra to your Home Screen (**iOS Safari**: Share → Add to Home Screen; **Android Chrome**: Menu → Install App).
+3. *(Optional)* Configure offline push notifications (**Bark**, **ntfy**, or **Webhook**) in **Settings → Notifications**.
+
+---
+
+## 2. Public VPS + Caddy Reverse Proxy
+
+Deploy **Hydra Server Hub** on any Linux VPS with a domain pointed at it. `scripts/install-hub.sh` downloads the SHA-256 verified prebuilt Hub archive (with embedded Web UI—no Go or Node.js required on the server), initializes your Owner account and Vault, installs and configures **Caddy** for automatic Let's Encrypt HTTPS/WSS, and registers a persistent `systemd` service:
 
 ```bash
 # Automatic Caddy HTTPS/WSS setup:
@@ -16,7 +51,7 @@ curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/inst
 curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install-hub.sh | bash -s -- --channel dev --no-caddy
 ```
 
-Save the printed **TOTP Secret**, **Owner Public Key Fingerprint**, and **8 Recovery Codes**, then open `https://hub.example.com` and enroll dev machines with:
+Save the printed **TOTP Secret**, **Owner Public Key Fingerprint**, and **8 Recovery Codes**, then open `https://hub.example.com` and enroll machines with:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/install.sh | bash -s -- \
@@ -25,11 +60,11 @@ curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/inst
 
 ---
 
-## Local-Only Single-Machine Mode (`http://127.0.0.1:8080`)
+## 3. Local-Only Server Hub from Source (`http://127.0.0.1:8080`)
 
-> **Recommended for everyday use:** The easiest way to run Hydra locally on macOS, Windows, or Linux is the all-in-one **Hydra** desktop app—see [Getting Started](getting-started.md#1-quick-start-hydra-desktop-app-direct-p2p). Use the manual steps below only when running an independent **Hydra Server Hub** directly from a source checkout.
+> **Note:** For everyday local use without running a Server Hub manually, download the **Hydra** desktop app in [Getting Started](getting-started.md#1-quick-start-hydra-desktop-app-direct-p2p).
 
-Browsers treat `http://127.0.0.1` and `http://localhost` as a Secure Context for Ed25519 Web Crypto Vault signing, so you can run Hub and `agent-server` entirely on one machine without Tailscale or a VPS:
+Browsers treat `http://127.0.0.1` and `http://localhost` as a Secure Context for Ed25519 Web Crypto Vault signing, so you can run Hub and `agent-server` directly from a source checkout:
 
 ```bash
 git clone https://github.com/66Ronghua99/Hydra.git
@@ -55,7 +90,7 @@ Open `http://127.0.0.1:8080`, sign in, and generate a one-time **Pairing Token**
 
 ---
 
-## Building from Source & Running Tests
+## 4. Building from Source & Running Tests
 
 Requirements:
 - **Go 1.26+**
@@ -102,7 +137,7 @@ See [AGENTS.md](../AGENTS.md) for architecture invariants, safe remote hot-updat
 
 ---
 
-## macOS Code Signing & Apple Notarization (Release Maintainers)
+## 5. macOS Code Signing & Apple Notarization (Release Maintainers)
 
 Both `.github/workflows/dev-build.yml` and `.github/workflows/release.yml` support optional, fail-closed Apple Developer ID signing and notarization via `scripts/macos-sign-and-notarize.sh`:
 
@@ -124,7 +159,3 @@ Both `.github/workflows/dev-build.yml` and `.github/workflows/release.yml` suppo
 | `APPLE_ID` | Method B (fallback) | Apple Developer Apple ID email |
 | `APPLE_PASSWORD` | Method B | App-specific password generated at `appleid.apple.com` |
 | `APPLE_TEAM_ID` | Method B | 10-character Apple Developer Team ID |
-
----
-
-*Migration note for early adopters:* Legacy `ACtrls` naming (`~/.actrl`, `actrl`, `com.actrls.*`, `actrl-*`) is deprecated; migrate local configuration and services to `~/.hydra`, `hydra`, `com.hydra.*`, and `hydra-*.service`.

@@ -37,23 +37,26 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
 
-Zero-clone unified installer for Hydra (Tailscale Hub, Worker, and Rootless Shared Linux).
+Zero-clone unified installer for Hydra (Headless P2P Peer Node, Tailscale Hub, Worker, and Rootless Shared Linux).
 
 Examples:
-  # Interactive 3-way setup (Hub / Worker / Rootless Shared Linux):
+  # Headless Linux/macOS P2P node (connect directly to Hydra Desktop with a 6-digit code — no Hub required):
+  curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | bash -s -- --role peer
+
+  # Interactive setup (Peer / Hub / Worker / Rootless Shared Linux):
   curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | bash
 
   # Dedicated machine as Tailscale Central Hub (+ optional local Worker):
   bash install.sh --role hub --with-worker
 
-  # Standard Mac / Linux Worker:
+  # Standard Mac / Linux Worker (connect to an existing Hydra Server Hub):
   bash install.sh --role worker
 
   # Multi-user no-sudo headless Linux (automatic rootless Tailscale UDS):
   bash install.sh --role worker --rootless
 
 Options:
-  --role <hub|worker>               Node role (interactive prompt if omitted)
+  --role <peer|hub|worker>          Node role (interactive prompt if omitted)
   --with-worker                     With --role hub: also enroll this machine as a local Worker
   --rootless                        With --role worker: zero-port rootless Tailscale UDS mode (forbidden with --role hub)
   --channel <auto|release|dev>      Release channel (default: ${CHANNEL})
@@ -71,8 +74,8 @@ Options:
   --owner-pubkey <fp>               Pinned Owner Public Key Fingerprint (for --role worker)
   --confirm-owner-pubkey <fp>       Explicit confirmation matching --owner-pubkey (for non-interactive worker setup)
   --token-file <path|->             Pairing token file or '-' for stdin (never pass tokens via CLI flags)
-  --name <machine-name>             Machine display name (for --role worker)
-  --allowed-roots <csv>             Comma-separated allowed workspace roots (for --role worker)
+  --name <machine-name>             Machine display name (for --role peer / worker)
+  --allowed-roots <csv>             Comma-separated allowed workspace roots (for --role peer / worker)
   --worker-tag <tag>                Tailscale ACL worker tag (default: ${WORKER_TAG})
   --start-tmux                      In --rootless mode without systemd linger, auto-launch detached tmux sessions
   --no-start                        Write service configs without starting background services now
@@ -239,30 +242,33 @@ reject_control_chars "--name" "${MACHINE_NAME}"
 reject_control_chars "--allowed-roots" "${ALLOWED_ROOTS}"
 reject_control_chars "--worker-tag" "${WORKER_TAG}"
 
-# Interactive 3-way prompt when --role is omitted.
+# Interactive prompt when --role is omitted.
 if [[ -z "${ROLE}" ]]; then
   if [[ -t 0 ]]; then
     printf '\nSelect Hydra setup mode:\n'
-    printf '  1) Central Hub (dedicated Mac/Linux with Tailscale HTTPS)\n'
-    printf '  2) Worker (standard Mac/Linux dev machine)\n'
-    printf '  3) Rootless Worker (shared no-sudo Linux with zero-port Tailscale UDS)\n'
-    printf 'Choose [1/2/3]: '
+    printf '  1) Headless P2P Peer Node (recommended — pair directly with Hydra Desktop via 6-digit code)\n'
+    printf '  2) Central Hub (dedicated Mac/Linux with Tailscale HTTPS)\n'
+    printf '  3) Worker (connect to an existing Hydra Server Hub)\n'
+    printf '  4) Rootless Worker (shared no-sudo Linux with zero-port Tailscale UDS)\n'
+    printf 'Choose [1/2/3/4]: '
     IFS= read -r choice || choice=""
   elif [[ -t 1 && -r /dev/tty && -w /dev/tty ]]; then
     printf '\nSelect Hydra setup mode:\n' >/dev/tty
-    printf '  1) Central Hub (dedicated Mac/Linux with Tailscale HTTPS)\n' >/dev/tty
-    printf '  2) Worker (standard Mac/Linux dev machine)\n' >/dev/tty
-    printf '  3) Rootless Worker (shared no-sudo Linux with zero-port Tailscale UDS)\n' >/dev/tty
-    printf 'Choose [1/2/3]: ' >/dev/tty
+    printf '  1) Headless P2P Peer Node (recommended — pair directly with Hydra Desktop via 6-digit code)\n' >/dev/tty
+    printf '  2) Central Hub (dedicated Mac/Linux with Tailscale HTTPS)\n' >/dev/tty
+    printf '  3) Worker (connect to an existing Hydra Server Hub)\n' >/dev/tty
+    printf '  4) Rootless Worker (shared no-sudo Linux with zero-port Tailscale UDS)\n' >/dev/tty
+    printf 'Choose [1/2/3/4]: ' >/dev/tty
     IFS= read -r choice </dev/tty || choice=""
   else
-    echo "Error: --role <hub|worker> is required in non-interactive mode" >&2
+    echo "Error: --role <peer|hub|worker> is required in non-interactive mode" >&2
     exit 1
   fi
   case "${choice}" in
-    1) ROLE="hub" ;;
-    2) ROLE="worker" ;;
-    3) ROLE="worker"; ROOTLESS=1 ;;
+    1) ROLE="peer" ;;
+    2) ROLE="hub" ;;
+    3) ROLE="worker" ;;
+    4) ROLE="worker"; ROOTLESS=1 ;;
     *)
       echo "Error: invalid selection '${choice}'" >&2
       exit 1
@@ -271,8 +277,8 @@ if [[ -z "${ROLE}" ]]; then
 fi
 
 ROLE="$(printf '%s' "${ROLE}" | tr '[:upper:]' '[:lower:]')"
-if [[ "${ROLE}" != "hub" && "${ROLE}" != "worker" ]]; then
-  echo "Error: invalid --role '${ROLE}' (expected hub or worker)" >&2
+if [[ "${ROLE}" != "peer" && "${ROLE}" != "hub" && "${ROLE}" != "worker" ]]; then
+  echo "Error: invalid --role '${ROLE}' (expected peer, hub, or worker)" >&2
   exit 1
 fi
 
@@ -282,8 +288,13 @@ if [[ "${ROLE}" == "hub" && "${ROOTLESS}" == "1" ]]; then
   exit 1
 fi
 
-if [[ "${ROLE}" == "worker" && "${WITH_WORKER}" == "1" ]]; then
+if [[ "${ROLE}" != "hub" && "${WITH_WORKER}" == "1" ]]; then
   echo "Error: --with-worker is only valid with --role hub" >&2
+  exit 1
+fi
+
+if [[ "${ROLE}" == "peer" && "${ROOTLESS}" == "1" ]]; then
+  echo "Error: --rootless is only valid with --role worker (note: --role peer already runs in user space without sudo)" >&2
   exit 1
 fi
 
@@ -1004,6 +1015,7 @@ EOF
 
 register_agent_user_service() {
   local agent_bin="$1"
+  local enable_peer="${2:-0}"
   local log_dir="${CONFIG_DIR}/logs"
   local service_path="${BIN_DIR}:${PATH}"
   ensure_dir_private "${log_dir}" 0700
@@ -1018,7 +1030,8 @@ register_agent_user_service() {
         exit 1
       fi
       local tmp_plist="${plist_path}.tmp.$$"
-      cat > "${tmp_plist}" <<EOF
+      {
+        cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -1031,6 +1044,11 @@ register_agent_user_service() {
     <string>serve</string>
     <string>--config-dir</string>
     <string>$(xml_escape "${CONFIG_DIR}")</string>
+EOF
+        if [[ "${enable_peer}" == "1" ]]; then
+          printf '    <string>--peer-enabled</string>\n'
+        fi
+        cat <<EOF
   </array>
   <key>WorkingDirectory</key>
   <string>$(xml_escape "${HOME}")</string>
@@ -1056,6 +1074,7 @@ register_agent_user_service() {
 </dict>
 </plist>
 EOF
+      } > "${tmp_plist}"
       if command -v plutil >/dev/null 2>&1; then
         plutil -lint "${tmp_plist}" >/dev/null
       fi
@@ -1083,6 +1102,9 @@ EOF
         exit 1
       fi
       local exec_start="\"$(systemd_escape "${agent_bin}")\" serve --config-dir \"$(systemd_escape "${CONFIG_DIR}")\""
+      if [[ "${enable_peer}" == "1" ]]; then
+        exec_start="${exec_start} --peer-enabled"
+      fi
       local tmp_unit="${unit_path}.tmp.$$"
       cat > "${tmp_unit}" <<EOF
 [Unit]
@@ -1116,6 +1138,177 @@ EOF
       fi
       ;;
   esac
+}
+
+yaml_double_quote() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '"%s"' "${s}"
+}
+
+generate_peer_machine_id() {
+  local hex=""
+  if [[ -r /dev/urandom ]] && command -v od >/dev/null 2>&1; then
+    hex="$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n\r\t')"
+  elif command -v openssl >/dev/null 2>&1; then
+    hex="$(openssl rand -hex 8)"
+  fi
+  if [[ ! "${hex}" =~ ^[0-9a-fA-F]{16}$ ]]; then
+    echo "Error: failed to generate cryptographic machine_id from OS entropy" >&2
+    exit 1
+  fi
+  printf 'm_%s' "$(printf '%s' "${hex}" | tr '[:upper:]' '[:lower:]')"
+}
+
+validate_and_collect_peer_roots() {
+  local raw="$1"
+  local -a parsed=()
+  if [[ -z "${raw}" ]]; then
+    parsed=("${HOME}")
+  else
+    local old_ifs="${IFS}"
+    IFS=','
+    local -a items=()
+    read -r -a items <<< "${raw}"
+    IFS="${old_ifs}"
+    local item
+    for item in "${items[@]}"; do
+      # Trim leading/trailing ASCII whitespace.
+      item="${item#"${item%%[![:space:]]*}"}"
+      item="${item%"${item##*[![:space:]]}"}"
+      [[ -z "${item}" ]] && continue
+      if [[ "${item}" != /* ]]; then
+        echo "Error: --allowed-roots entry '${item}' must be an absolute path" >&2
+        exit 1
+      fi
+      local normalized="${item%/}"
+      if [[ -z "${normalized}" ]]; then
+        echo "Error: refusing filesystem root '/' in --allowed-roots" >&2
+        exit 1
+      fi
+      parsed+=("${normalized}")
+    done
+  fi
+  if [[ "${#parsed[@]}" -eq 0 ]]; then
+    echo "Error: --allowed-roots resolved to an empty list" >&2
+    exit 1
+  fi
+  printf '%s\n' "${parsed[@]}"
+}
+
+configure_peer_config() {
+  local cfg_path="${CONFIG_DIR}/config.yaml"
+  if [[ -L "${cfg_path}" ]]; then
+    echo "Error: refusing symlink config file '${cfg_path}'" >&2
+    exit 1
+  fi
+  if [[ -e "${cfg_path}" && ! -f "${cfg_path}" ]]; then
+    echo "Error: refusing non-regular config path '${cfg_path}'" >&2
+    exit 1
+  fi
+
+  local -a roots=()
+  if [[ -n "${ALLOWED_ROOTS}" || ! -f "${cfg_path}" ]]; then
+    local roots_output=""
+    roots_output="$(validate_and_collect_peer_roots "${ALLOWED_ROOTS}")"
+    local line
+    while IFS= read -r line; do
+      [[ -n "${line}" ]] && roots+=("${line}")
+    done <<< "${roots_output}"
+  fi
+
+  local tmp_cfg="${cfg_path}.tmp.$$"
+  if [[ ! -f "${cfg_path}" ]]; then
+    local mid mname
+    mid="$(generate_peer_machine_id)"
+    mname="${MACHINE_NAME:-$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'hydra-node')}"
+    mname="${mname#"${mname%%[![:space:]]*}"}"
+    mname="${mname%"${mname##*[![:space:]]}"}"
+    [[ -z "${mname}" ]] && mname="hydra-node"
+    {
+      printf 'machine_id: %s\n' "${mid}"
+      printf 'machine_name: %s\n' "$(yaml_double_quote "${mname}")"
+      printf 'mode: control\n'
+      printf 'peer_enabled: true\n'
+      printf 'peer_discoverable: true\n'
+      printf 'allowed_roots:\n'
+      local r
+      for r in "${roots[@]}"; do
+        printf '  - %s\n' "$(yaml_double_quote "${r}")"
+      done
+    } > "${tmp_cfg}"
+    chmod 0600 "${tmp_cfg}"
+    mv -f "${tmp_cfg}" "${cfg_path}"
+    echo "Initialized P2P peer config: ${cfg_path} (machine_id=${mid}, name=${mname})"
+    return
+  fi
+
+  # Existing config.yaml: preserve machine_id, hub_url, owner_pubkey, cli_policies,
+  # enabled_clis, accounts, and never touch machine.key or peers_trusted.json.
+  local has_peer_enabled=0
+  local has_peer_discoverable=0
+  local has_machine_name=0
+  local skipping_roots=0
+  local replaced_roots=0
+
+  {
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      if [[ "${skipping_roots}" == "1" ]]; then
+        if [[ "${line}" =~ ^[[:space:]]+- ]] || [[ "${line}" =~ ^[[:space:]]*$ ]]; then
+          continue
+        fi
+        skipping_roots=0
+      fi
+      if [[ "${line}" =~ ^peer_enabled[[:space:]]*: ]]; then
+        printf 'peer_enabled: true\n'
+        has_peer_enabled=1
+        continue
+      fi
+      if [[ "${line}" =~ ^peer_discoverable[[:space:]]*: ]]; then
+        printf '%s\n' "${line}"
+        has_peer_discoverable=1
+        continue
+      fi
+      if [[ -n "${MACHINE_NAME}" && "${line}" =~ ^machine_name[[:space:]]*: ]]; then
+        printf 'machine_name: %s\n' "$(yaml_double_quote "${MACHINE_NAME}")"
+        has_machine_name=1
+        continue
+      fi
+      if [[ -n "${ALLOWED_ROOTS}" && "${line}" =~ ^allowed_roots[[:space:]]*: ]]; then
+        printf 'allowed_roots:\n'
+        local r
+        for r in "${roots[@]}"; do
+          printf '  - %s\n' "$(yaml_double_quote "${r}")"
+        done
+        skipping_roots=1
+        replaced_roots=1
+        continue
+      fi
+      printf '%s\n' "${line}"
+    done < "${cfg_path}"
+
+    if [[ "${has_peer_enabled}" == "0" ]]; then
+      printf 'peer_enabled: true\n'
+    fi
+    if [[ "${has_peer_discoverable}" == "0" ]]; then
+      printf 'peer_discoverable: true\n'
+    fi
+    if [[ -n "${MACHINE_NAME}" && "${has_machine_name}" == "0" ]]; then
+      printf 'machine_name: %s\n' "$(yaml_double_quote "${MACHINE_NAME}")"
+    fi
+    if [[ -n "${ALLOWED_ROOTS}" && "${replaced_roots}" == "0" ]]; then
+      printf 'allowed_roots:\n'
+      local r
+      for r in "${roots[@]}"; do
+        printf '  - %s\n' "$(yaml_double_quote "${r}")"
+      done
+    fi
+  } > "${tmp_cfg}"
+
+  chmod 0600 "${tmp_cfg}"
+  mv -f "${tmp_cfg}" "${cfg_path}"
+  echo "Updated existing config for P2P peer mode: ${cfg_path} (peer_enabled: true; preserved existing keys & settings)"
 }
 
 register_rootless_tailscaled_user_service() {
@@ -1327,7 +1520,22 @@ install_local_uninstall_script "${RELEASE_BASE}" "${CHECKSUMS_PATH}" "${ALLOW_LO
 
 export PATH="${BIN_DIR}:${PATH}"
 
-if [[ "${ROLE}" == "hub" ]]; then
+if [[ "${ROLE}" == "peer" ]]; then
+  configure_peer_config
+  "${BIN_DIR}/agent-server" skills sync || true
+  register_agent_user_service "${BIN_DIR}/agent-server" 1
+
+  echo ""
+  echo "Hydra P2P Peer node installation complete!"
+  echo "  Config:     ${CONFIG_DIR}/config.yaml (peer_enabled: true)"
+  echo "  Next step:  Run \`hydra pair --wait\` to display a 6-digit pairing code,"
+  echo "              then open Hydra on your desktop and click + Add Device."
+  if [[ "${GOOS}" == "linux" ]] && ! check_linux_systemd_linger; then
+    echo "  Headless note: If systemd --user is unavailable on this host, start in background with:"
+    echo "    tmux new-session -d -s hydra-agent $(shell_single_quote "${BIN_DIR}/agent-server") serve --config-dir $(shell_single_quote "${CONFIG_DIR}") --peer-enabled"
+  fi
+  echo "  Uninstall:  ${CONFIG_DIR}/uninstall.sh"
+elif [[ "${ROLE}" == "hub" ]]; then
   if ! command -v tailscale >/dev/null 2>&1 && [[ ! -x "/Applications/Tailscale.app/Contents/MacOS/Tailscale" ]]; then
     echo "Error: Tailscale is required for Central Hub setup." >&2
     echo "  1. Install Tailscale: https://tailscale.com/download" >&2
