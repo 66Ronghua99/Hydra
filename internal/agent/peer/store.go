@@ -39,10 +39,11 @@ type storedController struct {
 // Store atomically persists trusted P2P controllers and the discoverable flag
 // to <config-dir>/peers_trusted.json with 0600 permissions.
 type Store struct {
-	mu           sync.RWMutex
-	path         string
-	discoverable bool
-	controllers  map[string]storedController
+	mu                   sync.RWMutex
+	path                 string
+	discoverable         bool
+	onDiscoverableChange func(bool)
+	controllers          map[string]storedController
 }
 
 // ValidateControllerID checks that id is a safe, bounded identifier suitable
@@ -126,15 +127,28 @@ func (s *Store) Discoverable() bool {
 	return s.discoverable
 }
 
+// SetOnDiscoverableChange registers an optional callback invoked after
+// SetDiscoverable commits a change (e.g., to toggle LAN mDNS advertising).
+func (s *Store) SetOnDiscoverableChange(fn func(bool)) {
+	s.mu.Lock()
+	s.onDiscoverableChange = fn
+	s.mu.Unlock()
+}
+
 // SetDiscoverable updates and atomically persists the discoverable flag.
 func (s *Store) SetDiscoverable(enabled bool) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	prev := s.discoverable
 	s.discoverable = enabled
 	if err := s.persistLocked(); err != nil {
 		s.discoverable = prev
+		s.mu.Unlock()
 		return err
+	}
+	cb := s.onDiscoverableChange
+	s.mu.Unlock()
+	if cb != nil {
+		cb(enabled)
 	}
 	return nil
 }

@@ -20,6 +20,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/discovery"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/coder/websocket"
 )
@@ -317,7 +318,7 @@ func TestPeerPairSlowLorisReadTimeout(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = srv.Close() })
 
-	conn, err := tls.Dial("tcp", srv.Addr(), ClientTLSConfigForPubKey(mPub))
+	conn, err := tls.Dial("tcp", srv.Addr(), discovery.ClientTLSConfigForPubKey(mPub))
 	if err != nil {
 		t.Fatalf("tls.Dial: %v", err)
 	}
@@ -387,7 +388,7 @@ func TestPeerWSHandshakeConcurrencyCapAndAuthFailureRateLimit(t *testing.T) {
 	tlsHTTP := &http.Client{
 		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: ClientTLSConfigForPubKey(mPub),
+			TLSClientConfig: discovery.ClientTLSConfigForPubKey(mPub),
 		},
 	}
 	wsURL := "wss://" + srv.Addr() + "/ws/peer"
@@ -625,7 +626,7 @@ func TestPeerServerConcurrentCancelCloseAndIncomingWS(t *testing.T) {
 		tlsHTTP := &http.Client{
 			Timeout: 3 * time.Second,
 			Transport: &http.Transport{
-				TLSClientConfig: ClientTLSConfigForPubKey(mPub),
+				TLSClientConfig: discovery.ClientTLSConfigForPubKey(mPub),
 			},
 		}
 		wsURL := "wss://" + srv.Addr() + "/ws/peer"

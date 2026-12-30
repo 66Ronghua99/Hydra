@@ -15,6 +15,8 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/agent/peer"
+	"github.com/66Ronghua99/Hydra/internal/discovery"
+	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
 type servePeerFlags struct {
@@ -87,11 +89,15 @@ type peerRuntime struct {
 	pairing  *peer.PairingManager
 	server   *peer.Server
 	adminUDS *peer.AdminUDSServer
+	mdnsAdv  *discovery.MDNSAdvertiser
 }
 
 func (p *peerRuntime) Close() {
 	if p == nil {
 		return
+	}
+	if p.mdnsAdv != nil {
+		p.mdnsAdv.Close()
 	}
 	if p.adminUDS != nil {
 		_ = p.adminUDS.Close()
@@ -170,6 +176,34 @@ func startPeerRuntime(
 			return nil, fmt.Errorf("start peer admin UDS: %w", err)
 		}
 		pr.adminUDS = adminUDS
+	}
+
+	if os.Getenv("HYDRA_NO_SERVICE_CTL") != "1" {
+		ver := version.Current()
+		port := discovery.ExtractPeerPort(srv.Addr())
+		if port == 0 {
+			port = discovery.DefaultPeerPort
+		}
+		mdnsAdv := discovery.NewMDNSAdvertiser(discovery.MDNSAdvertiserInfo{
+			MachineID: cfg.MachineID,
+			Name:      tc.MachineName(),
+			OS:        ver.OS,
+			Arch:      ver.Arch,
+			Version:   ver.Version,
+			Port:      port,
+		})
+		mdnsAdv.BindContext(ctx)
+		pr.mdnsAdv = mdnsAdv
+		st.SetOnDiscoverableChange(func(enabled bool) {
+			if err := mdnsAdv.SetEnabled(enabled); err != nil {
+				log.Printf("warning: mDNS advertiser toggle(%v): %v", enabled, err)
+			}
+		})
+		if st.Discoverable() {
+			if err := mdnsAdv.Start(ctx); err != nil {
+				log.Printf("warning: mDNS advertiser start failed: %v", err)
+			}
+		}
 	}
 
 	log.Printf("agent-server peer listener ready on %s (discoverable=%v)", srv.Addr(), st.Discoverable())

@@ -72,6 +72,36 @@ type MachineRuntimeMeta struct {
 	Arch      string
 }
 
+// PeerMachineEntry describes a desktop-local P2P machine entry merged into
+// GET /api/machines without coupling relay to peerclient.
+type PeerMachineEntry struct {
+	MachineID     string
+	Name          string
+	OS            string
+	Arch          string
+	Version       string
+	Mode          string
+	LastSeenAt    int64
+	IsLocal       bool
+	Addresses     []string
+	ActiveAddress string
+	PeerPort      int
+}
+
+// PeerDirectory supplies desktop-local P2P machine entries (local + paired peers)
+// for GET /api/machines while keeping Remote Web Hub 100% untouched.
+type PeerDirectory interface {
+	ListPeerMachines() []PeerMachineEntry
+}
+
+type desktopMachineInfo struct {
+	protocol.MachineInfo
+	IsLocal       bool     `json:"is_local"`
+	Addresses     []string `json:"addresses,omitempty"`
+	ActiveAddress string   `json:"active_address,omitempty"`
+	PeerPort      int      `json:"peer_port,omitempty"`
+}
+
 type Router struct {
 	store          *store.Store
 	auth           *auth.Service
@@ -87,6 +117,7 @@ type Router struct {
 	mediaStreamMu      sync.Mutex
 	activeMediaStreams map[string]activeMediaStreamEntry
 	onMachineConnected func(MachineRuntimeMeta)
+	peerDir            PeerDirectory
 
 	// Optional test timing/concurrency overrides (zero means package defaults).
 	wsPingIntervalOverride            time.Duration
@@ -340,6 +371,32 @@ func (rt *Router) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// SetPeerDirectory configures an optional desktop-local peer directory used by
+// GET /api/machines to expose local and paired P2P machines.
+func (rt *Router) SetPeerDirectory(dir PeerDirectory) {
+	rt.mu.Lock()
+	rt.peerDir = dir
+	rt.mu.Unlock()
+}
+
+func (rt *Router) isDesktopLocalPeerMode() bool {
+	rt.mu.RLock()
+	enabled := rt.peerDir != nil
+	rt.mu.RUnlock()
+	return enabled
+}
+
+func (rt *Router) isDeviceActive(deviceID string) bool {
+	if rt.isDesktopLocalPeerMode() && deviceID == auth.DesktopDeviceID {
+		return true
+	}
+	if rt.store == nil {
+		return false
+	}
+	active, err := rt.store.IsDeviceActive(deviceID)
+	return err == nil && active
+}
+
 // SetOnMachineConnected registers an optional callback invoked after an agent
 // completes Ed25519 handshake and is registered online. Invoked outside rt.mu.
 func (rt *Router) SetOnMachineConnected(fn func(MachineRuntimeMeta)) {
@@ -390,6 +447,58 @@ func (rt *Router) CallMachineRPC(ctx context.Context, machineID, action string, 
 }
 
 func (rt *Router) handleListMachines(w http.ResponseWriter, r *http.Request) {
+	rt.mu.RLock()
+	peerDir := rt.peerDir
+	rt.mu.RUnlock()
+
+	if peerDir != nil {
+		entries := peerDir.ListPeerMachines()
+		rt.mu.RLock()
+		out := make([]desktopMachineInfo, 0, len(entries))
+		for _, e := range entries {
+			mc, online := rt.machines[e.MachineID]
+			info := desktopMachineInfo{
+				MachineInfo: protocol.MachineInfo{
+					ID:         e.MachineID,
+					Name:       e.Name,
+					OS:         e.OS,
+					Arch:       e.Arch,
+					Mode:       e.Mode,
+					Version:    e.Version,
+					Online:     online,
+					LastSeenAt: e.LastSeenAt,
+				},
+				IsLocal:       e.IsLocal,
+				Addresses:     e.Addresses,
+				ActiveAddress: e.ActiveAddress,
+				PeerPort:      e.PeerPort,
+			}
+			if online && mc != nil {
+				if mc.name != "" {
+					info.Name = mc.name
+				}
+				if mc.osName != "" {
+					info.OS = mc.osName
+				}
+				if mc.arch != "" {
+					info.Arch = mc.arch
+				}
+				if mc.mode != "" {
+					info.Mode = mc.mode
+				}
+				if mc.version != "" {
+					info.Version = mc.version
+				}
+				info.Channel = mc.channel
+				info.Commit = mc.commit
+			}
+			out = append(out, info)
+		}
+		rt.mu.RUnlock()
+		writeRelayJSON(w, http.StatusOK, map[string]any{"machines": out})
+		return
+	}
+
 	recs, err := rt.store.ListMachines()
 	if err != nil {
 		writeRelayError(w, http.StatusInternalServerError, "failed to list machines")

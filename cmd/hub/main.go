@@ -18,11 +18,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/discovery"
 	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/hub/auth"
 	"github.com/66Ronghua99/Hydra/internal/hub/compress"
 	"github.com/66Ronghua99/Hydra/internal/hub/desktop"
 	"github.com/66Ronghua99/Hydra/internal/hub/notify"
+	"github.com/66Ronghua99/Hydra/internal/hub/peerclient"
 	"github.com/66Ronghua99/Hydra/internal/hub/relay"
 	"github.com/66Ronghua99/Hydra/internal/hub/security"
 	"github.com/66Ronghua99/Hydra/internal/hub/store"
@@ -65,6 +67,9 @@ type serveOptions struct {
 	DesktopLocal          bool
 	DesktopDataDir        string
 	DesktopTokenFile      string
+	DesktopAgentConfigDir string
+	DesktopLocalPeerUDS   string
+	DesktopLocalPeerAddr  string
 	TailscaleServe        bool
 	AllowFunnel           bool
 	AllowedTailscaleUsers []string
@@ -89,6 +94,9 @@ func parseServeOptions(args []string) (*serveOptions, error) {
 	desktopLocal := fs.Bool("desktop-local", false, "Run isolated loopback desktop local gateway (no login/TOTP; strictly 127.0.0.1/[::1])")
 	desktopDataDir := fs.String("desktop-data-dir", "", "Desktop local mode data directory for controller.key and local db (requires --desktop-local)")
 	desktopTokenFile := fs.String("desktop-token-file", "", "Desktop local mode one-time launch bootstrap token file path (requires --desktop-local)")
+	desktopAgentConfigDir := fs.String("desktop-agent-config-dir", "", "Local agent-server config directory for peer-admin.sock (default ~/.hydra; requires --desktop-local)")
+	desktopLocalPeerUDS := fs.String("desktop-local-peer-uds", "", "Explicit local peer-admin.sock UDS path (requires --desktop-local)")
+	desktopLocalPeerAddr := fs.String("desktop-local-peer-addr", "", "Optional override for local peer TLS address (requires --desktop-local)")
 	tailscaleServe := fs.Bool("tailscale-serve", false, "Run Hub behind local tailscale serve HTTPS reverse proxy (requires loopback --addr, https:// --public-url, and --secure-cookies=true)")
 	allowFunnel := fs.Bool("allow-funnel", false, "Allow Tailscale Funnel public internet requests (default false: fail-closed 403)")
 	allowedTailscaleUsersRaw := fs.String("allowed-tailscale-users", "", "Optional comma-separated Tailscale-User-Login allowlist for Owner routes (requires --tailscale-serve)")
@@ -111,8 +119,12 @@ func parseServeOptions(args []string) (*serveOptions, error) {
 	if (*tlsCert == "") != (*tlsKey == "") {
 		return nil, fmt.Errorf("--tls-cert and --tls-key must either both be provided or both be empty")
 	}
-	if !*desktopLocal && (strings.TrimSpace(*desktopDataDir) != "" || strings.TrimSpace(*desktopTokenFile) != "") {
-		return nil, fmt.Errorf("--desktop-data-dir and --desktop-token-file require --desktop-local")
+	if !*desktopLocal && (strings.TrimSpace(*desktopDataDir) != "" ||
+		strings.TrimSpace(*desktopTokenFile) != "" ||
+		strings.TrimSpace(*desktopAgentConfigDir) != "" ||
+		strings.TrimSpace(*desktopLocalPeerUDS) != "" ||
+		strings.TrimSpace(*desktopLocalPeerAddr) != "") {
+		return nil, fmt.Errorf("--desktop-* flags require --desktop-local")
 	}
 
 	effDBPath := *dbPath
@@ -121,6 +133,9 @@ func parseServeOptions(args []string) (*serveOptions, error) {
 	effSecureCookies := *secureCookies
 	effDesktopDataDir := strings.TrimSpace(*desktopDataDir)
 	effDesktopTokenFile := strings.TrimSpace(*desktopTokenFile)
+	effDesktopAgentConfigDir := strings.TrimSpace(*desktopAgentConfigDir)
+	effDesktopLocalPeerUDS := strings.TrimSpace(*desktopLocalPeerUDS)
+	effDesktopLocalPeerAddr := strings.TrimSpace(*desktopLocalPeerAddr)
 
 	if *desktopLocal {
 		if *tlsCert != "" || *tlsKey != "" {
@@ -137,18 +152,26 @@ func parseServeOptions(args []string) (*serveOptions, error) {
 		if !explicit["secure-cookies"] {
 			effSecureCookies = false
 		}
-		if effDesktopDataDir == "" {
+		if effDesktopDataDir == "" || (effDesktopAgentConfigDir == "" && effDesktopLocalPeerUDS == "") {
 			homeDir, err := os.UserHomeDir()
 			if err != nil {
-				return nil, fmt.Errorf("resolve home directory for --desktop-data-dir: %w", err)
+				return nil, fmt.Errorf("resolve home directory for desktop-local paths: %w", err)
 			}
-			effDesktopDataDir = filepath.Join(homeDir, ".hydra", "desktop")
+			if effDesktopDataDir == "" {
+				effDesktopDataDir = filepath.Join(homeDir, ".hydra", "desktop")
+			}
+			if effDesktopAgentConfigDir == "" {
+				effDesktopAgentConfigDir = filepath.Join(homeDir, ".hydra")
+			}
 		}
 		if !explicit["db"] {
 			effDBPath = filepath.Join(effDesktopDataDir, "hub.db")
 		}
 		if effDesktopTokenFile == "" {
 			effDesktopTokenFile = filepath.Join(effDesktopDataDir, "launch.token")
+		}
+		if effDesktopLocalPeerUDS == "" && effDesktopAgentConfigDir != "" {
+			effDesktopLocalPeerUDS = filepath.Join(effDesktopAgentConfigDir, "peer-admin.sock")
 		}
 	}
 
@@ -179,6 +202,9 @@ func parseServeOptions(args []string) (*serveOptions, error) {
 		DesktopLocal:          *desktopLocal,
 		DesktopDataDir:        effDesktopDataDir,
 		DesktopTokenFile:      effDesktopTokenFile,
+		DesktopAgentConfigDir: effDesktopAgentConfigDir,
+		DesktopLocalPeerUDS:   effDesktopLocalPeerUDS,
+		DesktopLocalPeerAddr:  effDesktopLocalPeerAddr,
 		TailscaleServe:        *tailscaleServe,
 		AllowFunnel:           *allowFunnel,
 		AllowedTailscaleUsers: allowedTailscaleUsers,
@@ -193,10 +219,37 @@ func parseServeOptions(args []string) (*serveOptions, error) {
 	}, nil
 }
 
+type serveRuntime struct {
+	handler         http.Handler
+	desktopIdentity *desktop.Identity
+	peerMgr         *peerclient.Manager
+	router          *relay.Router
+}
+
+func (sr *serveRuntime) Start(ctx context.Context) {
+	if sr != nil && sr.peerMgr != nil {
+		sr.peerMgr.Start(ctx)
+	}
+}
+
+func (sr *serveRuntime) Close() {
+	if sr != nil && sr.peerMgr != nil {
+		sr.peerMgr.Close()
+	}
+}
+
 func buildServeHandler(opts *serveOptions, st *store.Store, getenv func(string) string) (http.Handler, *desktop.Identity, error) {
+	rt, err := buildServeRuntime(opts, st, getenv)
+	if err != nil {
+		return nil, nil, err
+	}
+	return rt.handler, rt.desktopIdentity, nil
+}
+
+func buildServeRuntime(opts *serveOptions, st *store.Store, getenv func(string) string) (*serveRuntime, error) {
 	netCfg, netSource, netUpdatedAt, err := resolveInitialNetworkConfig(st, opts.UpdateMode, opts.UpdateProxy, opts.UpdateMirror, getenv)
 	if err != nil {
-		return nil, nil, fmt.Errorf("invalid hub update network config: %w", err)
+		return nil, fmt.Errorf("invalid hub update network config: %w", err)
 	}
 	if netCfg.Mode != updater.NetworkModeDirect {
 		maskedProxy, _ := updater.RedactProxyURL(netCfg.ProxyURL)
@@ -213,16 +266,20 @@ func buildServeHandler(opts *serveOptions, st *store.Store, getenv func(string) 
 	})
 	authSvc.SetTrustTailscaleProxy(opts.TailscaleServe)
 
+	router := relay.NewRouter(st, authSvc, disp, opts.PublicURL)
+	router.SetTailscaleServe(opts.TailscaleServe)
+
 	var desktopIdentity *desktop.Identity
 	var desktopHandler *desktop.Handler
+	var peerMgr *peerclient.Manager
 	if opts.DesktopLocal {
 		desktopIdentity, err = desktop.LoadOrCreateIdentity(opts.DesktopDataDir)
 		if err != nil {
-			return nil, nil, fmt.Errorf("init desktop identity: %w", err)
+			return nil, fmt.Errorf("init desktop identity: %w", err)
 		}
 		sessionSecret := make([]byte, 32)
 		if _, err := rand.Read(sessionSecret); err != nil {
-			return nil, nil, fmt.Errorf("generate desktop session secret: %w", err)
+			return nil, fmt.Errorf("generate desktop session secret: %w", err)
 		}
 		err = authSvc.EnableDesktopLocal(auth.DesktopLocalConfig{
 			ControllerID:     desktopIdentity.ControllerID,
@@ -232,20 +289,44 @@ func buildServeHandler(opts *serveOptions, st *store.Store, getenv func(string) 
 		})
 		clear(sessionSecret)
 		if err != nil {
-			return nil, nil, fmt.Errorf("enable desktop local auth: %w", err)
+			return nil, fmt.Errorf("enable desktop local auth: %w", err)
 		}
 		bootstrapMgr, err := desktop.NewBootstrapManager(opts.DesktopTokenFile, desktop.DefaultBootstrapTTL, nil)
 		if err != nil {
-			return nil, nil, fmt.Errorf("init desktop bootstrap token: %w", err)
+			return nil, fmt.Errorf("init desktop bootstrap token: %w", err)
 		}
 		desktopHandler, err = desktop.NewHandler(desktopIdentity, bootstrapMgr, authSvc, opts.PublicURL)
 		if err != nil {
-			return nil, nil, fmt.Errorf("init desktop handler: %w", err)
+			return nil, fmt.Errorf("init desktop handler: %w", err)
 		}
-	}
 
-	router := relay.NewRouter(st, authSvc, disp, opts.PublicURL)
-	router.SetTailscaleServe(opts.TailscaleServe)
+		localAdmin := peerclient.NewLocalAdminClient(opts.DesktopLocalPeerUDS)
+		peerMgr, err = peerclient.NewManager(peerclient.ManagerOptions{
+			DataDir: opts.DesktopDataDir,
+			Identity: peerclient.ControllerIdentity{
+				ID:           desktopIdentity.ControllerID,
+				Name:         desktopIdentity.ControllerName,
+				PublicKeyB64: desktopIdentity.PublicKeyB64,
+				PrivateKey:   desktopIdentity.PrivateKey,
+			},
+			Router:                router,
+			LocalAdmin:            localAdmin,
+			LocalPeerAddrOverride: opts.DesktopLocalPeerAddr,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("init desktop peer client manager: %w", err)
+		}
+		router.SetPeerDirectory(peerMgr)
+
+		var discOpts discovery.EngineOptions
+		if getenv("HYDRA_NO_SERVICE_CTL") == "1" {
+			discOpts.LANBrowseFn = func(_ context.Context, _ time.Duration) ([]discovery.MDNSEntry, bool, error) {
+				return nil, false, nil
+			}
+		}
+		discEngine := discovery.NewEngine(discOpts)
+		desktopHandler.SetPeerServices(peerMgr, discEngine, localAdmin)
+	}
 
 	hubSelfUpdater := updater.New(updater.Options{
 		Role:          updater.RoleHub,
@@ -301,9 +382,14 @@ func buildServeHandler(opts *serveOptions, st *store.Store, getenv func(string) 
 	secCfg.ClientIPFunc = authSvc.ClientIP
 	securedHandler, err := security.Wrap(secCfg, compress.Wrap(mux))
 	if err != nil {
-		return nil, nil, fmt.Errorf("init hub security middleware: %w", err)
+		return nil, fmt.Errorf("init hub security middleware: %w", err)
 	}
-	return securedHandler, desktopIdentity, nil
+	return &serveRuntime{
+		handler:         securedHandler,
+		desktopIdentity: desktopIdentity,
+		peerMgr:         peerMgr,
+		router:          router,
+	}, nil
 }
 
 func runServe(args []string) {
@@ -321,17 +407,24 @@ func runServe(args []string) {
 	}
 	defer st.Close()
 
-	securedHandler, desktopIdentity, err := buildServeHandler(opts, st, os.Getenv)
+	rt, err := buildServeRuntime(opts, st, os.Getenv)
 	if err != nil {
 		log.Fatalf("%v", err)
 	}
-	if desktopIdentity != nil {
-		log.Printf("Hydra Hub desktop-local mode active (controller_id=%s)", desktopIdentity.ControllerID)
+	serveCtx, serveCancel := context.WithCancel(context.Background())
+	defer func() {
+		serveCancel()
+		rt.Close()
+	}()
+	rt.Start(serveCtx)
+
+	if rt.desktopIdentity != nil {
+		log.Printf("Hydra Hub desktop-local mode active (controller_id=%s)", rt.desktopIdentity.ControllerID)
 	}
 
 	srv := &http.Server{
 		Addr:              opts.Addr,
-		Handler:           securedHandler,
+		Handler:           rt.handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
@@ -346,6 +439,8 @@ func runServe(args []string) {
 		defer close(shutdownDone)
 		select {
 		case <-sigCh:
+			serveCancel()
+			rt.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			if err := srv.Shutdown(ctx); err != nil {

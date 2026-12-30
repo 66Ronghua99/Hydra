@@ -98,7 +98,7 @@ func (rt *Router) handleClientWS(w http.ResponseWriter, r *http.Request) {
 	rt.refreshClientsSnapLocked()
 	rt.mu.Unlock()
 
-	if active, err := rt.store.IsDeviceActive(deviceID); err != nil || !active {
+	if !rt.isDeviceActive(deviceID) {
 		rt.mu.Lock()
 		delete(rt.clients, cc.id)
 		rt.refreshClientsSnapLocked()

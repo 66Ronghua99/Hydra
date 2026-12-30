@@ -21,6 +21,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/files"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/discovery"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/coder/websocket"
 )
@@ -158,7 +159,7 @@ func newTestPeerHarness(t *testing.T, defaultDiscoverable bool) *testPeerHarness
 	tlsClient := &http.Client{
 		Timeout: 10 * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: ClientTLSConfigForPubKey(mPub),
+			TLSClientConfig: discovery.ClientTLSConfigForPubKey(mPub),
 		},
 	}
 	udsClient := &http.Client{

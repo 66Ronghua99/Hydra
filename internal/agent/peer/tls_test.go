@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/discovery"
 )
 
 func TestSelfSignedTLSAndVerifyPeerCertPubKey(t *testing.T) {
@@ -56,7 +57,7 @@ func TestSelfSignedTLSAndVerifyPeerCertPubKey(t *testing.T) {
 	}()
 
 	// 1. Pinned correct pubkey succeeds.
-	conn, err := tls.Dial("tcp", rawLn.Addr().String(), ClientTLSConfigForPubKey(pub))
+	conn, err := tls.Dial("tcp", rawLn.Addr().String(), discovery.ClientTLSConfigForPubKey(pub))
 	if err != nil {
 		t.Fatalf("tls.Dial with matching pubkey failed: %v", err)
 	}
@@ -67,7 +68,7 @@ func TestSelfSignedTLSAndVerifyPeerCertPubKey(t *testing.T) {
 	}
 
 	// 2. Mismatched pubkey (MITM protection) fails handshake.
-	badConn, err := tls.Dial("tcp", rawLn.Addr().String(), ClientTLSConfigForPubKey(otherPub))
+	badConn, err := tls.Dial("tcp", rawLn.Addr().String(), discovery.ClientTLSConfigForPubKey(otherPub))
 	if err == nil {
 		_ = badConn.Close()
 		t.Fatalf("expected TLS handshake to fail when machine_pubkey does not match")
@@ -81,7 +82,7 @@ func TestVerifyPeerCertPubKeyRejectsForgedAndInvalidCerts(t *testing.T) {
 	}
 
 	// Empty certs.
-	if err := VerifyPeerCertPubKey(nil, pub); err == nil {
+	if err := discovery.VerifyPeerCertPubKey(nil, pub); err == nil {
 		t.Fatalf("expected error for empty rawCerts")
 	}
 	// Invalid expected pubkey length.
@@ -89,11 +90,11 @@ func TestVerifyPeerCertPubKeyRejectsForgedAndInvalidCerts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSelfSignedCertificate: %v", err)
 	}
-	if err := VerifyPeerCertPubKey(cert.Certificate, ed25519.PublicKey("short")); err == nil {
+	if err := discovery.VerifyPeerCertPubKey(cert.Certificate, ed25519.PublicKey("short")); err == nil {
 		t.Fatalf("expected error for invalid expectedPubKey length")
 	}
 	// Corrupt DER bytes.
-	if err := VerifyPeerCertPubKey([][]byte{[]byte("not-a-cert")}, pub); err == nil {
+	if err := discovery.VerifyPeerCertPubKey([][]byte{[]byte("not-a-cert")}, pub); err == nil {
 		t.Fatalf("expected error for malformed certificate")
 	}
 
@@ -109,7 +110,7 @@ func TestVerifyPeerCertPubKeyRejectsForgedAndInvalidCerts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create expired cert: %v", err)
 	}
-	if err := VerifyPeerCertPubKey([][]byte{expiredDER}, pub); err == nil {
+	if err := discovery.VerifyPeerCertPubKey([][]byte{expiredDER}, pub); err == nil {
 		t.Fatalf("expected expired certificate to be rejected")
 	}
 
@@ -129,7 +130,7 @@ func TestVerifyPeerCertPubKeyRejectsForgedAndInvalidCerts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create ecdsa cert: %v", err)
 	}
-	if err := VerifyPeerCertPubKey([][]byte{ecDER}, pub); err == nil {
+	if err := discovery.VerifyPeerCertPubKey([][]byte{ecDER}, pub); err == nil {
 		t.Fatalf("expected non-Ed25519 certificate to be rejected")
 	}
 
@@ -149,7 +150,7 @@ func TestVerifyPeerCertPubKeyRejectsForgedAndInvalidCerts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create forged cert: %v", err)
 	}
-	if err := VerifyPeerCertPubKey([][]byte{forgedDER}, pub); err == nil {
+	if err := discovery.VerifyPeerCertPubKey([][]byte{forgedDER}, pub); err == nil {
 		t.Fatalf("expected forged self-signature certificate to be rejected")
 	}
 }

@@ -253,7 +253,7 @@ func (rt *Router) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 		writeRawFileError(w, http.StatusForbidden, protocol.ErrUnauthorized, "media ticket does not match machine")
 		return
 	}
-	if active, err := rt.store.IsDeviceActive(ticket.DeviceID); err != nil || !active {
+	if !rt.isDeviceActive(ticket.DeviceID) {
 		rt.mediaTickets.RevokeDevice(ticket.DeviceID)
 		writeRawFileError(w, http.StatusUnauthorized, protocol.ErrUnauthorized, "session revoked")
 		return
@@ -318,7 +318,7 @@ func (rt *Router) handleMediaStream(w http.ResponseWriter, r *http.Request) {
 	})
 	defer rt.unregisterActiveMediaStream(reqID)
 
-	if active, err := rt.store.IsDeviceActive(ticket.DeviceID); err != nil || !active {
+	if !rt.isDeviceActive(ticket.DeviceID) {
 		rt.mediaTickets.RevokeDevice(ticket.DeviceID)
 		writeRawFileError(w, http.StatusUnauthorized, protocol.ErrUnauthorized, "session revoked")
 		return

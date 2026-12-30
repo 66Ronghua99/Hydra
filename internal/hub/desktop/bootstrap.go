@@ -13,7 +13,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/discovery"
 	"github.com/66Ronghua99/Hydra/internal/fssec"
+	"github.com/66Ronghua99/Hydra/internal/hub/peerclient"
 	"github.com/66Ronghua99/Hydra/internal/hub/security"
 )
 
@@ -113,13 +115,17 @@ func (m *BootstrapManager) Consume(candidate string) error {
 	return nil
 }
 
-// Handler serves /api/desktop/* endpoints strictly when --desktop-local is active.
+// Handler serves /api/desktop/*, /api/peers/*, and /api/local/* endpoints
+// strictly when --desktop-local is active.
 type Handler struct {
-	identity  *Identity
-	bootstrap *BootstrapManager
-	auth      SessionAuth
-	publicURL string
-	now       func() time.Time
+	identity   *Identity
+	bootstrap  *BootstrapManager
+	auth       SessionAuth
+	publicURL  string
+	now        func() time.Time
+	peerMgr    *peerclient.Manager
+	discovery  *discovery.Engine
+	localAdmin *peerclient.LocalAdminClient
 }
 
 // NewHandler creates a desktop-local HTTP handler.
@@ -152,6 +158,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/desktop/bootstrap", h.handleBootstrapGet)
 	mux.HandleFunc("POST /api/desktop/bootstrap", h.handleBootstrapPost)
 	mux.Handle("POST /api/desktop/sign", h.auth.RequireAuth(http.HandlerFunc(h.handleSign)))
+	h.registerPeerRoutes(mux)
 }
 
 func (h *Handler) handleBootstrapGet(w http.ResponseWriter, r *http.Request) {
