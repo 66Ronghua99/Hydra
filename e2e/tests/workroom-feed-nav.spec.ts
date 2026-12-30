@@ -685,6 +685,7 @@ test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick
 
     // Scroll mid-history (2600px), wait for above-viewport overscan ResizeObserver measurements
     // & anchor compensation to fully settle via rAF polling, then switch to Inbox and back.
+    const scrolledAtMs = Date.now();
     await timeline.evaluate((el) => {
       el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
       el.scrollTop = 2600;
@@ -743,7 +744,8 @@ test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick
     await expect
       .poll(async () => {
         beforeHide = await sampleRoomViewport();
-        return beforeHide.settled;
+        // Allow TanStack Virtual's WebKit wheel-hold timer (150ms) to flush before capturing baseline.
+        return Date.now() - scrolledAtMs >= 220 && beforeHide.settled;
       })
       .toBe(true);
     expect(beforeHide.anchorMsgId).not.toBeNull();

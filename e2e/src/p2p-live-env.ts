@@ -113,6 +113,17 @@ export interface StandalonePeerNodeHandle {
   adminEndpointPath: string;
   logPath: string;
   proc: ChildProcess;
+  /**
+   * Abruptly terminates `agent-server --peer-enabled` (preserving `configDir`,
+   * paired controller state, transcripts, and `peerPort` on disk) to simulate
+   * a mid-session node crash / unexpected host restart.
+   */
+  crash: () => Promise<void>;
+  /**
+   * Respawns `agent-server --peer-enabled` in-place using the preserved
+   * `configDir` and `peerPort`, waiting until `/peer/info` returns 200 OK.
+   */
+  restart: () => Promise<void>;
   stop: () => Promise<void>;
 }
 
@@ -209,30 +220,35 @@ export async function startStandalonePeerNode(
     HYDRA_OMP_SESSIONS_DIR: emptyDir,
     HYDRA_KIMI_DIR: emptyDir,
   });
-  const fd = fs.openSync(logPath, "a");
-  const proc = spawn(
-    agentServerBin,
-    [
-      "serve",
-      "--config-dir",
-      configDir,
-      "--peer-enabled",
-      "--peer-listen",
-      peerAddr,
-      "--peer-discoverable=true",
-    ],
-    {
-      cwd: REPO_ROOT,
-      env,
-      detached: true,
-      stdio: ["ignore", fd, fd],
-    },
-  );
-  fs.closeSync(fd);
+  const spawnNodeProcess = (): ChildProcess => {
+    const fd = fs.openSync(logPath, "a");
+    const child = spawn(
+      agentServerBin,
+      [
+        "serve",
+        "--config-dir",
+        configDir,
+        "--peer-enabled",
+        "--peer-listen",
+        peerAddr,
+        "--peer-discoverable=true",
+      ],
+      {
+        cwd: REPO_ROOT,
+        env,
+        detached: true,
+        stdio: ["ignore", fd, fd],
+      },
+    );
+    fs.closeSync(fd);
+    return child;
+  };
 
-  const stop = async () => {
-    if (proc.pid) {
-      await killProcessGroup(proc.pid);
+  let currentProc = spawnNodeProcess();
+
+  const killCurrentOnly = async () => {
+    if (currentProc.pid) {
+      await killProcessGroup(currentProc.pid);
     }
     try {
       spawnSync(agentServerBin, ["runtime", "kill-all", "--config-dir", configDir], {
@@ -244,12 +260,19 @@ export async function startStandalonePeerNode(
     } catch {
       // Best-effort cleanup of any detached runtime broker.
     }
+    if (fs.existsSync(adminEndpointPath)) {
+      fs.rmSync(adminEndpointPath, { force: true });
+    }
+  };
+
+  const stop = async () => {
+    await killCurrentOnly();
     fs.rmSync(rootDir, { recursive: true, force: true });
   };
 
   try {
     await waitForPeerNodeReady(peerPort, adminEndpointPath);
-    return {
+    const handle: StandalonePeerNodeHandle = {
       machineId: opts.machineId,
       machineName: opts.machineName,
       rootDir,
@@ -261,9 +284,19 @@ export async function startStandalonePeerNode(
       peerAddr,
       adminEndpointPath,
       logPath,
-      proc,
+      proc: currentProc,
+      crash: async () => {
+        await killCurrentOnly();
+      },
+      restart: async () => {
+        await killCurrentOnly();
+        currentProc = spawnNodeProcess();
+        handle.proc = currentProc;
+        await waitForPeerNodeReady(peerPort, adminEndpointPath);
+      },
       stop,
     };
+    return handle;
   } catch (err) {
     const tail = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
     await stop();

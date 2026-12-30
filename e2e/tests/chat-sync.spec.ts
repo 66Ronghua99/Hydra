@@ -201,6 +201,7 @@ test.describe("Suite 2: Session Chat, Streaming, Content-Only Sync & Inbox", () 
     // above-viewport overscan ResizeObserver measurements & scroll anchor compensation
     // to fully settle via rAF polling, then switch to Inbox and back -> ZERO manual
     // scroll must keep the exact same visual anchor message visible at the same scrollTop.
+    const scrolledAtMs = Date.now();
     await timeline.evaluate((el) => {
       el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
       el.scrollTop = 2800;
@@ -257,7 +258,8 @@ test.describe("Suite 2: Session Chat, Streaming, Content-Only Sync & Inbox", () 
     await expect
       .poll(async () => {
         beforeHide = await sampleSessionViewport();
-        return beforeHide.settled;
+        // Allow TanStack Virtual's WebKit wheel-hold timer (150ms) to flush before capturing baseline.
+        return Date.now() - scrolledAtMs >= 220 && beforeHide.settled;
       })
       .toBe(true);
     expect(beforeHide.anchorIndex).not.toBeNull();

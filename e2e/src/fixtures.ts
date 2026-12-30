@@ -78,7 +78,15 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
         consoleErrors.push(url ? `${text} (${url})` : text);
       };
       const onPageError = (err: Error) => {
-        pageErrors.push(err.stack || err.message || String(err));
+        const msg = err.stack || err.message || String(err);
+        // Benign W3C ResizeObserver spec notification emitted by WebKit when a virtualized
+        // list's ResizeObserver triggers a same-frame layout recalculation.
+        if (
+          /ResizeObserver loop (completed with undelivered notifications|limit exceeded)/i.test(msg)
+        ) {
+          return;
+        }
+        pageErrors.push(msg);
       };
       const onResponse = (resp: { status(): number; url(): string }) => {
         if (resp.status() < 500) return;
