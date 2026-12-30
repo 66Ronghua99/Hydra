@@ -108,10 +108,10 @@ python3 - "${JSCPD_OUT}/jscpd-report.json" <<'PYEOF'
 import json
 import sys
 
-# Monotonic duplication ratchet (exact baseline on dev @ 4e412b8).
+# Monotonic duplication ratchet (tightened after JSONL adapter helper extraction).
 # Values may only move DOWN as duplicated blocks are extracted into shared modules.
-MAX_CLONES = 240
-MAX_DUPLICATED_LINES = 4141
+MAX_CLONES = 206
+MAX_DUPLICATED_LINES = 3403
 
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     report = json.load(fh)

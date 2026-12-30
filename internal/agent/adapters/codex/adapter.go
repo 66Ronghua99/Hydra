@@ -2,9 +2,6 @@ package codex
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +10,6 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
-	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 )
 
 const runningStaleWindow = 5 * time.Minute
@@ -59,65 +55,16 @@ func (a *Adapter) BinaryName() string   { return filepath.Base(a.binary) }
 func (a *Adapter) WatchRoots() []string { return []string{a.sessionsRoot} }
 
 func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapters.SessionRecord, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if _, err := os.Stat(a.sessionsRoot); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			a.cache.Clear()
-		}
-		return nil, nil
-	}
-	seenPaths := make(map[string]struct{})
-	pathMatcher := adapters.NewAllowedPathMatcher(ctx, allowedRoots)
-	walkIncomplete := false
-	var out []adapters.SessionRecord
-	walkErr := filepath.WalkDir(a.sessionsRoot, func(path string, d fs.DirEntry, err error) error {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				walkIncomplete = true
-			}
-			return nil
-		}
-		if d == nil || d.IsDir() || !strings.HasSuffix(path, ".jsonl") {
-			return nil
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			if !adapters.IsUnderAnyRoot(path, []string{a.sessionsRoot}) {
-				a.cache.Delete(filepath.Clean(path))
-				return nil
-			}
-		} else if !d.Type().IsRegular() {
-			a.cache.Delete(filepath.Clean(path))
-			return nil
-		}
-		var statInfo os.FileInfo
-		if d.Type()&os.ModeSymlink == 0 {
-			statInfo, _ = d.Info()
-		}
-		rec, parseErr := a.parseSessionFileWithStat(path, statInfo, false)
-		if !errors.Is(parseErr, os.ErrNotExist) && !errors.Is(parseErr, os.ErrPermission) {
-			seenPaths[filepath.Clean(path)] = struct{}{}
-		}
-		if parseErr != nil || rec == nil || rec.SessionID == "" {
-			return nil
-		}
-		if strings.TrimSpace(rec.ProjectPath) == "" || !pathMatcher.Allowed(rec.ProjectPath) {
-			return nil
-		}
-		out = append(out, *rec)
-		return nil
+	return adapters.DiscoverJSONL(ctx, allowedRoots, adapters.DiscoverJSONLOptions{
+		Root:                a.sessionsRoot,
+		IgnoreRootStatError: true,
+		ParseMetadata: func(path string, info os.FileInfo) (*adapters.SessionRecord, error) {
+			return a.parseSessionFileWithStat(path, info, false)
+		},
+		ClearCache:  a.cache.Clear,
+		DeleteCache: a.cache.Delete,
+		PruneCache:  a.cache.Prune,
 	})
-	if walkErr != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if ctx.Err() == nil && walkErr == nil && !walkIncomplete {
-		a.cache.Prune(seenPaths)
-	}
-	return out, nil
 }
 
 func (a *Adapter) applyStatus(rec *adapters.SessionRecord, entry *cachedSession) {
@@ -160,74 +107,28 @@ func (a *Adapter) buildExecArgs(opts adapters.PromptOptions) []string {
 }
 
 func (a *Adapter) RunFollowUp(ctx context.Context, rec adapters.SessionRecord, prompt string, opts adapters.PromptOptions) (*exec.Cmd, error) {
-	if err := validateSessionID(rec.SessionID); err != nil {
+	if err := adapters.ValidateSessionID("", rec.SessionID, false); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(rec.ProjectPath) == "" {
-		return nil, fmt.Errorf("project path is required")
-	}
-	if strings.ContainsRune(prompt, 0) {
-		return nil, fmt.Errorf("prompt must not contain NUL byte")
-	}
-	bin := a.binary
-	if p := strings.TrimSpace(opts.Policy.BinaryPath); p != "" {
-		bin = p
-	}
 	args := append(a.buildExecArgs(opts), "resume", "--", rec.SessionID, prompt)
-	cmd, err := procutil.PrepareCommandContext(ctx, bin, args, procutil.LaunchOptions{
-		AgentType:        a.Name(),
-		AllowCmdFallback: false,
-	})
+	cmd, err := adapters.PrepareCLICommand(ctx, a.Name(), a.binary, rec.ProjectPath, prompt, false, args, opts)
 	if err != nil {
 		return nil, err
 	}
 	if prompt == "-" {
 		cmd.Stdin = strings.NewReader(prompt)
 	}
-	cmd.Dir = rec.ProjectPath
 	return cmd, nil
 }
 
 func (a *Adapter) RunNewSession(ctx context.Context, projectPath, prompt string, opts adapters.PromptOptions) (*exec.Cmd, error) {
-	if strings.TrimSpace(projectPath) == "" {
-		return nil, fmt.Errorf("project path is required")
-	}
-	if strings.ContainsRune(prompt, 0) {
-		return nil, fmt.Errorf("prompt must not contain NUL byte")
-	}
-	bin := a.binary
-	if p := strings.TrimSpace(opts.Policy.BinaryPath); p != "" {
-		bin = p
-	}
 	args := append(a.buildExecArgs(opts), "--", prompt)
-	cmd, err := procutil.PrepareCommandContext(ctx, bin, args, procutil.LaunchOptions{
-		AgentType:        a.Name(),
-		AllowCmdFallback: false,
-	})
+	cmd, err := adapters.PrepareCLICommand(ctx, a.Name(), a.binary, projectPath, prompt, false, args, opts)
 	if err != nil {
 		return nil, err
 	}
 	if prompt == "-" {
 		cmd.Stdin = strings.NewReader(prompt)
 	}
-	cmd.Dir = projectPath
 	return cmd, nil
-}
-
-func validateSessionID(id string) error {
-	if id == "" || strings.TrimSpace(id) != id {
-		return fmt.Errorf("invalid session id %q", id)
-	}
-	if strings.HasPrefix(id, "-") {
-		return fmt.Errorf("invalid session id %q: must not start with '-'", id)
-	}
-	if id == "." || id == ".." {
-		return fmt.Errorf("invalid session id %q", id)
-	}
-	for _, r := range id {
-		if r == 0 || r == '\n' || r == '\r' || r == '/' || r == '\\' || r < 0x20 || r == 0x7f {
-			return fmt.Errorf("invalid session id %q: contains forbidden character", id)
-		}
-	}
-	return nil
 }

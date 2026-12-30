@@ -2,9 +2,6 @@ package omp
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +10,6 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
-	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 )
 
 const runningStaleWindow = 5 * time.Minute
@@ -65,67 +61,15 @@ func (a *Adapter) ShouldWatchDir(_, dir string) bool {
 }
 
 func (a *Adapter) Discover(ctx context.Context, allowedRoots []string) ([]adapters.SessionRecord, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if _, err := os.Stat(a.sessionsRoot); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			a.cache.Clear()
-			return nil, nil
-		}
-		return nil, err
-	}
-
-	seenPaths := make(map[string]struct{})
-	pathMatcher := adapters.NewAllowedPathMatcher(ctx, allowedRoots)
-	walkIncomplete := false
-	var out []adapters.SessionRecord
-	walkErr := filepath.WalkDir(a.sessionsRoot, func(path string, d fs.DirEntry, err error) error {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				walkIncomplete = true
-			}
-			return nil
-		}
-		if d == nil || d.IsDir() || !strings.HasSuffix(path, ".jsonl") {
-			return nil
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			if !adapters.IsUnderAnyRoot(path, []string{a.sessionsRoot}) {
-				a.cache.Delete(filepath.Clean(path))
-				return nil
-			}
-		} else if !d.Type().IsRegular() {
-			a.cache.Delete(filepath.Clean(path))
-			return nil
-		}
-		var statInfo os.FileInfo
-		if d.Type()&os.ModeSymlink == 0 {
-			statInfo, _ = d.Info()
-		}
-		rec, perr := a.parseSessionFileWithStat(path, statInfo, false)
-		if !errors.Is(perr, os.ErrNotExist) && !errors.Is(perr, os.ErrPermission) {
-			seenPaths[filepath.Clean(path)] = struct{}{}
-		}
-		if perr != nil || rec == nil || strings.TrimSpace(rec.SessionID) == "" {
-			return nil
-		}
-		if !pathMatcher.Allowed(rec.ProjectPath) {
-			return nil
-		}
-		out = append(out, *rec)
-		return nil
+	return adapters.DiscoverJSONL(ctx, allowedRoots, adapters.DiscoverJSONLOptions{
+		Root: a.sessionsRoot,
+		ParseMetadata: func(path string, info os.FileInfo) (*adapters.SessionRecord, error) {
+			return a.parseSessionFileWithStat(path, info, false)
+		},
+		ClearCache:  a.cache.Clear,
+		DeleteCache: a.cache.Delete,
+		PruneCache:  a.cache.Prune,
 	})
-	if walkErr != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if ctx.Err() == nil && walkErr == nil && !walkIncomplete {
-		a.cache.Prune(seenPaths)
-	}
-	return out, nil
 }
 
 func (a *Adapter) applyStatus(rec *adapters.SessionRecord, entry *cachedSession) {
@@ -157,66 +101,15 @@ func (a *Adapter) approvalMode(opts adapters.PromptOptions) string {
 	return "write"
 }
 
-func validateSessionID(id string) error {
-	if id == "" || strings.TrimSpace(id) != id {
-		return fmt.Errorf("omp: invalid session id")
-	}
-	if strings.HasPrefix(id, "-") || id == "." || id == ".." {
-		return fmt.Errorf("omp: invalid session id %q", id)
-	}
-	for _, r := range id {
-		if r == 0 || r == '\n' || r == '\r' || r == '/' || r == '\\' || r < 0x20 || r == 0x7f {
-			return fmt.Errorf("omp: invalid session id %q", id)
-		}
-	}
-	return nil
-}
-
 func (a *Adapter) RunFollowUp(ctx context.Context, rec adapters.SessionRecord, prompt string, opts adapters.PromptOptions) (*exec.Cmd, error) {
-	if err := validateSessionID(rec.SessionID); err != nil {
+	if err := adapters.ValidateSessionID(a.Name(), rec.SessionID, false); err != nil {
 		return nil, err
-	}
-	if strings.TrimSpace(rec.ProjectPath) == "" {
-		return nil, fmt.Errorf("omp: project path is required")
-	}
-	if strings.ContainsRune(prompt, 0) {
-		return nil, fmt.Errorf("omp: prompt must not contain NUL byte")
-	}
-	bin := a.binary
-	if opts.Policy.BinaryPath != "" {
-		bin = opts.Policy.BinaryPath
 	}
 	args := []string{"-p", "--mode=json", "--approval-mode=" + a.approvalMode(opts), "-r", rec.SessionID, "--cwd=" + rec.ProjectPath, "--", prompt}
-	cmd, err := procutil.PrepareCommandContext(ctx, bin, args, procutil.LaunchOptions{
-		AgentType:        a.Name(),
-		AllowCmdFallback: false,
-	})
-	if err != nil {
-		return nil, err
-	}
-	cmd.Dir = rec.ProjectPath
-	return cmd, nil
+	return adapters.PrepareCLICommand(ctx, a.Name(), a.binary, rec.ProjectPath, prompt, false, args, opts)
 }
 
 func (a *Adapter) RunNewSession(ctx context.Context, projectPath, prompt string, opts adapters.PromptOptions) (*exec.Cmd, error) {
-	if strings.TrimSpace(projectPath) == "" {
-		return nil, fmt.Errorf("omp: project path is required")
-	}
-	if strings.ContainsRune(prompt, 0) {
-		return nil, fmt.Errorf("omp: prompt must not contain NUL byte")
-	}
-	bin := a.binary
-	if opts.Policy.BinaryPath != "" {
-		bin = opts.Policy.BinaryPath
-	}
 	args := []string{"-p", "--mode=json", "--approval-mode=" + a.approvalMode(opts), "--cwd=" + projectPath, "--", prompt}
-	cmd, err := procutil.PrepareCommandContext(ctx, bin, args, procutil.LaunchOptions{
-		AgentType:        a.Name(),
-		AllowCmdFallback: false,
-	})
-	if err != nil {
-		return nil, err
-	}
-	cmd.Dir = projectPath
-	return cmd, nil
+	return adapters.PrepareCLICommand(ctx, a.Name(), a.binary, projectPath, prompt, false, args, opts)
 }
