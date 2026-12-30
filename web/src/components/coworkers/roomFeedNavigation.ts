@@ -26,17 +26,24 @@ export function isOwnerRecipientToken(recipient: string): boolean {
  * - Never matches Owner's own outgoing messages (`sender_type === "owner"`)
  * - Never matches `context_refresh` markers
  * - Never matches broadcast `@all` / `all` alone
- * - Matches `escalation` or `completion` kinds, OR any recipient equal to
- *   `owner` / `@owner` (case-insensitive, trimmed).
+ * - Matches `completion` kind (always Owner-facing)
+ * - Matches any recipient equal to `owner` / `@owner` (case-insensitive, trimmed)
+ * - Matches system-generated `escalation` messages when no explicit non-owner
+ *   recipients are specified (coworker-to-Lead internal escalations without
+ *   `@owner` MUST return `false`).
  */
 export function isMessageAddressedToOwner(
   msg: Pick<WorkroomMessage, "kind" | "sender_type" | "recipients">
 ): boolean {
   if (msg.sender_type === "owner") return false;
   if (msg.kind === "context_refresh") return false;
-  if (msg.kind === "escalation" || msg.kind === "completion") return true;
+  if (msg.kind === "completion") return true;
   const recipients = msg.recipients ?? [];
-  return recipients.some(isOwnerRecipientToken);
+  if (recipients.some(isOwnerRecipientToken)) return true;
+  if (msg.kind === "escalation" && msg.sender_type === "system" && recipients.length === 0) {
+    return true;
+  }
+  return false;
 }
 
 export function getOwnerAddressedMessageIds(

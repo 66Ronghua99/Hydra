@@ -3218,3 +3218,89 @@ func TestReconcileCleanTurnWithoutInFlightGuardsArchivedAndRotatedSession(t *tes
 		}
 	})
 }
+
+func TestCoworkerEscalationOwnerNotificationScope(t *testing.T) {
+	h := newTestHarness(t)
+	h.createCoworker(t, "xqc", "codex", PermissionWorkspaceWrite)
+	h.createCoworker(t, "errand", "agy", PermissionWorkspaceWrite)
+	room := h.createRoom(t, "Escalation Scope Room", "xqc", []string{"xqc", "errand"}, 40, 10, nil)
+
+	// 1. Internal coworker -> Lead escalation (explicit @xqc or @lead, NOT @owner)
+	// MUST NOT raise NeedsOwnerAttention or fire notifyOwner.
+	for _, rcpts := range [][]string{{"xqc"}, {"@lead"}, {"@xqc"}} {
+		_, updated, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+			RoomID:     room.ID,
+			SenderType: SenderTypeCoworker,
+			SenderID:   "errand",
+			Recipients: rcpts,
+			Kind:       MessageKindEscalation,
+			BodyMD:     "CI failed on PR #263 — escalating to Lead",
+		})
+		if err != nil {
+			t.Fatalf("PostMessage(%v): %v", rcpts, err)
+		}
+		if updated.NeedsOwnerAttention {
+			t.Fatalf("internal escalation to %v must NOT set NeedsOwnerAttention=true", rcpts)
+		}
+		if got := h.ownerNotifCount(); got != 0 {
+			t.Fatalf("internal escalation to %v must trigger 0 owner notifications, got %d", rcpts, got)
+		}
+	}
+
+	// 2. Coworker normal message addressed to @owner raises NeedsOwnerAttention and notifies Owner
+	// with a non-escalation title.
+	_, updatedMsg, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeCoworker,
+		SenderID:   "xqc",
+		Recipients: []string{"@owner"},
+		Kind:       MessageKindMessage,
+		BodyMD:     "Status update for Owner",
+	})
+	if err != nil {
+		t.Fatalf("PostMessage(@owner message): %v", err)
+	}
+	if !updatedMsg.NeedsOwnerAttention {
+		t.Fatalf("coworker message to @owner must set NeedsOwnerAttention=true")
+	}
+	if got := h.ownerNotifCount(); got != 1 {
+		t.Fatalf("expected 1 owner notification after @owner message, got %d", got)
+	}
+	h.mu.Lock()
+	firstNotif := h.ownerNotf[0]
+	h.mu.Unlock()
+	if !strings.Contains(firstNotif, "messaged you") {
+		t.Fatalf("expected non-escalation @owner notification title to say 'messaged you', got %q", firstNotif)
+	}
+
+	// Reset NeedsOwnerAttention to verify explicit @owner escalation flips it back on with escalated title.
+	needsFalse := false
+	if _, err := h.store.UpdateWorkroom(room.ID, WorkroomPatch{NeedsOwnerAttention: &needsFalse}); err != nil {
+		t.Fatalf("reset NeedsOwnerAttention: %v", err)
+	}
+
+	// 3. Coworker escalation explicitly addressed to @owner raises NeedsOwnerAttention and notifies Owner.
+	_, updatedEsc, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
+		RoomID:     room.ID,
+		SenderType: SenderTypeCoworker,
+		SenderID:   "xqc",
+		Recipients: []string{"@owner"},
+		Kind:       MessageKindEscalation,
+		BodyMD:     "Need Owner decision on release blocker",
+	})
+	if err != nil {
+		t.Fatalf("PostMessage(@owner escalation): %v", err)
+	}
+	if !updatedEsc.NeedsOwnerAttention {
+		t.Fatalf("coworker escalation to @owner must set NeedsOwnerAttention=true")
+	}
+	if got := h.ownerNotifCount(); got != 2 {
+		t.Fatalf("expected 2 owner notifications after @owner escalation, got %d", got)
+	}
+	h.mu.Lock()
+	secondNotif := h.ownerNotf[1]
+	h.mu.Unlock()
+	if !strings.Contains(secondNotif, "escalated") {
+		t.Fatalf("expected @owner escalation notification title to say 'escalated', got %q", secondNotif)
+	}
+}
