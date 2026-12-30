@@ -201,20 +201,21 @@ test.describe("SettingsModal: In-Modal Machine Switcher (Real Dual-Node P2P)", (
       await expect(settingsShell).toHaveCount(0);
       await expect(dashboardMachineSwitcher).toContainText("Local-Node-A");
 
-      // 8. Verify compact mobile viewport (< 1024px) Settings machine switcher end-to-end.
+      // 8. Verify compact mobile viewport (< 1024px) inline Settings machine switcher end-to-end.
       await page.setViewportSize({ width: 390, height: 844 });
       await page.locator('[data-tour="hub-settings-btn"]').click();
       await expect(page.getByTestId("mobile-settings-index")).toBeVisible();
       await page.getByTestId("mobile-settings-row-machine_skills").click();
 
-      const mobileBar = page.getByTestId("mobile-settings-machine-bar");
-      await expect(mobileBar).toBeVisible();
-      const mobileSwitcherBtn = mobileBar.getByTestId("settings-machine-switcher-btn");
+      const mobileSwitcher = page.getByTestId("mobile-settings-machine-switcher");
+      await expect(mobileSwitcher).toBeVisible();
+      const mobileSwitcherBtn = mobileSwitcher.getByTestId("settings-machine-switcher-btn");
       await expect(mobileSwitcherBtn).toContainText("Local-Node-A");
       await expect(page.getByTestId("machine-config-name-input")).toHaveValue("Local-Node-A");
 
       await mobileSwitcherBtn.click();
-      await mobileBar.getByTestId("settings-machine-option-m_settings_node_b").click();
+      await expect(mobileSwitcher.getByTestId("settings-machine-switcher-menu")).toBeVisible();
+      await mobileSwitcher.getByTestId("settings-machine-option-m_settings_node_b").click();
       await expect(mobileSwitcherBtn).toContainText("Remote-Node-B");
       await expect(page.getByTestId("machine-config-name-input")).toHaveValue("Remote-Node-B");
       await expect(page.getByTestId("machine-config-roots-list")).toContainText(
@@ -222,7 +223,7 @@ test.describe("SettingsModal: In-Modal Machine Switcher (Real Dual-Node P2P)", (
       );
 
       await mobileSwitcherBtn.click();
-      await mobileBar.getByTestId("settings-machine-option-m_settings_node_a").click();
+      await mobileSwitcher.getByTestId("settings-machine-option-m_settings_node_a").click();
       await expect(mobileSwitcherBtn).toContainText("Local-Node-A");
       await expect(page.getByTestId("machine-config-name-input")).toHaveValue("Local-Node-A");
 

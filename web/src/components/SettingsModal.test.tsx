@@ -1981,7 +1981,7 @@ describe("SettingsModal — in-modal machine switcher & zero-crosstalk isolation
     expect(emptyHtml).not.toContain('data-testid="settings-machine-switcher"');
   });
 
-  it("renders compact mobile machine switcher bar in mobile detail view for machine-scoped sections only", () => {
+  it("renders inline compact machine switcher inside MobileTopBar for machine-scoped sections only without adding extra rows", () => {
     const fleet = [localMachine, remoteReadonlyMachine];
 
     const detailMachineHtml = renderToStaticMarkup(
@@ -1999,10 +1999,10 @@ describe("SettingsModal — in-modal machine switcher & zero-crosstalk isolation
         onClose={() => {}}
       />
     );
-    expect(detailMachineHtml).toContain('data-testid="mobile-settings-machine-bar"');
+    expect(detailMachineHtml).toContain('data-testid="mobile-settings-top-bar"');
     expect(detailMachineHtml).toContain('data-testid="mobile-settings-machine-switcher"');
     expect(detailMachineHtml).toContain("Local MacBook");
-    expect(detailMachineHtml).toContain("This Device");
+    expect(detailMachineHtml).not.toContain('data-testid="mobile-settings-machine-bar"');
 
     const detailAccountsHtml = renderToStaticMarkup(
       <SettingsModal
@@ -2019,7 +2019,7 @@ describe("SettingsModal — in-modal machine switcher & zero-crosstalk isolation
         onClose={() => {}}
       />
     );
-    expect(detailAccountsHtml).toContain('data-testid="mobile-settings-machine-bar"');
+    expect(detailAccountsHtml).toContain('data-testid="mobile-settings-machine-switcher"');
     expect(detailAccountsHtml).toContain("Remote Linux GPU");
     expect(detailAccountsHtml).toContain('data-testid="settings-machine-switcher-ro-badge"');
 
@@ -2038,7 +2038,7 @@ describe("SettingsModal — in-modal machine switcher & zero-crosstalk isolation
         onClose={() => {}}
       />
     );
-    expect(detailAppearanceHtml).not.toContain('data-testid="mobile-settings-machine-bar"');
+    expect(detailAppearanceHtml).not.toContain('data-testid="mobile-settings-machine-switcher"');
 
     const indexHtml = renderToStaticMarkup(
       <SettingsModal
@@ -2055,6 +2055,6 @@ describe("SettingsModal — in-modal machine switcher & zero-crosstalk isolation
         onClose={() => {}}
       />
     );
-    expect(indexHtml).not.toContain('data-testid="mobile-settings-machine-bar"');
+    expect(indexHtml).not.toContain('data-testid="mobile-settings-machine-switcher"');
   });
 });

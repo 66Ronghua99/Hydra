@@ -491,26 +491,20 @@ export function SettingsModal({
                 backAriaLabel={t("settings.mobileBackToIndexAria")}
                 onBack={() => setMobileView("index")}
                 title={activeNavItem.label}
-                subtitle={
-                  isMachineScopedSection && effectiveMachine
-                    ? effectiveMachine.name
-                    : undefined
+                rightActions={
+                  <>
+                    {showMachineSwitcher && (
+                      <SettingsMachineSwitcher
+                        machines={machines}
+                        selectedMachine={effectiveMachine}
+                        onSelectMachine={setSelectedMachineId}
+                        compact
+                      />
+                    )}
+                    {mobileCloseBtn}
+                  </>
                 }
-                rightActions={mobileCloseBtn}
               />
-              {showMachineSwitcher && (
-                <div
-                  data-testid="mobile-settings-machine-bar"
-                  className="shrink-0 border-b border-line-subtle bg-surface-subtle px-3 py-2"
-                >
-                  <SettingsMachineSwitcher
-                    machines={machines}
-                    selectedMachine={effectiveMachine}
-                    onSelectMachine={setSelectedMachineId}
-                    compact
-                  />
-                </div>
-              )}
               <div
                 data-testid="mobile-settings-detail"
                 className="flex-1 min-h-0 flex flex-col overflow-hidden"

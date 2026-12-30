@@ -116,6 +116,10 @@ export function SettingsMachineSwitcher({
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [focusedIndex, setFocusedIndex] = useState<number>(0);
+  const [compactMenuPos, setCompactMenuPos] = useState<{ top: number; right: number }>({
+    top: 50,
+    right: 8,
+  });
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const listboxId = useId();
@@ -131,6 +135,21 @@ export function SettingsMachineSwitcher({
     if (!open) return;
     setFocusedIndex(selectedIndex);
   }, [open, selectedIndex]);
+
+  useEffect(() => {
+    if (!open || !compact) return;
+    const updatePos = () => {
+      const rect = triggerRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      setCompactMenuPos({
+        top: Math.round(rect.bottom + 6),
+        right: Math.max(8, Math.round(window.innerWidth - rect.right)),
+      });
+    };
+    updatePos();
+    window.addEventListener("resize", updatePos);
+    return () => window.removeEventListener("resize", updatePos);
+  }, [open, compact]);
 
   useEffect(() => {
     if (!open) return;
@@ -201,7 +220,7 @@ export function SettingsMachineSwitcher({
     <div
       ref={containerRef}
       data-testid={compact ? "mobile-settings-machine-switcher" : "settings-machine-switcher"}
-      className={compact ? "relative w-full" : "relative shrink-0"}
+      className="relative shrink-0"
     >
       <button
         ref={triggerRef}
@@ -213,14 +232,16 @@ export function SettingsMachineSwitcher({
         aria-label={t("settings.machineSwitcher.aria")}
         onClick={() => setOpen((prev) => !prev)}
         onKeyDown={handleTriggerKeyDown}
-        className={`inline-flex items-center justify-between gap-2 rounded-lg border border-line bg-surface hover:bg-hover text-fg transition ${
+        className={`inline-flex items-center justify-between rounded-lg border border-line bg-surface hover:bg-hover text-fg transition ${
           compact
-            ? "w-full h-9 px-3 text-xs"
-            : "h-7 px-2.5 text-xs max-w-[260px]"
+            ? "h-8 px-2 gap-1 text-[11px] max-w-[144px]"
+            : "h-7 px-2.5 gap-2 text-xs max-w-[260px]"
         }`}
       >
         <span className="flex items-center gap-1.5 min-w-0">
-          <Server className="h-3.5 w-3.5 text-fg-muted shrink-0" aria-hidden="true" />
+          {!compact && (
+            <Server className="h-3.5 w-3.5 text-fg-muted shrink-0" aria-hidden="true" />
+          )}
           <span
             aria-label={
               selectedMachine.online
@@ -232,7 +253,7 @@ export function SettingsMachineSwitcher({
             }`}
           />
           <span className="font-medium truncate">{selectedMachine.name}</span>
-          {selectedMachine.is_local && (
+          {!compact && selectedMachine.is_local && (
             <span
               data-testid="settings-machine-switcher-local-badge"
               className="rounded px-1.5 py-0.5 text-[10px] font-medium bg-accent-subtle text-accent-text shrink-0"
@@ -243,10 +264,11 @@ export function SettingsMachineSwitcher({
           {selectedMachine.mode === "readonly" && (
             <span
               data-testid="settings-machine-switcher-ro-badge"
+              aria-label={compact ? t("settings.machineSwitcher.readonly") : undefined}
               className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-medium bg-warning-subtle text-warning shrink-0"
             >
               <ShieldAlert className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-              {t("settings.machineSwitcher.readonly")}
+              {!compact && t("settings.machineSwitcher.readonly")}
             </span>
           )}
         </span>
@@ -264,8 +286,15 @@ export function SettingsMachineSwitcher({
           role="listbox"
           aria-label={t("settings.machineSwitcher.listAria")}
           data-testid="settings-machine-switcher-menu"
-          className={`absolute z-50 mt-1.5 rounded-xl border border-line bg-surface shadow-xl py-1 max-h-64 overflow-y-auto ${
-            compact ? "left-0 right-0" : "right-0 w-64"
+          style={
+            compact
+              ? { top: compactMenuPos.top, right: compactMenuPos.right }
+              : undefined
+          }
+          className={`rounded-xl border border-line bg-surface shadow-xl py-1 max-h-64 overflow-y-auto ${
+            compact
+              ? "fixed z-[60] w-64 max-w-[calc(100vw-16px)]"
+              : "absolute right-0 mt-1.5 z-50 w-64"
           }`}
         >
           {machines.map((m, idx) => {
