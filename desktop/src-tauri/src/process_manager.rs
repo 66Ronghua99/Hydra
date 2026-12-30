@@ -71,6 +71,13 @@ impl ManagedRole {
             ManagedRole::DesktopAgent => "desktop-agent.log",
         }
     }
+
+    /// `DesktopGateway` generates a fresh in-memory session secret and one-time launch token
+    /// on each start, so silently auto-restarting it would leave the active WebView stuck on
+    /// 401 and leak an unconsumed `launch.token`. Only long-lived services auto-restart.
+    pub fn auto_restart(&self) -> bool {
+        !matches!(self, ManagedRole::DesktopGateway)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -411,6 +418,7 @@ struct SpawnSpec {
     args: Vec<String>,
     log_path: PathBuf,
     work_dir: PathBuf,
+    cleanup_path: Option<PathBuf>,
 }
 
 struct ManagedSlot {
@@ -421,6 +429,7 @@ struct ManagedSlot {
     last_error: String,
     generation: u64,
     desired_running: bool,
+    auto_restart: bool,
     spec: Option<SpawnSpec>,
     child: Option<Child>,
     backoff: BackoffTracker,
@@ -436,6 +445,7 @@ impl ManagedSlot {
             last_error: String::new(),
             generation: 0,
             desired_running: false,
+            auto_restart: role.auto_restart(),
             spec: None,
             child: None,
             backoff: BackoffTracker::default(),
@@ -519,10 +529,22 @@ impl ProcessManagerInner {
     }
 }
 
+fn cleanup_slot_ephemeral_file(spec: Option<&SpawnSpec>) {
+    let Some(path) = spec.and_then(|s| s.cleanup_path.as_deref()) else {
+        return;
+    };
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !is_reparse_or_symlink(&meta) && meta.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn stop_slot_locked(slot: &mut ManagedSlot) {
     slot.generation = slot.generation.wrapping_add(1);
     slot.desired_running = false;
     terminate_slot_child(slot);
+    cleanup_slot_ephemeral_file(slot.spec.as_ref());
     slot.state = "stopped".to_string();
     slot.pid = None;
 }
@@ -654,6 +676,7 @@ impl ProcessManager {
                 args,
                 log_path,
                 work_dir: hydra_dir,
+                cleanup_path: None,
             },
         )
     }
@@ -692,6 +715,7 @@ impl ProcessManager {
                 args,
                 log_path,
                 work_dir: hydra_dir,
+                cleanup_path: None,
             },
         )
     }
@@ -797,6 +821,7 @@ impl ProcessManager {
         args: Vec<String>,
         log_path: PathBuf,
         work_dir: PathBuf,
+        cleanup_path: Option<PathBuf>,
     ) -> Result<ManagedProcessStatus, String> {
         if !matches!(role, ManagedRole::DesktopGateway | ManagedRole::DesktopAgent) {
             return Err(format!(
@@ -811,6 +836,7 @@ impl ProcessManager {
                 args,
                 log_path,
                 work_dir,
+                cleanup_path,
             },
         )
     }
@@ -827,11 +853,13 @@ impl ProcessManager {
 
         // Terminate any existing process in this slot cleanly.
         terminate_slot_child(guard.slot_mut(role));
+        cleanup_slot_ephemeral_file(guard.slot(role).spec.as_ref());
 
         let gen = {
             let slot = guard.slot_mut(role);
             slot.generation = slot.generation.wrapping_add(1);
             slot.desired_running = true;
+            slot.auto_restart = role.auto_restart();
             slot.backoff.reset();
             slot.restart_count = 0;
             slot.last_error.clear();
@@ -854,6 +882,7 @@ impl ProcessManager {
             }
             Err(e) => {
                 let slot = guard.slot_mut(role);
+                cleanup_slot_ephemeral_file(slot.spec.as_ref());
                 slot.desired_running = false;
                 slot.state = "crashed".to_string();
                 slot.last_error = e.clone();
@@ -867,7 +896,7 @@ impl ProcessManager {
         let _ = thread::Builder::new()
             .name(format!("hydra-supervisor-{}", role.as_str()))
             .spawn(move || loop {
-                thread::sleep(Duration::from_millis(500));
+                thread::sleep(Duration::from_millis(200));
 
                 let restart_delay: Option<Duration> = {
                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -893,6 +922,7 @@ impl ProcessManager {
 
                     slot.child = None;
                     slot.pid = None;
+                    cleanup_slot_ephemeral_file(slot.spec.as_ref());
                     let tail = slot
                         .spec
                         .as_ref()
@@ -904,6 +934,12 @@ impl ProcessManager {
                         Err(e) => format!("wait failed: {e}"),
                     };
                     slot.last_error = reason;
+
+                    if !slot.auto_restart {
+                        slot.state = "crashed".to_string();
+                        slot.desired_running = false;
+                        return;
+                    }
 
                     match slot.backoff.record_failure(Instant::now()) {
                         Some(delay) => {

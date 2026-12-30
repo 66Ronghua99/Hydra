@@ -669,6 +669,19 @@ pub fn stage_bundled_binaries_in(
     force_sync: bool,
     is_windows: bool,
 ) -> Result<StageBundledBinariesResult, String> {
+    stage_bundled_binaries_in_with_options(bundled_dir, hydra_dir, force_sync, is_windows, true)
+}
+
+/// Pure file-staging variant with explicit `restart_services` control so unified desktop
+/// startup can stage into a caller-specified `hydra_dir` without ever invoking OS service
+/// control (`launchctl`/`systemctl`).
+pub fn stage_bundled_binaries_in_with_options(
+    bundled_dir: &Path,
+    hydra_dir: &Path,
+    force_sync: bool,
+    is_windows: bool,
+    restart_services: bool,
+) -> Result<StageBundledBinariesResult, String> {
     let _guard = STAGE_BINARIES_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -872,7 +885,7 @@ pub fn stage_bundled_binaries_in(
     let sandboxed = is_sandboxed_service_env();
     let mut hub_restarted = false;
     let mut agent_restarted = false;
-    if !sandboxed {
+    if restart_services && !sandboxed {
         if hub_replaced && query_hub_service_status().running {
             hub_restarted = control_hub_service("restart").is_ok();
         }
@@ -891,8 +904,20 @@ pub fn stage_bundled_binaries_in(
         items,
         hub_restarted,
         agent_restarted,
-        skipped_live_control: sandboxed,
+        skipped_live_control: sandboxed || !restart_services,
     })
+}
+
+/// Stages bundled binaries into the caller-specified `hydra_dir` without touching OS services.
+pub fn stage_bundled_binaries_to_dir_no_restart(
+    hydra_dir: &Path,
+) -> Result<StageBundledBinariesResult, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Failed to locate current executable: {e}"))?;
+    let exe_dir = exe
+        .parent()
+        .ok_or_else(|| "Current executable missing parent directory".to_string())?;
+    stage_bundled_binaries_in_with_options(exe_dir, hydra_dir, false, cfg!(windows), false)
 }
 
 /// Production entry point using `current_exe().parent()` and `~/.hydra`.

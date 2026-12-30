@@ -21,6 +21,7 @@ use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent};
+use url::Url;
 
 use crate::bundled_binaries::{stage_bundled_binaries_default, StageBundledBinariesResult};
 use crate::cli_updater::{
@@ -54,9 +55,9 @@ use crate::process_manager::{
     EmbeddedHubStartRequest, ManagedProcessStatus, ManagedRole, ProcessManager,
 };
 use crate::security::{
-    build_validated_workbench_url, hydra_home_dir, is_sandboxed_service_env, open_hydra_logs_dir,
-    open_validated_url_in_browser, sanitized_command, validate_tailscale_guide_url,
-    ZeroizeSecretGuard,
+    build_validated_workbench_url, has_control_chars, hydra_home_dir, is_sandboxed_service_env,
+    open_hydra_logs_dir, open_validated_url_in_browser, sanitized_command,
+    validate_tailscale_guide_url, ZeroizeSecretGuard,
 };
 use crate::service_install::{
     control_hub_service, install_agent_service as run_install_agent_service,
@@ -323,8 +324,68 @@ async fn apply_companion_update(
     Ok(res)
 }
 
+/// Returns true ONLY for built-in Tauri bundled app origins (and the Vite dev origin in
+/// debug builds). Never allows `http://127.0.0.1:<gateway_port>` or arbitrary external URLs
+/// to invoke privileged Tauri IPC commands.
+pub(crate) fn is_trusted_bundled_app_url(url: &Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match (url.scheme(), url.host_str(), url.port()) {
+        ("tauri", Some("localhost"), None) => true,
+        ("http" | "https", Some("tauri.localhost"), None) => true,
+        #[cfg(debug_assertions)]
+        ("http", Some("localhost" | "127.0.0.1"), Some(1420)) => true,
+        _ => false,
+    }
+}
+
+/// Main window may navigate ONLY between the bundled Tauri splash/app origin and the active
+/// local desktop gateway (`http://127.0.0.1:<active_port>/*`).
+pub(crate) fn is_allowed_main_window_navigation(url: &Url, gateway_port: Option<u16>) -> bool {
+    if is_trusted_bundled_app_url(url) {
+        return true;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(active_port) = gateway_port.filter(|&p| p >= 1024) else {
+        return false;
+    };
+    url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port() == Some(active_port)
+}
+
+/// Secondary Companion Tools window is strictly locked to the bundled app origin.
+pub(crate) fn is_allowed_companion_window_navigation(url: &Url) -> bool {
+    is_trusted_bundled_app_url(url)
+}
+
+/// Checks whether a blocked external navigation target is a safe `https://` link suitable for
+/// handing off to the user's system browser.
+pub(crate) fn is_safe_external_https_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && !has_control_chars(url.as_str())
+}
+
+fn is_trusted_window_with_labels(window: &WebviewWindow, allowed_labels: &[&str]) -> bool {
+    if !allowed_labels.contains(&window.label()) {
+        return false;
+    }
+    window
+        .url()
+        .map(|u| is_trusted_bundled_app_url(&u))
+        .unwrap_or(false)
+}
+
+fn is_trusted_main_window(window: &WebviewWindow) -> bool {
+    is_trusted_window_with_labels(window, &["main"])
+}
+
 fn is_trusted_companion_window(window: &WebviewWindow) -> bool {
-    matches!(window.label(), "main" | "companion")
+    is_trusted_window_with_labels(window, &["main", "companion"])
 }
 
 fn open_or_focus_companion_window(app: &AppHandle) -> Result<(), String> {
@@ -344,26 +405,29 @@ fn open_or_focus_companion_window(app: &AppHandle) -> Result<(), String> {
     .min_inner_size(640.0, 520.0)
     .resizable(true)
     .visible(true)
+    .on_navigation(is_allowed_companion_window_navigation)
     .build()
     .map_err(|e| format!("Failed to open Companion Tools window: {e}"))?;
     Ok(())
 }
 
-#[tauri::command]
-async fn bootstrap_desktop_workbench(
+async fn run_desktop_workbench_bootstrap(
     window: WebviewWindow,
     app: AppHandle,
     pm: State<'_, Arc<ProcessManager>>,
     runtime: State<'_, Arc<DesktopRuntime>>,
+    restart_managed_agent: bool,
 ) -> Result<DesktopBootstrapResult, String> {
-    if window.label() != "main" {
-        return Err("Desktop workbench bootstrap is only allowed from the main window".to_string());
+    if !is_trusted_main_window(&window) {
+        return Err(
+            "Desktop workbench bootstrap is only allowed from the trusted main window".to_string(),
+        );
     }
     let mgr = Arc::clone(pm.inner());
     let rt = Arc::clone(runtime.inner());
     let emit_app = app.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
-        rt.bootstrap(&mgr, false, |st| {
+        rt.bootstrap(&mgr, restart_managed_agent, |st| {
             let _ = emit_app.emit("hydra://desktop-phase", st);
         })
     })
@@ -374,33 +438,36 @@ async fn bootstrap_desktop_workbench(
 }
 
 #[tauri::command]
+async fn bootstrap_desktop_workbench(
+    window: WebviewWindow,
+    app: AppHandle,
+    pm: State<'_, Arc<ProcessManager>>,
+    runtime: State<'_, Arc<DesktopRuntime>>,
+) -> Result<DesktopBootstrapResult, String> {
+    run_desktop_workbench_bootstrap(window, app, pm, runtime, false).await
+}
+
+#[tauri::command]
 async fn retry_desktop_workbench(
     window: WebviewWindow,
     app: AppHandle,
     pm: State<'_, Arc<ProcessManager>>,
     runtime: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<DesktopBootstrapResult, String> {
-    if window.label() != "main" {
-        return Err("Desktop workbench retry is only allowed from the main window".to_string());
-    }
-    let mgr = Arc::clone(pm.inner());
-    let rt = Arc::clone(runtime.inner());
-    let emit_app = app.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || {
-        rt.bootstrap(&mgr, true, |st| {
-            let _ = emit_app.emit("hydra://desktop-phase", st);
-        })
-    })
-    .await
-    .map_err(|e| format!("Desktop workbench retry task failed: {e}"))??;
-    let _ = refresh_tray_menu_for_app(&app);
-    Ok(res)
+    run_desktop_workbench_bootstrap(window, app, pm, runtime, true).await
 }
 
 #[tauri::command]
 fn get_desktop_runtime_state(
+    window: WebviewWindow,
     runtime: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<DesktopRuntimeState, String> {
+    if !is_trusted_companion_window(&window) {
+        return Err(
+            "Desktop runtime state inspection is only allowed from a trusted Hydra window"
+                .to_string(),
+        );
+    }
     Ok(runtime.snapshot())
 }
 
@@ -608,12 +675,6 @@ fn update_agent_config(app: AppHandle, patch: AgentConfigPatch) -> Result<AgentC
 
 #[tauri::command]
 fn toggle_machine_mode(app: AppHandle) -> Result<AgentConfigSummary, String> {
-    let updated = toggle_machine_mode_inner()?;
-    let _ = refresh_tray_menu_for_app(&app);
-    Ok(updated)
-}
-
-fn toggle_machine_mode_inner() -> Result<AgentConfigSummary, String> {
     let config_path = hydra_home_dir()?.join("config.yaml");
     let current = config::read_config_summary(&config_path)?;
     let next_mode = if current.mode == "control" {
@@ -621,13 +682,15 @@ fn toggle_machine_mode_inner() -> Result<AgentConfigSummary, String> {
     } else {
         "control"
     };
-    update_config_fields(
+    let updated = update_config_fields(
         &config_path,
         AgentConfigPatch {
             mode: Some(next_mode.to_string()),
             ..Default::default()
         },
-    )
+    )?;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -891,6 +954,30 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+fn build_navigation_guard_plugin(
+    desktop_runtime: Arc<DesktopRuntime>,
+) -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::new("hydra-nav-guard")
+        .on_navigation(move |webview, url| match webview.label() {
+            "main" => {
+                let active_port = desktop_runtime.snapshot().gateway_port;
+                if is_allowed_main_window_navigation(url, active_port) {
+                    return true;
+                }
+                if !is_sandboxed_service_env() && is_safe_external_https_url(url) {
+                    let external = url.as_str().to_string();
+                    std::thread::spawn(move || {
+                        let _ = open_validated_url_in_browser(&external);
+                    });
+                }
+                false
+            }
+            "companion" => is_allowed_companion_window_navigation(url),
+            _ => false,
+        })
+        .build()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     win_api::harden_dll_search_path();
@@ -899,7 +986,8 @@ pub fn run() {
 
     let mut builder = tauri::Builder::default()
         .manage(Arc::clone(&process_manager))
-        .manage(Arc::clone(&desktop_runtime));
+        .manage(Arc::clone(&desktop_runtime))
+        .plugin(build_navigation_guard_plugin(Arc::clone(&desktop_runtime)));
     // Only enforce OS single-instance lock outside sandboxed QA/test runs (`[W-SBX-1]`).
     if !is_sandboxed_service_env() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -916,21 +1004,6 @@ pub fn run() {
                 app.set_activation_policy(tauri::ActivationPolicy::Regular);
             }
             process_manager.auto_start_configured();
-            #[cfg(not(windows))]
-            {
-                let refresh_handle = app.handle().clone();
-                std::thread::spawn(move || {
-                    if let Ok(res) = stage_bundled_binaries_default(false) {
-                        if res
-                            .items
-                            .iter()
-                            .any(|i| matches!(i.action.as_str(), "installed" | "upgraded"))
-                        {
-                            let _ = refresh_handle.emit("hydra://refresh", ());
-                        }
-                    }
-                });
-            }
             build_tray(app)?;
             Ok(())
         })
@@ -1138,5 +1211,61 @@ mod tests {
         };
         let (err_line, _) = desktop_tray_status_summary(Some(&err_state), None);
         assert!(err_line.contains("attention"));
+    }
+
+    #[test]
+    fn test_trusted_bundled_app_url_and_window_navigation_guards() {
+        // Bundled origins allowed across platforms.
+        for ok in [
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/index.html?view=companion",
+            "https://tauri.localhost/",
+        ] {
+            let parsed = Url::parse(ok).unwrap();
+            assert!(is_trusted_bundled_app_url(&parsed), "expected trusted: {ok}");
+            assert!(is_allowed_companion_window_navigation(&parsed));
+            assert!(is_allowed_main_window_navigation(&parsed, None));
+        }
+
+        // Debug dev server origin allowed only in debug builds.
+        let dev_url = Url::parse("http://localhost:1420/").unwrap();
+        assert_eq!(is_trusted_bundled_app_url(&dev_url), cfg!(debug_assertions));
+
+        // Untrusted / external / active gateway origins NEVER pass bundled IPC trust check.
+        for untrusted in [
+            "http://127.0.0.1:18443/",
+            "http://127.0.0.1:18443/api/desktop/bootstrap?token=abc",
+            "https://example.com/",
+            "http://tauri.localhost:8080/",
+            "tauri://evil.example/",
+            "http://user:pass@tauri.localhost/",
+            "file:///etc/passwd",
+        ] {
+            let parsed = Url::parse(untrusted).unwrap();
+            assert!(
+                !is_trusted_bundled_app_url(&parsed),
+                "must NOT trust for IPC: {untrusted}"
+            );
+            assert!(
+                !is_allowed_companion_window_navigation(&parsed),
+                "companion must block navigation: {untrusted}"
+            );
+        }
+
+        // Main window allows ONLY the currently active loopback gateway port.
+        let gw_ok = Url::parse("http://127.0.0.1:18443/sessions/1").unwrap();
+        assert!(is_allowed_main_window_navigation(&gw_ok, Some(18443)));
+        assert!(!is_allowed_main_window_navigation(&gw_ok, Some(18444)));
+        assert!(!is_allowed_main_window_navigation(&gw_ok, None));
+
+        let wrong_host = Url::parse("http://localhost:18443/").unwrap();
+        assert!(!is_allowed_main_window_navigation(&wrong_host, Some(18443)));
+
+        let external = Url::parse("https://github.com/66Ronghua99/Hydra").unwrap();
+        assert!(!is_allowed_main_window_navigation(&external, Some(18443)));
+        assert!(is_safe_external_https_url(&external));
+
+        let non_https = Url::parse("http://example.com/").unwrap();
+        assert!(!is_safe_external_https_url(&non_https));
     }
 }

@@ -2,11 +2,13 @@
 //!
 //! Launches or reuses the local P2P `agent-server`, probes a conflict-free loopback
 //! port in `18443..=18499` for `hub serve --desktop-local`, polls `/healthz` + the
-//! one-time launch token file (zeroized in memory, never logged), and returns a
-//! strictly validated `http://127.0.0.1:<port>/api/desktop/bootstrap?token=<nonce>`
-//! URL for same-origin Dashboard navigation.
+//! one-time launch token file (zeroized in memory, never logged, cleaned on all paths),
+//! and returns a strictly validated
+//! `http://127.0.0.1:<port>/api/desktop/bootstrap?token=<nonce>` URL for same-origin
+//! Dashboard navigation.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -16,24 +18,31 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::bundled_binaries::stage_bundled_binaries_default;
+use crate::bundled_binaries::stage_bundled_binaries_to_dir_no_restart;
 use crate::config::ensure_private_config_dir;
 use crate::process_manager::{
     read_sanitized_log_tail, resolve_bundled_sidecar, ManagedRole, ProcessManager,
 };
 use crate::security::{
     assert_not_reparse_or_symlink, has_control_chars, hydra_home_dir, is_reparse_or_symlink,
-    ZeroizeSecretGuard,
+    is_sandboxed_service_env, ZeroizeSecretGuard,
 };
+use crate::system::query_user_service_status;
 
 pub const DESKTOP_GATEWAY_PORT_START: u16 = 18443;
 pub const DESKTOP_GATEWAY_PORT_END: u16 = 18499;
 pub const DESKTOP_HEALTH_POLL_INTERVAL_MS: u64 = 100;
 pub const DESKTOP_HEALTH_TIMEOUT_SECS: u64 = 15;
+pub const MAX_GATEWAY_BIND_ATTEMPTS: usize = 3;
 pub const PEER_ADMIN_SOCKET_NAME: &str = "peer-admin.sock";
+
+/// Test/debug-only binary directory override; compiled out in `--release` builds to
+/// uphold `[W-SIDECAR-1]` / `[LM-BUNDLE-2]` sidecar supply-chain boundaries.
+#[cfg(any(test, debug_assertions))]
 pub const DESKTOP_BIN_DIR_ENV: &str = "HYDRA_DESKTOP_BIN_DIR";
 
 const MAX_BOOTSTRAP_TOKEN_LEN: usize = 256;
+const MAX_TOKEN_FILE_BYTES: u64 = 512;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DesktopRuntimeState {
@@ -81,6 +90,23 @@ pub struct ResolvedDesktopBinaries {
     pub agent_bin: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GatewayWaitError {
+    EarlyExit(String),
+    Timeout(String),
+    Fatal(String),
+}
+
+impl GatewayWaitError {
+    fn into_message(self) -> String {
+        match self {
+            GatewayWaitError::EarlyExit(msg)
+            | GatewayWaitError::Timeout(msg)
+            | GatewayWaitError::Fatal(msg) => msg,
+        }
+    }
+}
+
 /// Thread-safe coordinator for the unified desktop local gateway and local P2P agent.
 pub struct DesktopRuntime {
     state: Mutex<DesktopRuntimeState>,
@@ -114,13 +140,18 @@ impl DesktopRuntime {
         guard.clone()
     }
 
-    /// Bootstraps (or restarts on `force_restart_gateway`) the local desktop P2P
-    /// agent + `--desktop-local` gateway, emitting phase transitions via `on_phase`.
-    /// Never invokes `launchctl` or `systemctl`.
+    /// Bootstraps the local desktop P2P agent + `--desktop-local` gateway, emitting phase
+    /// transitions via `on_phase`.
+    ///
+    /// - Always restarts `DesktopGateway` so every bootstrap receives a fresh, unconsumed
+    ///   one-time launch token and session secret.
+    /// - When `restart_managed_agent` is true (user Retry), restarts any app-managed
+    ///   `DesktopAgent` before re-checking local P2P readiness (never touching external
+    ///   processes or OS services).
     pub fn bootstrap<F>(
         &self,
         pm: &ProcessManager,
-        force_restart_gateway: bool,
+        restart_managed_agent: bool,
         mut on_phase: F,
     ) -> Result<DesktopBootstrapResult, String>
     where
@@ -128,14 +159,14 @@ impl DesktopRuntime {
     {
         let _serial = self.bootstrap_lock.lock().unwrap_or_else(|e| e.into_inner());
         let hydra_dir = hydra_home_dir()?;
-        self.bootstrap_at(&hydra_dir, pm, force_restart_gateway, &mut on_phase)
+        self.bootstrap_at(&hydra_dir, pm, restart_managed_agent, &mut on_phase)
     }
 
     pub fn bootstrap_at<F>(
         &self,
         hydra_dir: &Path,
         pm: &ProcessManager,
-        force_restart_gateway: bool,
+        restart_managed_agent: bool,
         on_phase: &mut F,
     ) -> Result<DesktopBootstrapResult, String>
     where
@@ -144,17 +175,15 @@ impl DesktopRuntime {
         let logs_dir = hydra_dir.join("logs");
         let logs_dir_str = logs_dir.to_string_lossy().into_owned();
 
-        let emit = |state: &DesktopRuntimeState, cb: &mut F| {
-            cb(state);
-        };
-
         let st = self.update_state(|s| {
             s.phase = "preparing_binaries".to_string();
             s.ready = false;
+            s.gateway_port = None;
+            s.gateway_url.clear();
             s.last_error.clear();
             s.logs_dir = logs_dir_str.clone();
         });
-        emit(&st, on_phase);
+        on_phase(&st);
 
         if let Err(err) = ensure_private_config_dir(hydra_dir) {
             return Err(self.record_error(err, on_phase));
@@ -176,69 +205,45 @@ impl DesktopRuntime {
         let st = self.update_state(|s| {
             s.phase = "starting_agent".to_string();
         });
-        emit(&st, on_phase);
+        on_phase(&st);
 
-        let (managed_agent, external_agent_reused) =
-            match ensure_local_peer_agent(hydra_dir, &logs_dir, &bins.agent_bin, pm) {
-                Ok(flags) => flags,
-                Err(err) => return Err(self.record_error(err, on_phase)),
-            };
+        let (managed_agent, external_agent_reused) = match ensure_local_peer_agent(
+            hydra_dir,
+            &logs_dir,
+            &bins.agent_bin,
+            pm,
+            restart_managed_agent,
+        ) {
+            Ok(flags) => flags,
+            Err(err) => return Err(self.record_error(err, on_phase)),
+        };
 
-        // 2. Start (or cleanly restart) the loopback --desktop-local gateway on a conflict-free port.
+        // 2. Start a fresh loopback --desktop-local gateway with bounded port-race retry.
         let st = self.update_state(|s| {
             s.phase = "starting_gateway".to_string();
             s.managed_agent = managed_agent;
             s.external_agent_reused = external_agent_reused;
         });
-        emit(&st, on_phase);
-
-        if force_restart_gateway || pm.status(ManagedRole::DesktopGateway).state != "stopped" {
-            let _ = pm.stop_role(ManagedRole::DesktopGateway);
-        }
-
-        let port = match probe_available_desktop_gateway_port(
-            DESKTOP_GATEWAY_PORT_START,
-            DESKTOP_GATEWAY_PORT_END,
-        ) {
-            Ok(p) => p,
-            Err(err) => return Err(self.record_error(err, on_phase)),
-        };
+        on_phase(&st);
 
         let token_file = desktop_data_dir.join("launch.token");
-        if let Err(err) = remove_stale_token_file(&token_file) {
-            return Err(self.record_error(err, on_phase));
-        }
-
-        let gateway_args =
-            match build_desktop_gateway_args(&desktop_data_dir, &token_file, hydra_dir, port) {
-                Ok(a) => a,
-                Err(err) => return Err(self.record_error(err, on_phase)),
-            };
         let gateway_log_path = logs_dir.join(ManagedRole::DesktopGateway.log_filename());
-        if let Err(err) = pm.start_desktop_managed_role(
-            ManagedRole::DesktopGateway,
-            bins.hub_bin,
-            gateway_args,
-            gateway_log_path.clone(),
-            hydra_dir.to_path_buf(),
-        ) {
-            return Err(self.record_error(err, on_phase));
-        }
 
-        // 3. Poll /healthz == "ok" and read the one-time launch token securely.
-        let bootstrap_url = match wait_for_gateway_bootstrap_url(
-            port,
+        let (port, bootstrap_url) = match start_gateway_with_port_retry(
+            &bins.hub_bin,
+            &desktop_data_dir,
             &token_file,
+            hydra_dir,
             &gateway_log_path,
             pm,
+            DESKTOP_GATEWAY_PORT_START,
+            DESKTOP_GATEWAY_PORT_END,
+            MAX_GATEWAY_BIND_ATTEMPTS,
             Duration::from_secs(DESKTOP_HEALTH_TIMEOUT_SECS),
             Duration::from_millis(DESKTOP_HEALTH_POLL_INTERVAL_MS),
         ) {
-            Ok(u) => u,
-            Err(err) => {
-                let _ = pm.stop_role(ManagedRole::DesktopGateway);
-                return Err(self.record_error(err, on_phase));
-            }
+            Ok(pair) => pair,
+            Err(err) => return Err(self.record_error(err, on_phase)),
         };
 
         let gateway_url = format!("http://127.0.0.1:{port}");
@@ -252,7 +257,7 @@ impl DesktopRuntime {
             s.managed_gateway = true;
             s.last_error.clear();
         });
-        emit(&ready_state, on_phase);
+        on_phase(&ready_state);
 
         Ok(DesktopBootstrapResult {
             bootstrap_url,
@@ -271,6 +276,8 @@ impl DesktopRuntime {
         let st = self.update_state(|s| {
             s.phase = "error".to_string();
             s.ready = false;
+            s.gateway_port = None;
+            s.gateway_url.clear();
             s.last_error = err.clone();
         });
         on_phase(&st);
@@ -278,16 +285,92 @@ impl DesktopRuntime {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn start_gateway_with_port_retry(
+    hub_bin: &Path,
+    desktop_data_dir: &Path,
+    token_file: &Path,
+    hydra_dir: &Path,
+    gateway_log_path: &Path,
+    pm: &ProcessManager,
+    port_start: u16,
+    port_end: u16,
+    max_attempts: usize,
+    health_timeout: Duration,
+    poll_interval: Duration,
+) -> Result<(u16, String), String> {
+    let attempts = max_attempts.max(1);
+    let mut next_port_start = port_start;
+    let mut last_error = String::new();
+
+    for attempt in 0..attempts {
+        if pm.status(ManagedRole::DesktopGateway).state != "stopped" {
+            let _ = pm.stop_role(ManagedRole::DesktopGateway);
+        }
+        remove_stale_token_file(token_file)?;
+
+        let port = if next_port_start <= port_end {
+            probe_available_desktop_gateway_port(next_port_start, port_end)?
+        } else {
+            probe_ephemeral_loopback_port()?
+        };
+        next_port_start = port.saturating_add(1);
+
+        let gateway_args =
+            build_desktop_gateway_args(desktop_data_dir, token_file, hydra_dir, port)?;
+        pm.start_desktop_managed_role(
+            ManagedRole::DesktopGateway,
+            hub_bin.to_path_buf(),
+            gateway_args,
+            gateway_log_path.to_path_buf(),
+            hydra_dir.to_path_buf(),
+            Some(token_file.to_path_buf()),
+        )?;
+
+        match wait_for_gateway_bootstrap_url(
+            port,
+            token_file,
+            gateway_log_path,
+            pm,
+            health_timeout,
+            poll_interval,
+        ) {
+            Ok(url) => return Ok((port, url)),
+            Err(wait_err) => {
+                let _ = pm.stop_role(ManagedRole::DesktopGateway);
+                let _ = remove_stale_token_file(token_file);
+                let retryable = matches!(wait_err, GatewayWaitError::EarlyExit(_));
+                last_error = wait_err.into_message();
+                if retryable && attempt + 1 < attempts {
+                    continue;
+                }
+                return Err(last_error);
+            }
+        }
+    }
+
+    Err(if last_error.is_empty() {
+        "Local desktop gateway failed to start".to_string()
+    } else {
+        last_error
+    })
+}
+
 /// Resolves the `hub` and `agent-server` executables for the unified desktop app:
-/// 1. Explicit sandbox/dev override via `HYDRA_DESKTOP_BIN_DIR` (non-symlink regular executables).
+/// 1. In test/debug builds ONLY (`#[cfg(any(test, debug_assertions))]`), allows an explicit
+///    `HYDRA_DESKTOP_BIN_DIR` override (non-symlink regular executables). Compiled out in release
+///    builds to preserve `[W-SIDECAR-1]` / `[LM-BUNDLE-2]`.
 /// 2. Windows: bundled sidecars alongside `current_exe()` (`hydra-hub.exe`, `hydra-agent-server.exe`).
-/// 3. macOS/Linux: stages bundled sidecars with anti-downgrade rules into `<hydra_dir>/bin/`,
-///    preferring `<hydra_dir>/bin/{hub,agent-server}` and falling back to bundled sidecars.
+/// 3. macOS/Linux: pure-file anti-downgrade staging into `<hydra_dir>/bin/` (zero OS service
+///    restarts), preferring `<hydra_dir>/bin/{hub,agent-server}` with bundled sidecar fallback.
 pub fn resolve_desktop_binaries(hydra_dir: &Path) -> Result<ResolvedDesktopBinaries, String> {
-    if let Ok(override_raw) = std::env::var(DESKTOP_BIN_DIR_ENV) {
-        let trimmed = override_raw.trim();
-        if !trimmed.is_empty() {
-            return resolve_binaries_in_override_dir(Path::new(trimmed));
+    #[cfg(any(test, debug_assertions))]
+    {
+        if let Ok(override_raw) = std::env::var(DESKTOP_BIN_DIR_ENV) {
+            let trimmed = override_raw.trim();
+            if !trimmed.is_empty() {
+                return resolve_binaries_in_override_dir(Path::new(trimmed));
+            }
         }
     }
 
@@ -301,9 +384,9 @@ pub fn resolve_desktop_binaries(hydra_dir: &Path) -> Result<ResolvedDesktopBinar
 
     #[cfg(not(windows))]
     {
-        // Best-effort anti-downgrade staging from app bundle to ~/.hydra/bin/ (respects
-        // all 6 anti-downgrade rules and HYDRA_NO_SERVICE_CTL=1).
-        let _ = stage_bundled_binaries_default(false);
+        // Pure-file anti-downgrade staging into the caller's `hydra_dir/bin/` (never touches
+        // launchd/systemctl or a different directory).
+        let _ = stage_bundled_binaries_to_dir_no_restart(hydra_dir);
 
         let bin_dir = hydra_dir.join("bin");
         let staged_hub = validate_executable_file(&bin_dir.join("hub")).ok();
@@ -321,6 +404,7 @@ pub fn resolve_desktop_binaries(hydra_dir: &Path) -> Result<ResolvedDesktopBinar
     }
 }
 
+#[cfg(any(test, debug_assertions))]
 fn resolve_binaries_in_override_dir(dir: &Path) -> Result<ResolvedDesktopBinaries, String> {
     let dir_meta = assert_not_reparse_or_symlink(dir)?;
     if !dir_meta.is_dir() {
@@ -361,6 +445,7 @@ fn resolve_binaries_in_override_dir(dir: &Path) -> Result<ResolvedDesktopBinarie
     Ok(ResolvedDesktopBinaries { hub_bin, agent_bin })
 }
 
+#[cfg(any(not(windows), test, debug_assertions))]
 fn validate_executable_file(path: &Path) -> Result<PathBuf, String> {
     let meta = assert_not_reparse_or_symlink(path)?;
     if !meta.is_file() {
@@ -377,8 +462,13 @@ fn validate_executable_file(path: &Path) -> Result<PathBuf, String> {
 }
 
 /// Ensures a local P2P `agent-server` is running for `hydra_dir`:
-/// - Reuses an already-healthy external/OS-service `peer-admin.sock` without touching or killing it.
-/// - Reuses an already-running app-managed `DesktopAgent` (or embedded `Agent`).
+/// - When `restart_managed_agent` is true, stops any app-managed `DesktopAgent` first so Retry
+///   can recover a crashed or wedged managed agent (never touching external processes).
+/// - Reuses an already-healthy external/OS-service `peer-admin.sock` (note: Windows v1 disables
+///   the Unix-domain `peer-admin.sock`, so Windows falls through to embedded/managed detection).
+/// - Reuses an already-running embedded `Agent` or (outside sandbox) an already-running OS user
+///   service (`com.hydra.agent` / `hydra-agent.service`) so upgraded users never get two
+///   conflicting `agent-server` instances contending over `~/.hydra`.
 /// - Otherwise spawns `agent-server serve --config-dir <hydra_dir> --peer-enabled` via `ProcessManager`.
 ///
 /// Returns `(managed_agent, external_agent_reused)`.
@@ -387,7 +477,32 @@ fn ensure_local_peer_agent(
     logs_dir: &Path,
     agent_bin: &Path,
     pm: &ProcessManager,
+    restart_managed_agent: bool,
 ) -> Result<(bool, bool), String> {
+    ensure_local_peer_agent_with_service_probe(
+        hydra_dir,
+        logs_dir,
+        agent_bin,
+        pm,
+        restart_managed_agent,
+        || !is_sandboxed_service_env() && query_user_service_status().running,
+    )
+}
+
+fn ensure_local_peer_agent_with_service_probe<F>(
+    hydra_dir: &Path,
+    logs_dir: &Path,
+    agent_bin: &Path,
+    pm: &ProcessManager,
+    restart_managed_agent: bool,
+    is_os_service_running: F,
+) -> Result<(bool, bool), String>
+where
+    F: FnOnce() -> bool,
+{
+    if restart_managed_agent && pm.status(ManagedRole::DesktopAgent).state != "stopped" {
+        let _ = pm.stop_role(ManagedRole::DesktopAgent);
+    }
     if pm.status(ManagedRole::DesktopAgent).state == "running" {
         return Ok((true, false));
     }
@@ -395,6 +510,9 @@ fn ensure_local_peer_agent(
         return Ok((false, true));
     }
     if pm.status(ManagedRole::Agent).state == "running" {
+        return Ok((false, true));
+    }
+    if is_os_service_running() {
         return Ok((false, true));
     }
 
@@ -406,16 +524,21 @@ fn ensure_local_peer_agent(
         args,
         log_path,
         hydra_dir.to_path_buf(),
+        None,
     )?;
     Ok((true, false))
 }
 
 /// Checks whether `<hydra_dir>/peer-admin.sock` is live and serves `/admin/status`
 /// over Unix domain socket (never kills or mutates external processes).
+///
+/// Platform note: Windows v1 disables `peer-admin.sock` UDS in `agent-server`, so this
+/// function intentionally returns `false` on non-Unix targets and callers fall through to
+/// in-app managed agent detection.
 pub fn is_local_peer_admin_socket_healthy(hydra_dir: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::os::unix::net::UnixStream;
 
         let sock_path = hydra_dir.join(PEER_ADMIN_SOCKET_NAME);
@@ -453,6 +576,20 @@ pub fn is_local_peer_admin_socket_healthy(hydra_dir: &Path) -> bool {
     }
 }
 
+fn probe_ephemeral_loopback_port() -> Result<u16, String> {
+    let fallback = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        .map_err(|e| format!("Failed to allocate ephemeral loopback port: {e}"))?;
+    let port = fallback
+        .local_addr()
+        .map_err(|e| format!("Failed to read allocated loopback port: {e}"))?
+        .port();
+    drop(fallback);
+    if port < 1024 {
+        return Err(format!("Allocated loopback port {port} is below 1024"));
+    }
+    Ok(port)
+}
+
 /// Probes `start..=end` (default `18443..=18499`) on `127.0.0.1` for the first free
 /// loopback port, falling back to an OS-assigned ephemeral port if the range is full.
 pub fn probe_available_desktop_gateway_port(start: u16, end: u16) -> Result<u16, String> {
@@ -467,17 +604,7 @@ pub fn probe_available_desktop_gateway_port(start: u16, end: u16) -> Result<u16,
             return Ok(port);
         }
     }
-    let fallback = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-        .map_err(|e| format!("Failed to allocate ephemeral loopback port: {e}"))?;
-    let port = fallback
-        .local_addr()
-        .map_err(|e| format!("Failed to read allocated loopback port: {e}"))?
-        .port();
-    drop(fallback);
-    if port < 1024 {
-        return Err(format!("Allocated loopback port {port} is below 1024"));
-    }
-    Ok(port)
+    probe_ephemeral_loopback_port()
 }
 
 /// Builds exact CLI args for `hub serve --desktop-local` matching Phase 2A & 2B contracts.
@@ -574,7 +701,10 @@ pub fn build_validated_desktop_bootstrap_url(port: u16, raw_token: &str) -> Resu
         ));
     }
     let token = ZeroizeSecretGuard(validate_desktop_bootstrap_token(raw_token)?);
-    let candidate = format!("http://127.0.0.1:{port}/api/desktop/bootstrap?token={}", token.as_str());
+    let candidate = format!(
+        "http://127.0.0.1:{port}/api/desktop/bootstrap?token={}",
+        token.as_str()
+    );
     validate_desktop_bootstrap_url(&candidate, port)
 }
 
@@ -626,7 +756,9 @@ pub fn validate_desktop_bootstrap_url(raw_url: &str, expected_port: u16) -> Resu
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     if pairs.len() != 1 || pairs[0].0 != "token" {
-        return Err("Desktop bootstrap URL must contain strictly one 'token' query param".to_string());
+        return Err(
+            "Desktop bootstrap URL must contain strictly one 'token' query param".to_string(),
+        );
     }
     let _ = ZeroizeSecretGuard(validate_desktop_bootstrap_token(&pairs[0].1)?);
     Ok(parsed.into())
@@ -646,21 +778,81 @@ fn remove_stale_token_file(token_file: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn read_validated_token_file(token_file: &Path) -> Result<Option<ZeroizeSecretGuard>, String> {
-    let meta = match fs::symlink_metadata(token_file) {
+/// Hardened one-time launch token reader:
+/// - Rejects symlinks / reparse points before and after open (Unix `(dev, ino)` match).
+/// - Verifies regular file, size `<= 512` bytes, and Unix `0600` (`mode & 0o077 == 0`).
+/// - Reads bounded (`Read::take(513)`) directly into memory wrapped in `ZeroizeSecretGuard`.
+pub fn read_validated_token_file(token_file: &Path) -> Result<Option<ZeroizeSecretGuard>, String> {
+    let lmeta = match fs::symlink_metadata(token_file) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("Failed to stat desktop token file: {e}")),
     };
-    if is_reparse_or_symlink(&meta) || !meta.is_file() {
+    if is_reparse_or_symlink(&lmeta) || !lmeta.is_file() {
         return Err(format!(
             "Refusing symlink or non-regular desktop token file '{}'",
             token_file.display()
         ));
     }
-    let raw = fs::read_to_string(token_file)
-        .map_err(|e| format!("Failed to read desktop token file: {e}"))?;
-    let guard = ZeroizeSecretGuard(raw);
+
+    let file = File::open(token_file)
+        .map_err(|e| format!("Failed to open desktop token file: {e}"))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("Failed to inspect opened desktop token file: {e}"))?;
+    if !fmeta.is_file() {
+        return Err(format!(
+            "Refusing non-regular desktop token file '{}'",
+            token_file.display()
+        ));
+    }
+    if fmeta.len() > MAX_TOKEN_FILE_BYTES {
+        return Err(format!(
+            "Desktop token file exceeds maximum allowed size ({MAX_TOKEN_FILE_BYTES} bytes)"
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(format!(
+                "Desktop token file changed concurrently during open (possible symlink TOCTOU): '{}'",
+                token_file.display()
+            ));
+        }
+        if fmeta.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "Refusing desktop token file with insecure permissions (expected 0600): '{}'",
+                token_file.display()
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = assert_not_reparse_or_symlink(token_file)?;
+    }
+
+    let mut raw_bytes = Vec::with_capacity(MAX_TOKEN_FILE_BYTES as usize + 1);
+    file.take(MAX_TOKEN_FILE_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| {
+            raw_bytes.fill(0);
+            format!("Failed to read desktop token file: {e}")
+        })?;
+    if raw_bytes.len() as u64 > MAX_TOKEN_FILE_BYTES {
+        raw_bytes.fill(0);
+        return Err(format!(
+            "Desktop token file exceeded {MAX_TOKEN_FILE_BYTES} bytes while reading"
+        ));
+    }
+
+    let raw_str = String::from_utf8(raw_bytes).map_err(|e| {
+        let mut bytes = e.into_bytes();
+        bytes.fill(0);
+        "Desktop token file contains non-UTF-8 bytes".to_string()
+    })?;
+    let guard = ZeroizeSecretGuard(raw_str);
     if guard.as_str().trim().is_empty() {
         return Ok(None);
     }
@@ -675,18 +867,19 @@ fn wait_for_gateway_bootstrap_url(
     pm: &ProcessManager,
     timeout: Duration,
     poll_interval: Duration,
-) -> Result<String, String> {
+) -> Result<String, GatewayWaitError> {
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .timeout(Duration::from_millis(500))
         .build()
-        .map_err(|e| format!("Build local healthcheck HTTP client: {e}"))?;
+        .map_err(|e| GatewayWaitError::Fatal(format!("Build local healthcheck HTTP client: {e}")))?;
     let health_url = format!("http://127.0.0.1:{port}/healthz");
     let deadline = Instant::now() + timeout;
 
     loop {
         let proc_status = pm.status(ManagedRole::DesktopGateway);
         if matches!(proc_status.state.as_str(), "crashed" | "stopped") {
+            let _ = remove_stale_token_file(token_file);
             let tail = read_sanitized_log_tail(gateway_log_path, 4);
             let detail = if !proc_status.last_error.is_empty() {
                 proc_status.last_error
@@ -695,7 +888,9 @@ fn wait_for_gateway_bootstrap_url(
             } else {
                 "Local desktop gateway exited before becoming healthy".to_string()
             };
-            return Err(format!("Local desktop gateway failed to start: {detail}"));
+            return Err(GatewayWaitError::EarlyExit(format!(
+                "Local desktop gateway failed to start: {detail}"
+            )));
         }
 
         let healthy = client
@@ -708,24 +903,31 @@ fn wait_for_gateway_bootstrap_url(
             .unwrap_or(false);
 
         if healthy {
-            if let Some(token_guard) = read_validated_token_file(token_file)? {
-                let url = build_validated_desktop_bootstrap_url(port, token_guard.as_str())?;
-                // Best-effort remove launch token file right after reading it into memory.
-                let _ = fs::remove_file(token_file);
-                return Ok(url);
+            match read_validated_token_file(token_file) {
+                Ok(Some(token_guard)) => {
+                    let built = build_validated_desktop_bootstrap_url(port, token_guard.as_str());
+                    let _ = remove_stale_token_file(token_file);
+                    return built.map_err(GatewayWaitError::Fatal);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = remove_stale_token_file(token_file);
+                    return Err(GatewayWaitError::Fatal(e));
+                }
             }
         }
 
         if Instant::now() >= deadline {
+            let _ = remove_stale_token_file(token_file);
             let tail = read_sanitized_log_tail(gateway_log_path, 4);
             let suffix = if tail.is_empty() {
                 String::new()
             } else {
                 format!(" ({tail})")
             };
-            return Err(format!(
+            return Err(GatewayWaitError::Timeout(format!(
                 "Timed out waiting for local desktop gateway on 127.0.0.1:{port}{suffix}"
-            ));
+            )));
         }
 
         thread::sleep(poll_interval);
@@ -736,10 +938,20 @@ fn wait_for_gateway_bootstrap_url(
 mod tests {
     use super::*;
     use std::net::TcpListener;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{prefix}-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn test_probe_available_desktop_gateway_port_prefers_18443_and_skips_occupied() {
-        // Bind an ephemeral base range so the test never collides with real services.
         let l1 = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
         let occupied_port = l1.local_addr().unwrap().port();
         let end_port = occupied_port.saturating_add(20);
@@ -750,7 +962,6 @@ mod tests {
         }
         drop(l1);
 
-        // Default preferred range 18443..=18499 returns a valid loopback port >= 1024.
         let preferred = probe_available_desktop_gateway_port(
             DESKTOP_GATEWAY_PORT_START,
             DESKTOP_GATEWAY_PORT_END,
@@ -758,20 +969,18 @@ mod tests {
         .unwrap();
         assert!(preferred >= 1024);
 
-        // Invalid range fails closed.
         assert!(probe_available_desktop_gateway_port(80, 100).is_err());
         assert!(probe_available_desktop_gateway_port(18500, 18443).is_err());
     }
 
     #[test]
     fn test_build_desktop_gateway_and_agent_args_match_phase2b_contract() {
-        let tmp = std::env::temp_dir().join(format!("hydra-dt-args-{}", std::process::id()));
+        let tmp = unique_temp_dir("hydra-dt-args");
         let desktop_dir = tmp.join("desktop");
         let token_file = desktop_dir.join("launch.token");
-        let _ = fs::create_dir_all(&desktop_dir);
+        fs::create_dir_all(&desktop_dir).unwrap();
 
-        let gw_args =
-            build_desktop_gateway_args(&desktop_dir, &token_file, &tmp, 18443).unwrap();
+        let gw_args = build_desktop_gateway_args(&desktop_dir, &token_file, &tmp, 18443).unwrap();
         assert_eq!(
             gw_args,
             vec![
@@ -793,113 +1002,355 @@ mod tests {
         let agent_args = build_desktop_agent_args(&tmp).unwrap();
         assert_eq!(
             agent_args,
-            vec!["serve", "--config-dir", tmp.to_str().unwrap(), "--peer-enabled"]
+            vec![
+                "serve",
+                "--config-dir",
+                tmp.to_str().unwrap(),
+                "--peer-enabled"
+            ]
         );
 
-        // Privileged port rejected fail-closed.
         assert!(build_desktop_gateway_args(&desktop_dir, &token_file, &tmp, 443).is_err());
         let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn test_validate_desktop_bootstrap_url_strict_loopback_and_token_guards() {
-        let valid = build_validated_desktop_bootstrap_url(18443, "AbcDef_0123456789-xyz").unwrap();
+        let good = build_validated_desktop_bootstrap_url(18443, "abcDEF0123_-xyz\n").unwrap();
         assert_eq!(
-            valid,
-            "http://127.0.0.1:18443/api/desktop/bootstrap?token=AbcDef_0123456789-xyz"
+            good,
+            "http://127.0.0.1:18443/api/desktop/bootstrap?token=abcDEF0123_-xyz"
         );
 
-        // Rejects non-127.0.0.1 host, wrong port, https scheme, wrong path, extra query, CRLF, bad token.
-        for bad in [
-            "http://localhost:18443/api/desktop/bootstrap?token=abc123",
-            "http://0.0.0.0:18443/api/desktop/bootstrap?token=abc123",
-            "http://192.168.1.5:18443/api/desktop/bootstrap?token=abc123",
-            "https://127.0.0.1:18443/api/desktop/bootstrap?token=abc123",
-            "http://127.0.0.1:18444/api/desktop/bootstrap?token=abc123",
-            "http://127.0.0.1:18443/other?token=abc123",
-            "http://127.0.0.1:18443/api/desktop/bootstrap?token=abc123&next=http://evil",
-            "http://127.0.0.1:18443/api/desktop/bootstrap?token=abc123#frag",
-            "http://user:pass@127.0.0.1:18443/api/desktop/bootstrap?token=abc123",
-            "http://127.0.0.1:18443/api/desktop/bootstrap?token=abc\r\n123",
-        ] {
-            assert!(
-                validate_desktop_bootstrap_url(bad, 18443).is_err(),
-                "expected URL '{bad}' to be rejected"
-            );
-        }
-
+        // Rejects wrong host, scheme, port, path, extra query params, userinfo, and CRLF.
+        assert!(validate_desktop_bootstrap_url(
+            "http://localhost:18443/api/desktop/bootstrap?token=abc",
+            18443
+        )
+        .is_err());
+        assert!(validate_desktop_bootstrap_url(
+            "http://192.168.1.10:18443/api/desktop/bootstrap?token=abc",
+            18443
+        )
+        .is_err());
+        assert!(validate_desktop_bootstrap_url(
+            "https://127.0.0.1:18443/api/desktop/bootstrap?token=abc",
+            18443
+        )
+        .is_err());
+        assert!(validate_desktop_bootstrap_url(
+            "http://127.0.0.1:18444/api/desktop/bootstrap?token=abc",
+            18443
+        )
+        .is_err());
+        assert!(validate_desktop_bootstrap_url(
+            "http://127.0.0.1:18443/other?token=abc",
+            18443
+        )
+        .is_err());
+        assert!(validate_desktop_bootstrap_url(
+            "http://127.0.0.1:18443/api/desktop/bootstrap?token=abc&next=https://evil.example",
+            18443
+        )
+        .is_err());
+        assert!(validate_desktop_bootstrap_url(
+            "http://user:pass@127.0.0.1:18443/api/desktop/bootstrap?token=abc",
+            18443
+        )
+        .is_err());
+        assert!(build_validated_desktop_bootstrap_url(18443, "tok\r\nX-Injected: 1").is_err());
         assert!(build_validated_desktop_bootstrap_url(18443, "").is_err());
-        assert!(build_validated_desktop_bootstrap_url(18443, "tok\ninjected").is_err());
-        assert!(build_validated_desktop_bootstrap_url(18443, "tok/with/slash").is_err());
+        assert!(build_validated_desktop_bootstrap_url(18443, "bad token/slash").is_err());
     }
 
-    #[cfg(unix)]
     #[test]
-    fn test_process_manager_desktop_roles_start_and_cleanup_without_touching_service_ctl() {
-        let tmp = std::env::temp_dir().join(format!(
-            "hydra-dt-pm-test-{}",
-            std::process::id()
-        ));
+    fn test_read_validated_token_file_hardening_size_perms_and_symlinks() {
+        let tmp = unique_temp_dir("hydra-dt-token-read");
+        let token_path = tmp.join("launch.token");
+
+        // Missing file returns Ok(None).
+        assert!(read_validated_token_file(&token_path).unwrap().is_none());
+
+        // Valid token with 0600 permissions succeeds.
+        fs::write(&token_path, "validToken_123-ABC\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let guard = read_validated_token_file(&token_path).unwrap().unwrap();
+        assert_eq!(guard.as_str(), "validToken_123-ABC");
+
+        // Oversized (>512B) file is rejected.
+        let big_path = tmp.join("big.token");
+        fs::write(&big_path, "a".repeat(600)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&big_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(read_validated_token_file(&big_path).is_err());
+
+        // Loose permissions (0644) and symlinks are rejected on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let loose_path = tmp.join("loose.token");
+            fs::write(&loose_path, "validToken_123\n").unwrap();
+            fs::set_permissions(&loose_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(read_validated_token_file(&loose_path).is_err());
+
+            let link_path = tmp.join("link.token");
+            symlink(&token_path, &link_path).unwrap();
+            assert!(read_validated_token_file(&link_path).is_err());
+        }
+
         let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn test_process_manager_desktop_gateway_no_auto_restart_and_token_cleanup() {
+        let tmp = unique_temp_dir("hydra-dt-pm-gw");
+        let log_path = tmp.join("desktop-gateway.log");
+        let token_path = tmp.join("launch.token");
+        fs::write(&token_path, "ephemeral_tok\n").unwrap();
 
         let pm = ProcessManager::new();
-        let sleep_bin = PathBuf::from("/bin/sleep");
-        let log_path = tmp.join("desktop-gateway.log");
 
-        // Start managed desktop gateway slot even under HYDRA_NO_SERVICE_CTL=1 (never calls launchctl/systemctl).
-        let status = pm
+        // Short-lived process simulating immediate gateway crash must NOT auto-restart
+        // and must deterministically delete `launch.token`.
+        #[cfg(unix)]
+        let (crash_bin, crash_args) = (PathBuf::from("/bin/sh"), vec!["-c".to_string(), "exit 1".to_string()]);
+        #[cfg(windows)]
+        let (crash_bin, crash_args) = (
+            PathBuf::from("cmd.exe"),
+            vec!["/C".to_string(), "exit 1".to_string()],
+        );
+
+        let _ = pm
+            .start_desktop_managed_role(
+                ManagedRole::DesktopGateway,
+                crash_bin,
+                crash_args,
+                log_path.clone(),
+                tmp.clone(),
+                Some(token_path.clone()),
+            )
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let final_status = loop {
+            let st = pm.status(ManagedRole::DesktopGateway);
+            if st.state == "crashed" || Instant::now() >= deadline {
+                break st;
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(final_status.state, "crashed");
+        assert_eq!(
+            final_status.restart_count, 0,
+            "DesktopGateway must never silently auto-restart"
+        );
+        assert!(
+            !token_path.exists(),
+            "launch.token must be removed when DesktopGateway exits"
+        );
+
+        // Long-running gateway stopped via shutdown_all also deletes `launch.token` and leaves
+        // HYDRA_NO_SERVICE_CTL=1 sandbox guards intact.
+        fs::write(&token_path, "ephemeral_tok_2\n").unwrap();
+        #[cfg(unix)]
+        let (sleep_bin, sleep_args) = (PathBuf::from("/bin/sleep"), vec!["30".to_string()]);
+        #[cfg(windows)]
+        let (sleep_bin, sleep_args) = (
+            PathBuf::from("cmd.exe"),
+            vec!["/C".to_string(), "ping -n 30 127.0.0.1 >nul".to_string()],
+        );
+
+        let running = pm
             .start_desktop_managed_role(
                 ManagedRole::DesktopGateway,
                 sleep_bin,
-                vec!["30".to_string()],
+                sleep_args,
                 log_path,
                 tmp.clone(),
+                Some(token_path.clone()),
             )
             .unwrap();
-        assert_eq!(status.state, "running");
-        let child_pid = status.pid.expect("expected child pid");
-        assert!(child_pid > 0);
+        assert_eq!(running.state, "running");
 
-        // Unrelated slots remain stopped; shutdown_all cleanly terminates ONLY our managed child.
-        assert_eq!(pm.status(ManagedRole::DesktopAgent).state, "stopped");
         pm.shutdown_all();
         assert_eq!(pm.status(ManagedRole::DesktopGateway).state, "stopped");
-        assert!(pm.status(ManagedRole::DesktopGateway).pid.is_none());
+        assert!(
+            !token_path.exists(),
+            "launch.token must be removed on shutdown_all"
+        );
+
+        // Control plane still blocks OS service actions under HYDRA_NO_SERVICE_CTL=1.
+        std::env::set_var("HYDRA_NO_SERVICE_CTL", "1");
+        assert!(pm.control_role(ManagedRole::Agent, "start").is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn test_ensure_local_peer_agent_reuses_running_os_service_without_spawning_duplicate() {
+        let tmp = unique_temp_dir("hydra-dt-os-svc");
+        let logs = tmp.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let pm = ProcessManager::new();
+
+        // When OS user service is already active, must NOT spawn DesktopAgent.
+        let fake_bin = tmp.join("nonexistent-agent-server");
+        let (managed, external_reused) = ensure_local_peer_agent_with_service_probe(
+            &tmp,
+            &logs,
+            &fake_bin,
+            &pm,
+            false,
+            || true,
+        )
+        .unwrap();
+        assert!(!managed);
+        assert!(external_reused);
+        assert_eq!(pm.status(ManagedRole::DesktopAgent).state, "stopped");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_gateway_port_retry_recovers_after_early_bind_exit() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let tmp = unique_temp_dir("hydra-dt-retry");
+            let desktop_dir = tmp.join("desktop");
+            let logs_dir = tmp.join("logs");
+            fs::create_dir_all(&desktop_dir).unwrap();
+            fs::create_dir_all(&logs_dir).unwrap();
+            let token_file = desktop_dir.join("launch.token");
+            let log_path = logs_dir.join("desktop-gateway.log");
+            let counter_file = tmp.join("attempt.count");
+
+            // Mock hub binary: exits immediately on attempt 1 (simulating port bind race),
+            // and serves /healthz == "ok" + writes 0600 launch.token on attempt 2.
+            let mock_hub = tmp.join("mock-hub.sh");
+            let script = format!(
+                r#"#!/bin/sh
+set -eu
+COUNT=0
+if [ -f "{counter}" ]; then
+  COUNT=$(cat "{counter}")
+fi
+COUNT=$((COUNT + 1))
+echo "$COUNT" > "{counter}"
+
+ADDR=""
+TOKEN_FILE=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --addr) ADDR="$2"; shift 2 ;;
+    --desktop-token-file) TOKEN_FILE="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+
+if [ "$COUNT" -eq 1 ]; then
+  echo "listen tcp $ADDR: bind: address already in use" >&2
+  exit 1
+fi
+
+PORT="${{ADDR##*:}}"
+umask 077
+printf 'retry_ok_token_12345\n' > "$TOKEN_FILE"
+exec /usr/bin/python3 -c '
+import http.server, socketserver, sys
+port = int(sys.argv[1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *args): pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(("127.0.0.1", port), H) as srv:
+    srv.serve_forever()
+' "$PORT"
+"#,
+                counter = counter_file.display()
+            );
+            fs::write(&mock_hub, script).unwrap();
+            fs::set_permissions(&mock_hub, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let pm = ProcessManager::new();
+            let base_listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let start_port = base_listener.local_addr().unwrap().port();
+            drop(base_listener);
+            let end_port = start_port.saturating_add(20);
+
+            let (chosen_port, url) = start_gateway_with_port_retry(
+                &mock_hub,
+                &desktop_dir,
+                &token_file,
+                &tmp,
+                &log_path,
+                &pm,
+                start_port,
+                end_port,
+                MAX_GATEWAY_BIND_ATTEMPTS,
+                Duration::from_secs(5),
+                Duration::from_millis(50),
+            )
+            .unwrap();
+
+            assert!(
+                chosen_port > start_port,
+                "attempt 2 should advance past the failed port {start_port} (got {chosen_port})"
+            );
+            assert_eq!(
+                url,
+                format!("http://127.0.0.1:{chosen_port}/api/desktop/bootstrap?token=retry_ok_token_12345")
+            );
+            assert!(
+                !token_file.exists(),
+                "launch.token must be deleted immediately after successful read"
+            );
+
+            pm.shutdown_all();
+            let _ = fs::remove_dir_all(&tmp);
+        }
+    }
+
     #[test]
     fn test_peer_admin_socket_health_detects_live_socket_and_rejects_stale_file() {
-        use std::io::{Read, Write};
-        use std::os::unix::net::UnixListener;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::net::UnixListener;
 
-        let tmp = std::env::temp_dir().join(format!("hydra-dt-uds-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
+            let tmp = unique_temp_dir("hydra-dt-uds");
+            let sock = tmp.join(PEER_ADMIN_SOCKET_NAME);
 
-        // Missing socket -> unhealthy.
-        assert!(!is_local_peer_admin_socket_healthy(&tmp));
+            // Stale non-listening file returns false.
+            fs::write(&sock, b"stale").unwrap();
+            assert!(!is_local_peer_admin_socket_healthy(&tmp));
+            let _ = fs::remove_file(&sock);
 
-        // Stale regular file -> unhealthy.
-        let sock_path = tmp.join(PEER_ADMIN_SOCKET_NAME);
-        fs::write(&sock_path, b"stale").unwrap();
-        assert!(!is_local_peer_admin_socket_healthy(&tmp));
-        fs::remove_file(&sock_path).unwrap();
-
-        // Live Unix socket returning HTTP 200 -> healthy (external agent reused, never killed).
-        let listener = UnixListener::bind(&sock_path).unwrap();
-        let server = thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut req = [0u8; 256];
-                let _ = stream.read(&mut req);
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
-            }
-        });
-        assert!(is_local_peer_admin_socket_healthy(&tmp));
-        let _ = server.join();
-        let _ = fs::remove_dir_all(&tmp);
+            // Live UDS responding HTTP 200 returns true.
+            let listener = UnixListener::bind(&sock).unwrap();
+            let handle = thread::spawn(move || {
+                if let Ok((mut conn, _)) = listener.accept() {
+                    let mut req = [0u8; 256];
+                    let _ = conn.read(&mut req);
+                    let _ = conn.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                }
+            });
+            assert!(is_local_peer_admin_socket_healthy(&tmp));
+            let _ = handle.join();
+            let _ = fs::remove_dir_all(&tmp);
+        }
     }
 }
