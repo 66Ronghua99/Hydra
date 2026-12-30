@@ -909,6 +909,7 @@ pub fn stage_bundled_binaries_in_with_options(
 }
 
 /// Stages bundled binaries into the caller-specified `hydra_dir` without touching OS services.
+#[cfg(not(windows))]
 pub fn stage_bundled_binaries_to_dir_no_restart(
     hydra_dir: &Path,
 ) -> Result<StageBundledBinariesResult, String> {

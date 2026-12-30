@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+#[cfg(not(windows))]
 use crate::bundled_binaries::stage_bundled_binaries_to_dir_no_restart;
 use crate::config::ensure_private_config_dir;
 use crate::process_manager::{
