@@ -51,6 +51,7 @@ export interface AccountsSettingsSectionProps {
   onRequestUnlock: () => void;
   initialData?: ListCLIAccountsResponse | null;
   initialSubtab?: AccountsSubTab;
+  onSubTabChange?: (tab: AccountsSubTab) => void;
   initialAPIKeys?: MachineAPIKeyItem[] | null;
   initialClaudeProfiles?: ListClaudeProfilesResponse | null;
   compactMobileHeader?: boolean;
@@ -63,6 +64,7 @@ export function AccountsSettingsSection({
   onRequestUnlock,
   initialData = null,
   initialSubtab = "oauth",
+  onSubTabChange,
   initialAPIKeys = null,
   initialClaudeProfiles = null,
   compactMobileHeader = false,
@@ -72,6 +74,13 @@ export function AccountsSettingsSection({
   useEffect(() => {
     setSubTab(initialSubtab);
   }, [initialSubtab]);
+  const selectSubTab = useCallback(
+    (next: AccountsSubTab) => {
+      setSubTab(next);
+      onSubTabChange?.(next);
+    },
+    [onSubTabChange]
+  );
   const [data, setData] = useState<ListCLIAccountsResponse | null>(() =>
     normalizeListAccountsResponse(initialData)
   );
@@ -532,7 +541,7 @@ export function AccountsSettingsSection({
         t,
         subTab,
         compactMobileHeader,
-        onSelectSubTab: setSubTab,
+        onSelectSubTab: selectSubTab,
       })}
 
       {/* Scrollable Body */}

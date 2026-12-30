@@ -24,6 +24,10 @@ import type {
 import { AppearanceSection } from "./AppearanceSection.js";
 import { NotificationsSettingsSection } from "./settings/NotificationsSettingsSection.js";
 import {
+  SettingsMachineSwitcher,
+  resolveSettingsMachineScopedProps,
+} from "./settings/SettingsMachineSwitcher.js";
+import {
   MachineSkillsSection,
   type MachineSkillsSubTab,
 } from "./MachineSkillsSection.js";
@@ -140,6 +144,69 @@ export function SettingsModal({
     initialMachineSubTab
   );
   const [accountsSubtab, setAccountsSubtab] = useState<AccountsSubTab>(initialAccountsSubtab);
+  const [selectedMachineId, setSelectedMachineId] = useState<string | null>(
+    () =>
+      activeMachine?.machine_id ??
+      machines.find((m) => m.online)?.machine_id ??
+      machines[0]?.machine_id ??
+      null
+  );
+  const [skillsNeedsUpdateByMachine, setSkillsNeedsUpdateByMachine] = useState<
+    Record<string, boolean>
+  >(() =>
+    activeMachine ? { [activeMachine.machine_id]: skillsNeedsUpdate } : {}
+  );
+
+  useEffect(() => {
+    if (!activeMachine) return;
+    setSkillsNeedsUpdateByMachine((prev) =>
+      prev[activeMachine.machine_id] === skillsNeedsUpdate
+        ? prev
+        : { ...prev, [activeMachine.machine_id]: skillsNeedsUpdate }
+    );
+  }, [activeMachine, skillsNeedsUpdate]);
+
+  const {
+    effectiveMachine,
+    sectionKey,
+    isUsingParentActiveMachine,
+    scopedInitialSkillsStatus,
+    scopedInitialMachineNetworkConfig,
+    scopedInitialAccountsData,
+  } = resolveSettingsMachineScopedProps({
+    machines,
+    selectedMachineId,
+    activeMachine,
+    initialSkillsStatus,
+    initialMachineNetworkConfig,
+    initialAccountsData,
+  });
+
+  useEffect(() => {
+    const resolvedId = effectiveMachine?.machine_id ?? null;
+    if (resolvedId !== selectedMachineId) {
+      setSelectedMachineId(resolvedId);
+    }
+  }, [effectiveMachine?.machine_id, selectedMachineId]);
+
+  const handleSkillsStatusUpdated = useCallback(
+    (machineId: string, status: MachineSkillsStatusResponse) => {
+      const needsUpdate = status.targets.some(
+        (target) => target.status === "outdated" || target.status === "partial"
+      );
+      setSkillsNeedsUpdateByMachine((prev) =>
+        prev[machineId] === needsUpdate ? prev : { ...prev, [machineId]: needsUpdate }
+      );
+      onSkillsStatusUpdated?.(machineId, status);
+    },
+    [onSkillsStatusUpdated]
+  );
+
+  const isMachineScopedSection =
+    section === "machine_skills" ||
+    section === "accounts" ||
+    section === "system_updates";
+  const showMachineSwitcher = machines.length > 0 && isMachineScopedSection;
 
   const handleOpenAccountsTab = (subtab?: AccountsSubTab) => {
     setAccountsSubtab(subtab ?? "oauth");
@@ -182,7 +249,13 @@ export function SettingsModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
 
-  const showSkillsDot = Boolean(skillsNeedsUpdate && activeMachine?.online);
+  const effectiveSkillsNeedsUpdate = effectiveMachine
+    ? Boolean(
+        skillsNeedsUpdateByMachine[effectiveMachine.machine_id] ??
+          (isUsingParentActiveMachine ? skillsNeedsUpdate : false)
+      )
+    : false;
+  const showSkillsDot = Boolean(effectiveSkillsNeedsUpdate && effectiveMachine?.online);
 
   const navItems: Array<{
     id: SettingsSection;
@@ -219,8 +292,8 @@ export function SettingsModal({
     {
       id: "machine_skills",
       label: t("settings.nav.machineSkills"),
-      summary: activeMachine
-        ? `${activeMachine.name} · ${t("settings.mobileSummary.machineSkills")}`
+      summary: effectiveMachine
+        ? `${effectiveMachine.name} · ${t("settings.mobileSummary.machineSkills")}`
         : t("settings.mobileSummary.machineSkills"),
       icon: <Server className="h-3.5 w-3.5 shrink-0" />,
       hasDot: showSkillsDot,
@@ -228,8 +301,8 @@ export function SettingsModal({
     {
       id: "accounts",
       label: t("settings.nav.accounts"),
-      summary: activeMachine
-        ? `${activeMachine.name} · ${t("settings.mobileSummary.accounts")}`
+      summary: effectiveMachine
+        ? `${effectiveMachine.name} · ${t("settings.mobileSummary.accounts")}`
         : t("settings.mobileSummary.accounts"),
       icon: <KeyRound className="h-3.5 w-3.5 shrink-0" />,
       hasDot: false,
@@ -253,12 +326,12 @@ export function SettingsModal({
       : section === "mobile_tailscale"
       ? t("settings.subtitle.mobileTailscale")
       : section === "machine_skills"
-      ? activeMachine
-        ? t("settings.subtitle.machineSkillsNamed", { name: activeMachine.name })
+      ? effectiveMachine
+        ? t("settings.subtitle.machineSkillsNamed", { name: effectiveMachine.name })
         : t("settings.subtitle.machineSkills")
       : section === "accounts"
-      ? activeMachine
-        ? t("settings.subtitle.accountsNamed", { name: activeMachine.name })
+      ? effectiveMachine
+        ? t("settings.subtitle.accountsNamed", { name: effectiveMachine.name })
         : t("settings.subtitle.accounts")
       : t("settings.subtitle.systemUpdates");
 
@@ -275,18 +348,20 @@ export function SettingsModal({
     if (section === "machine_skills") {
       return (
         <MachineSkillsSection
+          key={sectionKey}
           client={client}
           vault={vault}
-          machine={activeMachine}
+          machine={effectiveMachine}
           machines={machines}
           onToggleMode={onToggleMode}
           onRequestUnlock={onRequestUnlock}
-          onStatusUpdated={onSkillsStatusUpdated}
+          onStatusUpdated={handleSkillsStatusUpdated}
           onMachineRevoked={onMachineRevoked}
           onOpenAccountsTab={handleOpenAccountsTab}
+          onSubTabChange={setMachineSubTab}
           initialSubTab={machineSubTab}
-          initialStatus={initialSkillsStatus}
-          initialNetworkConfig={initialMachineNetworkConfig}
+          initialStatus={scopedInitialSkillsStatus}
+          initialNetworkConfig={scopedInitialMachineNetworkConfig}
           compactMobileHeader={compactMobileHeader}
         />
       );
@@ -294,12 +369,14 @@ export function SettingsModal({
     if (section === "accounts") {
       return (
         <AccountsSettingsSection
+          key={sectionKey}
           client={client}
           vault={vault}
-          machine={activeMachine}
+          machine={effectiveMachine}
           onRequestUnlock={onRequestUnlock}
-          initialData={initialAccountsData}
+          initialData={scopedInitialAccountsData}
           initialSubtab={accountsSubtab}
+          onSubTabChange={setAccountsSubtab}
           compactMobileHeader={compactMobileHeader}
         />
       );
@@ -309,7 +386,7 @@ export function SettingsModal({
         client={client}
         vault={vault}
         machines={machines}
-        activeMachine={activeMachine}
+        activeMachine={effectiveMachine}
         sessions={sessions}
         onRequestUnlock={onRequestUnlock}
         onOpenCLIEngines={handleOpenCLIEngines}
@@ -325,6 +402,17 @@ export function SettingsModal({
       />
     );
   };
+
+  const mobileCloseBtn = (
+    <button
+      type="button"
+      onClick={onClose}
+      aria-label={t("settings.closeAria")}
+      className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
+    >
+      <X className="h-4 w-4" />
+    </button>
+  );
 
   return (
     <div
@@ -346,16 +434,7 @@ export function SettingsModal({
               <MobileTopBar
                 testId="mobile-settings-top-bar"
                 title={t("settings.title")}
-                rightActions={
-                  <button
-                    type="button"
-                    onClick={onClose}
-                    aria-label={t("settings.closeAria")}
-                    className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
-                }
+                rightActions={mobileCloseBtn}
               />
               <div
                 data-testid="mobile-settings-index"
@@ -413,21 +492,25 @@ export function SettingsModal({
                 onBack={() => setMobileView("index")}
                 title={activeNavItem.label}
                 subtitle={
-                  (section === "machine_skills" || section === "accounts") && activeMachine
-                    ? activeMachine.name
+                  isMachineScopedSection && effectiveMachine
+                    ? effectiveMachine.name
                     : undefined
                 }
-                rightActions={
-                  <button
-                    type="button"
-                    onClick={onClose}
-                    aria-label={t("settings.closeAria")}
-                    className="h-8 w-8 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
-                }
+                rightActions={mobileCloseBtn}
               />
+              {showMachineSwitcher && (
+                <div
+                  data-testid="mobile-settings-machine-bar"
+                  className="shrink-0 border-b border-line-subtle bg-surface-subtle px-3 py-2"
+                >
+                  <SettingsMachineSwitcher
+                    machines={machines}
+                    selectedMachine={effectiveMachine}
+                    onSelectMachine={setSelectedMachineId}
+                    compact
+                  />
+                </div>
+              )}
               <div
                 data-testid="mobile-settings-detail"
                 className="flex-1 min-h-0 flex flex-col overflow-hidden"
@@ -450,14 +533,23 @@ export function SettingsModal({
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={onClose}
-                aria-label={t("settings.closeAria")}
-                className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {showMachineSwitcher && (
+                  <SettingsMachineSwitcher
+                    machines={machines}
+                    selectedMachine={effectiveMachine}
+                    onSelectMachine={setSelectedMachineId}
+                  />
+                )}
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label={t("settings.closeAria")}
+                  className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
 
             {/* Desktop Main Split Layout (Left Nav + Active Section Body) */}

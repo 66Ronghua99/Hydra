@@ -71,6 +71,7 @@ export interface MachineSkillsSectionProps {
   onStatusUpdated?: (machineId: string, status: MachineSkillsStatusResponse) => void;
   onMachineRevoked?: (machineId: string) => void;
   onOpenAccountsTab?: (subtab?: AccountsSubTab) => void;
+  onSubTabChange?: (tab: MachineSkillsSubTab) => void;
   initialSubTab?: MachineSkillsSubTab;
   initialApiKeys?: MachineAPIKeyItem[] | null;
   initialClaudeProfiles?: ListClaudeProfilesResponse | null;
@@ -96,6 +97,7 @@ export function MachineSkillsSection({
   onStatusUpdated,
   onMachineRevoked,
   onOpenAccountsTab,
+  onSubTabChange,
   initialSubTab = "general",
   initialApiKeys = null,
   initialClaudeProfiles = null,
@@ -115,6 +117,10 @@ export function MachineSkillsSection({
   useEffect(() => {
     setSubTab(initialSubTab);
   }, [initialSubTab]);
+  const selectSubTab = (next: MachineSkillsSubTab) => {
+    setSubTab(next);
+    onSubTabChange?.(next);
+  };
   const [revokeNotice, setRevokeNotice] = useState("");
   const [apiKeys, setApiKeys] = useState<MachineAPIKeyItem[] | null>(initialApiKeys);
   const [claudeProfiles, setClaudeProfiles] = useState<ListClaudeProfilesResponse | null>(
@@ -395,7 +401,7 @@ export function MachineSkillsSection({
                 role="tab"
                 aria-selected={active}
                 data-testid={`machine-subtab-${tab.id}`}
-                onClick={() => setSubTab(tab.id)}
+                onClick={() => selectSubTab(tab.id)}
                 className={`h-7 shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition ${
                   active
                     ? "border-line bg-elevated text-fg"
@@ -476,6 +482,7 @@ export function MachineSkillsSection({
                   {machine.online && (
                     <button
                       type="button"
+                      data-testid="machine-control-mode-toggle-btn"
                       onClick={() =>
                         onToggleMode(machine.machine_id, isRO ? "control" : "readonly")
                       }
@@ -661,7 +668,7 @@ export function MachineSkillsSection({
               onQuickEnableCLI={(cliName, job) =>
                 void cli.handleQuickEnableCLI(cliName, job)
               }
-              onOpenGeneralTab={() => setSubTab("general")}
+              onOpenGeneralTab={() => selectSubTab("general")}
               onOpenAccountsTab={onOpenAccountsTab}
             />
 

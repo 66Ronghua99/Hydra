@@ -909,6 +909,12 @@ export const EN_SETTINGS = {
   "settings.mobileSummary.machineSkills": "Paths, CLI engines & platform skills",
   "settings.mobileSummary.accounts": "OAuth accounts, API keys & Claude providers",
   "settings.mobileSummary.systemUpdates": "Hub, agent fleet & Coding CLI updates",
+  "settings.machineSwitcher.aria": "Switch target machine in settings",
+  "settings.machineSwitcher.listAria": "Available machines",
+  "settings.machineSwitcher.thisDevice": "This Device",
+  "settings.machineSwitcher.readonly": "Read-only",
+  "settings.machineSwitcher.offline": "Offline",
+  "settings.machineSwitcher.online": "Online",
 
   // Browser & Desktop PWA Notifications Settings
   "notifications.headerTitle": "Desktop & Browser Notifications",

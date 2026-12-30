@@ -877,6 +877,12 @@ export const ZH_CN_SETTINGS = {
   "settings.mobileSummary.machineSkills": "目录白名单、CLI 引擎与平台技能",
   "settings.mobileSummary.accounts": "OAuth 账号、API Key 与 Claude 供应商",
   "settings.mobileSummary.systemUpdates": "Hub、主机集群与 Coding CLI 更新",
+  "settings.machineSwitcher.aria": "切换当前设置主机",
+  "settings.machineSwitcher.listAria": "可选主机列表",
+  "settings.machineSwitcher.thisDevice": "本机",
+  "settings.machineSwitcher.readonly": "只读",
+  "settings.machineSwitcher.offline": "离线",
+  "settings.machineSwitcher.online": "在线",
 
   // Browser & Desktop PWA Notifications Settings
   "notifications.headerTitle": "浏览器与桌面通知",
