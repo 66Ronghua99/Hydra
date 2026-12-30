@@ -226,12 +226,20 @@ fn capture_login_shell_env_with_shell(
     timeout: Duration,
 ) -> BTreeMap<String, String> {
     use std::io::Read;
+    use std::os::unix::process::CommandExt;
+
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
 
     let mut cmd = Command::new(shell_bin);
-    cmd.args(["-lc", "env -0"])
+    // Prefix `env -0` with a NUL delimiter so any stdout greeting banner emitted by
+    // `.zprofile`/`.bash_profile` cannot corrupt the first `KEY=VAL` NUL slice.
+    cmd.args(["-lc", "printf '\\0'; env -0"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .env_clear()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("TERM", "dumb");
@@ -246,9 +254,24 @@ fn capture_login_shell_env_with_shell(
     let Ok(mut child) = cmd.spawn() else {
         return BTreeMap::new();
     };
+    let child_pid = child.id();
+    let kill_pgroup = |c: &mut std::process::Child| {
+        if let Ok(pgid) = i32::try_from(child_pid) {
+            if pgid > 1 {
+                // SAFETY: `process_group(0)` placed the child in its own process group `pgid`.
+                // Sending SIGKILL (9) to `-pgid` terminates the shell and any grandchildren
+                // that inherited stdout so the probe can never hang.
+                unsafe {
+                    kill(-pgid, 9);
+                }
+            }
+        }
+        let _ = c.kill();
+        let _ = c.wait();
+    };
+
     let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_pgroup(&mut child);
         return BTreeMap::new();
     };
 
@@ -265,22 +288,25 @@ fn capture_login_shell_env_with_shell(
             Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_pgroup(&mut child);
                     break false;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_pgroup(&mut child);
                 break false;
             }
         }
     };
 
+    // Never block on `reader_handle.join()` when the shell timed out or failed, in case
+    // an escaped grandchild held the stdout pipe open.
+    if !exited_ok {
+        return BTreeMap::new();
+    }
     let raw = reader_handle.join().unwrap_or_default();
-    if !exited_ok || raw.is_empty() {
+    if raw.is_empty() {
         return BTreeMap::new();
     }
     parse_whitelisted_login_shell_env(&raw)
@@ -610,7 +636,7 @@ pub fn parse_systemd_unit_dirs(unit: &str) -> Vec<PathBuf> {
     dirs
 }
 
-fn split_systemd_tokens(input: &str) -> Vec<String> {
+pub(crate) fn split_systemd_tokens(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
@@ -2106,13 +2132,47 @@ Restart=always
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let slow_shell = tmp.join("slow-shell.sh");
-        fs::write(&slow_shell, b"#!/bin/sh\nsleep 5\n").unwrap();
+        // Spawn a background grandchild inheriting stdout AND sleep in parent to prove
+        // process-group SIGKILL + non-blocking exit prevents reader_handle.join() hangs.
+        fs::write(&slow_shell, b"#!/bin/sh\nsleep 30 &\nsleep 30\n").unwrap();
         fs::set_permissions(&slow_shell, fs::Permissions::from_mode(0o755)).unwrap();
 
         let start = Instant::now();
         let res = capture_login_shell_env_with_shell(&slow_shell, Duration::from_millis(120));
         assert!(res.is_empty(), "timed-out login shell must degrade to empty map");
-        assert!(start.elapsed() < Duration::from_secs(2), "timeout did not bound slow login shell");
+        assert!(start.elapsed() < Duration::from_secs(2), "timeout did not bound slow login shell with grandchild");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_capture_login_shell_env_ignores_profile_stdout_banner() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = env::temp_dir().join(format!("hydra-shell-banner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let banner_shell = tmp.join("banner-shell.sh");
+        // Simulate a `.zprofile` printing a noisy greeting banner without a trailing newline,
+        // exporting whitelisted + secret vars, then evaluating the actual `-lc` payload
+        // (`printf '\0'; env -0`) passed by capture_login_shell_env_with_shell.
+        fs::write(
+            &banner_shell,
+            b"#!/bin/sh\nprintf 'Welcome to my noisy profile!'\nexport PATH=\"/custom/banner/bin:/usr/bin\"\nexport HTTP_PROXY=\"http://127.0.0.1:7890\"\nexport AWS_SECRET=\"nope\"\nshift\neval \"$1\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&banner_shell, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let res = capture_login_shell_env_with_shell(&banner_shell, Duration::from_secs(10));
+        assert_eq!(
+            res.get("PATH").map(String::as_str),
+            Some("/custom/banner/bin:/usr/bin"),
+            "leading NUL separator must protect first env var from profile banner"
+        );
+        assert_eq!(
+            res.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+        assert!(!res.contains_key("AWS_SECRET"));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

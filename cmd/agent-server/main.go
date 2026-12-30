@@ -611,13 +611,6 @@ func runServe(args []string) {
 	defer cancel()
 
 	// Strict race-free startup sequence:
-	// 0. Start optional P2P Peer listener + local admin channel early (before disk
-	//    baseline scan) so DesktopGateway connects immediately without cold-start backoff.
-	//    All RPC handlers & stores are already initialized and mutex-safe above.
-	peerRT, err := startPeerRuntime(ctx, *dir, cfg, priv, g, tc, visited["peer-discoverable"])
-	if err != nil {
-		log.Fatalf("start peer runtime: %v", err)
-	}
 	// 1. Baseline scan + register known projects on TaskHub.
 	mgr.InitBaseline(ctx)
 	if existing, err := mgr.ListSessions(ctx); err == nil {
@@ -676,7 +669,14 @@ func runServe(args []string) {
 		}
 	}
 
-	// 7. Start watcher and optional Hub tunnel.
+	// 7. Start watcher, optional P2P Peer listener, and optional Hub tunnel ONLY
+	//    AFTER Steps 1..6 rehydration completes so incoming peer RPCs never race
+	//    broker attach, Coworker listener wiring, or TaskHub interrupted-run recovery.
+	peerRT, err := startPeerRuntime(ctx, *dir, cfg, priv, g, tc, visited["peer-discoverable"])
+	if err != nil {
+		log.Fatalf("start peer runtime: %v", err)
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
