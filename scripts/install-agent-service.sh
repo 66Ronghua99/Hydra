@@ -145,6 +145,7 @@ case "${OS_NAME}" in
     <string>serve</string>
     <string>--config-dir</string>
     <string>$(xml_escape "${CONFIG_DIR}")</string>
+    <string>--peer-enabled</string>
   </array>
 
   <key>WorkingDirectory</key>
@@ -231,7 +232,7 @@ WorkingDirectory=%h
 Environment="HOME=$(systemd_env_escape "${HOME}")"
 Environment="PATH=$(systemd_env_escape "${EFFECTIVE_PATH}")"
 Environment="LANG=$(systemd_env_escape "${LANG:-C.UTF-8}")"
-ExecStart="$(systemd_escape "${AGENT_BIN}")" serve --config-dir "$(systemd_escape "${CONFIG_DIR}")"
+ExecStart="$(systemd_escape "${AGENT_BIN}")" serve --config-dir "$(systemd_escape "${CONFIG_DIR}")" --peer-enabled
 KillMode=process
 Restart=always
 RestartSec=3

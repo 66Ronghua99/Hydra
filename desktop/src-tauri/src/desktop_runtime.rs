@@ -28,6 +28,8 @@ use crate::security::{
     assert_not_reparse_or_symlink, has_control_chars, hydra_home_dir, is_reparse_or_symlink,
     is_sandboxed_service_env, ZeroizeSecretGuard,
 };
+#[cfg(not(windows))]
+use crate::service_install::install_agent_service_at;
 use crate::system::query_user_service_status;
 
 pub const DESKTOP_GATEWAY_PORT_START: u16 = 18443;
@@ -527,6 +529,26 @@ where
         return Ok((false, true));
     }
     if is_os_service_running() {
+        #[cfg(not(windows))]
+        {
+            if !is_sandboxed_service_env() {
+                if let Some(home_dir) = std::env::var_os("HOME").map(PathBuf::from) {
+                    let target_os = if cfg!(target_os = "macos") {
+                        "macos"
+                    } else {
+                        "linux"
+                    };
+                    if legacy_agent_service_needs_peer_upgrade(&home_dir, target_os) {
+                        install_agent_service_at(&home_dir, hydra_dir, agent_bin, target_os)
+                            .map_err(|e| {
+                                format!(
+                                    "Existing Hydra Agent OS service lacks --peer-enabled and auto-upgrade failed: {e}"
+                                )
+                            })?;
+                    }
+                }
+            }
+        }
         return Ok((false, true));
     }
 
@@ -588,6 +610,28 @@ pub fn is_local_peer_admin_socket_healthy(hydra_dir: &Path) -> bool {
         let _ = hydra_dir;
         false
     }
+}
+
+/// Returns `true` when an existing user-level Agent service definition on macOS/Linux
+/// lacks `--peer-enabled` (e.g. upgraded from a pre-P2P install) so desktop bootstrap can
+/// refresh the unit file and restart the service instead of hanging on a missing `peer-admin.sock`.
+#[cfg(not(windows))]
+pub(crate) fn legacy_agent_service_needs_peer_upgrade(home_dir: &Path, target_os: &str) -> bool {
+    let unit_path = match target_os {
+        "macos" => home_dir.join("Library/LaunchAgents/com.hydra.agent.plist"),
+        "linux" => home_dir.join(".config/systemd/user/hydra-agent.service"),
+        _ => return false,
+    };
+    let Ok(meta) = fs::symlink_metadata(&unit_path) else {
+        return false;
+    };
+    if is_reparse_or_symlink(&meta) || !meta.is_file() || meta.len() > 256 * 1024 {
+        return false;
+    }
+    let Ok(contents) = fs::read_to_string(&unit_path) else {
+        return false;
+    };
+    !contents.contains("--peer-enabled")
 }
 
 fn probe_ephemeral_loopback_port() -> Result<u16, String> {
@@ -1366,5 +1410,52 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as srv:
             let _ = handle.join();
             let _ = fs::remove_dir_all(&tmp);
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_legacy_agent_service_needs_peer_upgrade_detection() {
+        let tmp = unique_temp_dir("hydra-dt-legacy-svc");
+        let plist_dir = tmp.join("Library/LaunchAgents");
+        let unit_dir = tmp.join(".config/systemd/user");
+        fs::create_dir_all(&plist_dir).unwrap();
+        fs::create_dir_all(&unit_dir).unwrap();
+
+        // Missing service files do not trigger upgrade.
+        assert!(!legacy_agent_service_needs_peer_upgrade(&tmp, "macos"));
+        assert!(!legacy_agent_service_needs_peer_upgrade(&tmp, "linux"));
+
+        // Legacy macOS plist without --peer-enabled triggers upgrade.
+        let plist_path = plist_dir.join("com.hydra.agent.plist");
+        fs::write(
+            &plist_path,
+            "<plist><array><string>agent-server</string><string>serve</string></array></plist>",
+        )
+        .unwrap();
+        assert!(legacy_agent_service_needs_peer_upgrade(&tmp, "macos"));
+
+        // Upgraded macOS plist with --peer-enabled does not trigger upgrade.
+        fs::write(
+            &plist_path,
+            "<plist><array><string>agent-server</string><string>serve</string><string>--peer-enabled</string></array></plist>",
+        )
+        .unwrap();
+        assert!(!legacy_agent_service_needs_peer_upgrade(&tmp, "macos"));
+
+        // Legacy Linux systemd unit without --peer-enabled triggers upgrade, upgraded does not.
+        let unit_path = unit_dir.join("hydra-agent.service");
+        fs::write(&unit_path, "[Service]\nExecStart=\"/usr/bin/agent-server\" serve --config-dir \"/home/u/.hydra\"\n").unwrap();
+        assert!(legacy_agent_service_needs_peer_upgrade(&tmp, "linux"));
+        fs::write(&unit_path, "[Service]\nExecStart=\"/usr/bin/agent-server\" serve --config-dir \"/home/u/.hydra\" --peer-enabled\n").unwrap();
+        assert!(!legacy_agent_service_needs_peer_upgrade(&tmp, "linux"));
+
+        // Symlinked service files must fail closed (return false).
+        let _ = fs::remove_file(&unit_path);
+        let outside = tmp.join("outside.service");
+        fs::write(&outside, "[Service]\nExecStart=/bin/true\n").unwrap();
+        std::os::unix::fs::symlink(&outside, &unit_path).unwrap();
+        assert!(!legacy_agent_service_needs_peer_upgrade(&tmp, "linux"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

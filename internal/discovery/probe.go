@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	defaultProbeTimeout   = 1500 * time.Millisecond
-	maxPeerInfoBodyBytes  = 16 << 10 // 16 KiB
+	defaultProbeTimeout  = 3500 * time.Millisecond
+	maxPeerInfoBodyBytes = 16 << 10 // 16 KiB
 )
 
 // ProbePeerInfo connects over TLS 1.3 to GET https://<addr>/peer/info, verifies
