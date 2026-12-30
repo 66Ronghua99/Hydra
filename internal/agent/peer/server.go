@@ -86,6 +86,7 @@ type Server struct {
 	beforeServePeerHook func()
 
 	mu        sync.Mutex
+	closing   bool
 	ln        net.Listener
 	httpSrv   *http.Server
 	boundAddr string
@@ -210,36 +211,38 @@ func (s *Server) Start(ctx context.Context) error {
 // Close deterministically terminates all active /ws/peer sessions, stops the
 // HTTP/TLS listener, and waits for in-flight WebSocket handlers to exit so no
 // goroutines leak and no post-close RPCs can execute during daemon teardown.
+// Concurrent Close calls all block until the single shutdown sequence finishes.
 func (s *Server) Close() error {
 	if s == nil {
 		return nil
 	}
 	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closing = true
+		srv := s.httpSrv
+		ln := s.ln
+		s.httpSrv = nil
+		s.ln = nil
+		s.mu.Unlock()
+
 		close(s.closedCh)
 		s.srvCancel()
-	})
-	s.transport.DisconnectAllPeers()
+		s.transport.DisconnectAllPeers()
 
-	s.mu.Lock()
-	srv := s.httpSrv
-	ln := s.ln
-	s.httpSrv = nil
-	s.ln = nil
-	s.mu.Unlock()
-
-	if srv != nil {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		if err := srv.Shutdown(shutCtx); err != nil {
-			_ = srv.Close()
+		if srv != nil {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if err := srv.Shutdown(shutCtx); err != nil {
+				_ = srv.Close()
+			}
+			cancel()
 		}
-		cancel()
-	}
-	if ln != nil {
-		_ = ln.Close()
-	}
-	// Disconnect again in case a handshake raced into ServePeerConn right before Shutdown closed the listener.
-	s.transport.DisconnectAllPeers()
-	s.wsWG.Wait()
+		if ln != nil {
+			_ = ln.Close()
+		}
+		// Disconnect again in case a handshake raced into ServePeerConn right before Shutdown closed the listener.
+		s.transport.DisconnectAllPeers()
+		s.wsWG.Wait()
+	})
 	return nil
 }
 
@@ -440,13 +443,21 @@ func (s *Server) handlePeerPair(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePeerWS(w http.ResponseWriter, r *http.Request) {
-	if s.srvCtx.Err() != nil {
+	// Atomically check closing and register on wsWG under s.mu to prevent any
+	// WaitGroup Add/Wait race with concurrent Server.Close().
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
 		orch.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"code":  string(protocol.ErrInternal),
 			"error": "peer server is shutting down",
 		})
 		return
 	}
+	s.wsWG.Add(1)
+	s.mu.Unlock()
+	defer s.wsWG.Done()
+
 	remoteIP := extractRemoteIP(r.RemoteAddr)
 	if s.wsAuthFailLimit.IsLimited(remoteIP) {
 		orch.WriteJSON(w, http.StatusTooManyRequests, map[string]string{
@@ -473,9 +484,6 @@ func (s *Server) handlePeerWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	defer releaseHandshake()
-
-	s.wsWG.Add(1)
-	defer s.wsWG.Done()
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		CompressionMode: websocket.CompressionNoContextTakeover,

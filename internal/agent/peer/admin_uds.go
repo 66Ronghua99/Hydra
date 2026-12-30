@@ -66,6 +66,7 @@ type AdminUDSServer struct {
 	srv       *orch.UDSServer
 	closedCh  chan struct{}
 	closeOnce sync.Once
+	closeErr  error
 }
 
 // NewAdminUDSServer constructs an AdminUDSServer bound to opts.SockPath.
@@ -133,21 +134,22 @@ func (a *AdminUDSServer) Start(ctx context.Context) error {
 }
 
 // Close wakes all long-polling waiters, shuts down the UDS server, and removes its socket file.
+// Concurrent Close calls all block until the single shutdown sequence finishes.
 func (a *AdminUDSServer) Close() error {
 	if a == nil {
 		return nil
 	}
 	a.closeOnce.Do(func() {
 		close(a.closedCh)
+		a.mu.Lock()
+		srv := a.srv
+		a.srv = nil
+		a.mu.Unlock()
+		if srv != nil {
+			a.closeErr = srv.Close()
+		}
 	})
-	a.mu.Lock()
-	srv := a.srv
-	a.srv = nil
-	a.mu.Unlock()
-	if srv != nil {
-		return srv.Close()
-	}
-	return nil
+	return a.closeErr
 }
 
 func (a *AdminUDSServer) handlePairingCode(w http.ResponseWriter, r *http.Request) {

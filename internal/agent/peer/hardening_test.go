@@ -539,3 +539,164 @@ func TestPeerKeyRotationDisconnectsOldSession(t *testing.T) {
 	}
 	_ = newConn.CloseNow()
 }
+
+// TestPeerServerConcurrentCancelCloseAndIncomingWS stress-tests concurrent
+// Start(ctx) cancellation, multiple concurrent Server.Close() / AdminUDSServer.Close()
+// callers, and incoming /ws/peer handshakes under -race to verify zero WaitGroup
+// Add/Wait panics and that every concurrent Close() blocks until full drain.
+func TestPeerServerConcurrentCancelCloseAndIncomingWS(t *testing.T) {
+	for round := 0; round < 5; round++ {
+		shortDir, err := os.MkdirTemp("/tmp", "hcc-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+
+		mPub, mPriv, _ := crypto.GenerateEd25519Keypair()
+		ctrlPub, ctrlPriv, _ := crypto.GenerateEd25519Keypair()
+		cfg := &config.Config{MachineID: "m_conc_close", Mode: config.ModeControl, PeerEnabled: true}
+		g, err := guard.New(cfg, filepath.Join(shortDir, "audit.jsonl"))
+		if err != nil {
+			_ = os.RemoveAll(shortDir)
+			t.Fatalf("guard.New: %v", err)
+		}
+		tc := client.NewTunnelClient(cfg, mPriv, g, nil)
+		st, err := NewStore(filepath.Join(shortDir, "peers_trusted.json"), true)
+		if err != nil {
+			_ = os.RemoveAll(shortDir)
+			t.Fatalf("NewStore: %v", err)
+		}
+		_, pub, _, err := st.UpsertController(protocol.TrustedControllerRecord{
+			ControllerID: "ctrl-race-close",
+			Name:         "Closer",
+			PubKey:       crypto.EncodePublicKey(ctrlPub),
+		})
+		if err != nil {
+			_ = os.RemoveAll(shortDir)
+			t.Fatalf("UpsertController: %v", err)
+		}
+		_ = g.AddTrustedController("ctrl-race-close", pub)
+
+		pm := NewPairingManager()
+		srv, err := NewServer(ServerOptions{
+			MachineID:  cfg.MachineID,
+			ListenAddr: "127.0.0.1:0",
+			PrivKey:    mPriv,
+			Store:      st,
+			Pairing:    pm,
+			Guard:      g,
+			Transport:  tc,
+		})
+		if err != nil {
+			_ = os.RemoveAll(shortDir)
+			t.Fatalf("NewServer: %v", err)
+		}
+
+		srvCtx, srvCancel := context.WithCancel(context.Background())
+		if err := srv.Start(srvCtx); err != nil {
+			srvCancel()
+			_ = os.RemoveAll(shortDir)
+			t.Fatalf("srv.Start: %v", err)
+		}
+
+		var adminUDS *AdminUDSServer
+		if runtime.GOOS != "windows" {
+			adminUDS, err = NewAdminUDSServer(AdminUDSOptions{
+				SockPath:  filepath.Join(shortDir, DefaultAdminSocketName),
+				Server:    srv,
+				Store:     st,
+				Pairing:   pm,
+				Guard:     g,
+				Transport: tc,
+			})
+			if err != nil {
+				_ = srv.Close()
+				srvCancel()
+				_ = os.RemoveAll(shortDir)
+				t.Fatalf("NewAdminUDSServer: %v", err)
+			}
+			if err := adminUDS.Start(srvCtx); err != nil {
+				_ = srv.Close()
+				srvCancel()
+				_ = os.RemoveAll(shortDir)
+				t.Fatalf("adminUDS.Start: %v", err)
+			}
+		}
+
+		tlsHTTP := &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: ClientTLSConfigForPubKey(mPub),
+			},
+		}
+		wsURL := "wss://" + srv.Addr() + "/ws/peer"
+
+		// Hammer incoming /ws/peer handshakes concurrently while triggering cancel() + concurrent Close().
+		var dialWG sync.WaitGroup
+		for i := 0; i < 8; i++ {
+			dialWG.Add(1)
+			go func() {
+				defer dialWG.Done()
+				dctx, dcancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer dcancel()
+				c, _, err := websocket.Dial(dctx, wsURL, &websocket.DialOptions{HTTPClient: tlsHTTP})
+				if err != nil {
+					return
+				}
+				defer c.CloseNow()
+				_, rawChal, err := c.Read(dctx)
+				if err != nil {
+					return
+				}
+				var cf protocol.WireFrame
+				if json.Unmarshal(rawChal, &cf) != nil {
+					return
+				}
+				var ch protocol.PeerAuthChallenge
+				if json.Unmarshal(cf.Payload, &ch) != nil {
+					return
+				}
+				sig := crypto.SignBytes(ctrlPriv, protocol.PeerAuthChallengeMessage(ch.MachineID, "ctrl-race-close", ch.Nonce, ch.Timestamp))
+				arPayload, _ := json.Marshal(protocol.PeerAuthResponse{
+					ControllerID: "ctrl-race-close",
+					Nonce:        ch.Nonce,
+					Timestamp:    ch.Timestamp,
+					Signature:    sig,
+				})
+				arFrame, _ := json.Marshal(protocol.WireFrame{Type: protocol.FrameTypeAuthResponse, Payload: arPayload})
+				_ = c.Write(dctx, websocket.MessageText, arFrame)
+				_, _, _ = c.Read(dctx)
+			}()
+		}
+
+		time.Sleep(5 * time.Millisecond)
+
+		var closeWG sync.WaitGroup
+		// Concurrent ctx cancel + 4 concurrent Server.Close() + 4 concurrent AdminUDSServer.Close()
+		closeWG.Add(1)
+		go func() {
+			defer closeWG.Done()
+			srvCancel()
+		}()
+		for i := 0; i < 4; i++ {
+			closeWG.Add(1)
+			go func() {
+				defer closeWG.Done()
+				_ = srv.Close()
+				if n := tc.ConnectedPeerCount(); n != 0 {
+					t.Errorf("round %d: Close() returned early while %d peers still connected", round, n)
+				}
+			}()
+			if adminUDS != nil {
+				closeWG.Add(1)
+				go func() {
+					defer closeWG.Done()
+					_ = adminUDS.Close()
+				}()
+			}
+		}
+
+		closeWG.Wait()
+		dialWG.Wait()
+		_ = os.RemoveAll(shortDir)
+	}
+}
