@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -435,5 +436,174 @@ func TestCoworkerUDSServerRejectsMismatchedPeerUID(t *testing.T) {
 	if err == nil {
 		_ = resp.Body.Close()
 		t.Fatalf("expected mismatched peer UID connection to be rejected before HTTP, got status %d", resp.StatusCode)
+	}
+}
+
+func TestCoworkerUDSRosterLoadAndContextTelemetry(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := OpenStore(filepath.Join(tmp, "coworkers.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+
+	roster := NewRoster(tmp, st, nil)
+	for _, id := range []string{"lead", "dev", "qa"} {
+		if _, err := roster.Create(protocol.CreateCoworkerRequest{
+			ID:      id,
+			Name:    strings.ToUpper(id),
+			Runtime: protocol.CoworkerRuntimeSpec{CLI: "codex"},
+			SoulMD:  "# " + id,
+		}); err != nil {
+			t.Fatalf("roster.Create(%s): %v", id, err)
+		}
+	}
+
+	now := time.Unix(1700001000, 0)
+	mgr, err := NewManager(ManagerConfig{
+		MachineID: "m1",
+		GlobalDir: tmp,
+		Store:     st,
+		Roster:    roster,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.nowFn = func() time.Time { return now }
+	defer mgr.Shutdown()
+
+	room, err := st.CreateWorkroom(CreateWorkroomInput{
+		ID:             "rm-roster-tel",
+		Title:          "Roster Telemetry Room",
+		LeadCoworkerID: "lead",
+		Members: []protocol.WorkroomMember{
+			{RoomID: "rm-roster-tel", CoworkerID: "lead", DisplayName: "Lead", Status: MemberStatusIdle},
+			{RoomID: "rm-roster-tel", CoworkerID: "dev", DisplayName: "Dev", Status: MemberStatusRunning},
+			{RoomID: "rm-roster-tel", CoworkerID: "qa", DisplayName: "QA", Status: MemberStatusRunning},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom: %v", err)
+	}
+
+	// 1. Seed session telemetry & timestamps:
+	// - lead: idle, 184320 / 1000000 (18.4%), 1 compaction, last_active_at=now-300 -> busy_seconds=0
+	if _, err := st.RecordMemberSession(room.ID, "lead", "codex", "s-lead", ""); err != nil {
+		t.Fatalf("RecordMemberSession(lead): %v", err)
+	}
+	if err := st.RecordSessionRuntimeTelemetry(room.ID, "lead", "s-lead", true, 184320, 1000000, now.Unix()-300); err != nil {
+		t.Fatalf("RecordSessionRuntimeTelemetry(lead): %v", err)
+	}
+	leadActive := now.Unix() - 300
+	if _, err := st.UpdateWorkroomMember(room.ID, "lead", MemberPatch{LastActiveAt: &leadActive}); err != nil {
+		t.Fatalf("UpdateWorkroomMember(lead): %v", err)
+	}
+
+	// - dev: running with in-memory turnStartedAt=now-135s (overrides older last_active_at=now-500),
+	//   over-100% token edge case clamped to 100.0, 2 unread messages.
+	if _, err := st.RecordMemberSession(room.ID, "dev", "codex", "s-dev", ""); err != nil {
+		t.Fatalf("RecordMemberSession(dev): %v", err)
+	}
+	if err := st.RecordSessionRuntimeTelemetry(room.ID, "dev", "s-dev", false, 1200000, 1000000, now.Unix()-135); err != nil {
+		t.Fatalf("RecordSessionRuntimeTelemetry(dev): %v", err)
+	}
+	devActive := now.Unix() - 500
+	if _, err := st.UpdateWorkroomMember(room.ID, "dev", MemberPatch{LastActiveAt: &devActive}); err != nil {
+		t.Fatalf("UpdateWorkroomMember(dev): %v", err)
+	}
+	mgr.mu.Lock()
+	devSt := mgr.ensureMemberStateLocked(memberKey{roomID: room.ID, coworkerID: "dev"})
+	devSt.inFlight = true
+	devSt.turnStartedAt = now.Add(-135 * time.Second)
+	mgr.mu.Unlock()
+
+	// - qa: running WITHOUT in-memory turnStartedAt -> falls back to last_active_at=now-45s,
+	//   zero context_window_tokens -> context_percent=0, 1 unread via @all.
+	qaActive := now.Unix() - 45
+	if _, err := st.UpdateWorkroomMember(room.ID, "qa", MemberPatch{LastActiveAt: &qaActive}); err != nil {
+		t.Fatalf("UpdateWorkroomMember(qa): %v", err)
+	}
+
+	// Post messages: 1 direct to @dev, 1 broadcast to @all (from lead -> unread for dev & qa, not lead).
+	if _, err := st.AppendMessage(protocol.WorkroomMessage{
+		RoomID:     room.ID,
+		SenderType: SenderTypeCoworker,
+		SenderID:   "lead",
+		Recipients: []string{"@dev"},
+		Kind:       MessageKindMessage,
+		BodyMD:     "Direct task for dev",
+	}); err != nil {
+		t.Fatalf("AppendMessage(dev): %v", err)
+	}
+	if _, err := st.AppendMessage(protocol.WorkroomMessage{
+		RoomID:     room.ID,
+		SenderType: SenderTypeCoworker,
+		SenderID:   "lead",
+		Recipients: []string{"@all"},
+		Kind:       MessageKindMessage,
+		BodyMD:     "Team sync",
+	}); err != nil {
+		t.Fatalf("AppendMessage(all): %v", err)
+	}
+
+	roomTok, err := st.GetWorkroomToken(room.ID)
+	if err != nil {
+		t.Fatalf("GetWorkroomToken: %v", err)
+	}
+	srv := NewUDSServer("", mgr)
+
+	callRoster := func() map[string]RosterMemberView {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/coworker/roster", strings.NewReader(`{}`))
+		req.Header.Set(HeaderRoomToken, DeriveMemberToken(roomTok, "lead"))
+		req.Header.Set(HeaderRoomID, room.ID)
+		req.Header.Set(HeaderCoworkerID, "lead")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("roster status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var parsed struct {
+			OK      bool               `json:"ok"`
+			Members []RosterMemberView `json:"members"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &parsed); err != nil || !parsed.OK {
+			t.Fatalf("unmarshal roster: err=%v body=%s", err, rec.Body.String())
+		}
+		byID := make(map[string]RosterMemberView, len(parsed.Members))
+		for _, m := range parsed.Members {
+			byID[m.CoworkerID] = m
+		}
+		return byID
+	}
+
+	byID := callRoster()
+
+	lead := byID["lead"]
+	if lead.UnreadCount != 0 || lead.LastInputTokens != 184320 || lead.ContextWindowTokens != 1000000 ||
+		lead.ContextPercent != 18.4 || lead.CompactionCount != 1 || lead.LastActiveAt != leadActive || lead.BusySeconds != 0 {
+		t.Fatalf("unexpected lead roster telemetry: %+v", lead)
+	}
+
+	dev := byID["dev"]
+	if dev.UnreadCount != 2 || dev.LastInputTokens != 1200000 || dev.ContextWindowTokens != 1000000 ||
+		dev.ContextPercent != 100.0 || dev.CompactionCount != 0 || dev.LastActiveAt != devActive || dev.BusySeconds != 135 {
+		t.Fatalf("unexpected dev roster telemetry: %+v", dev)
+	}
+
+	qa := byID["qa"]
+	if qa.UnreadCount != 1 || qa.LastInputTokens != 0 || qa.ContextWindowTokens != 0 ||
+		qa.ContextPercent != 0 || qa.CompactionCount != 0 || qa.LastActiveAt != qaActive || qa.BusySeconds != 45 {
+		t.Fatalf("unexpected qa roster telemetry: %+v", qa)
+	}
+
+	// Transitioning qa from running -> idle must reset busy_seconds to 0.
+	idleStatus := MemberStatusIdle
+	if _, err := st.UpdateWorkroomMember(room.ID, "qa", MemberPatch{Status: &idleStatus}); err != nil {
+		t.Fatalf("UpdateWorkroomMember(qa idle): %v", err)
+	}
+	byID2 := callRoster()
+	if byID2["qa"].BusySeconds != 0 || byID2["qa"].Status != MemberStatusIdle {
+		t.Fatalf("expected idle qa busy_seconds=0, got %+v", byID2["qa"])
 	}
 }

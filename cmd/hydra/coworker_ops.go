@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -613,15 +614,22 @@ func (c *coworkerClient) cmdRoster(args []string) error {
 		LeadCoworkerID string `json:"lead_coworker_id"`
 		Charter        string `json:"charter"`
 		Members        []struct {
-			CoworkerID    string `json:"coworker_id"`
-			DisplayName   string `json:"display_name"`
-			Title         string `json:"title"`
-			RoleTag       string `json:"role_tag"`
-			ReportsTo     string `json:"reports_to"`
-			RoomMandate   string `json:"room_mandate"`
-			Status        string `json:"status"`
-			IsLead        bool   `json:"is_lead"`
-			AccessSummary string `json:"access_summary"`
+			CoworkerID          string  `json:"coworker_id"`
+			DisplayName         string  `json:"display_name"`
+			Title               string  `json:"title"`
+			RoleTag             string  `json:"role_tag"`
+			ReportsTo           string  `json:"reports_to"`
+			RoomMandate         string  `json:"room_mandate"`
+			Status              string  `json:"status"`
+			IsLead              bool    `json:"is_lead"`
+			AccessSummary       string  `json:"access_summary"`
+			UnreadCount         int     `json:"unread_count"`
+			LastInputTokens     int64   `json:"last_input_tokens"`
+			ContextWindowTokens int64   `json:"context_window_tokens"`
+			ContextPercent      float64 `json:"context_percent"`
+			CompactionCount     int     `json:"compaction_count"`
+			LastActiveAt        int64   `json:"last_active_at"`
+			BusySeconds         int64   `json:"busy_seconds"`
 		} `json:"members"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil {
@@ -646,8 +654,12 @@ func (c *coworkerClient) cmdRoster(args []string) error {
 		if strings.TrimSpace(m.Title) != "" {
 			titlePart = fmt.Sprintf(" (%s)", strings.TrimSpace(m.Title))
 		}
-		fmt.Fprintf(c.stdout, "- @%s — %s%s%s%s [%s] access: %s\n",
-			m.CoworkerID, m.DisplayName, titlePart, roleMark, repMark, m.Status, m.AccessSummary)
+		fmt.Fprintf(c.stdout, "- @%s — %s%s%s%s [%s] unread=%d %s access: %s\n",
+			m.CoworkerID, m.DisplayName, titlePart, roleMark, repMark,
+			formatRosterStatus(m.Status, m.BusySeconds),
+			m.UnreadCount,
+			formatRosterContext(m.LastInputTokens, m.ContextWindowTokens, m.ContextPercent, m.CompactionCount),
+			m.AccessSummary)
 		if mandate := strings.TrimSpace(m.RoomMandate); mandate != "" {
 			fmt.Fprintf(c.stdout, "  mandate: %s\n", mandate)
 		}
@@ -656,4 +668,70 @@ func (c *coworkerClient) cmdRoster(args []string) error {
 		fmt.Fprintf(c.stdout, "\nCharter:\n%s\n", strings.TrimSpace(resp.Charter))
 	}
 	return nil
+}
+
+func formatRosterStatus(status string, busySeconds int64) string {
+	st := strings.TrimSpace(status)
+	if st == "running" && busySeconds > 0 {
+		return fmt.Sprintf("running %s", formatRosterDuration(busySeconds))
+	}
+	return st
+}
+
+func formatRosterDuration(sec int64) string {
+	if sec < 0 {
+		sec = 0
+	}
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec)
+	}
+	if sec < 3600 {
+		m := sec / 60
+		s := sec % 60
+		if s == 0 {
+			return fmt.Sprintf("%dm", m)
+		}
+		return fmt.Sprintf("%dm%ds", m, s)
+	}
+	h := sec / 3600
+	m := (sec % 3600) / 60
+	if m == 0 {
+		return fmt.Sprintf("%dh", h)
+	}
+	return fmt.Sprintf("%dh%dm", h, m)
+}
+
+func formatCompactTokens(n int64) string {
+	if n <= 0 {
+		return "0"
+	}
+	if n >= 1_000_000 {
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000.0)
+	}
+	if n >= 10_000 {
+		return fmt.Sprintf("%.0fK", float64(n)/1_000.0)
+	}
+	if n >= 1_000 {
+		if n%1_000 == 0 {
+			return fmt.Sprintf("%dK", n/1_000)
+		}
+		return fmt.Sprintf("%.1fK", float64(n)/1_000.0)
+	}
+	return fmt.Sprintf("%d", n)
+}
+
+func formatRosterContext(inputTokens, windowTokens int64, pct float64, compactions int) string {
+	base := "ctx=n/a"
+	if windowTokens > 0 {
+		if math.IsNaN(pct) || math.IsInf(pct, 0) || pct < 0 {
+			pct = 0
+		} else if pct > 100 {
+			pct = 100
+		}
+		base = fmt.Sprintf("ctx=%.1f%% (%s/%s)", pct, formatCompactTokens(inputTokens), formatCompactTokens(windowTokens))
+	}
+	if compactions > 0 {
+		return fmt.Sprintf("%s compactions=%d", base, compactions)
+	}
+	return base
 }

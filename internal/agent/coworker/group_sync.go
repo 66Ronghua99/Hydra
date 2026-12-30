@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
+	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
@@ -666,15 +668,22 @@ func buildCompactFallbackRosterDelta(room protocol.WorkroomSummary, afterRev, ta
 
 // RosterMemberView is returned by the read-only UDS /v1/coworker/roster endpoint.
 type RosterMemberView struct {
-	CoworkerID    string `json:"coworker_id"`
-	DisplayName   string `json:"display_name"`
-	Title         string `json:"title,omitempty"`
-	RoleTag       string `json:"role_tag,omitempty"`
-	ReportsTo     string `json:"reports_to,omitempty"`
-	RoomMandate   string `json:"room_mandate,omitempty"`
-	Status        string `json:"status"`
-	IsLead        bool   `json:"is_lead"`
-	AccessSummary string `json:"access_summary"`
+	CoworkerID          string  `json:"coworker_id"`
+	DisplayName         string  `json:"display_name"`
+	Title               string  `json:"title,omitempty"`
+	RoleTag             string  `json:"role_tag,omitempty"`
+	ReportsTo           string  `json:"reports_to,omitempty"`
+	RoomMandate         string  `json:"room_mandate,omitempty"`
+	Status              string  `json:"status"`
+	IsLead              bool    `json:"is_lead"`
+	AccessSummary       string  `json:"access_summary"`
+	UnreadCount         int     `json:"unread_count"`
+	LastInputTokens     int64   `json:"last_input_tokens"`
+	ContextWindowTokens int64   `json:"context_window_tokens"`
+	ContextPercent      float64 `json:"context_percent"`
+	CompactionCount     int     `json:"compaction_count"`
+	LastActiveAt        int64   `json:"last_active_at"`
+	BusySeconds         int64   `json:"busy_seconds"`
 }
 
 // WorkroomRosterView is the read-only snapshot returned to Coworker sessions via `/v1/coworker/roster`.
@@ -687,13 +696,36 @@ type WorkroomRosterView struct {
 	Members        []RosterMemberView `json:"members"`
 }
 
+func computeRosterContextPercent(inputTokens, windowTokens int64) float64 {
+	if windowTokens <= 0 || inputTokens <= 0 {
+		return 0
+	}
+	pct := (float64(inputTokens) / float64(windowTokens)) * 100.0
+	if pct > 100.0 {
+		pct = 100.0
+	}
+	return math.Round(pct*10) / 10
+}
+
 // RosterForCoworker returns a strictly read-only snapshot of the Workroom's current
-// members, Lead, hierarchy/mandates, roster_rev, and optional Charter for an authenticated member.
+// members, Lead, hierarchy/mandates, live load/context telemetry, roster_rev, and
+// optional Charter for an authenticated member.
 func (m *Manager) RosterForCoworker(roomID, _ string) (WorkroomRosterView, error) {
 	room, err := m.store.GetWorkroom(roomID)
 	if err != nil {
 		return WorkroomRosterView{}, err
 	}
+
+	now := m.nowTime()
+	inFlightStartedAt := make(map[string]time.Time, len(room.Members))
+	m.mu.Lock()
+	for _, mem := range room.Members {
+		if st := m.members[memberKey{roomID: room.ID, coworkerID: mem.CoworkerID}]; st != nil && st.inFlight && !st.turnStartedAt.IsZero() {
+			inFlightStartedAt[mem.CoworkerID] = st.turnStartedAt
+		}
+	}
+	m.mu.Unlock()
+
 	members := make([]RosterMemberView, 0, len(room.Members))
 	for _, mem := range room.Members {
 		roleTag := mem.RoleTag
@@ -704,16 +736,51 @@ func (m *Manager) RosterForCoworker(roomID, _ string) (WorkroomRosterView, error
 				roleTag = RoleTagMember
 			}
 		}
+
+		var lastInputTokens, contextWindowTokens int64
+		var compactionCount int
+		if mem.ContextHealth != nil {
+			if mem.ContextHealth.LastInputTokens > 0 {
+				lastInputTokens = int64(mem.ContextHealth.LastInputTokens)
+			}
+			if mem.ContextHealth.ContextWindowTokens > 0 {
+				contextWindowTokens = int64(mem.ContextHealth.ContextWindowTokens)
+			}
+			if mem.ContextHealth.CompactionCount > 0 {
+				compactionCount = mem.ContextHealth.CompactionCount
+			}
+		}
+		contextPercent := computeRosterContextPercent(lastInputTokens, contextWindowTokens)
+
+		var busySeconds int64
+		if mem.Status == MemberStatusRunning {
+			if startedAt, ok := inFlightStartedAt[mem.CoworkerID]; ok {
+				busySeconds = int64(now.Sub(startedAt) / time.Second)
+			} else if mem.LastActiveAt > 0 {
+				busySeconds = now.Unix() - mem.LastActiveAt
+			}
+			if busySeconds < 0 {
+				busySeconds = 0
+			}
+		}
+
 		members = append(members, RosterMemberView{
-			CoworkerID:    mem.CoworkerID,
-			DisplayName:   mem.DisplayName,
-			Title:         mem.Title,
-			RoleTag:       roleTag,
-			ReportsTo:     mem.ReportsTo,
-			RoomMandate:   mem.RoomMandate,
-			Status:        mem.Status,
-			IsLead:        room.LeadCoworkerID != "" && mem.CoworkerID == room.LeadCoworkerID,
-			AccessSummary: formatMemberAccessSummary(room.Workspaces, mem),
+			CoworkerID:          mem.CoworkerID,
+			DisplayName:         mem.DisplayName,
+			Title:               mem.Title,
+			RoleTag:             roleTag,
+			ReportsTo:           mem.ReportsTo,
+			RoomMandate:         mem.RoomMandate,
+			Status:              mem.Status,
+			IsLead:              room.LeadCoworkerID != "" && mem.CoworkerID == room.LeadCoworkerID,
+			AccessSummary:       formatMemberAccessSummary(room.Workspaces, mem),
+			UnreadCount:         mem.UnreadCount,
+			LastInputTokens:     lastInputTokens,
+			ContextWindowTokens: contextWindowTokens,
+			ContextPercent:      contextPercent,
+			CompactionCount:     compactionCount,
+			LastActiveAt:        mem.LastActiveAt,
+			BusySeconds:         busySeconds,
 		})
 	}
 	return WorkroomRosterView{
