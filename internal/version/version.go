@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Build metadata variables overridden via Go -ldflags -X.
@@ -125,8 +126,66 @@ func IsNewerRelease(current, candidate string) bool {
 	return ok && cmp < 0
 }
 
+func commitsMatch(a, b string) bool {
+	ca := strings.ToLower(strings.TrimSpace(a))
+	cb := strings.ToLower(strings.TrimSpace(b))
+	if ca == "" || cb == "" {
+		return false
+	}
+	if ca == cb {
+		return true
+	}
+	if len(ca) >= 7 && len(cb) >= 7 {
+		return strings.HasPrefix(ca, cb) || strings.HasPrefix(cb, ca)
+	}
+	return false
+}
+
+func parseBuildTimestamp(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t.UTC(), true
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+// parseDevVersionDate extracts the YYYY-MM-DD calendar date from a dev version
+// string such as "dev-20261230-96d774b".
+func parseDevVersionDate(ver string) (string, bool) {
+	s := strings.TrimSpace(ver)
+	if !strings.HasPrefix(s, "dev-") {
+		return "", false
+	}
+	rest := strings.TrimPrefix(s, "dev-")
+	if len(rest) < 8 {
+		return "", false
+	}
+	ymd := rest[:8]
+	if len(rest) > 8 && rest[8] != '-' {
+		return "", false
+	}
+	t, err := time.Parse("20060102", ymd)
+	if err != nil {
+		return "", false
+	}
+	return t.UTC().Format("2006-01-02"), true
+}
+
 // NeedsUpdate reports whether a node running current should update to the target release/dev build.
 func NeedsUpdate(current Info, targetChannel, targetVersion, targetCommit string) bool {
+	return NeedsUpdateAt(current, targetChannel, targetVersion, targetCommit, "")
+}
+
+// NeedsUpdateAt reports whether a node running current has a newer update available
+// on targetChannel, using targetBuiltAt (RFC3339) when comparing cross-channel dev -> release
+// builds so a dev build already at or ahead of a release does not falsely advertise an update.
+func NeedsUpdateAt(current Info, targetChannel, targetVersion, targetCommit, targetBuiltAt string) bool {
 	curChan := strings.TrimSpace(current.Channel)
 	tgtChan := strings.TrimSpace(targetChannel)
 	curVer := strings.TrimSpace(current.Version)
@@ -150,17 +209,39 @@ func NeedsUpdate(current Info, targetChannel, targetVersion, targetCommit string
 			return false
 		case "dev":
 			if tgtCommit != "" {
-				return curCommit != tgtCommit
+				if curCommit == "" {
+					return true
+				}
+				return !commitsMatch(curCommit, tgtCommit)
 			}
 			return curVer != tgtVer
 		default:
 			if tgtCommit != "" && curCommit != "" {
-				return curCommit != tgtCommit
+				return !commitsMatch(curCommit, tgtCommit)
 			}
 			return curVer != tgtVer
 		}
 	}
 
-	// Cross-channel switch (e.g., release <-> dev or local -> release/dev).
+	// Cross-channel dev -> release: only advertise an update when the target release
+	// is genuinely newer than the running dev build (manual downgrade/switch remains
+	// selectable via Eligible=true without triggering a false update indicator).
+	if curChan == "dev" && tgtChan == "release" {
+		if commitsMatch(curCommit, tgtCommit) {
+			return false
+		}
+		if tgtTime, ok := parseBuildTimestamp(targetBuiltAt); ok {
+			if curTime, curOK := parseBuildTimestamp(current.BuildTime); curOK {
+				return tgtTime.After(curTime)
+			}
+			if curDate, dateOK := parseDevVersionDate(curVer); dateOK {
+				tgtDate := tgtTime.UTC().Format("2006-01-02")
+				return tgtDate > curDate
+			}
+		}
+		return true
+	}
+
+	// Cross-channel switch (e.g., release -> dev or local -> release/dev).
 	return true
 }

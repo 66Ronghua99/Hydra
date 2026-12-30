@@ -149,3 +149,57 @@ func TestNeedsUpdate(t *testing.T) {
 		t.Fatal("empty target version and commit should not need update")
 	}
 }
+
+func TestNeedsUpdateAtCrossChannelDevVsRelease(t *testing.T) {
+	// 1. Dev build with RFC3339 BuildTime ahead of release -> false (no false yellow dot).
+	devAhead := Info{
+		Version:   "dev-20261230-96d774b",
+		Channel:   "dev",
+		Commit:    "96d774b1234567890abcdef",
+		BuildTime: "2026-12-30T12:00:00Z",
+	}
+	if NeedsUpdateAt(devAhead, "release", "v0.1.0", "a9e7199abcdef0123456789", "2026-12-30T08:00:00Z") {
+		t.Fatal("dev build ahead of release by BuildTime must NOT report UpdateAvailable")
+	}
+	if NeedsUpdateAt(devAhead, "release", "v0.1.0", "a9e7199abcdef0123456789", "2026-12-30T12:00:00Z") {
+		t.Fatal("dev build with equal BuildTime must NOT report UpdateAvailable")
+	}
+
+	// 2. Dev build behind a genuinely newer release by BuildTime -> true.
+	if !NeedsUpdateAt(devAhead, "release", "v0.1.1", "ff001122334455667788990", "2026-12-30T18:00:00Z") {
+		t.Fatal("dev build behind newer release by BuildTime MUST report UpdateAvailable")
+	}
+
+	// 3. Dev build matching the release commit (exact or short/full prefix) -> false even if BuildTime is later.
+	if NeedsUpdateAt(devAhead, "release", "v0.1.1", "96d774b", "2026-12-31T00:00:00Z") {
+		t.Fatal("dev build with matching commit prefix must NOT report UpdateAvailable")
+	}
+	if NeedsUpdateAt(devAhead, "dev", "dev-20261230-96d774b", "96d774b", "2026-12-30T12:00:00Z") {
+		t.Fatal("same dev commit (short vs full SHA) must NOT report UpdateAvailable")
+	}
+
+	// 4. Connected agent without BuildTime falls back to dev-YYYYMMDD date comparison.
+	devAgentNoBT := Info{
+		Version: "dev-20261230-96d774b",
+		Channel: "dev",
+		Commit:  "96d774b",
+	}
+	if NeedsUpdateAt(devAgentNoBT, "release", "v0.1.0", "a9e7199", "2026-12-29T23:00:00Z") {
+		t.Fatal("dev agent dated ahead of release must NOT report UpdateAvailable")
+	}
+	if NeedsUpdateAt(devAgentNoBT, "release", "v0.1.0", "a9e7199", "2026-12-30T08:00:00Z") {
+		t.Fatal("dev agent dated on same calendar day as older release must NOT report UpdateAvailable")
+	}
+	if !NeedsUpdateAt(devAgentNoBT, "release", "v0.1.1", "ff00112", "2026-12-31T01:00:00Z") {
+		t.Fatal("dev agent dated behind newer release MUST report UpdateAvailable")
+	}
+
+	// 5. Same-channel release -> newer release and dev -> newer dev remain true.
+	relOld := Info{Version: "v0.1.0", Channel: "release", Commit: "a9e7199"}
+	if !NeedsUpdateAt(relOld, "release", "v0.1.1", "ff00112", "2026-12-31T01:00:00Z") {
+		t.Fatal("older release must update to newer release")
+	}
+	if !NeedsUpdateAt(devAgentNoBT, "dev", "dev-20261231-ff00112", "ff00112", "2026-12-31T01:00:00Z") {
+		t.Fatal("older dev must update to newer dev")
+	}
+}

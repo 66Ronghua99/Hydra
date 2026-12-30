@@ -452,7 +452,7 @@ func (s *ManifestService) buildHubNodeStatus(cur version.Info, channel string, m
 		artCopy := art
 		status.Artifact = &artCopy
 	}
-	status.UpdateAvailable = version.NeedsUpdate(cur, channel, manifest.Version, manifest.Commit)
+	status.UpdateAvailable = version.NeedsUpdateAt(cur, channel, manifest.Version, manifest.Commit, manifest.BuiltAt)
 
 	switch {
 	case !hubEligible:
@@ -517,7 +517,7 @@ func (s *ManifestService) buildMachineNodeStatuses(channel string, manifest *pro
 				OS:      st.OS,
 				Arch:    st.Arch,
 			}
-			st.UpdateAvailable = version.NeedsUpdate(nodeInfo, channel, manifest.Version, manifest.Commit)
+			st.UpdateAvailable = version.NeedsUpdateAt(nodeInfo, channel, manifest.Version, manifest.Commit, manifest.BuiltAt)
 		}
 
 		switch {
