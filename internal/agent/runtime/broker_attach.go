@@ -434,6 +434,12 @@ func (m *Manager) dispatchQueuedBrokerEvent(ev queuedBrokerEvent, botBroker bool
 	}
 	conn := (*pool.conns)[ev.procID]
 	if ev.kind == brokerEvExited {
+		if conn != nil {
+			if matcher, ok := conn.(brokerInstanceMatcher); ok && !matcher.MatchesExitInstance(ev.instanceID) {
+				m.brokerMu.Unlock()
+				return
+			}
+		}
 		delete(*pool.conns, ev.procID)
 	}
 	trackDispatch := conn != nil && ev.kind == brokerEvStdout

@@ -30,6 +30,8 @@ type claudeBrokerConn struct {
 	ackedSeq          atomic.Uint64
 	dispatchingSeq    atomic.Uint64
 	lastDroppedFrames atomic.Uint64
+	minInstanceID     atomic.Uint64
+	instanceID        atomic.Uint64
 	detached          atomic.Bool
 
 	stderrMu  sync.Mutex
@@ -87,6 +89,37 @@ func (c *claudeBrokerConn) BrokerProcID() string {
 		return ""
 	}
 	return c.procID
+}
+
+// SetMinBrokerInstanceID fences this connection against delayed proc.exited
+// events from earlier broker instances (<= minID) before EnsureProc returns.
+func (c *claudeBrokerConn) SetMinBrokerInstanceID(minID uint64) {
+	if c == nil || minID == 0 {
+		return
+	}
+	c.minInstanceID.Store(minID)
+}
+
+// SetBrokerInstanceID binds this connection to the concrete broker-assigned
+// process instance returned by EnsureProc or AttachFromBroker.
+func (c *claudeBrokerConn) SetBrokerInstanceID(id uint64) {
+	if c == nil || id == 0 {
+		return
+	}
+	c.instanceID.Store(id)
+}
+
+// MatchesExitInstance reports whether a proc.exited event with exitInstanceID
+// belongs to this connection's broker process instance (0 preserves compatibility
+// with older brokers that omit instance_id).
+func (c *claudeBrokerConn) MatchesExitInstance(exitInstanceID uint64) bool {
+	if c == nil || exitInstanceID == 0 {
+		return true
+	}
+	if bound := c.instanceID.Load(); bound != 0 {
+		return exitInstanceID == bound
+	}
+	return exitInstanceID > c.minInstanceID.Load()
 }
 
 func (c *claudeBrokerConn) InitialIDFloor() int64 {

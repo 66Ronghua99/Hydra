@@ -205,6 +205,7 @@ type BufferedFrame struct {
 // ProcSnapshot describes the live state of a broker-managed CLI process.
 type ProcSnapshot struct {
 	ProcID                string                     `json:"proc_id"`
+	InstanceID            uint64                     `json:"instance_id,omitempty"`
 	AgentType             string                     `json:"agent_type"`
 	AppDataDir            string                     `json:"app_data_dir,omitempty"`
 	Binary                string                     `json:"binary"`
@@ -332,7 +333,11 @@ type ClientHandlers struct {
 	OnStdout       func(procID string, seq uint64, line []byte, replayed bool)
 	OnStderr       func(procID, line string)
 	OnProcExited   func(procID, agentType string, sessionIDs []string, exitErr string)
-	OnDisconnected func(err error)
+	// OnProcExitedInstance, when non-nil, is invoked instead of OnProcExited with
+	// the monotonic broker-assigned instanceID of the exited process so callers can
+	// fence stale exit events from previously retired processes sharing the same procID.
+	OnProcExitedInstance func(procID, agentType string, instanceID uint64, sessionIDs []string, exitErr string)
+	OnDisconnected       func(err error)
 }
 
 // Wire protocol message types.
@@ -445,6 +450,7 @@ type stderrEventPayload struct {
 
 type procExitedEventPayload struct {
 	ProcID     string   `json:"proc_id"`
+	InstanceID uint64   `json:"instance_id,omitempty"`
 	AgentType  string   `json:"agent_type"`
 	SessionIDs []string `json:"session_ids,omitempty"`
 	ExitErr    string   `json:"exit_err,omitempty"`

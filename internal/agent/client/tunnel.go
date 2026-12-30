@@ -635,12 +635,21 @@ func (tc *TunnelClient) runHeartbeatLoop(connCtx context.Context, ac *activeConn
 	}
 }
 
+func (tc *TunnelClient) setRPCTimeoutOverride(d time.Duration) {
+	tc.mu.Lock()
+	tc.rpcTimeoutOverride = d
+	tc.mu.Unlock()
+}
+
 func (tc *TunnelClient) rpcTimeoutForAction(action string) time.Duration {
 	if action == protocol.ActionSelfUpdate {
 		return selfUpdateRPCTimeout
 	}
-	if tc.rpcTimeoutOverride > 0 {
-		return tc.rpcTimeoutOverride
+	tc.mu.Lock()
+	override := tc.rpcTimeoutOverride
+	tc.mu.Unlock()
+	if override > 0 {
+		return override
 	}
 	switch action {
 	case protocol.ActionFileStreamRange:

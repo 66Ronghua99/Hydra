@@ -29,9 +29,14 @@ const (
 	brokerEvExited
 )
 
+type brokerInstanceMatcher interface {
+	MatchesExitInstance(instanceID uint64) bool
+}
+
 type queuedBrokerEvent struct {
 	kind       queuedBrokerEventKind
 	procID     string
+	instanceID uint64
 	seq        uint64
 	line       []byte
 	stderrLine string
@@ -368,7 +373,7 @@ func (m *Manager) brokerClientHandlersFor(bot bool, gen uint64) broker.ClientHan
 				conn.AppendStderrLine(line)
 			}
 		},
-		OnProcExited: func(procID, agentType string, sessionIDs []string, exitErr string) {
+		OnProcExitedInstance: func(procID, agentType string, instanceID uint64, sessionIDs []string, exitErr string) {
 			m.brokerMu.Lock()
 			if *pool.clientGen != gen || m.brokerStopping {
 				m.brokerMu.Unlock()
@@ -377,14 +382,21 @@ func (m *Manager) brokerClientHandlersFor(bot bool, gen uint64) broker.ClientHan
 			_, holding := (*pool.holdingProcs)[procID]
 			if *pool.dialHolding || holding {
 				appendBoundedBrokerEvent(pool.queuedByProc, procID, queuedBrokerEvent{
-					kind:    brokerEvExited,
-					procID:  procID,
-					exitErr: exitErr,
+					kind:       brokerEvExited,
+					procID:     procID,
+					instanceID: instanceID,
+					exitErr:    exitErr,
 				})
 				m.brokerMu.Unlock()
 				return
 			}
 			conn := (*pool.conns)[procID]
+			if conn != nil {
+				if matcher, ok := conn.(brokerInstanceMatcher); ok && !matcher.MatchesExitInstance(instanceID) {
+					m.brokerMu.Unlock()
+					return
+				}
+			}
 			delete(*pool.conns, procID)
 			m.brokerMu.Unlock()
 			if conn != nil {

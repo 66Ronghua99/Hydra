@@ -84,8 +84,10 @@ type claudeSession struct {
 	denyStreak          int
 	pending             map[string]*claudePendingInteraction
 	sessionAllowedTools map[string]bool
-	activeTurnSnapshot  *ActiveTurnSnapshot
-	lastSnapshotLiveRev uint64
+	activeTurnSnapshot   *ActiveTurnSnapshot
+	lastSnapshotLiveRev  uint64
+	lastBrokerClient     *broker.Client
+	lastBrokerInstanceID uint64
 }
 
 // ClaudeDriver implements Hydra's native bidirectional runtime Driver for the

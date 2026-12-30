@@ -5,11 +5,9 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"encoding/json"
-	"io"
-	"net"
 	"os"
 	"path/filepath"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -279,71 +277,16 @@ func TestHandleFileReadRawChunkedLegacyCompatAndInterleaving(t *testing.T) {
 	}
 }
 
-func startSlowAgentUploadProxy(t *testing.T, upstreamAddr string, stepBytes int, stepDelay time.Duration) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen slow upload proxy: %v", err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-
-	go func() {
-		for {
-			c, acceptErr := ln.Accept()
-			if acceptErr != nil {
-				return
-			}
-			go func(clientConn net.Conn) {
-				defer clientConn.Close()
-				up, dialErr := net.Dial("tcp", upstreamAddr)
-				if dialErr != nil {
-					return
-				}
-				defer up.Close()
-				var wg sync.WaitGroup
-				wg.Add(2)
-				go func() {
-					defer wg.Done()
-					buf := make([]byte, stepBytes)
-					for {
-						n, rErr := clientConn.Read(buf)
-						if n > 0 {
-							if _, wErr := up.Write(buf[:n]); wErr != nil {
-								return
-							}
-							if n >= stepBytes/2 {
-								time.Sleep(stepDelay)
-							}
-						}
-						if rErr != nil {
-							return
-						}
-					}
-				}()
-				go func() {
-					defer wg.Done()
-					_, _ = io.Copy(clientConn, up)
-				}()
-				wg.Wait()
-			}(c)
-		}
-	}()
-	return "http://" + ln.Addr().String()
-}
-
 func TestHandleFileReadRawMidStreamRPCTimeoutKeepsTunnelAlive(t *testing.T) {
 	const machineID = "m_chunk_timeout_keepalive"
 	cfg, mPub, mPriv := newTestTunnelConfig(t, "", machineID)
 	srv, acceptedCh := newMockAgentWSServer(t, machineID, mPub, &websocket.AcceptOptions{
 		CompressionMode: websocket.CompressionNoContextTakeover,
 	})
-	// Route TunnelClient through a slow upload proxy so rpcCtx expires mid-transfer
-	// (including while an in-flight chunk is flushing) without ever tearing down the WS.
-	proxyURL := startSlowAgentUploadProxy(t, srv.Listener.Addr().String(), 16<<10, 10*time.Millisecond)
-	cfg.HubURL = proxyURL
+	cfg.HubURL = srv.URL
 
 	projRoot := cfg.AllowedRoots[0]
-	// 1 MiB random incompressible PDF -> 8 chunks of 128 KiB (~640ms total over proxy).
+	// 1 MiB random incompressible PDF -> 8 chunks of 128 KiB.
 	const pdfSize = 1 << 20
 	pdfBytes := make([]byte, pdfSize)
 	copy(pdfBytes, "%PDF-1.7\n%midstream timeout keepalive test\n")
@@ -372,7 +315,8 @@ func TestHandleFileReadRawMidStreamRPCTimeoutKeepsTunnelAlive(t *testing.T) {
 		}
 		return map[string]any{"entries": entries}, nil
 	})
-	tc.rpcTimeoutOverride = 70 * time.Millisecond
+	const midStreamTimeout = 100 * time.Millisecond
+	tc.setRPCTimeoutOverride(midStreamTimeout)
 	tc.initialBackoffOverride = 20 * time.Millisecond
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -390,7 +334,63 @@ func TestHandleFileReadRawMidStreamRPCTimeoutKeepsTunnelAlive(t *testing.T) {
 
 	initialActive := waitForActiveConn(t, tc, 2*time.Second)
 
-	// Start chunked file_read_raw that will expire mid-stream after 70ms.
+	// Deterministically stall chunk 1 inside activeConn.writeOne so rpcCtx ALWAYS
+	// expires mid-stream regardless of OS loopback TCP SO_SNDBUF size or CI CPU load.
+	var writeAttempts atomic.Int32
+	chunk1Blocked := make(chan struct{})
+	releaseChunk1 := make(chan struct{})
+	hook := func() {
+		if writeAttempts.Add(1) == 2 {
+			close(chunk1Blocked)
+			<-releaseChunk1
+		}
+	}
+	initialActive.beforeWriteHook.Store(&hook)
+	t.Cleanup(func() {
+		select {
+		case <-releaseChunk1:
+		default:
+			close(releaseChunk1)
+		}
+	})
+
+	// Read frames in background so Pong control frames are handled and we can count chunks.
+	type readEvent struct {
+		treeOK bool
+	}
+	treeDone := make(chan readEvent, 1)
+	chunk0Received := make(chan struct{}, 1)
+	var chunksSeen atomic.Int32
+	readDone := make(chan error, 1)
+	readCtx, readCancel := context.WithCancel(ctx)
+	defer readCancel()
+	go func() {
+		for {
+			mt, data, rErr := mac.conn.Read(readCtx)
+			if rErr != nil {
+				readDone <- rErr
+				return
+			}
+			if mt == websocket.MessageBinary {
+				hdr, _, decErr := protocol.DecodeRawFileFrame(data)
+				if decErr == nil && hdr.ID == "req-slow-timeout" {
+					if chunksSeen.Add(1) == 1 {
+						select {
+						case chunk0Received <- struct{}{}:
+						default:
+						}
+					}
+				}
+				continue
+			}
+			var wf protocol.WireFrame
+			if json.Unmarshal(data, &wf) == nil && wf.ID == "req-post-timeout-tree" {
+				treeDone <- readEvent{treeOK: wf.Error == nil}
+			}
+		}
+	}()
+
+	// Start chunked file_read_raw that will expire mid-stream while chunk 1 is blocked.
 	payload, _ := json.Marshal(protocol.FileReadRawRequest{
 		ProjectPath: projRoot,
 		Path:        "slow.pdf",
@@ -406,43 +406,28 @@ func TestHandleFileReadRawMidStreamRPCTimeoutKeepsTunnelAlive(t *testing.T) {
 		t.Fatalf("write file_read_raw: %v", err)
 	}
 
-	// Read frames in background so Pong control frames are handled and we can count chunks.
-	type readEvent struct {
-		chunks int
-		treeOK bool
-		err    error
+	// Wait until chunk 0 reached the mock Hub and chunk 1 entered writeOne.
+	select {
+	case <-chunk0Received:
+	case rErr := <-readDone:
+		t.Fatalf("tunnel closed before chunk 0 received: %v", rErr)
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for chunk 0")
 	}
-	treeDone := make(chan readEvent, 1)
-	chunksSeen := 0
-	var chunksMu sync.Mutex
-	readDone := make(chan error, 1)
-	readCtx, readCancel := context.WithCancel(ctx)
-	defer readCancel()
-	go func() {
-		for {
-			mt, data, rErr := mac.conn.Read(readCtx)
-			if rErr != nil {
-				readDone <- rErr
-				return
-			}
-			if mt == websocket.MessageBinary {
-				hdr, _, decErr := protocol.DecodeRawFileFrame(data)
-				if decErr == nil && hdr.ID == "req-slow-timeout" {
-					chunksMu.Lock()
-					chunksSeen++
-					chunksMu.Unlock()
-				}
-				continue
-			}
-			var wf protocol.WireFrame
-			if json.Unmarshal(data, &wf) == nil && wf.ID == "req-post-timeout-tree" {
-				treeDone <- readEvent{treeOK: wf.Error == nil}
-			}
-		}
-	}()
+	select {
+	case <-chunk1Blocked:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for chunk 1 to reach writeOne")
+	}
 
-	// Wait past the 70ms rpcTimeoutOverride + allow any single in-flight 128 KiB chunk to flush.
-	time.Sleep(220 * time.Millisecond)
+	// Hold chunk 1 past midStreamTimeout so rpcCtx deterministically expires mid-stream.
+	time.Sleep(midStreamTimeout + 80*time.Millisecond)
+
+	// Restore normal per-action RPC timeout before subsequent Ping / file_tree checks,
+	// then unblock writeLoop so the expired chunk 1 frame is dropped cleanly without
+	// tearing down the shared WebSocket connection.
+	tc.setRPCTimeoutOverride(0)
+	close(releaseChunk1)
 
 	// The exact same WebSocket connection must remain alive (no reconnect).
 	tc.mu.Lock()
@@ -457,14 +442,6 @@ func TestHandleFileReadRawMidStreamRPCTimeoutKeepsTunnelAlive(t *testing.T) {
 	default:
 	}
 
-	// Verify chunk streaming aborted early instead of sending all 8 chunks.
-	chunksMu.Lock()
-	gotChunks := chunksSeen
-	chunksMu.Unlock()
-	if gotChunks >= 8 {
-		t.Fatalf("expected chunked transfer to abort before all 8 chunks on 70ms rpcCtx timeout, got %d chunks", gotChunks)
-	}
-
 	// Verify immediate Ping and file_tree RPC succeed on the exact same tunnel connection.
 	pctx, pcancel := context.WithTimeout(ctx, 2*time.Second)
 	pingErr := mac.conn.Ping(pctx)
@@ -473,7 +450,6 @@ func TestHandleFileReadRawMidStreamRPCTimeoutKeepsTunnelAlive(t *testing.T) {
 		t.Fatalf("Ping after mid-stream file_read_raw timeout failed: %v", pingErr)
 	}
 
-	// Give subsequent file_tree normal room to complete.
 	treePayload, _ := json.Marshal(map[string]any{"project_path": projRoot})
 	treeReqBytes, _ := json.Marshal(protocol.WireFrame{
 		Type:    protocol.FrameTypeRPCRequest,
@@ -493,6 +469,11 @@ func TestHandleFileReadRawMidStreamRPCTimeoutKeepsTunnelAlive(t *testing.T) {
 		t.Fatalf("tunnel closed unexpectedly while awaiting post-timeout file_tree: %v", rErr)
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for post-timeout file_tree response")
+	}
+
+	// Verify chunk streaming aborted early instead of sending all 8 chunks.
+	if gotChunks := chunksSeen.Load(); gotChunks >= 8 {
+		t.Fatalf("expected chunked transfer to abort before all 8 chunks on %v rpcCtx timeout, got %d chunks", midStreamTimeout, gotChunks)
 	}
 
 	// Confirm still the exact same activeConn with zero reconnects.

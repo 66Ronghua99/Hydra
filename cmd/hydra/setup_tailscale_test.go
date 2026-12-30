@@ -419,7 +419,9 @@ func TestSetupWorkerRootlessZeroPortOAuthEnrollAndLinger(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
 	}
-	defer os.RemoveAll(base)
+	// Register temp dir removal FIRST so LIFO t.Cleanup kills and reaps fake tailscaled
+	// BEFORE base (and daemonPIDFile) is removed.
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
 
 	projectDir := filepath.Join(base, "work")
 	if err := os.MkdirAll(projectDir, 0o700); err != nil {
@@ -433,6 +435,11 @@ func TestSetupWorkerRootlessZeroPortOAuthEnrollAndLinger(t *testing.T) {
 	daemonArgvLog := filepath.Join(base, "tailscaled-argv.log")
 	daemonEnvLog := filepath.Join(base, "tailscaled-env.log")
 	daemonPIDFile := filepath.Join(base, "tailscaled.pid")
+	daemonSentinel := filepath.Join(base, "test.alive")
+	if err := os.WriteFile(daemonSentinel, []byte("1"), 0o600); err != nil {
+		t.Fatalf("WriteFile daemonSentinel: %v", err)
+	}
+	testPID := os.Getpid()
 	tsArgvLog := filepath.Join(base, "ts-argv.log")
 	tsEnvLog := filepath.Join(base, "ts-env.log")
 	loggedInFlag := filepath.Join(base, "logged-in")
@@ -441,6 +448,8 @@ func TestSetupWorkerRootlessZeroPortOAuthEnrollAndLinger(t *testing.T) {
 	enrollEnvLog := filepath.Join(base, "enroll-env.log")
 
 	// Build a tiny Go helper binary for fake `tailscaled` so it creates a real Unix socket on all platforms.
+	// Includes built-in self-destruct watchdogs (sentinel removal, parent test PID exit, and 30s hard cap)
+	// so even SIGKILL of `go test` can never leave an orphan process behind.
 	fakeDaemonSrc := filepath.Join(base, "fake_tailscaled.go")
 	fakeDaemonBin := filepath.Join(base, "tailscaled")
 	daemonCode := fmt.Sprintf(`package main
@@ -451,6 +460,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 )
 func main() {
 	_ = os.WriteFile(%q, []byte(strings.Join(os.Args[1:], "\n")+"\n"), 0o600)
@@ -482,9 +492,31 @@ func main() {
 	defer ln.Close()
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
-	<-sig
+	maxLife := time.NewTimer(30 * time.Second)
+	defer maxLife.Stop()
+	watch := time.NewTicker(200 * time.Millisecond)
+	defer watch.Stop()
+	sentinel := %q
+	parentTestPID := %d
+	for {
+		select {
+		case <-sig:
+			return
+		case <-maxLife.C:
+			return
+		case <-watch.C:
+			if _, err := os.Stat(sentinel); os.IsNotExist(err) {
+				return
+			}
+			if parentTestPID > 1 {
+				if err := syscall.Kill(parentTestPID, 0); err != nil {
+					return
+				}
+			}
+		}
+	}
 }
-`, daemonArgvLog, daemonEnvLog, daemonPIDFile)
+`, daemonArgvLog, daemonEnvLog, daemonPIDFile, daemonSentinel, testPID)
 	if err := os.WriteFile(fakeDaemonSrc, []byte(daemonCode), 0o600); err != nil {
 		t.Fatalf("WriteFile fakeDaemonSrc: %v", err)
 	}
@@ -492,11 +524,35 @@ func main() {
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fake tailscaled: %v\n%s", err, string(out))
 	}
+	// Registered AFTER os.RemoveAll(base) so LIFO cleanup reads daemonPIDFile, stops the
+	// process group, escalates to SIGKILL if needed, and confirms exit before base is deleted.
 	t.Cleanup(func() {
-		if b, err := os.ReadFile(daemonPIDFile); err == nil {
-			if pid, convErr := strconv.Atoi(strings.TrimSpace(string(b))); convErr == nil && pid > 0 {
-				_ = syscall.Kill(pid, syscall.SIGTERM)
+		_ = os.Remove(daemonSentinel)
+		b, err := os.ReadFile(daemonPIDFile)
+		if err != nil {
+			return
+		}
+		pid, convErr := strconv.Atoi(strings.TrimSpace(string(b)))
+		if convErr != nil || pid <= 1 || pid == os.Getpid() {
+			return
+		}
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if err := syscall.Kill(pid, 0); err != nil {
+				return
 			}
+			time.Sleep(25 * time.Millisecond)
+		}
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		killDeadline := time.Now().Add(1 * time.Second)
+		for time.Now().Before(killDeadline) {
+			if err := syscall.Kill(pid, 0); err != nil {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
 		}
 	})
 
@@ -841,7 +897,7 @@ func TestEnsureRootlessDaemonKillsHungProcessOnTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
 	}
-	defer os.RemoveAll(base)
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
 
 	tsDir := filepath.Join(base, "ts")
 	if err := os.MkdirAll(tsDir, 0o700); err != nil {
@@ -850,11 +906,24 @@ func TestEnsureRootlessDaemonKillsHungProcessOnTimeout(t *testing.T) {
 	_ = os.Chmod(tsDir, 0o700)
 	sockPath := filepath.Join(tsDir, "never.sock")
 	statePath := filepath.Join(tsDir, "never.state")
+	hungPIDFile := filepath.Join(base, "hung.pid")
 	hungDaemon := filepath.Join(base, "hung-tailscaled")
-	script := "#!/bin/sh\nexec sleep 60\n"
+	script := fmt.Sprintf("#!/bin/sh\necho $$ > %q\nexec sleep 15\n", hungPIDFile)
 	if err := os.WriteFile(hungDaemon, []byte(script), 0o700); err != nil {
 		t.Fatalf("WriteFile hungDaemon: %v", err)
 	}
+	t.Cleanup(func() {
+		b, err := os.ReadFile(hungPIDFile)
+		if err != nil {
+			return
+		}
+		pid, convErr := strconv.Atoi(strings.TrimSpace(string(b)))
+		if convErr != nil || pid <= 1 || pid == os.Getpid() {
+			return
+		}
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	})
 
 	fakeTS := filepath.Join(base, "tailscale")
 	if err := os.WriteFile(fakeTS, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
