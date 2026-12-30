@@ -361,12 +361,108 @@ inline_mod_re = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z
 external_mod_re = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;")
 
 
+def skip_brace_block(lines, start_idx):
+    """Advance past a `{ ... }` block starting at or after `start_idx`, respecting
+    Rust comments, string/raw-string literals, and char literals."""
+    depth = 0
+    seen_open = False
+    block_comment = 0
+    i = start_idx
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        k = 0
+        m = len(line)
+        while k < m:
+            if block_comment > 0:
+                if line.startswith("/*", k):
+                    block_comment += 1
+                    k += 2
+                elif line.startswith("*/", k):
+                    block_comment -= 1
+                    k += 2
+                else:
+                    k += 1
+                continue
+            if line.startswith("//", k):
+                break
+            if line.startswith("/*", k):
+                block_comment += 1
+                k += 2
+                continue
+            # Raw string literal: r#"..."# / br#"..."#
+            if (line[k] == "r" or (line[k] == "b" and k + 1 < m and line[k + 1] == "r")):
+                rk = k + (2 if line[k] == "b" else 1)
+                hashes = 0
+                while rk < m and line[rk] == "#":
+                    hashes += 1
+                    rk += 1
+                if rk < m and line[rk] == '"':
+                    end_delim = '"' + ("#" * hashes)
+                    rk += 1
+                    while True:
+                        pos = line.find(end_delim, rk)
+                        if pos != -1:
+                            k = pos + len(end_delim)
+                            break
+                        i += 1
+                        if i >= n:
+                            return n
+                        line = lines[i]
+                        m = len(line)
+                        rk = 0
+                    continue
+            ch = line[k]
+            if ch == '"':
+                k += 1
+                while True:
+                    while k < m:
+                        if line[k] == "\\":
+                            k += 2
+                            continue
+                        if line[k] == '"':
+                            k += 1
+                            break
+                        k += 1
+                    else:
+                        i += 1
+                        if i >= n:
+                            return n
+                        line = lines[i]
+                        m = len(line)
+                        k = 0
+                        continue
+                    break
+                continue
+            if ch == "'" and k + 1 < m:
+                # Distinguish char literal ('a', '\'', '\n') from lifetime ('a, 'static).
+                if line[k + 1] == "\\" and k + 3 < m:
+                    end_q = line.find("'", k + 2)
+                    if end_q != -1 and end_q - k <= 8:
+                        k = end_q + 1
+                        continue
+                elif k + 2 < m and line[k + 2] == "'":
+                    k += 3
+                    continue
+            if ch == "{":
+                depth += 1
+                seen_open = True
+            elif ch == "}":
+                if seen_open:
+                    depth -= 1
+                    if depth == 0:
+                        return i + 1
+            k += 1
+        i += 1
+    return n
+
+
 def count_rust_prod_loc(path: str) -> int:
     with open(path, "r", encoding="utf-8") as fh:
         lines = fh.read().splitlines()
-    # Stop at the start of an inline `#[cfg(test)] mod <name> { ... }` block so unit tests
-    # don't count against prod LOC, while ignoring external `#[cfg(test)] mod tests;` lines
-    # so placing `mod tests;` near the top can never bypass the prod LOC check.
+    # Skip `#[cfg(test)] mod <name> { ... }` blocks by balanced brace depth (never
+    # truncating the remainder of the file) and skip single-line `#[cfg(test)] mod tests;`
+    # declarations so test-only items don't inflate or bypass prod LOC counting.
     prod_lines = 0
     i = 0
     n = len(lines)
@@ -380,7 +476,8 @@ def count_rust_prod_loc(path: str) -> int:
             ):
                 j += 1
             if j < n and inline_mod_re.match(lines[j]):
-                break
+                i = skip_brace_block(lines, j)
+                continue
             if j < n and external_mod_re.match(lines[j]):
                 i = j + 1
                 continue

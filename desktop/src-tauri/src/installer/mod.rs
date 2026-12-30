@@ -13,11 +13,11 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::companion_state::{companion_prefs_path, read_companion_preferences};
+#[cfg(any(target_os = "macos", test))]
+use crate::security::has_control_chars;
 #[cfg(target_os = "macos")]
 use crate::security::sanitized_command;
-use crate::security::{
-    has_control_chars, hydra_home_dir, shell_single_quote, validate_mirror_url,
-};
+use crate::security::{hydra_home_dir, shell_single_quote, validate_mirror_url};
 
 pub use archive::{extract_verified_macos_app_bundle, MAX_UNCOMPRESSED_ARCHIVE_BYTES};
 pub use http::{
