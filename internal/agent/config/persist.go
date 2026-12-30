@@ -60,6 +60,10 @@ func Clone(cfg *Config) *Config {
 		b := *cfg.Accounts.DefaultKeepAlive
 		cp.Accounts.DefaultKeepAlive = &b
 	}
+	if cfg.PeerDiscoverable != nil {
+		b := *cfg.PeerDiscoverable
+		cp.PeerDiscoverable = &b
+	}
 	return &cp
 }
 

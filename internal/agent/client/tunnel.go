@@ -94,8 +94,9 @@ func (t *connRPCTracker) waitBounded(timeout time.Duration) {
 }
 
 // TunnelClient maintains the outbound authenticated WSS tunnel from agent-server
-// to the Hub, streams binary media transfers, and dispatches incoming RPC
-// requests through its modular RPCHandlerRegistry with local ControlGuard checks.
+// to the Hub, hosts inbound P2P peer WebSocket sessions, streams binary media
+// transfers, and dispatches incoming RPC requests through its modular
+// RPCHandlerRegistry with local ControlGuard checks.
 type TunnelClient struct {
 	cfg      *config.Config
 	privKey  ed25519.PrivateKey
@@ -111,13 +112,14 @@ type TunnelClient struct {
 	hubClientErr  error
 	hubTLSConfig  *tls.Config
 
-	mu     sync.Mutex
-	active *activeConn
-	rpcSem chan struct{}
+	mu        sync.Mutex
+	active    *activeConn
+	peerConns map[*peerSession]struct{}
+	rpcSem    chan struct{}
 
 	streamMu      sync.Mutex
 	streamSem     chan struct{}
-	activeStreams map[string]*activeFileStream
+	activeStreams map[streamKey]*activeFileStream
 
 	// Optional test timing overrides (zero means package defaults).
 	rpcTimeoutOverride      time.Duration
@@ -349,8 +351,9 @@ func isRecoverablePingTimeout(err error) bool {
 		strings.Contains(msg, "failed to acquire lock")
 }
 
-// EmitEvent pushes a real-time event frame to the Hub over the active tunnel,
-// attaching agent-formatted offline PushNotificationMeta for notifying events.
+// EmitEvent fans out a real-time event frame using non-blocking bounded queues
+// to the active Hub tunnel (if connected) and all connected P2P peer sessions.
+// A slow or stalled connection never blocks delivery to other connections.
 func (tc *TunnelClient) EmitEvent(ctx context.Context, action string, payload any) error {
 	if strings.TrimSpace(action) == "" {
 		return fmt.Errorf("event action is required")
@@ -360,7 +363,7 @@ func (tc *TunnelClient) EmitEvent(ctx context.Context, action string, payload an
 		return err
 	}
 	notif := formatEventNotification(tc.cfg.MachineID, tc.MachineName(), action, raw)
-	return tc.writeFrame(ctx, protocol.WireFrame{
+	return tc.broadcastFrame(ctx, protocol.WireFrame{
 		Type:         protocol.FrameTypeEvent,
 		Action:       action,
 		MachineID:    tc.cfg.MachineID,
@@ -385,26 +388,7 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 	}
 	conn.SetReadLimit(agentReadLimit)
 
-	var heartbeatWG sync.WaitGroup
-	var rpcTracker connRPCTracker
-	var ac *activeConn
 	connCtx, connCancel := context.WithCancel(ctx)
-	defer func() {
-		if ac != nil {
-			tc.mu.Lock()
-			if tc.active == ac {
-				tc.active = nil
-			}
-			tc.mu.Unlock()
-		}
-		connCancel()
-		_ = conn.CloseNow()
-		heartbeatWG.Wait()
-		if ac != nil {
-			<-ac.writerDone
-		}
-		rpcTracker.waitBounded(tc.effectiveRPCDrainTimeout())
-	}()
 
 	// Ed25519 challenge-response handshake
 	hsCtx, hsCancel := context.WithTimeout(connCtx, handshakeTimeout)
@@ -412,14 +396,20 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 
 	_, rawChal, err := conn.Read(hsCtx)
 	if err != nil {
+		connCancel()
+		_ = conn.CloseNow()
 		return false, fmt.Errorf("read challenge: %w", err)
 	}
 	var chalFrame protocol.WireFrame
 	if err := json.Unmarshal(rawChal, &chalFrame); err != nil || chalFrame.Type != protocol.FrameTypeAuthChallenge {
+		connCancel()
+		_ = conn.CloseNow()
 		return false, fmt.Errorf("unexpected handshake frame: %s", chalFrame.Type)
 	}
 	var chal protocol.AuthChallenge
 	if err := json.Unmarshal(chalFrame.Payload, &chal); err != nil || chal.Nonce == "" || chal.Timestamp == 0 {
+		connCancel()
+		_ = conn.CloseNow()
 		return false, fmt.Errorf("invalid auth challenge payload")
 	}
 
@@ -443,6 +433,8 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 		Capabilities: tc.Capabilities(),
 	})
 	if err != nil {
+		connCancel()
+		_ = conn.CloseNow()
 		return false, err
 	}
 	arBytes, err := json.Marshal(protocol.WireFrame{
@@ -450,25 +442,54 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 		Payload: arPayload,
 	})
 	if err != nil {
+		connCancel()
+		_ = conn.CloseNow()
 		return false, err
 	}
 	if err := conn.Write(hsCtx, websocket.MessageText, arBytes); err != nil {
+		connCancel()
+		_ = conn.CloseNow()
 		return false, err
 	}
 
 	_, rawOK, err := conn.Read(hsCtx)
 	if err != nil {
+		connCancel()
+		_ = conn.CloseNow()
 		return false, err
 	}
 	var okFrame protocol.WireFrame
 	if err := json.Unmarshal(rawOK, &okFrame); err != nil || okFrame.Type != protocol.FrameTypeAuthOK || (okFrame.MachineID != "" && okFrame.MachineID != tc.cfg.MachineID) {
+		connCancel()
+		_ = conn.CloseNow()
 		return false, fmt.Errorf("auth rejected")
 	}
 
-	ac = newActiveConn(conn, connCtx, tc.effectiveWriteTimeout())
+	ac := newActiveConn(conn, connCtx, tc.effectiveWriteTimeout())
 	tc.mu.Lock()
 	tc.active = ac
 	tc.mu.Unlock()
+	defer func() {
+		tc.mu.Lock()
+		if tc.active == ac {
+			tc.active = nil
+		}
+		tc.mu.Unlock()
+	}()
+
+	return true, tc.serveConn(connCtx, connCancel, ac, conn)
+}
+
+func (tc *TunnelClient) serveConn(connCtx context.Context, connCancel context.CancelFunc, ac *activeConn, conn *websocket.Conn) error {
+	var heartbeatWG sync.WaitGroup
+	var rpcTracker connRPCTracker
+	defer func() {
+		connCancel()
+		_ = conn.CloseNow()
+		heartbeatWG.Wait()
+		<-ac.writerDone
+		rpcTracker.waitBounded(tc.effectiveRPCDrainTimeout())
+	}()
 
 	heartbeatWG.Add(1)
 	go func() {
@@ -482,9 +503,9 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 		_, msg, err := conn.Read(connCtx)
 		if err != nil {
 			if reason := ac.getCloseReason(); reason != "" {
-				return true, errors.New(reason)
+				return errors.New(reason)
 			}
-			return true, err
+			return err
 		}
 		ac.lastRecvNano.Store(time.Now().UnixNano())
 		var frame protocol.WireFrame
@@ -496,21 +517,21 @@ func (tc *TunnelClient) connectAndServe(ctx context.Context) (bool, error) {
 		}
 		switch frame.Action {
 		case protocol.ActionFileStreamAck:
-			tc.handleFileStreamAck(frame.Payload)
+			tc.handleFileStreamAck(ac, frame.Payload)
 			continue
 		case protocol.ActionFileStreamCancel:
-			tc.handleFileStreamCancel(frame.Payload)
+			tc.handleFileStreamCancel(ac, frame.Payload)
 			continue
 		case protocol.ActionFileStreamRange:
 			select {
 			case streamSem <- struct{}{}:
 				sCtx, sCancel := context.WithTimeout(connCtx, tc.rpcTimeoutForAction(protocol.ActionFileStreamRange))
-				st := tc.registerActiveStream(frame.ID, sCancel, protocol.MediaStreamInitialCredits)
+				st := tc.registerActiveStream(ac, frame.ID, sCancel, protocol.MediaStreamInitialCredits)
 				rpcTracker.add()
 				go func(req protocol.WireFrame, streamCtx context.Context, streamCancel context.CancelFunc, activeStream *activeFileStream) {
 					defer func() {
 						streamCancel()
-						tc.unregisterActiveStream(req.ID)
+						tc.unregisterActiveStream(ac, req.ID)
 						<-streamSem
 						rpcTracker.done()
 					}()

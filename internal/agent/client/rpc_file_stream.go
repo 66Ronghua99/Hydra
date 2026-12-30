@@ -18,6 +18,11 @@ const (
 	maxMediaStreamCredits    = 64
 )
 
+type streamKey struct {
+	ac *activeConn
+	id string
+}
+
 type activeFileStream struct {
 	cancel     context.CancelFunc
 	credits    atomic.Int64
@@ -105,7 +110,7 @@ func (tc *TunnelClient) getStreamSem() chan struct{} {
 	return tc.streamSem
 }
 
-func (tc *TunnelClient) registerActiveStream(id string, cancel context.CancelFunc, initCredits int) *activeFileStream {
+func (tc *TunnelClient) registerActiveStream(ac *activeConn, id string, cancel context.CancelFunc, initCredits int) *activeFileStream {
 	if initCredits <= 0 || initCredits > maxMediaStreamCredits {
 		initCredits = protocol.MediaStreamInitialCredits
 	}
@@ -116,20 +121,20 @@ func (tc *TunnelClient) registerActiveStream(id string, cancel context.CancelFun
 	st.credits.Store(int64(initCredits))
 	tc.streamMu.Lock()
 	if tc.activeStreams == nil {
-		tc.activeStreams = make(map[string]*activeFileStream)
+		tc.activeStreams = make(map[streamKey]*activeFileStream)
 	}
-	tc.activeStreams[id] = st
+	tc.activeStreams[streamKey{ac: ac, id: id}] = st
 	tc.streamMu.Unlock()
 	return st
 }
 
-func (tc *TunnelClient) unregisterActiveStream(id string) {
+func (tc *TunnelClient) unregisterActiveStream(ac *activeConn, id string) {
 	tc.streamMu.Lock()
-	delete(tc.activeStreams, id)
+	delete(tc.activeStreams, streamKey{ac: ac, id: id})
 	tc.streamMu.Unlock()
 }
 
-func (tc *TunnelClient) handleFileStreamAck(payload json.RawMessage) {
+func (tc *TunnelClient) handleFileStreamAck(ac *activeConn, payload json.RawMessage) {
 	var p protocol.FileStreamAckRequest
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return
@@ -143,14 +148,14 @@ func (tc *TunnelClient) handleFileStreamAck(payload json.RawMessage) {
 		grant = maxMediaStreamCredits
 	}
 	tc.streamMu.Lock()
-	st := tc.activeStreams[streamID]
+	st := tc.activeStreams[streamKey{ac: ac, id: streamID}]
 	tc.streamMu.Unlock()
 	if st != nil {
 		st.addCredits(grant)
 	}
 }
 
-func (tc *TunnelClient) handleFileStreamCancel(payload json.RawMessage) {
+func (tc *TunnelClient) handleFileStreamCancel(ac *activeConn, payload json.RawMessage) {
 	var p protocol.FileStreamCancelRequest
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return
@@ -160,7 +165,7 @@ func (tc *TunnelClient) handleFileStreamCancel(payload json.RawMessage) {
 		return
 	}
 	tc.streamMu.Lock()
-	st := tc.activeStreams[streamID]
+	st := tc.activeStreams[streamKey{ac: ac, id: streamID}]
 	tc.streamMu.Unlock()
 	if st != nil {
 		st.cancel()
@@ -209,8 +214,8 @@ func (tc *TunnelClient) handleFileStreamRangeRPC(
 		var cancel context.CancelFunc
 		streamCtx, cancel = context.WithCancel(streamCtx)
 		defer cancel()
-		activeStream = tc.registerActiveStream(req.ID, cancel, p.InitCredits)
-		defer tc.unregisterActiveStream(req.ID)
+		activeStream = tc.registerActiveStream(ac, req.ID, cancel, p.InitCredits)
+		defer tc.unregisterActiveStream(ac, req.ID)
 	} else {
 		activeStream.adjustInitialCredits(p.InitCredits)
 	}

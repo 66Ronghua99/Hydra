@@ -1,12 +1,14 @@
 package guard
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -24,25 +26,29 @@ const (
 	MaxNonceEntries = 10000
 )
 
-var effortPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+var (
+	effortPattern       = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	controllerIDPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+)
 
 type Guard struct {
-	mu              sync.Mutex
-	modeOpMu        sync.Mutex
-	auditMu         sync.Mutex
-	machineID       string
-	ownerPub        ed25519.PublicKey
-	mode            string
-	onModeChange    func(mode string) error
-	afterModeChange func(mode string)
-	enabledCLIs     map[string]bool
-	cliPolicies     map[string]config.CLIPolicy
-	fsPolicy        *fspolicy.Policy
-	homeDir         string
-	worktreeDir     string
-	nonces          map[string]int64
-	maxNonces       int
-	auditPath       string
+	mu                 sync.Mutex
+	modeOpMu           sync.Mutex
+	auditMu            sync.Mutex
+	machineID          string
+	ownerPub           ed25519.PublicKey
+	trustedControllers map[string]ed25519.PublicKey
+	mode               string
+	onModeChange       func(mode string) error
+	afterModeChange    func(mode string)
+	enabledCLIs        map[string]bool
+	cliPolicies        map[string]config.CLIPolicy
+	fsPolicy           *fspolicy.Policy
+	homeDir            string
+	worktreeDir        string
+	nonces             map[string]int64
+	maxNonces          int
+	auditPath          string
 }
 
 func New(cfg *config.Config, auditPath string) (*Guard, error) {
@@ -53,9 +59,18 @@ func New(cfg *config.Config, auditPath string) (*Guard, error) {
 	if machineID == "" {
 		return nil, fmt.Errorf("machine_id is required")
 	}
-	pub, err := crypto.DecodePublicKey(cfg.OwnerPubKey)
-	if err != nil {
-		return nil, fmt.Errorf("decode owner pubkey: %w", err)
+	var pub ed25519.PublicKey
+	trimmedOwnerPub := strings.TrimSpace(cfg.OwnerPubKey)
+	if trimmedOwnerPub == "" {
+		if !cfg.PeerEnabled || strings.TrimSpace(cfg.HubURL) != "" {
+			return nil, fmt.Errorf("decode owner pubkey: owner_pubkey is required")
+		}
+	} else {
+		var err error
+		pub, err = crypto.DecodePublicKey(trimmedOwnerPub)
+		if err != nil {
+			return nil, fmt.Errorf("decode owner pubkey: %w", err)
+		}
 	}
 	mode := cfg.Mode
 	if mode == "" {
@@ -95,18 +110,78 @@ func New(cfg *config.Config, auditPath string) (*Guard, error) {
 	})
 
 	return &Guard{
-		machineID:   machineID,
-		ownerPub:    pub,
-		mode:        mode,
-		enabledCLIs: clis,
-		cliPolicies: policies,
-		fsPolicy:    policy,
-		homeDir:     homeDir,
-		worktreeDir: worktreeDir,
-		nonces:      make(map[string]int64),
-		maxNonces:   MaxNonceEntries,
-		auditPath:   auditPath,
+		machineID:          machineID,
+		ownerPub:           pub,
+		trustedControllers: make(map[string]ed25519.PublicKey),
+		mode:               mode,
+		enabledCLIs:        clis,
+		cliPolicies:        policies,
+		fsPolicy:           policy,
+		homeDir:            homeDir,
+		worktreeDir:        worktreeDir,
+		nonces:             make(map[string]int64),
+		maxNonces:          MaxNonceEntries,
+		auditPath:          auditPath,
 	}, nil
+}
+
+// SetTrustedControllers atomically replaces the dynamic set of P2P trusted
+// controller public keys authorized to sign control-plane writes.
+func (g *Guard) SetTrustedControllers(controllers map[string]ed25519.PublicKey) {
+	if g == nil {
+		return
+	}
+	next := make(map[string]ed25519.PublicKey, len(controllers))
+	for rawID, pub := range controllers {
+		id := strings.TrimSpace(rawID)
+		if !controllerIDPattern.MatchString(id) || len(pub) != ed25519.PublicKeySize {
+			continue
+		}
+		cp := make(ed25519.PublicKey, ed25519.PublicKeySize)
+		copy(cp, pub)
+		next[id] = cp
+	}
+	g.mu.Lock()
+	g.trustedControllers = next
+	g.mu.Unlock()
+}
+
+// AddTrustedController adds or updates a single trusted controller public key.
+func (g *Guard) AddTrustedController(controllerID string, pub ed25519.PublicKey) error {
+	if g == nil {
+		return fmt.Errorf("guard is nil")
+	}
+	id := strings.TrimSpace(controllerID)
+	if !controllerIDPattern.MatchString(id) {
+		return fmt.Errorf("invalid controller_id %q", controllerID)
+	}
+	if len(pub) != ed25519.PublicKeySize {
+		return fmt.Errorf("invalid ed25519 public key length: %d", len(pub))
+	}
+	cp := make(ed25519.PublicKey, ed25519.PublicKeySize)
+	copy(cp, pub)
+	g.mu.Lock()
+	if g.trustedControllers == nil {
+		g.trustedControllers = make(map[string]ed25519.PublicKey)
+	}
+	g.trustedControllers[id] = cp
+	g.mu.Unlock()
+	return nil
+}
+
+// RemoveTrustedController immediately revokes a trusted controller so all
+// subsequent signed write requests from it are rejected.
+func (g *Guard) RemoveTrustedController(controllerID string) {
+	if g == nil {
+		return
+	}
+	id := strings.TrimSpace(controllerID)
+	if id == "" {
+		return
+	}
+	g.mu.Lock()
+	delete(g.trustedControllers, id)
+	g.mu.Unlock()
 }
 
 func (g *Guard) Mode() string {
@@ -409,6 +484,37 @@ func (g *Guard) ValidateAgentMode(agentType, mode string) *protocol.RPCError {
 	return nil
 }
 
+type controllerPubEntry struct {
+	id  string
+	pub ed25519.PublicKey
+}
+
+func (g *Guard) verifyAuthorizedSigner(canon []byte, sigB64 string) (controllerID string, matchedPub ed25519.PublicKey, isOwner bool, ok bool) {
+	g.mu.Lock()
+	ownerPub := g.ownerPub
+	var entries []controllerPubEntry
+	if len(g.trustedControllers) > 0 {
+		entries = make([]controllerPubEntry, 0, len(g.trustedControllers))
+		for id, pub := range g.trustedControllers {
+			entries = append(entries, controllerPubEntry{id: id, pub: pub})
+		}
+	}
+	g.mu.Unlock()
+
+	if len(ownerPub) == ed25519.PublicKeySize && crypto.VerifyBytes(ownerPub, canon, sigB64) {
+		return "", ownerPub, true, true
+	}
+	if len(entries) > 1 {
+		sort.Slice(entries, func(i, j int) bool { return entries[i].id < entries[j].id })
+	}
+	for _, entry := range entries {
+		if crypto.VerifyBytes(entry.pub, canon, sigB64) {
+			return entry.id, entry.pub, false, true
+		}
+	}
+	return "", nil, false, false
+}
+
 func (g *Guard) VerifyWrite(env protocol.SignedWriteEnvelope, now time.Time) *protocol.RPCError {
 	if env.MachineID != g.machineID {
 		g.RecordAudit(env.Action, "rejected", "machine_id_mismatch")
@@ -424,13 +530,24 @@ func (g *Guard) VerifyWrite(env protocol.SignedWriteEnvelope, now time.Time) *pr
 		g.RecordAudit(env.Action, "rejected", "canonical_error")
 		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: err.Error()}
 	}
-	if !crypto.VerifyBytes(g.ownerPub, canon, env.OwnerSig) {
+	controllerID, matchedPub, isOwner, verified := g.verifyAuthorizedSigner(canon, env.OwnerSig)
+	if !verified {
 		g.RecordAudit(env.Action, "rejected", "invalid_signature")
 		return &protocol.RPCError{Code: protocol.ErrInvalidSignature, Message: "owner signature verification failed"}
 	}
 
 	nowUnix := now.Unix()
 	g.mu.Lock()
+	// Re-check dynamic controller membership under g.mu to eliminate any TOCTOU
+	// window between RemoveTrustedController and signature verification.
+	if !isOwner {
+		curPub, stillTrusted := g.trustedControllers[controllerID]
+		if !stillTrusted || !bytes.Equal(curPub, matchedPub) {
+			g.mu.Unlock()
+			g.RecordAudit(env.Action, "rejected", "controller_revoked")
+			return &protocol.RPCError{Code: protocol.ErrInvalidSignature, Message: "controller authorization revoked"}
+		}
+	}
 	for k, expUnix := range g.nonces {
 		if nowUnix > expUnix {
 			delete(g.nonces, k)
@@ -461,11 +578,20 @@ func (g *Guard) VerifyWrite(env protocol.SignedWriteEnvelope, now time.Time) *pr
 	// Keep audit detail strictly redacted by default (especially for sensitive
 	// write actions such as submit_cli_login_code — never log raw payloads or codes).
 	detail := "req_id=" + env.ReqID
+	auditController := "owner"
+	if !isOwner {
+		detail = fmt.Sprintf("req_id=%s controller=%s", env.ReqID, controllerID)
+		auditController = controllerID
+	}
 	if env.Action == protocol.ActionSelfUpdate {
 		var req protocol.SelfUpdateRequest
 		if err := json.Unmarshal(env.Payload, &req); err == nil {
-			detail = fmt.Sprintf("req_id=%s channel=%s version=%s commit=%s sha256=%s",
-				env.ReqID,
+			prefix := "req_id=" + env.ReqID
+			if !isOwner {
+				prefix = fmt.Sprintf("req_id=%s controller=%s", env.ReqID, controllerID)
+			}
+			detail = fmt.Sprintf("%s channel=%s version=%s commit=%s sha256=%s",
+				prefix,
 				strings.TrimSpace(req.Channel),
 				strings.TrimSpace(req.Version),
 				strings.TrimSpace(req.Commit),
@@ -473,7 +599,7 @@ func (g *Guard) VerifyWrite(env protocol.SignedWriteEnvelope, now time.Time) *pr
 			)
 		}
 	}
-	g.RecordAudit(env.Action, "accepted", detail)
+	g.recordAuditWithController(env.Action, "accepted", detail, auditController)
 	return nil
 }
 
@@ -503,6 +629,10 @@ func (g *Guard) IsPathAllowed(target string) bool {
 }
 
 func (g *Guard) RecordAudit(action, status, detail string) {
+	g.recordAuditWithController(action, status, detail, "")
+}
+
+func (g *Guard) recordAuditWithController(action, status, detail, controller string) {
 	if g.auditPath == "" {
 		return
 	}
@@ -511,6 +641,9 @@ func (g *Guard) RecordAudit(action, status, detail string) {
 		"action": action,
 		"status": status,
 		"detail": detail,
+	}
+	if controller != "" {
+		entry["controller"] = controller
 	}
 	b, err := json.Marshal(entry)
 	if err != nil {

@@ -245,6 +245,10 @@ Commands:
   tailscale acl [--hub-host <dns>] [--https-port <443>] [--worker-tag <tag:hydra-worker>]
   cli-admin <specs|status|check-updates|install|update> [flags]
 
+  P2P Peer Pairing commands:
+  pair [--config-dir <dir>] [--ttl 5m] [--wait]
+  peer <status|discoverable <on|off>|revoke <controller-id>> [--config-dir <dir>]
+
   version
 
 Note: Privileged admin operations (trusting bots, cancelling/retrying/purging tasks,

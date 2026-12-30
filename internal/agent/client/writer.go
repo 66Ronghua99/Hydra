@@ -188,14 +188,62 @@ func (ac *activeConn) enqueue(ctx context.Context, lane chan outboundFrame, msgT
 	}
 }
 
-func (tc *TunnelClient) writeFrame(ctx context.Context, f protocol.WireFrame) error {
+func (ac *activeConn) tryEnqueue(msgType websocket.MessageType, data []byte) bool {
+	if ac == nil || (ac.ctx != nil && ac.ctx.Err() != nil) {
+		return false
+	}
+	select {
+	case ac.highPri <- outboundFrame{msgType: msgType, data: data}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (tc *TunnelClient) broadcastFrame(ctx context.Context, f protocol.WireFrame) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	b, err := marshalNoEscape(f)
+	if err != nil {
+		return err
+	}
+
 	tc.mu.Lock()
-	ac := tc.active
+	hubAC := tc.active
+	var peerACs []*activeConn
+	if len(tc.peerConns) > 0 {
+		peerACs = make([]*activeConn, 0, len(tc.peerConns))
+		for ps := range tc.peerConns {
+			if ps.ac != nil {
+				peerACs = append(peerACs, ps.ac)
+			}
+		}
+	}
 	tc.mu.Unlock()
-	if ac == nil {
+
+	if hubAC == nil && len(peerACs) == 0 {
 		return fmt.Errorf("tunnel not connected")
 	}
-	return tc.writeFrameTo(ctx, ac, f)
+
+	// Preserve exact legacy Hub-only caller-context cancellation semantics when no P2P peers are connected.
+	if hubAC != nil && len(peerACs) == 0 {
+		return hubAC.enqueue(ctx, hubAC.highPri, websocket.MessageText, b)
+	}
+
+	enqueued := 0
+	if hubAC != nil && hubAC.tryEnqueue(websocket.MessageText, b) {
+		enqueued++
+	}
+	for _, ac := range peerACs {
+		if ac.tryEnqueue(websocket.MessageText, b) {
+			enqueued++
+		}
+	}
+	if enqueued == 0 {
+		return fmt.Errorf("outbound event queues saturated")
+	}
+	return nil
 }
 
 func (tc *TunnelClient) writeFrameTo(ctx context.Context, ac *activeConn, f protocol.WireFrame) error {
