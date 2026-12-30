@@ -67,14 +67,15 @@ type AdminUDSServer struct {
 	peerVerifier     udsauth.PeerVerifier
 	localAddressesFn func(ctx context.Context) LocalNetworkAddresses
 
-	mu           sync.Mutex
-	srv          *orch.UDSServer
-	loopbackSrv  *http.Server
-	loopbackLn   net.Listener
-	loopbackAddr string
-	closedCh     chan struct{}
-	closeOnce    sync.Once
-	closeErr     error
+	mu            sync.Mutex
+	srv           *orch.UDSServer
+	loopbackSrv   *http.Server
+	loopbackLn    net.Listener
+	loopbackAddr  string
+	loopbackToken string
+	closedCh      chan struct{}
+	closeOnce     sync.Once
+	closeErr      error
 }
 
 // NewAdminUDSServer constructs an AdminUDSServer bound to opts.SockPath (Unix UDS)
@@ -173,15 +174,18 @@ func (a *AdminUDSServer) Close() error {
 		a.srv = nil
 		lbSrv := a.loopbackSrv
 		lbLn := a.loopbackLn
+		lbAddr := a.loopbackAddr
+		lbToken := a.loopbackToken
 		a.loopbackSrv = nil
 		a.loopbackLn = nil
 		a.loopbackAddr = ""
+		a.loopbackToken = ""
 		a.mu.Unlock()
 		if srv != nil {
 			a.closeErr = srv.Close()
 		}
 		if lbSrv != nil || lbLn != nil {
-			if err := a.closeLoopbackLocked(lbSrv, lbLn); err != nil && a.closeErr == nil {
+			if err := a.closeLoopback(lbSrv, lbLn, lbAddr, lbToken); err != nil && a.closeErr == nil {
 				a.closeErr = err
 			}
 		}

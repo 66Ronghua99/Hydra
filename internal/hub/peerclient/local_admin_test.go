@@ -195,7 +195,7 @@ func TestLocalAdminTokenFileRejectsTamperedOrUnsafeFiles(t *testing.T) {
 		})
 	}
 
-	// Reject symlink token file.
+	// Reject symlink token file and overly permissive (0644) permissions on Unix.
 	if runtime.GOOS != "windows" {
 		realFile := filepath.Join(dir, "real.json")
 		if err := os.WriteFile(realFile, []byte(`{"addr":"127.0.0.1:12345","token":"`+validHex+`"}`), 0o600); err != nil {
@@ -207,6 +207,17 @@ func TestLocalAdminTokenFileRejectsTamperedOrUnsafeFiles(t *testing.T) {
 		}
 		if _, _, err := readLocalAdminTokenFile(symFile); err == nil {
 			t.Fatalf("expected readLocalAdminTokenFile to reject symlink")
+		}
+
+		looseFile := filepath.Join(dir, "loose.json")
+		if err := os.WriteFile(looseFile, []byte(`{"addr":"127.0.0.1:12345","token":"`+validHex+`"}`), 0o644); err != nil {
+			t.Fatalf("WriteFile loose: %v", err)
+		}
+		if err := os.Chmod(looseFile, 0o644); err != nil {
+			t.Fatalf("Chmod loose: %v", err)
+		}
+		if _, _, err := readLocalAdminTokenFile(looseFile); err == nil {
+			t.Fatalf("expected readLocalAdminTokenFile to reject 0644 permissions on Unix")
 		}
 	}
 }

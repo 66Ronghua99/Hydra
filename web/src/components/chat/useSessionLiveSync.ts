@@ -565,7 +565,11 @@ export function useSessionLiveSync({
   );
 
   useEffect(() => {
-    if (!machineOnline) return;
+    if (!machineOnline) {
+      clearRetryTimer();
+      lastLoadParamsSigRef.current = "";
+      return;
+    }
     const loadTriggerSig = [
       sessionKey,
       session.last_content_seq,
@@ -594,6 +598,7 @@ export function useSessionLiveSync({
     }
     void loadMessages();
   }, [
+    clearRetryTimer,
     loadMessages,
     machineOnline,
     sessionKey,

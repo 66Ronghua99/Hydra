@@ -145,12 +145,17 @@ func (m *Manager) PairPeer(ctx context.Context, rawAddr string, extraAddrs []str
 func (m *Manager) waitForPeerOnline(ctx context.Context, machineID string, maxWait time.Duration) {
 	m.mu.RLock()
 	active := m.started && !m.closed
+	rootCtx := m.rootCtx
 	m.mu.RUnlock()
 	if !active || maxWait <= 0 {
 		return
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, maxWait)
 	defer cancel()
+	var rootDone <-chan struct{}
+	if rootCtx != nil {
+		rootDone = rootCtx.Done()
+	}
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -159,6 +164,8 @@ func (m *Manager) waitForPeerOnline(ctx context.Context, machineID string, maxWa
 		}
 		select {
 		case <-waitCtx.Done():
+			return
+		case <-rootDone:
 			return
 		case <-ticker.C:
 		}

@@ -13,6 +13,8 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -93,6 +95,19 @@ func NewLocalAdminTokenClient(tokenFilePath string) *LocalAdminClient {
 			},
 		},
 	}
+}
+
+// DefaultLocalAdminEndpoint returns the canonical local peer-admin endpoint
+// path for agentConfigDir (peer-admin.json on Windows, peer-admin.sock on Unix).
+func DefaultLocalAdminEndpoint(agentConfigDir string) string {
+	dir := strings.TrimSpace(agentConfigDir)
+	if dir == "" {
+		return ""
+	}
+	if runtime.GOOS == "windows" {
+		return filepath.Join(dir, adminTokenFileName)
+	}
+	return filepath.Join(dir, adminSocketFileName)
 }
 
 // NewLocalAdminClientForEndpoint picks token-file mode when endpoint ends with
@@ -282,19 +297,39 @@ func FormatLocalEndpoints(status protocol.PeerStatusResponse) []string {
 }
 
 func readLocalAdminTokenFile(tokenFilePath string) (string, string, error) {
-	info, err := os.Lstat(tokenFilePath)
+	linfo, err := os.Lstat(tokenFilePath)
 	if err != nil {
 		return "", "", err
 	}
-	if fssec.IsReparseOrSymlink(info) || !info.Mode().IsRegular() {
+	if fssec.IsReparseOrSymlink(linfo) || !linfo.Mode().IsRegular() {
 		return "", "", fmt.Errorf("refusing to read non-regular or symlink admin token file %q", tokenFilePath)
 	}
-	if info.Size() <= 0 || info.Size() > maxAdminTokenFileBytes {
-		return "", "", fmt.Errorf("invalid admin token file size: %d", info.Size())
-	}
-	raw, err := os.ReadFile(tokenFilePath)
+	f, err := os.Open(tokenFilePath)
 	if err != nil {
 		return "", "", err
+	}
+	defer f.Close()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return "", "", err
+	}
+	if !os.SameFile(linfo, finfo) || !finfo.Mode().IsRegular() {
+		return "", "", fmt.Errorf("admin token file changed during open %q", tokenFilePath)
+	}
+	if runtime.GOOS != "windows" && finfo.Mode().Perm()&0o077 != 0 {
+		return "", "", fmt.Errorf("admin token file %q has insecure permissions %04o", tokenFilePath, finfo.Mode().Perm())
+	}
+	if finfo.Size() <= 0 || finfo.Size() > maxAdminTokenFileBytes {
+		return "", "", fmt.Errorf("invalid admin token file size: %d", finfo.Size())
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxAdminTokenFileBytes+1))
+	defer clear(raw)
+	if err != nil {
+		return "", "", err
+	}
+	if len(raw) == 0 || len(raw) > maxAdminTokenFileBytes {
+		return "", "", fmt.Errorf("invalid admin token file byte length: %d", len(raw))
 	}
 	var rec struct {
 		Addr  string `json:"addr"`

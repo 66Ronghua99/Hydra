@@ -202,10 +202,14 @@ test.describe("Phase 5A: Zero-Stub Live Multi-Node P2P Full-Stack E2E", () => {
       expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join("\n")}`).toEqual([]);
       expect(serverErrors, `Unexpected HTTP 5xx errors: ${serverErrors.join("\n")}`).toEqual([]);
     } finally {
-      await context.close();
-      if (hub) await hub.stop();
-      if (nodeB) await nodeB.stop();
-      if (nodeA) await nodeA.stop();
+      await Promise.allSettled([
+        context.close(),
+        hub ? hub.stop() : Promise.resolve(),
+      ]);
+      await Promise.allSettled([
+        nodeB ? nodeB.stop() : Promise.resolve(),
+        nodeA ? nodeA.stop() : Promise.resolve(),
+      ]);
     }
   });
 });

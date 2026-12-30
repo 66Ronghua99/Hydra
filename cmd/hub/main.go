@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -172,11 +171,7 @@ func parseServeOptions(args []string) (*serveOptions, error) {
 			effDesktopTokenFile = filepath.Join(effDesktopDataDir, "launch.token")
 		}
 		if effDesktopLocalPeerUDS == "" && effDesktopAgentConfigDir != "" {
-			if runtime.GOOS == "windows" {
-				effDesktopLocalPeerUDS = filepath.Join(effDesktopAgentConfigDir, "peer-admin.json")
-			} else {
-				effDesktopLocalPeerUDS = filepath.Join(effDesktopAgentConfigDir, "peer-admin.sock")
-			}
+			effDesktopLocalPeerUDS = peerclient.DefaultLocalAdminEndpoint(effDesktopAgentConfigDir)
 		}
 	}
 

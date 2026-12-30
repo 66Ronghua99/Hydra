@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -25,12 +26,13 @@ const (
 	// local-only peer management on Windows (and cross-platform loopback tests).
 	DefaultAdminTokenFileName = "peer-admin.json"
 
-	adminLoopbackTokenBytes       = 32 // 64 lowercase hex characters
-	adminLoopbackReadHeaderTime   = 5 * time.Second
-	adminLoopbackIdleTime         = 30 * time.Second
-	adminLoopbackMaxHeaderBytes   = 8 << 10
-	adminLoopbackShutdownTimeout  = 2 * time.Second
-	adminLoopbackBearerPrefix     = "Bearer "
+	adminLoopbackTokenBytes      = 32 // 64 lowercase hex characters
+	adminLoopbackReadHeaderTime  = 5 * time.Second
+	adminLoopbackIdleTime        = 30 * time.Second
+	adminLoopbackMaxHeaderBytes  = 8 << 10
+	adminLoopbackMaxTokenBytes   = 4 << 10
+	adminLoopbackShutdownTimeout = 2 * time.Second
+	adminLoopbackBearerPrefix    = "Bearer "
 )
 
 type adminTokenFileRecord struct {
@@ -80,7 +82,7 @@ func (a *AdminUDSServer) startLoopback(ctx context.Context) error {
 	clear(raw)
 
 	srv := &http.Server{
-		Handler:           requireLoopbackBearerAuth(tokenHex, a.Handler()),
+		Handler:           requireLoopbackBearerAuth(addr, tokenHex, a.Handler()),
 		ReadHeaderTimeout: adminLoopbackReadHeaderTime,
 		IdleTimeout:       adminLoopbackIdleTime,
 		MaxHeaderBytes:    adminLoopbackMaxHeaderBytes,
@@ -90,6 +92,7 @@ func (a *AdminUDSServer) startLoopback(ctx context.Context) error {
 	a.loopbackSrv = srv
 	a.loopbackLn = ln
 	a.loopbackAddr = addr
+	a.loopbackToken = tokenHex
 	a.mu.Unlock()
 
 	go func() {
@@ -107,7 +110,7 @@ func (a *AdminUDSServer) startLoopback(ctx context.Context) error {
 	return nil
 }
 
-func (a *AdminUDSServer) closeLoopbackLocked(srv *http.Server, ln net.Listener) error {
+func (a *AdminUDSServer) closeLoopback(srv *http.Server, ln net.Listener, expectedAddr, expectedToken string) error {
 	var firstErr error
 	if srv != nil {
 		shutCtx, cancel := context.WithTimeout(context.Background(), adminLoopbackShutdownTimeout)
@@ -123,18 +126,50 @@ func (a *AdminUDSServer) closeLoopbackLocked(srv *http.Server, ln net.Listener) 
 			firstErr = err
 		}
 	}
-	if a.tokenFilePath != "" {
-		// Only remove when the target is not a symlink/reparse point.
-		if info, err := os.Lstat(a.tokenFilePath); err == nil && !fssec.IsReparseOrSymlink(info) {
+	if a.tokenFilePath != "" && expectedAddr != "" && expectedToken != "" {
+		if tokenFileMatchesInstance(a.tokenFilePath, expectedAddr, expectedToken) {
 			_ = os.Remove(a.tokenFilePath)
 		}
 	}
 	return firstErr
 }
 
+// tokenFileMatchesInstance safely verifies (without following symlinks) that
+// tokenFilePath still belongs to this server's (addr, token) pair so an older
+// instance closing after restart never deletes a newer instance's token file.
+func tokenFileMatchesInstance(tokenFilePath, expectedAddr, expectedToken string) bool {
+	linfo, err := os.Lstat(tokenFilePath)
+	if err != nil || fssec.IsReparseOrSymlink(linfo) || !linfo.Mode().IsRegular() {
+		return false
+	}
+	f, err := os.Open(tokenFilePath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil || !os.SameFile(linfo, finfo) || !finfo.Mode().IsRegular() {
+		return false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, adminLoopbackMaxTokenBytes+1))
+	defer clear(raw)
+	if err != nil || len(raw) == 0 || len(raw) > adminLoopbackMaxTokenBytes {
+		return false
+	}
+	var rec adminTokenFileRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return false
+	}
+	if rec.Addr != expectedAddr || len(rec.Token) != len(expectedToken) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(rec.Token), []byte(expectedToken)) == 1
+}
+
 // requireLoopbackBearerAuth wraps an admin handler with strict loopback peer IP
-// verification, browser Origin rejection, and constant-time Bearer token auth.
-func requireLoopbackBearerAuth(expectedToken string, next http.Handler) http.Handler {
+// verification, Host pinning (anti-DNS-rebinding), browser Origin / Sec-Fetch-Site
+// rejection, single-header Authorization enforcement, and constant-time Bearer auth.
+func requireLoopbackBearerAuth(expectedAddr, expectedToken string, next http.Handler) http.Handler {
 	expectedBytes := []byte(expectedToken)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isLoopbackRemoteAddr(r.RemoteAddr) {
@@ -144,22 +179,29 @@ func requireLoopbackBearerAuth(expectedToken string, next http.Handler) http.Han
 			})
 			return
 		}
-		if strings.TrimSpace(r.Header.Get("Origin")) != "" {
+		if r.Host != expectedAddr {
+			orch.WriteJSON(w, http.StatusForbidden, map[string]string{
+				"code":  "ERR_FORBIDDEN",
+				"error": "invalid host header on local admin endpoint",
+			})
+			return
+		}
+		if len(r.Header.Values("Origin")) > 0 || len(r.Header.Values("Sec-Fetch-Site")) > 0 {
 			orch.WriteJSON(w, http.StatusForbidden, map[string]string{
 				"code":  "ERR_FORBIDDEN",
 				"error": "browser origin not permitted on local admin endpoint",
 			})
 			return
 		}
-		authHeader := r.Header.Get("Authorization")
-		if !strings.HasPrefix(authHeader, adminLoopbackBearerPrefix) {
+		authVals := r.Header.Values("Authorization")
+		if len(authVals) != 1 || !strings.HasPrefix(authVals[0], adminLoopbackBearerPrefix) {
 			orch.WriteJSON(w, http.StatusUnauthorized, map[string]string{
 				"code":  "ERR_UNAUTHORIZED",
-				"error": "missing bearer token",
+				"error": "missing or invalid bearer token header",
 			})
 			return
 		}
-		got := authHeader[len(adminLoopbackBearerPrefix):]
+		got := authVals[0][len(adminLoopbackBearerPrefix):]
 		if len(got) != len(expectedBytes) || subtle.ConstantTimeCompare([]byte(got), expectedBytes) != 1 {
 			orch.WriteJSON(w, http.StatusUnauthorized, map[string]string{
 				"code":  "ERR_UNAUTHORIZED",

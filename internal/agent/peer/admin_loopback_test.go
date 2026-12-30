@@ -177,17 +177,54 @@ func TestAdminLoopbackTokenAuthSymlinkGuardAndCloseCleanup(t *testing.T) {
 		t.Fatalf("expected 403 with Origin header, got %d", respOrigin.StatusCode)
 	}
 
-	// 6. Non-loopback RemoteAddr rejected by middleware with 403.
-	mw := requireLoopbackBearerAuth(rec.Token, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	// 6. Non-loopback RemoteAddr, Host rebinding, Sec-Fetch-Site, and multi-Authorization rejected.
+	mw := requireLoopbackBearerAuth(rec.Addr, rec.Token, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	rr := httptest.NewRecorder()
 	nonLoopReq := httptest.NewRequest(http.MethodGet, "/admin/status", nil)
 	nonLoopReq.RemoteAddr = "192.168.1.99:55555"
+	nonLoopReq.Host = rec.Addr
 	nonLoopReq.Header.Set("Authorization", "Bearer "+rec.Token)
 	mw.ServeHTTP(rr, nonLoopReq)
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for non-loopback RemoteAddr, got %d", rr.Code)
+	}
+
+	// DNS rebinding Host header mismatch -> 403.
+	rrHost := httptest.NewRecorder()
+	badHostReq := httptest.NewRequest(http.MethodGet, "/admin/status", nil)
+	badHostReq.RemoteAddr = "127.0.0.1:55555"
+	badHostReq.Host = "evil.example:8080"
+	badHostReq.Header.Set("Authorization", "Bearer "+rec.Token)
+	mw.ServeHTTP(rrHost, badHostReq)
+	if rrHost.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for Host header mismatch, got %d", rrHost.Code)
+	}
+
+	// Browser Sec-Fetch-Site header -> 403.
+	reqSecFetch, _ := http.NewRequest(http.MethodGet, baseURL+"/admin/status", nil)
+	reqSecFetch.Header.Set("Authorization", "Bearer "+rec.Token)
+	reqSecFetch.Header.Set("Sec-Fetch-Site", "cross-site")
+	respSecFetch, err := hc.Do(reqSecFetch)
+	if err != nil {
+		t.Fatalf("GET with Sec-Fetch-Site: %v", err)
+	}
+	_ = respSecFetch.Body.Close()
+	if respSecFetch.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 with Sec-Fetch-Site header, got %d", respSecFetch.StatusCode)
+	}
+
+	// Multiple Authorization headers -> 401.
+	rrMultiAuth := httptest.NewRecorder()
+	multiAuthReq := httptest.NewRequest(http.MethodGet, "/admin/status", nil)
+	multiAuthReq.RemoteAddr = "127.0.0.1:55555"
+	multiAuthReq.Host = rec.Addr
+	multiAuthReq.Header.Add("Authorization", "Bearer "+rec.Token)
+	multiAuthReq.Header.Add("Authorization", "Bearer "+strings.Repeat("1", 64))
+	mw.ServeHTTP(rrMultiAuth, multiAuthReq)
+	if rrMultiAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for duplicate Authorization headers, got %d", rrMultiAuth.Code)
 	}
 
 	// 7. Valid Bearer token -> 200 status + pairing-code generation.
@@ -245,5 +282,53 @@ func TestAdminLoopbackTokenAuthSymlinkGuardAndCloseCleanup(t *testing.T) {
 
 	if _, err := os.Lstat(tokenPath); !os.IsNotExist(err) {
 		t.Fatalf("expected peer-admin.json removed after Close(), err=%v", err)
+	}
+
+	// 9. Newer instance overwriting peer-admin.json must NOT be deleted when older instance closes.
+	oldAdmin, err := NewAdminUDSServer(AdminUDSOptions{
+		TokenFilePath: tokenPath,
+		Server:        srv,
+		Store:         st,
+		Pairing:       pm,
+		Guard:         g,
+		Transport:     tc,
+	})
+	if err != nil {
+		t.Fatalf("NewAdminUDSServer(old): %v", err)
+	}
+	if err := oldAdmin.Start(ctx); err != nil {
+		t.Fatalf("oldAdmin.Start: %v", err)
+	}
+	newAdmin, err := NewAdminUDSServer(AdminUDSOptions{
+		TokenFilePath: tokenPath,
+		Server:        srv,
+		Store:         st,
+		Pairing:       pm,
+		Guard:         g,
+		Transport:     tc,
+	})
+	if err != nil {
+		_ = oldAdmin.Close()
+		t.Fatalf("NewAdminUDSServer(new): %v", err)
+	}
+	if err := newAdmin.Start(ctx); err != nil {
+		_ = oldAdmin.Close()
+		t.Fatalf("newAdmin.Start: %v", err)
+	}
+	defer newAdmin.Close()
+
+	newRawBefore, err := os.ReadFile(tokenPath)
+	if err != nil {
+		t.Fatalf("read new peer-admin.json: %v", err)
+	}
+	if err := oldAdmin.Close(); err != nil {
+		t.Fatalf("oldAdmin.Close: %v", err)
+	}
+	newRawAfter, err := os.ReadFile(tokenPath)
+	if err != nil {
+		t.Fatalf("expected newer peer-admin.json to survive oldAdmin.Close(): %v", err)
+	}
+	if string(newRawAfter) != string(newRawBefore) {
+		t.Fatalf("newer peer-admin.json altered by oldAdmin.Close()")
 	}
 }
