@@ -44,11 +44,17 @@ type e2eAgentNode struct {
 
 func startE2EAgentNode(t *testing.T, machineID, name string) *e2eAgentNode {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "he2e-*")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
+	var dir string
+	if runtime.GOOS == "windows" {
+		dir = t.TempDir()
+	} else {
+		var err error
+		dir, err = os.MkdirTemp("/tmp", "he2e-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 
 	projDir := filepath.Join(dir, "proj")
 	if err := os.MkdirAll(projDir, 0o755); err != nil {
@@ -126,9 +132,7 @@ func startE2EAgentNode(t *testing.T, machineID, name string) *e2eAgentNode {
 	}
 	t.Cleanup(func() { _ = srv.Close() })
 
-	sockPath := filepath.Join(dir, peer.DefaultAdminSocketName)
-	adminUDS, err := peer.NewAdminUDSServer(peer.AdminUDSOptions{
-		SockPath:  sockPath,
+	adminOpts := peer.AdminUDSOptions{
 		Server:    srv,
 		Store:     st,
 		Pairing:   pm,
@@ -137,7 +141,16 @@ func startE2EAgentNode(t *testing.T, machineID, name string) *e2eAgentNode {
 		LocalAddressesFn: func(_ context.Context) peer.LocalNetworkAddresses {
 			return peer.LocalNetworkAddresses{LANAddresses: []string{"127.0.0.1"}}
 		},
-	})
+	}
+	var sockPath string
+	if runtime.GOOS == "windows" {
+		sockPath = filepath.Join(dir, peer.DefaultAdminTokenFileName)
+		adminOpts.TokenFilePath = sockPath
+	} else {
+		sockPath = filepath.Join(dir, peer.DefaultAdminSocketName)
+		adminOpts.SockPath = sockPath
+	}
+	adminUDS, err := peer.NewAdminUDSServer(adminOpts)
 	if err != nil {
 		t.Fatalf("NewAdminUDSServer: %v", err)
 	}
@@ -192,9 +205,6 @@ func makeE2ETestMP4(totalSize int) []byte {
 }
 
 func TestDesktopLocalMultiNodeP2PFullStackE2E(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("local UDS multi-node E2E requires Unix domain socket peer credentials")
-	}
 	t.Setenv("HYDRA_NO_SERVICE_CTL", "1")
 
 	// 1. Start Node A (local machine) and Node B (remote machine) with real media fixtures.
@@ -237,7 +247,12 @@ func TestDesktopLocalMultiNodeP2PFullStackE2E(t *testing.T) {
 	}
 	defer st.Close()
 
-	rt, err := buildServeRuntime(opts, st, func(string) string { return "" })
+	rt, err := buildServeRuntime(opts, st, func(k string) string {
+		if k == "HYDRA_NO_SERVICE_CTL" {
+			return "1"
+		}
+		return ""
+	})
 	if err != nil {
 		t.Fatalf("buildServeRuntime: %v", err)
 	}

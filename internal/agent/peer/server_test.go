@@ -46,12 +46,18 @@ type testPeerHarness struct {
 
 func newTestPeerHarness(t *testing.T, defaultDiscoverable bool) *testPeerHarness {
 	t.Helper()
-	// Use a short directory under /tmp to stay well below macOS 104-byte Unix socket limit.
-	shortDir, err := os.MkdirTemp("/tmp", "hpeer-*")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
+	var shortDir string
+	if runtime.GOOS == "windows" {
+		shortDir = t.TempDir()
+	} else {
+		// Use a short directory under /tmp to stay well below macOS 104-byte Unix socket limit.
+		var err error
+		shortDir, err = os.MkdirTemp("/tmp", "hpeer-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
 
 	projectDir := filepath.Join(shortDir, "proj")
 	if err := os.MkdirAll(projectDir, 0o755); err != nil {

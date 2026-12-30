@@ -8,6 +8,7 @@ import (
 func TestDefaultSockPathPrecedence(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("HYDRA_SOCK", "")
 
 	wantHydra := filepath.Join(home, ".hydra", "run", "control.sock")

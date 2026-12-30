@@ -46,12 +46,16 @@ func startMiniPeerNode(t *testing.T, machineID, name, listenAddr string, existin
 	t.Helper()
 	dir := existingDir
 	if dir == "" {
-		var err error
-		dir, err = os.MkdirTemp("/tmp", "hmp-*")
-		if err != nil {
-			t.Fatalf("MkdirTemp: %v", err)
+		if runtime.GOOS == "windows" {
+			dir = t.TempDir()
+		} else {
+			var err error
+			dir, err = os.MkdirTemp("/tmp", "hmp-*")
+			if err != nil {
+				t.Fatalf("MkdirTemp: %v", err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
 		}
-		t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	}
 
 	var pub ed25519.PublicKey
@@ -108,28 +112,32 @@ func startMiniPeerNode(t *testing.T, machineID, name, listenAddr string, existin
 	}
 	t.Cleanup(func() { _ = srv.Close() })
 
-	sockPath := filepath.Join(dir, peer.DefaultAdminSocketName)
-	var adminUDS *peer.AdminUDSServer
-	if runtime.GOOS != "windows" {
-		adminUDS, err = peer.NewAdminUDSServer(peer.AdminUDSOptions{
-			SockPath:  sockPath,
-			Server:    srv,
-			Store:     st,
-			Pairing:   pm,
-			Guard:     g,
-			Transport: tc,
-			LocalAddressesFn: func(_ context.Context) peer.LocalNetworkAddresses {
-				return peer.LocalNetworkAddresses{LANAddresses: []string{"127.0.0.1"}}
-			},
-		})
-		if err != nil {
-			t.Fatalf("NewAdminUDSServer: %v", err)
-		}
-		if err := adminUDS.Start(ctx); err != nil {
-			t.Fatalf("adminUDS.Start: %v", err)
-		}
-		t.Cleanup(func() { _ = adminUDS.Close() })
+	adminOpts := peer.AdminUDSOptions{
+		Server:    srv,
+		Store:     st,
+		Pairing:   pm,
+		Guard:     g,
+		Transport: tc,
+		LocalAddressesFn: func(_ context.Context) peer.LocalNetworkAddresses {
+			return peer.LocalNetworkAddresses{LANAddresses: []string{"127.0.0.1"}}
+		},
 	}
+	var sockPath string
+	if runtime.GOOS == "windows" {
+		sockPath = filepath.Join(dir, peer.DefaultAdminTokenFileName)
+		adminOpts.TokenFilePath = sockPath
+	} else {
+		sockPath = filepath.Join(dir, peer.DefaultAdminSocketName)
+		adminOpts.SockPath = sockPath
+	}
+	adminUDS, err := peer.NewAdminUDSServer(adminOpts)
+	if err != nil {
+		t.Fatalf("NewAdminUDSServer: %v", err)
+	}
+	if err := adminUDS.Start(ctx); err != nil {
+		t.Fatalf("adminUDS.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = adminUDS.Close() })
 
 	return &miniPeerNode{
 		dir:         dir,
@@ -223,10 +231,6 @@ func TestKnownPeersStorePersistenceAndPermissions(t *testing.T) {
 }
 
 func TestPeerClientManagerLocalAutoAuthFailoverRestartAndMITM(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("local peer-admin.sock requires Unix peer credentials")
-	}
-
 	localNode := startMiniPeerNode(t, "m_local_dev", "This Mac", "127.0.0.1:0", nil, "")
 	// Remote node listening on TWO addresses sharing the exact same machine_id & machine.key (simulates Tailnet + LAN!).
 	remoteNode1 := startMiniPeerNode(t, "m_remote_linux", "Linux GPU", "127.0.0.1:0", nil, "")
@@ -240,7 +244,7 @@ func TestPeerClientManagerLocalAutoAuthFailoverRestartAndMITM(t *testing.T) {
 		DataDir:        dataDir,
 		Identity:       ident,
 		Router:         router,
-		LocalAdmin:     NewLocalAdminClient(localNode.sockPath),
+		LocalAdmin:     NewLocalAdminClientForEndpoint(localNode.sockPath),
 		DialTimeout:    2 * time.Second,
 		InitialBackoff: 40 * time.Millisecond,
 		MaxBackoff:     150 * time.Millisecond,
