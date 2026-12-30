@@ -7,6 +7,7 @@ export interface BottomTabBarProps {
   activeTab: MobileTabKey;
   onlinePeerCount: number;
   pairedPeerCount: number;
+  inboxCount?: number;
   onSelectTab: (tab: MobileTabKey) => void;
 }
 
@@ -21,6 +22,7 @@ export function BottomTabBar({
   activeTab,
   onlinePeerCount,
   pairedPeerCount,
+  inboxCount = 0,
   onSelectTab,
 }: BottomTabBarProps) {
   return (
@@ -28,6 +30,7 @@ export function BottomTabBar({
       {TABS.map((tab) => {
         const active = activeTab === tab.key;
         const showMachineBadge = tab.key === "machines" && pairedPeerCount > 0;
+        const showInboxBadge = tab.key === "inbox" && inboxCount > 0;
         return (
           <Pressable
             key={tab.key}
@@ -42,6 +45,13 @@ export function BottomTabBar({
           >
             <View style={styles.iconRow}>
               <Text style={styles.glyph}>{tab.glyph}</Text>
+              {showInboxBadge && (
+                <View style={[styles.badge, styles.badgeInbox]}>
+                  <Text style={styles.badgeInboxText}>
+                    {inboxCount > 99 ? "99+" : inboxCount}
+                  </Text>
+                </View>
+              )}
               {showMachineBadge && (
                 <View
                   style={[
@@ -106,6 +116,14 @@ const styles = StyleSheet.create({
   },
   badgeIdle: {
     backgroundColor: theme.surfaceElevated,
+  },
+  badgeInbox: {
+    backgroundColor: theme.warning,
+  },
+  badgeInboxText: {
+    fontSize: 10,
+    fontWeight: "800",
+    color: theme.bg,
   },
   badgeText: {
     fontSize: 10,
