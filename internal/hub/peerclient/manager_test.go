@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -387,8 +388,63 @@ func TestPeerClientManagerLocalAutoAuthFailoverRestartAndMITM(t *testing.T) {
 	if len(mgr2.ListPeers()) != 0 {
 		t.Fatalf("expected 0 peers after RemovePeer, got %+v", mgr2.ListPeers())
 	}
+	mgr2.mu.RLock()
+	_, hasStaleState := mgr2.states[remoteNode1.machineID]
+	mgr2.mu.RUnlock()
+	if hasStaleState {
+		t.Fatalf("expected RemovePeer to leave zero stale runtime state after worker exits")
+	}
 	if _, err := router2.CallMachineRPC(ctx, remoteNode1.machineID, "ping_test", json.RawMessage(`{}`)); !errors.Is(err, relay.ErrMachineOffline) {
 		t.Fatalf("expected ErrMachineOffline after RemovePeer, got %v", err)
+	}
+}
+
+func TestPeerClientManagerConcurrentStartAndCloseNoRace(t *testing.T) {
+	pub, _, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	for i := 0; i < 20; i++ {
+		dir := t.TempDir()
+		st, err := NewStore(filepath.Join(dir, KnownPeersFileName))
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		if _, _, err := st.Upsert(KnownPeerRecord{
+			MachineID:     "m_race_peer",
+			Name:          "RacePeer",
+			MachinePubKey: crypto.EncodePublicKey(pub),
+			Addresses:     []string{"127.0.0.1:1"},
+		}); err != nil {
+			t.Fatalf("Upsert: %v", err)
+		}
+
+		router := relay.NewRouter(nil, nil, nil, "http://127.0.0.1:8080")
+		mgr, err := NewManager(ManagerOptions{
+			DataDir:        dir,
+			Identity:       newTestControllerIdentity(t, "ctrl_race_start_close"),
+			Router:         router,
+			LocalAdmin:     NewLocalAdminClient(filepath.Join(dir, "missing.sock")),
+			DialTimeout:    50 * time.Millisecond,
+			InitialBackoff: 10 * time.Millisecond,
+			MaxBackoff:     50 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			mgr.Start(context.Background())
+		}()
+		go func() {
+			defer wg.Done()
+			mgr.Close()
+		}()
+		wg.Wait()
+		mgr.Close()
 	}
 }
 

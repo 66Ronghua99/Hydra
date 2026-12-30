@@ -19,6 +19,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/agent/peer"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/discovery"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/coder/websocket"
 )
@@ -129,7 +130,7 @@ func TestStandalonePeerAgentServerSmoke(t *testing.T) {
 	tlsHTTP := &http.Client{
 		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: peer.ClientTLSConfigForPubKey(machinePub),
+			TLSClientConfig: discovery.ClientTLSConfigForPubKey(machinePub),
 		},
 	}
 

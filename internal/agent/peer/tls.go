@@ -11,8 +11,6 @@ import (
 	"math/big"
 	"strings"
 	"time"
-
-	"github.com/66Ronghua99/Hydra/internal/discovery"
 )
 
 const (
@@ -85,19 +83,4 @@ func BuildServerTLSConfig(machineID string, privKey ed25519.PrivateKey) (*tls.Co
 		MinVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{cert},
 	}, nil
-}
-
-// ExtractCertEd25519PubKey delegates to discovery.ExtractCertEd25519PubKey.
-func ExtractCertEd25519PubKey(rawCerts [][]byte) (ed25519.PublicKey, error) {
-	return discovery.ExtractCertEd25519PubKey(rawCerts)
-}
-
-// VerifyPeerCertPubKey delegates to discovery.VerifyPeerCertPubKey.
-func VerifyPeerCertPubKey(rawCerts [][]byte, expectedPubKey ed25519.PublicKey) error {
-	return discovery.VerifyPeerCertPubKey(rawCerts, expectedPubKey)
-}
-
-// ClientTLSConfigForPubKey delegates to discovery.ClientTLSConfigForPubKey.
-func ClientTLSConfigForPubKey(expectedPubKey ed25519.PublicKey) *tls.Config {
-	return discovery.ClientTLSConfigForPubKey(expectedPubKey)
 }

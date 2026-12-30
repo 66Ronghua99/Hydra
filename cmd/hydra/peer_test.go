@@ -18,6 +18,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/agent/peer"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/discovery"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -119,7 +120,7 @@ func TestHydraPairAndPeerCLIAgainstRealUDS(t *testing.T) {
 	tlsHTTP := &http.Client{
 		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
-			TLSClientConfig: peer.ClientTLSConfigForPubKey(mPub),
+			TLSClientConfig: discovery.ClientTLSConfigForPubKey(mPub),
 		},
 	}
 

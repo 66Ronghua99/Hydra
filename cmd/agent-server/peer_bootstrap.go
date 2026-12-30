@@ -192,6 +192,7 @@ func startPeerRuntime(
 			Version:   ver.Version,
 			Port:      port,
 		})
+		mdnsAdv.BindContext(ctx)
 		pr.mdnsAdv = mdnsAdv
 		st.SetOnDiscoverableChange(func(enabled bool) {
 			if err := mdnsAdv.SetEnabled(enabled); err != nil {

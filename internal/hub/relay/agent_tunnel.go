@@ -276,6 +276,10 @@ func (rt *Router) AttachOutboundMachineConn(
 	if conn == nil {
 		return errors.New("outbound websocket conn must not be nil")
 	}
+	if err := ctx.Err(); err != nil {
+		_ = conn.CloseNow()
+		return err
+	}
 	conn.SetReadLimit(agentReadLimit)
 
 	connCtx, connCancel := context.WithCancel(ctx)

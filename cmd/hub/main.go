@@ -319,7 +319,7 @@ func buildServeRuntime(opts *serveOptions, st *store.Store, getenv func(string) 
 		router.SetPeerDirectory(peerMgr)
 
 		var discOpts discovery.EngineOptions
-		if os.Getenv("HYDRA_NO_SERVICE_CTL") == "1" {
+		if getenv("HYDRA_NO_SERVICE_CTL") == "1" {
 			discOpts.LANBrowseFn = func(_ context.Context, _ time.Duration) ([]discovery.MDNSEntry, bool, error) {
 				return nil, false, nil
 			}

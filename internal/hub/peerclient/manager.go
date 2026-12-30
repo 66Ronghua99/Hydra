@@ -148,16 +148,21 @@ func (m *Manager) Start(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	m.rootCtx, m.rootStop = context.WithCancel(ctx)
+	rootCtx, rootStop := context.WithCancel(ctx)
+	m.rootCtx = rootCtx
+	m.rootStop = rootStop
 	m.started = true
+	startLocal := m.localAdmin != nil
+	if startLocal {
+		m.wg.Add(1)
+	}
 	persisted := m.store.List()
 	m.mu.Unlock()
 
-	if m.localAdmin != nil {
-		m.wg.Add(1)
+	if startLocal {
 		go func() {
 			defer m.wg.Done()
-			m.runLocalAutoConnectLoop(m.rootCtx)
+			m.runLocalAutoConnectLoop(rootCtx)
 		}()
 	}
 
@@ -211,7 +216,6 @@ func (m *Manager) RemovePeer(machineID string) error {
 	m.mu.Lock()
 	w := m.workers[id]
 	delete(m.workers, id)
-	delete(m.states, id)
 	m.mu.Unlock()
 
 	if w != nil {
@@ -221,6 +225,10 @@ func (m *Manager) RemovePeer(machineID string) error {
 	} else {
 		m.router.DisconnectMachine(id, "peer removed")
 	}
+
+	m.mu.Lock()
+	delete(m.states, id)
+	m.mu.Unlock()
 
 	removed, err := m.store.Remove(id)
 	if err != nil {
@@ -488,6 +496,9 @@ func (m *Manager) runRemotePeerLoop(ctx context.Context, machineID string) {
 			}
 			_ = m.router.AttachOutboundMachineConn(ctx, meta, okPayload.Capabilities, conn)
 
+			if ctx.Err() != nil {
+				return
+			}
 			m.setPeerOffline(machineID)
 			m.broadcastPeersUpdated()
 			break

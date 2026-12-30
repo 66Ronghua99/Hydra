@@ -6,12 +6,15 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -322,5 +325,273 @@ func TestProbePeerInfoChannelBindingAndErrorBranches(t *testing.T) {
 	// 4. Invalid address -> ERR_INVALID_ADDRESS.
 	if _, err := eng.ProbeAddress(context.Background(), "http://bad/path", "", nil); !errors.Is(err, ErrInvalidAddress) || ErrorCodeForProbeError(err) != "ERR_INVALID_ADDRESS" {
 		t.Fatalf("expected ErrInvalidAddress, got %v", err)
+	}
+}
+
+func TestMDNSAdvertiserConcurrentToggleAndContextBinding(t *testing.T) {
+	// 1. Cold start with BindContext (discoverable=false) -> later SetEnabled(true) -> ctx cancel closes cleanly.
+	ctx, cancel := context.WithCancel(context.Background())
+	advCold := NewMDNSAdvertiser(MDNSAdvertiserInfo{
+		MachineID: "m_cold_ctx",
+		Name:      "ColdCtx",
+		Port:      7331,
+	}, MDNSAdvertiserOptions{
+		ListenAddr: "127.0.0.1:0",
+		LocalIPsFn: func() []net.IP { return []net.IP{net.IPv4(127, 0, 0, 1)} },
+	})
+	advCold.BindContext(ctx)
+	if advCold.Addr() != "" {
+		t.Fatalf("expected cold advertiser not to bind before SetEnabled(true)")
+	}
+	if err := advCold.SetEnabled(true); err != nil {
+		t.Fatalf("SetEnabled(true) on cold advertiser failed: %v", err)
+	}
+	if advCold.Addr() == "" {
+		t.Fatalf("expected bound address after SetEnabled(true)")
+	}
+	cancel()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if advCold.Addr() == "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if advCold.Addr() != "" {
+		t.Fatalf("expected cancelled lifecycle ctx to close advertiser bound via BindContext")
+	}
+
+	// 2. High-frequency concurrent SetEnabled(true/false) + Start + Close under -race (no WaitGroup panic/lost wakeup).
+	for round := 0; round < 10; round++ {
+		rCtx, rCancel := context.WithCancel(context.Background())
+		adv := NewMDNSAdvertiser(MDNSAdvertiserInfo{
+			MachineID: fmt.Sprintf("m_race_%d", round),
+			Name:      "RaceBox",
+			Port:      7331,
+		}, MDNSAdvertiserOptions{
+			ListenAddr: "127.0.0.1:0",
+			LocalIPsFn: func() []net.IP { return []net.IP{net.IPv4(127, 0, 0, 1)} },
+		})
+		adv.BindContext(rCtx)
+
+		var wg sync.WaitGroup
+		for g := 0; g < 6; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 15; i++ {
+					_ = adv.SetEnabled((id+i)%2 == 0)
+					if i%5 == 0 {
+						_ = adv.Start(rCtx)
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+
+		// Deterministic state convergence before Close:
+		if err := adv.SetEnabled(true); err != nil {
+			t.Fatalf("round %d SetEnabled(true) failed: %v", round, err)
+		}
+		if adv.Addr() == "" {
+			t.Fatalf("round %d expected running socket after final SetEnabled(true)", round)
+		}
+		if err := adv.SetEnabled(false); err != nil {
+			t.Fatalf("round %d SetEnabled(false) failed: %v", round, err)
+		}
+		if adv.Addr() != "" {
+			t.Fatalf("round %d expected stopped socket after final SetEnabled(false)", round)
+		}
+
+		// Concurrent Close + ctx cancel.
+		var closeWG sync.WaitGroup
+		closeWG.Add(3)
+		go func() { defer closeWG.Done(); adv.Close() }()
+		go func() { defer closeWG.Done(); _ = adv.SetEnabled(true) }()
+		go func() { defer closeWG.Done(); rCancel() }()
+		closeWG.Wait()
+		adv.Close()
+		if adv.Addr() != "" {
+			t.Fatalf("round %d expected empty addr after Close()", round)
+		}
+	}
+}
+
+func TestEngineDiscoverPreventsCrossSourceIdentityPoisoningAndPrioritizesTailscale(t *testing.T) {
+	victimPub, _, _ := crypto.GenerateEd25519Keypair()
+	attackerPub, _, _ := crypto.GenerateEd25519Keypair()
+	dualPub, _, _ := crypto.GenerateEd25519Keypair()
+
+	victimPubB64 := crypto.EncodePublicKey(victimPub)
+	attackerPubB64 := crypto.EncodePublicKey(attackerPub)
+	dualPubB64 := crypto.EncodePublicKey(dualPub)
+
+	eng := NewEngine(EngineOptions{
+		TailscaleStatusFn: func(_ context.Context) (*tailscale.StatusInfo, error) {
+			return &tailscale.StatusInfo{
+				Running: true,
+				Peers: []tailscale.PeerInfo{
+					{HostName: "victim-ts", Online: true, TailscaleIPs: []string{"100.64.0.10"}},
+					{HostName: "dual-ts", Online: true, TailscaleIPs: []string{"100.64.0.20"}},
+				},
+			}, nil
+		},
+		LANBrowseFn: func(_ context.Context, _ time.Duration) ([]MDNSEntry, bool, error) {
+			return []MDNSEntry{
+				// Attacker on shared Wi-Fi spoofing victim's machine_id on 10.0.0.5 (lexicographically < 100.64.0.10!).
+				{MachineID: "m_victim", Addresses: []string{"10.0.0.5:7331"}},
+				// Genuine dual-homed node also reachable on 10.0.0.20 (lexicographically < 100.64.0.20!).
+				{MachineID: "m_dual", Addresses: []string{"10.0.0.20:7331"}},
+			}, true, nil
+		},
+		ProbeFn: func(_ context.Context, addr string, _ time.Duration) (protocol.PeerInfoResponse, string, error) {
+			switch addr {
+			case "100.64.0.10:7331":
+				return protocol.PeerInfoResponse{
+					MachineID:     "m_victim",
+					Name:          "Victim Box",
+					OS:            "linux",
+					Discoverable:  true,
+					Pairable:      true,
+					MachinePubKey: victimPubB64,
+				}, addr, nil
+			case "10.0.0.5:7331":
+				return protocol.PeerInfoResponse{
+					MachineID:     "m_victim", // Spoofed ID, DIFFERENT pubkey!
+					Name:          "Victim Box",
+					OS:            "linux",
+					Discoverable:  true,
+					Pairable:      true,
+					MachinePubKey: attackerPubB64,
+				}, addr, nil
+			case "100.64.0.20:7331", "10.0.0.20:7331":
+				return protocol.PeerInfoResponse{
+					MachineID:     "m_dual",
+					Name:          "Dual Box",
+					OS:            "linux",
+					Discoverable:  true,
+					Pairable:      true,
+					MachinePubKey: dualPubB64,
+				}, addr, nil
+			default:
+				return protocol.PeerInfoResponse{}, addr, ErrPeerUnreachable
+			}
+		},
+	})
+
+	res := eng.Discover(context.Background(), DiscoverOptions{Refresh: true})
+	if len(res.Peers) != 3 {
+		t.Fatalf("expected 3 separate peers (victim, attacker, dual), got %d: %+v", len(res.Peers), res.Peers)
+	}
+
+	var foundVictim, foundAttacker, foundDual *DiscoveredPeer
+	for i := range res.Peers {
+		p := &res.Peers[i]
+		switch p.MachinePubKey {
+		case victimPubB64:
+			foundVictim = p
+		case attackerPubB64:
+			foundAttacker = p
+		case dualPubB64:
+			foundDual = p
+		}
+	}
+	if foundVictim == nil || foundAttacker == nil || foundDual == nil {
+		t.Fatalf("missing expected peer identities in %+v", res.Peers)
+	}
+	// Legitimate Tailscale peer MUST NOT contain attacker's LAN address or "lan" source!
+	if !reflect.DeepEqual(foundVictim.Addresses, []string{"100.64.0.10:7331"}) || !reflect.DeepEqual(foundVictim.Sources, []string{SourceTailscale}) {
+		t.Fatalf("victim peer was poisoned by LAN spoofer: %+v", *foundVictim)
+	}
+	// Attacker MUST NOT inherit "tailscale" badge or victim's address!
+	if !reflect.DeepEqual(foundAttacker.Addresses, []string{"10.0.0.5:7331"}) || !reflect.DeepEqual(foundAttacker.Sources, []string{SourceLAN}) {
+		t.Fatalf("attacker peer unexpectedly merged with victim: %+v", *foundAttacker)
+	}
+	// Genuine dual-homed peer MUST merge AND sort Tailscale (100.64.0.20) BEFORE LAN (10.0.0.20)!
+	if !reflect.DeepEqual(foundDual.Sources, []string{SourceTailscale, SourceLAN}) {
+		t.Fatalf("expected dual peer sources [tailscale lan], got %v", foundDual.Sources)
+	}
+	if !reflect.DeepEqual(foundDual.Addresses, []string{"100.64.0.20:7331", "10.0.0.20:7331"}) {
+		t.Fatalf("expected Tailscale address prioritized ahead of LAN 10.0.0.20, got %v", foundDual.Addresses)
+	}
+}
+
+func TestMDNSWireAndFloodCaps(t *testing.T) {
+	// 1. Oversized DNS name (> 255 bytes RFC 1035 limit) rejected.
+	var oversized []byte
+	for i := 0; i < 6; i++ {
+		oversized = append(oversized, 50)
+		for j := 0; j < 50; j++ {
+			oversized = append(oversized, 'a')
+		}
+	}
+	oversized = append(oversized, 0)
+	if _, _, err := decodeDNSName(oversized, 0); err == nil {
+		t.Fatalf("expected decodeDNSName to reject >255 byte name")
+	}
+
+	// 2. Packet exceeding maxMDNSRRs rejected before allocating.
+	var hugeHdr [dnsHeaderSize]byte
+	binary.BigEndian.PutUint16(hugeHdr[2:4], 0x8400)
+	binary.BigEndian.PutUint16(hugeHdr[6:8], uint16(maxMDNSRRs+1))
+	if _, _, _, err := decodeMDNSPacket(hugeHdr[:]); err == nil {
+		t.Fatalf("expected decodeMDNSPacket to reject packet exceeding maxMDNSRRs")
+	}
+
+	// 3. parseMDNSResponseInto caps total entries at maxMDNSEntries and addresses per entry at maxAddrsPerEntry.
+	dest := make(map[string]*MDNSEntry)
+	for i := 0; i < maxMDNSEntries+30; i++ {
+		ips := make([]net.IP, 0, maxAddrsPerEntry+6)
+		for j := 1; j <= maxAddrsPerEntry+6; j++ {
+			ips = append(ips, net.IPv4(192, 168, byte(i%250), byte(j)))
+		}
+		pkt := encodeMDNSResponse(MDNSAdvertiserInfo{
+			MachineID: fmt.Sprintf("m_flood_%03d", i),
+			Name:      "Flood",
+			Port:      7331,
+		}, ips, 120)
+		_, _, rrs, err := decodeMDNSPacket(pkt)
+		if err != nil {
+			t.Fatalf("decode valid flood pkt %d: %v", i, err)
+		}
+		parseMDNSResponseInto(dest, rrs, nil)
+	}
+	if len(dest) != maxMDNSEntries {
+		t.Fatalf("expected dest capped at %d entries, got %d", maxMDNSEntries, len(dest))
+	}
+	for id, entry := range dest {
+		if len(entry.Addresses) > maxAddrsPerEntry {
+			t.Fatalf("entry %s exceeded maxAddrsPerEntry (%d): got %d", id, maxAddrsPerEntry, len(entry.Addresses))
+		}
+	}
+
+	// 4. Engine.Discover enforces maxMDNSEntries & maxAddrsPerEntry even for custom LANBrowseFn.
+	var probed atomic.Int32
+	eng := NewEngine(EngineOptions{
+		TailscaleStatusFn: func(_ context.Context) (*tailscale.StatusInfo, error) {
+			return nil, errors.New("offline")
+		},
+		LANBrowseFn: func(_ context.Context, _ time.Duration) ([]MDNSEntry, bool, error) {
+			entries := make([]MDNSEntry, 0, maxMDNSEntries+20)
+			for i := 0; i < maxMDNSEntries+20; i++ {
+				addrs := make([]string, 0, maxAddrsPerEntry+5)
+				for j := 1; j <= maxAddrsPerEntry+5; j++ {
+					addrs = append(addrs, fmt.Sprintf("192.168.%d.%d:7331", i%250, j))
+				}
+				entries = append(entries, MDNSEntry{
+					MachineID: fmt.Sprintf("m_lan_%d", i),
+					Addresses: addrs,
+				})
+			}
+			return entries, true, nil
+		},
+		ProbeFn: func(_ context.Context, addr string, _ time.Duration) (protocol.PeerInfoResponse, string, error) {
+			probed.Add(1)
+			return protocol.PeerInfoResponse{}, addr, ErrPeerUnreachable
+		},
+	})
+	_ = eng.Discover(context.Background(), DiscoverOptions{Refresh: true})
+	if int(probed.Load()) > maxMDNSEntries*maxAddrsPerEntry {
+		t.Fatalf("expected LAN probes capped at <= %d, got %d", maxMDNSEntries*maxAddrsPerEntry, probed.Load())
 	}
 }

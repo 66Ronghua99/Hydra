@@ -18,8 +18,11 @@ const (
 	dnsClassQU  uint16 = 0x8001 // RFC 6762 §5.4 unicast-response requested
 	dnsCacheFlg uint16 = 0x8001 // RFC 6762 §10.2 cache-flush bit
 
-	dnsHeaderSize   = 12
-	maxDNSNameJumps = 16
+	dnsHeaderSize    = 12
+	maxDNSNameJumps  = 16
+	maxDNSNameLen    = 255 // RFC 1035 §2.3.4 max domain name wire length
+	maxMDNSQuestions = 32
+	maxMDNSRRs       = 128
 )
 
 type dnsQuestion struct {
@@ -62,6 +65,7 @@ func decodeDNSName(msg []byte, offset int) (string, int, error) {
 	cur := offset
 	nextOffset := -1
 	jumps := 0
+	wireLen := 0
 
 	for {
 		if cur >= len(msg) {
@@ -69,6 +73,10 @@ func decodeDNSName(msg []byte, offset int) (string, int, error) {
 		}
 		length := int(msg[cur])
 		if length == 0 {
+			wireLen++ // root zero-length octet
+			if wireLen > maxDNSNameLen {
+				return "", 0, errors.New("dns name exceeds RFC 1035 max length")
+			}
 			if nextOffset == -1 {
 				nextOffset = cur + 1
 			}
@@ -95,6 +103,11 @@ func decodeDNSName(msg []byte, offset int) (string, int, error) {
 		}
 		if length&0xC0 != 0 {
 			return "", 0, errors.New("unsupported dns label type")
+		}
+		wireLen += 1 + length
+		if wireLen >= maxDNSNameLen {
+			// Must still have at least 1 byte left for the root zero terminator.
+			return "", 0, errors.New("dns name exceeds RFC 1035 max length")
 		}
 		cur++
 		if cur+length > len(msg) {
@@ -200,6 +213,11 @@ func decodeMDNSPacket(msg []byte) (isResponse bool, questions []dnsQuestion, ans
 	nsCount := int(binary.BigEndian.Uint16(msg[8:10]))
 	arCount := int(binary.BigEndian.Uint16(msg[10:12]))
 
+	totalRR := anCount + nsCount + arCount
+	if qdCount > maxMDNSQuestions || totalRR > maxMDNSRRs {
+		return isResponse, nil, nil, errors.New("dns packet exceeds resource record limit")
+	}
+
 	off := dnsHeaderSize
 	for i := 0; i < qdCount; i++ {
 		name, next, nerr := decodeDNSName(msg, off)
@@ -215,7 +233,6 @@ func decodeMDNSPacket(msg []byte) (isResponse bool, questions []dnsQuestion, ans
 		off = next + 4
 	}
 
-	totalRR := anCount + nsCount + arCount
 	for i := 0; i < totalRR; i++ {
 		name, next, nerr := decodeDNSName(msg, off)
 		if nerr != nil || next+10 > len(msg) {

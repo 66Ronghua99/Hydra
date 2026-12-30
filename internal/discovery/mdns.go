@@ -15,6 +15,8 @@ const (
 	defaultMDNSMulticastAddr = "224.0.0.251:5353"
 	mdnsDefaultTTLSec        = 120
 	mdnsDefaultBrowseTimeout = 1500 * time.Millisecond
+	maxMDNSEntries           = 64
+	maxAddrsPerEntry         = 8
 )
 
 // MDNSAdvertiserInfo carries strictly non-sensitive metadata published in LAN mDNS TXT/SRV records.
@@ -53,14 +55,18 @@ type MDNSAdvertiser struct {
 	listenAddr string
 	localIPsFn func() []net.IP
 
+	// opMu serializes socket start/stop/close lifecycle transitions so concurrent
+	// SetEnabled/Start/Close calls always converge to the latest desired state
+	// without WaitGroup reuse races or lost wakeups.
+	opMu sync.Mutex
+
 	mu           sync.Mutex
 	enabled      bool
-	running      bool
 	closed       bool
 	conn         net.PacketConn
 	target       *net.UDPAddr
+	done         chan struct{}
 	stopCtxWatch func() bool
-	wg           sync.WaitGroup
 }
 
 // NewMDNSAdvertiser constructs a LAN mDNS advertiser for _hydra-peer._tcp.
@@ -83,42 +89,26 @@ func NewMDNSAdvertiser(info MDNSAdvertiserInfo, opts ...MDNSAdvertiserOptions) *
 	}
 }
 
-// Start begins advertising on the LAN if not already running.
-func (a *MDNSAdvertiser) Start(ctx context.Context) error {
+// BindContext binds the advertiser's lifecycle to ctx so that cancelling ctx
+// deterministically closes the advertiser even if it started with discoverable=false
+// and was later enabled via SetEnabled(true). Safe to call multiple times.
+func (a *MDNSAdvertiser) BindContext(ctx context.Context) {
+	if a == nil || ctx == nil {
+		return
+	}
 	a.mu.Lock()
-	if a.closed {
+	if a.closed || a.stopCtxWatch != nil {
 		a.mu.Unlock()
-		return nil
+		return
 	}
-	a.enabled = true
-	if a.running {
-		a.mu.Unlock()
-		return nil
-	}
-	conn, target, err := a.openSocket()
-	if err != nil {
-		a.mu.Unlock()
-		return err
-	}
-	a.conn = conn
-	a.target = target
-	a.running = true
-	a.wg.Add(1)
-	if ctx != nil && a.stopCtxWatch == nil {
-		a.stopCtxWatch = context.AfterFunc(ctx, a.Close)
-	}
+	a.stopCtxWatch = context.AfterFunc(ctx, a.Close)
 	a.mu.Unlock()
+}
 
-	// Send initial announcement when targeting multicast.
-	if target != nil && target.IP.IsMulticast() {
-		a.sendAnnouncement(conn, target, mdnsDefaultTTLSec)
-	}
-
-	go func() {
-		defer a.wg.Done()
-		a.serveLoop(conn)
-	}()
-	return nil
+// Start binds ctx (if not already bound) and enables LAN advertising.
+func (a *MDNSAdvertiser) Start(ctx context.Context) error {
+	a.BindContext(ctx)
+	return a.SetEnabled(true)
 }
 
 // Addr returns the bound UDP address (useful for ephemeral port unit tests).
@@ -139,39 +129,22 @@ func (a *MDNSAdvertiser) SetEnabled(enabled bool) error {
 		return nil
 	}
 	a.enabled = enabled
-	running := a.running
-	conn := a.conn
-	target := a.target
 	a.mu.Unlock()
 
-	if enabled && !running {
-		return a.Start(context.Background())
-	}
-	if !enabled && running {
-		if conn != nil && target != nil && target.IP.IsMulticast() {
-			a.sendAnnouncement(conn, target, 0) // RFC 6762 goodbye packet (TTL=0)
-		}
-		a.stopSocket()
-	}
-	return nil
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+	return a.reconcileLocked()
 }
 
 // Close sends a goodbye packet (TTL=0), closes the UDP socket, and waits for
-// the serve goroutine to exit cleanly.
+// the active serve goroutine to exit cleanly.
 func (a *MDNSAdvertiser) Close() {
 	if a == nil {
 		return
 	}
 	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		a.wg.Wait()
-		return
-	}
 	a.closed = true
 	a.enabled = false
-	conn := a.conn
-	target := a.target
 	stopWatch := a.stopCtxWatch
 	a.stopCtxWatch = nil
 	a.mu.Unlock()
@@ -180,23 +153,80 @@ func (a *MDNSAdvertiser) Close() {
 		stopWatch()
 	}
 
-	if conn != nil && target != nil && target.IP.IsMulticast() {
-		a.sendAnnouncement(conn, target, 0)
-	}
-	a.stopSocket()
+	a.opMu.Lock()
+	defer a.opMu.Unlock()
+	a.stopSocketLocked()
 }
 
-func (a *MDNSAdvertiser) stopSocket() {
+// reconcileLocked converges the live socket state to the latest (a.enabled && !a.closed).
+// Caller must hold a.opMu.
+func (a *MDNSAdvertiser) reconcileLocked() error {
+	a.mu.Lock()
+	wantRunning := a.enabled && !a.closed
+	isRunning := a.conn != nil
+	a.mu.Unlock()
+
+	if wantRunning {
+		if isRunning {
+			return nil
+		}
+		conn, target, err := a.openSocket()
+		if err != nil {
+			return err
+		}
+		done := make(chan struct{})
+
+		a.mu.Lock()
+		if a.closed || !a.enabled {
+			// Desired state flipped while opening the socket; tear down cleanly.
+			a.mu.Unlock()
+			_ = conn.Close()
+			return nil
+		}
+		a.conn = conn
+		a.target = target
+		a.done = done
+		a.mu.Unlock()
+
+		// Send initial announcement when targeting multicast.
+		if target != nil && target.IP.IsMulticast() {
+			a.sendAnnouncement(conn, target, mdnsDefaultTTLSec)
+		}
+
+		go func(c net.PacketConn, d chan struct{}) {
+			defer close(d)
+			a.serveLoop(c)
+		}(conn, done)
+		return nil
+	}
+
+	if isRunning {
+		a.stopSocketLocked()
+	}
+	return nil
+}
+
+// stopSocketLocked tears down the active socket and waits for its serveLoop goroutine.
+// Caller must hold a.opMu.
+func (a *MDNSAdvertiser) stopSocketLocked() {
 	a.mu.Lock()
 	conn := a.conn
+	target := a.target
+	done := a.done
 	a.conn = nil
 	a.target = nil
-	a.running = false
+	a.done = nil
 	a.mu.Unlock()
+
 	if conn != nil {
+		if target != nil && target.IP.IsMulticast() {
+			a.sendAnnouncement(conn, target, 0) // RFC 6762 goodbye packet (TTL=0)
+		}
 		_ = conn.Close()
 	}
-	a.wg.Wait()
+	if done != nil {
+		<-done
+	}
 }
 
 func (a *MDNSAdvertiser) openSocket() (net.PacketConn, *net.UDPAddr, error) {
@@ -411,6 +441,9 @@ func parseMDNSResponseInto(dest map[string]*MDNSEntry, rrs []dnsRR, src *net.UDP
 
 	entry, ok := dest[key]
 	if !ok {
+		if len(dest) >= maxMDNSEntries {
+			return
+		}
 		entry = &MDNSEntry{
 			MachineID: machineID,
 			Name:      txt["name"],
@@ -426,6 +459,9 @@ func parseMDNSResponseInto(dest map[string]*MDNSEntry, rrs []dnsRR, src *net.UDP
 		seen[a] = struct{}{}
 	}
 	for _, ip := range ips {
+		if len(entry.Addresses) >= maxAddrsPerEntry {
+			break
+		}
 		addr := net.JoinHostPort(ip, strconv.Itoa(port))
 		if _, dup := seen[addr]; !dup {
 			seen[addr] = struct{}{}

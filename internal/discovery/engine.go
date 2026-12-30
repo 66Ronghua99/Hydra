@@ -188,8 +188,15 @@ func (e *Engine) Discover(ctx context.Context, opts DiscoverOptions) DiscoverRes
 		}
 		lanAvailable = avail
 		seen := make(map[string]struct{})
+		if len(entries) > maxMDNSEntries {
+			entries = entries[:maxMDNSEntries]
+		}
 		for _, entry := range entries {
+			addedForEntry := 0
 			for _, addr := range entry.Addresses {
+				if addedForEntry >= maxAddrsPerEntry {
+					break
+				}
 				norm, nerr := NormalizePeerAddress(addr, e.defaultPeerPort)
 				if nerr != nil {
 					continue
@@ -197,6 +204,7 @@ func (e *Engine) Discover(ctx context.Context, opts DiscoverOptions) DiscoverRes
 				if _, dup := seen[norm]; !dup {
 					seen[norm] = struct{}{}
 					lanTargets = append(lanTargets, probeTarget{addr: norm, source: SourceLAN})
+					addedForEntry++
 				}
 			}
 		}
@@ -289,67 +297,112 @@ func (e *Engine) probeTargetsConcurrently(ctx context.Context, targets []probeTa
 	return outcomes
 }
 
+type peerIdentityKey struct {
+	machineID string
+	pubKey    string
+}
+
+type mergedPeerAcc struct {
+	peer          DiscoveredPeer
+	addrSourceMin map[string]int
+}
+
+func sourcePriorityRank(s string) int {
+	switch s {
+	case SourceTailscale:
+		return 0
+	case SourceLAN:
+		return 1
+	case SourceManual:
+		return 2
+	default:
+		return 3
+	}
+}
+
 func mergeProbeOutcomes(outcomes []probeOutcome) []DiscoveredPeer {
-	byID := make(map[string]*DiscoveredPeer)
+	// Strictly key deduplication by cryptographic identity (machine_id, machine_pubkey)
+	// so a rogue LAN peer spoofing a Tailscale peer's machine_id can NEVER merge into
+	// or poison the legitimate peer's addresses or "tailscale" source badge.
+	byIdentity := make(map[peerIdentityKey]*mergedPeerAcc)
 	for _, o := range outcomes {
-		p, exists := byID[o.info.MachineID]
+		key := peerIdentityKey{
+			machineID: o.info.MachineID,
+			pubKey:    o.info.MachinePubKey,
+		}
+		acc, exists := byIdentity[key]
 		if !exists {
-			p = &DiscoveredPeer{
-				MachineID:     o.info.MachineID,
-				Name:          o.info.Name,
-				OS:            o.info.OS,
-				Arch:          o.info.Arch,
-				Version:       o.info.Version,
-				MachinePubKey: o.info.MachinePubKey,
-				Addresses:     []string{},
-				Sources:       []string{},
-				Pairable:      o.info.Pairable,
+			acc = &mergedPeerAcc{
+				peer: DiscoveredPeer{
+					MachineID:     o.info.MachineID,
+					Name:          o.info.Name,
+					OS:            o.info.OS,
+					Arch:          o.info.Arch,
+					Version:       o.info.Version,
+					MachinePubKey: o.info.MachinePubKey,
+					Addresses:     []string{},
+					Sources:       []string{},
+					Pairable:      o.info.Pairable,
+				},
+				addrSourceMin: make(map[string]int),
 			}
-			byID[o.info.MachineID] = p
+			byIdentity[key] = acc
 		} else {
-			if p.Name == "" {
-				p.Name = o.info.Name
+			if acc.peer.Name == "" {
+				acc.peer.Name = o.info.Name
 			}
-			p.Pairable = p.Pairable || o.info.Pairable
+			acc.peer.Pairable = acc.peer.Pairable || o.info.Pairable
 		}
-		if o.addr != "" && !containsStr(p.Addresses, o.addr) {
-			p.Addresses = append(p.Addresses, o.addr)
+		if o.addr != "" {
+			rank := sourcePriorityRank(o.source)
+			if prev, ok := acc.addrSourceMin[o.addr]; !ok {
+				acc.addrSourceMin[o.addr] = rank
+				acc.peer.Addresses = append(acc.peer.Addresses, o.addr)
+			} else if rank < prev {
+				acc.addrSourceMin[o.addr] = rank
+			}
 		}
-		if o.source != "" && !containsStr(p.Sources, o.source) {
-			p.Sources = append(p.Sources, o.source)
+		if o.source != "" && !containsStr(acc.peer.Sources, o.source) {
+			acc.peer.Sources = append(acc.peer.Sources, o.source)
 		}
 	}
 
-	out := make([]DiscoveredPeer, 0, len(byID))
-	for _, p := range byID {
-		sortSourcesCanonical(p.Sources)
-		sort.Strings(p.Addresses)
-		out = append(out, *p)
+	out := make([]DiscoveredPeer, 0, len(byIdentity))
+	for _, acc := range byIdentity {
+		sortSourcesCanonical(acc.peer.Sources)
+		// Prefer Tailscale addresses ahead of LAN addresses so pairing/dialing defaults
+		// to the authenticated Tailnet path before LAN fallback.
+		sort.Slice(acc.peer.Addresses, func(i, j int) bool {
+			ai, aj := acc.peer.Addresses[i], acc.peer.Addresses[j]
+			ri, rj := acc.addrSourceMin[ai], acc.addrSourceMin[aj]
+			if ri != rj {
+				return ri < rj
+			}
+			return ai < aj
+		})
+		out = append(out, acc.peer)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Name != out[j].Name {
 			return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
 		}
-		return out[i].MachineID < out[j].MachineID
+		if out[i].MachineID != out[j].MachineID {
+			return out[i].MachineID < out[j].MachineID
+		}
+		// Prefer peers observed over Tailscale if an imposter reused both Name and MachineID.
+		iTS := containsStr(out[i].Sources, SourceTailscale)
+		jTS := containsStr(out[j].Sources, SourceTailscale)
+		if iTS != jTS {
+			return iTS
+		}
+		return out[i].MachinePubKey < out[j].MachinePubKey
 	})
 	return out
 }
 
 func sortSourcesCanonical(sources []string) {
-	rank := func(s string) int {
-		switch s {
-		case SourceTailscale:
-			return 0
-		case SourceLAN:
-			return 1
-		case SourceManual:
-			return 2
-		default:
-			return 3
-		}
-	}
 	sort.Slice(sources, func(i, j int) bool {
-		ri, rj := rank(sources[i]), rank(sources[j])
+		ri, rj := sourcePriorityRank(sources[i]), sourcePriorityRank(sources[j])
 		if ri != rj {
 			return ri < rj
 		}
