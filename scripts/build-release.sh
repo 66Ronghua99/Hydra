@@ -12,6 +12,8 @@ TAG=""
 REPO="66Ronghua99/Hydra"
 OUT_DIR="${ROOT_DIR}/dist/release"
 PLATFORMS="linux/amd64,linux/arm64,darwin/arm64"
+NOTES_DIR="${ROOT_DIR}/docs/releases"
+REQUIRE_CURATED_NOTES=0
 SKIP_WEB_BUILD=0
 
 usage() {
@@ -28,6 +30,8 @@ Options:
   --repo <owner/repo>       GitHub repository slug (default: ${REPO})
   --out <dir>               Output directory for tarballs, checksums.txt, and manifest.json (default: ${OUT_DIR})
   --platforms <csv>         Comma-separated os/arch targets (default: ${PLATFORMS})
+  --notes-dir <dir>         Directory for curated release notes <vX.Y.Z>.md (default: ${NOTES_DIR})
+  --require-curated-notes   Fail if curated docs/releases/<tag>.md is missing for a SemVer release
   --skip-web-build          Skip running 'pnpm --dir web build' before compiling hub
   -h, --help                Show this help message
 EOF
@@ -64,6 +68,15 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 && -n "$2" ]] || { echo "Error: missing value for --platforms" >&2; exit 1; }
       PLATFORMS="$2"
       shift 2
+      ;;
+    --notes-dir)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "Error: missing value for --notes-dir" >&2; exit 1; }
+      NOTES_DIR="$2"
+      shift 2
+      ;;
+    --require-curated-notes)
+      REQUIRE_CURATED_NOTES=1
+      shift
       ;;
     --skip-web-build)
       SKIP_WEB_BUILD=1
@@ -132,6 +145,13 @@ fi
 if [[ ! "${TAG}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
   echo "Error: invalid --tag '${TAG}'" >&2
   exit 1
+fi
+
+if [[ "${CHANNEL}" == "release" && "${REQUIRE_CURATED_NOTES}" == "1" ]]; then
+  python3 "${SCRIPT_DIR}/lib/build-manifest.py" \
+    --check-curated-notes \
+    --tag "${TAG}" \
+    --notes-dir "${NOTES_DIR}"
 fi
 
 if [[ "${SKIP_WEB_BUILD}" != "1" ]]; then
@@ -246,144 +266,26 @@ else
 fi
 
 MANIFEST_FILE="${OUT_DIR}/manifest.json"
-python3 - \
-  "${MANIFEST_FILE}" \
-  "${OUT_DIR}" \
-  "${ARTIFACTS_META}" \
-  "${COMMITS_RAW}" \
-  "${CHANNEL}" \
-  "${VERSION}" \
-  "${TAG}" \
-  "${COMMIT}" \
-  "${SHORT_COMMIT}" \
-  "${BUILD_TIME}" \
-  "${REPO}" \
-  "${BASE_TAG}" <<'PYEOF'
-import json
-import os
-import re
-import sys
+MANIFEST_ARGS=(
+  --manifest "${MANIFEST_FILE}"
+  --out-dir "${OUT_DIR}"
+  --artifacts-meta "${ARTIFACTS_META}"
+  --commits-raw "${COMMITS_RAW}"
+  --channel "${CHANNEL}"
+  --version "${VERSION}"
+  --tag "${TAG}"
+  --commit "${COMMIT}"
+  --short-commit "${SHORT_COMMIT}"
+  --built-at "${BUILD_TIME}"
+  --repo "${REPO}"
+  --base-tag "${BASE_TAG}"
+  --notes-dir "${NOTES_DIR}"
+)
+if [[ "${REQUIRE_CURATED_NOTES}" == "1" ]]; then
+  MANIFEST_ARGS+=(--require-curated-notes)
+fi
 
-(
-    manifest_path,
-    out_dir,
-    artifacts_meta_path,
-    commits_raw_path,
-    channel,
-    version,
-    tag,
-    commit,
-    short_commit,
-    built_at,
-    repo,
-    base_tag,
-) = sys.argv[1:13]
-
-conv_re = re.compile(r"^([A-Za-z0-9_-]+)(?:\([^)]+\))?!?:")
-
-commits = []
-with open(commits_raw_path, "r", encoding="utf-8", errors="replace") as fh:
-    raw = fh.read()
-
-for rec in raw.split("\x1e"):
-    rec = rec.strip("\r\n")
-    if not rec:
-        continue
-    parts = rec.split("\x1f")
-    if len(parts) < 3:
-        continue
-    sha = parts[0].strip()
-    subject = parts[1].strip()
-    date_str = parts[2].strip()
-    m = conv_re.match(subject)
-    ctype = m.group(1).lower() if m else "other"
-    commits.append({
-        "sha": sha,
-        "type": ctype,
-        "subject": subject,
-        "date": date_str,
-    })
-
-commits = commits[:50]
-
-artifacts = {}
-with open(artifacts_meta_path, "r", encoding="utf-8") as fh:
-    for line in fh:
-        line = line.rstrip("\r\n")
-        if not line:
-            continue
-        key, filename, sha256_hex = line.split("\t")
-        full_path = os.path.join(out_dir, filename)
-        size = os.path.getsize(full_path)
-        artifacts[key] = {
-            "filename": filename,
-            "url": f"https://github.com/{repo}/releases/download/{tag}/{filename}",
-            "sha256": sha256_hex,
-            "size": size,
-        }
-
-groups = {
-    "feat": ("Features", []),
-    "fix": ("Fixes", []),
-    "refactor": ("Refactoring", []),
-    "perf": ("Performance", []),
-    "docs": ("Documentation", []),
-    "other": ("Other Changes", []),
-}
-for c in commits:
-    bucket = c["type"] if c["type"] in groups else "other"
-    groups[bucket][1].append(c)
-
-heading = f"## What's New in {version}" if channel == "release" else f"## Dev Build {version}"
-lines = [heading, ""]
-if base_tag:
-    lines.append(f"Changes since `{base_tag}` (`{short_commit}`):")
-else:
-    lines.append(f"Recent commits (`{short_commit}`):")
-lines.append("")
-
-has_entries = False
-for key in ("feat", "fix", "refactor", "perf", "docs", "other"):
-    title, items = groups[key]
-    if not items:
-        continue
-    has_entries = True
-    lines.append(f"### {title}")
-    for item in items:
-        lines.append(f"- {item['subject']} (`{item['sha']}`)")
-    lines.append("")
-
-if not has_entries:
-    lines.append("No new commits since the previous release tag.")
-    lines.append("")
-
-if base_tag and tag and tag != base_tag:
-    compare_target = tag if channel == "release" else short_commit
-    lines.append(f"**Full Changelog**: https://github.com/{repo}/compare/{base_tag}...{compare_target}")
-
-notes = "\n".join(lines).strip() + "\n"
-
-manifest = {
-    "schema_version": 1,
-    "channel": channel,
-    "version": version,
-    "tag": tag,
-    "commit": commit,
-    "short_commit": short_commit,
-    "built_at": built_at,
-    "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
-    "base_tag": base_tag,
-    "notes": notes,
-    "commits": commits,
-    "artifacts": dict(sorted(artifacts.items())),
-}
-
-tmp_manifest = manifest_path + ".tmp"
-with open(tmp_manifest, "w", encoding="utf-8") as fh:
-    json.dump(manifest, fh, indent=2)
-    fh.write("\n")
-os.replace(tmp_manifest, manifest_path)
-PYEOF
+python3 "${SCRIPT_DIR}/lib/build-manifest.py" "${MANIFEST_ARGS[@]}"
 
 echo "Release artifacts written to ${OUT_DIR}:"
 echo "  Manifest:  ${MANIFEST_FILE}"
