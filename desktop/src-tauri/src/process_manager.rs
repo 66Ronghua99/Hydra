@@ -19,8 +19,6 @@ use crate::config::ensure_private_config_dir;
 use crate::security::{
     assert_not_reparse_or_symlink, is_reparse_or_symlink, redact_secrets_in_text,
 };
-#[cfg(unix)]
-use crate::security::sanitized_command;
 use crate::system::sanitized_command_with_augmented_path;
 
 pub const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
@@ -680,10 +678,18 @@ fn terminate_slot_child(slot: &mut ManagedSlot) {
     // Graceful termination first so Go's `signal.NotifyContext` can flush SQLite WAL checkpoints.
     #[cfg(unix)]
     {
-        let pid = child.id().to_string();
-        let _ = sanitized_command(Path::new("/bin/kill"))
-            .args(["-TERM", &pid])
-            .status();
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        if let Ok(pid) = i32::try_from(child.id()) {
+            if pid > 1 {
+                // SAFETY: Sends SIGTERM (15) directly to our own spawned sidecar PID (`pid > 1`)
+                // via POSIX `kill(2)` without spawning `/bin/kill`.
+                unsafe {
+                    kill(pid, 15);
+                }
+            }
+        }
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
             if let Ok(Some(_)) = child.try_wait() {
