@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
@@ -708,20 +709,55 @@ fn resolve_release_endpoint(
     }
 }
 
-fn create_private_staging_dir(prefix: &str) -> Result<PathBuf, String> {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = env::temp_dir().join(format!("{prefix}-{}-{stamp}", std::process::id()));
-    fs::create_dir_all(&dir).map_err(|e| format!("Create staging dir '{}': {e}", dir.display()))?;
+static STAGING_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_STAGING_DIR_ATTEMPTS: usize = 64;
+
+fn create_exclusive_private_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-            .map_err(|e| format!("Chmod staging dir '{}': {e}", dir.display()))?;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        Ok(())
     }
-    Ok(dir)
+    #[cfg(not(unix))]
+    {
+        fs::create_dir(dir)
+    }
+}
+
+fn create_private_staging_dir_with_seq(
+    base: &Path,
+    prefix: &str,
+    stamp_override: Option<u128>,
+    seq_counter: &AtomicU64,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(base)
+        .map_err(|e| format!("Create staging parent dir '{}': {e}", base.display()))?;
+    let pid = std::process::id();
+    for _ in 0..MAX_STAGING_DIR_ATTEMPTS {
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+        let stamp = stamp_override.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        });
+        let dir = base.join(format!("{prefix}-{pid}-{stamp}-{seq}"));
+        match create_exclusive_private_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Create staging dir '{}': {e}", dir.display())),
+        }
+    }
+    Err(format!(
+        "Create staging dir under '{}': exhausted {MAX_STAGING_DIR_ATTEMPTS} unique candidates",
+        base.display()
+    ))
+}
+
+fn create_private_staging_dir(prefix: &str) -> Result<PathBuf, String> {
+    create_private_staging_dir_with_seq(&env::temp_dir(), prefix, None, &STAGING_DIR_SEQ)
 }
 
 fn copy_bounded_entry<R: Read, W: Write>(
@@ -2715,5 +2751,103 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn test_create_private_staging_dir_concurrent_uniqueness() {
+        use std::sync::{Arc, Barrier};
+
+        let threads = 8usize;
+        let per_thread = 16usize;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        let mut handles = Vec::with_capacity(threads);
+        for tid in 0..threads {
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut created = Vec::with_capacity(per_thread);
+                for iter in 0..per_thread {
+                    let dir = create_private_staging_dir("hydra-stage-conc")
+                        .expect("create exclusive staging dir");
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+                        assert_eq!(mode, 0o700, "staging dir must be 0700");
+                    }
+                    let marker = dir.join("marker.txt");
+                    let payload = format!("t{tid}-i{iter}");
+                    fs::write(&marker, &payload).expect("write marker file");
+                    created.push((dir, marker, payload));
+                }
+                created
+            }));
+        }
+
+        let mut seen = HashSet::new();
+        let mut all_entries = Vec::with_capacity(threads * per_thread);
+        for handle in handles {
+            let entries = handle.join().expect("worker thread panicked");
+            for entry in entries {
+                assert!(
+                    seen.insert(entry.0.clone()),
+                    "duplicate staging dir returned: {}",
+                    entry.0.display()
+                );
+                all_entries.push(entry);
+            }
+        }
+        assert_eq!(seen.len(), threads * per_thread);
+
+        // Verify every marker survived intact with zero cross-thread overwrite/deletion.
+        for (dir, marker, expected) in all_entries {
+            let actual = fs::read_to_string(&marker).expect("read back marker");
+            assert_eq!(actual, expected);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn test_create_private_staging_dir_retries_on_already_exists_without_reuse() {
+        let parent = create_private_staging_dir("hydra-stage-retry-parent").unwrap();
+        let pid = std::process::id();
+        let fixed_stamp: u128 = 42;
+        let local_seq = AtomicU64::new(0);
+
+        // Pre-occupy seq=0 (directory with sentinel) and seq=1 (regular file) so
+        // exclusive creation MUST hit AlreadyExists twice and advance to seq=2.
+        let occupied_dir = parent.join(format!("hydra-collide-{pid}-{fixed_stamp}-0"));
+        fs::create_dir(&occupied_dir).unwrap();
+        fs::write(occupied_dir.join("sentinel.txt"), b"do-not-touch").unwrap();
+
+        let occupied_file = parent.join(format!("hydra-collide-{pid}-{fixed_stamp}-1"));
+        fs::write(&occupied_file, b"pre-existing-file").unwrap();
+
+        let created = create_private_staging_dir_with_seq(
+            &parent,
+            "hydra-collide",
+            Some(fixed_stamp),
+            &local_seq,
+        )
+        .expect("should skip pre-existing candidates and create exclusive dir");
+
+        let expected = parent.join(format!("hydra-collide-{pid}-{fixed_stamp}-2"));
+        assert_eq!(created, expected);
+        assert!(created.is_dir());
+        assert!(
+            fs::read_dir(&created).unwrap().next().is_none(),
+            "freshly created staging dir must be empty"
+        );
+        assert_eq!(local_seq.load(Ordering::Relaxed), 3);
+
+        // Pre-existing directory and file remain completely untouched.
+        assert_eq!(
+            fs::read(occupied_dir.join("sentinel.txt")).unwrap(),
+            b"do-not-touch"
+        );
+        assert_eq!(fs::read(&occupied_file).unwrap(), b"pre-existing-file");
+
+        let _ = fs::remove_dir_all(&parent);
     }
 }
