@@ -82,6 +82,28 @@ function isStalePreRefreshMemberSnapshot(
   );
 }
 
+function isStaleRunningMemberSnapshot(
+  cur: WorkroomMember,
+  inc: WorkroomMember,
+  opts: { postedMsgId?: number; prevRoomNewer: boolean }
+): boolean {
+  if (cur.last_read_msg_id !== inc.last_read_msg_id || inc.status !== "running") {
+    return false;
+  }
+  if (cur.status === "waiting_input") {
+    return true;
+  }
+  if (cur.status === "idle" || cur.status === "error") {
+    if (opts.postedMsgId !== undefined && cur.last_read_msg_id >= opts.postedMsgId) {
+      return true;
+    }
+    if (opts.prevRoomNewer) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function mergeWorkroomSummary(
   prev: WorkroomSummary | null | undefined,
   incoming: WorkroomSummary
@@ -93,6 +115,9 @@ export function mergeWorkroomSummary(
   const incEpoch = incoming.feed_epoch_msg_id ?? 0;
   const prevEpochNewer = prevEpoch > incEpoch;
   const incEpochNewer = incEpoch > prevEpoch;
+  const prevRoomNewer =
+    prev.updated_at > incoming.updated_at ||
+    (prev.message_count > incoming.message_count && prev.updated_at >= incoming.updated_at);
 
   const prevById = new Map(prev.members.map((m) => [m.coworker_id, m]));
   const mergedMembers = incoming.members.map((inc) => {
@@ -101,7 +126,10 @@ export function mergeWorkroomSummary(
     if (cur.last_read_msg_id > inc.last_read_msg_id) {
       return cur;
     }
-    if (isStalePreRefreshMemberSnapshot(cur, inc)) {
+    if (
+      isStalePreRefreshMemberSnapshot(cur, inc) ||
+      isStaleRunningMemberSnapshot(cur, inc, { prevRoomNewer })
+    ) {
       return {
         ...cur,
         sessions: cur.sessions ?? inc.sessions,
@@ -159,11 +187,14 @@ export function mergeWorkroomInList(
 
 export function mergePostMessageWorkroomSnapshot(
   prev: WorkroomSummary | null | undefined,
-  incoming: WorkroomSummary
+  incoming: WorkroomSummary,
+  postedMsgId?: number
 ): WorkroomSummary {
   if (!prev || prev.id !== incoming.id) {
     return incoming;
   }
+  const prevRoomNewer =
+    prev.message_count > incoming.message_count || prev.updated_at > incoming.updated_at;
   const prevById = new Map(prev.members.map((m) => [m.coworker_id, m]));
   let anyMemberAdvanced = false;
   const mergedMembers = incoming.members.map((inc) => {
@@ -174,12 +205,14 @@ export function mergePostMessageWorkroomSnapshot(
       return cur;
     }
     if (
-      cur.last_read_msg_id === inc.last_read_msg_id &&
-      cur.status === "waiting_input" &&
-      inc.status === "running"
+      isStalePreRefreshMemberSnapshot(cur, inc) ||
+      isStaleRunningMemberSnapshot(cur, inc, { postedMsgId, prevRoomNewer })
     ) {
       anyMemberAdvanced = true;
-      return cur;
+      return {
+        ...cur,
+        sessions: cur.sessions ?? inc.sessions,
+      };
     }
     return {
       ...inc,

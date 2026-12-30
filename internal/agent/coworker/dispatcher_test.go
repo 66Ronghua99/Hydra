@@ -2270,6 +2270,22 @@ func TestPostMessageReturnsFreshRunningMemberStatus(t *testing.T) {
 	h.createCoworker(t, "professor", "agy", PermissionWorkspaceWrite)
 	room := h.createRoom(t, "Fresh Snapshot Room", "professor", []string{"professor"}, 40, 10, nil)
 
+	var (
+		evMu      sync.Mutex
+		evActions []string
+	)
+	prevOnEvent := h.mgr.onEvent
+	h.mgr.onEvent = func(action string, payload any) {
+		if action == protocol.EventWorkroomUpdated || action == protocol.EventWorkroomMemberStatus {
+			evMu.Lock()
+			evActions = append(evActions, action)
+			evMu.Unlock()
+		}
+		if prevOnEvent != nil {
+			prevOnEvent(action, payload)
+		}
+	}
+
 	_, returnedRoom, err := h.mgr.PostMessage(context.Background(), PostMessageInput{
 		RoomID:     room.ID,
 		SenderType: SenderTypeOwner,
@@ -2283,7 +2299,23 @@ func TestPostMessageReturnsFreshRunningMemberStatus(t *testing.T) {
 	if len(returnedRoom.Members) != 1 || returnedRoom.Members[0].Status != MemberStatusRunning {
 		t.Fatalf("expected PostMessage to return fresh member status=running (not stale idle), got %+v", returnedRoom.Members)
 	}
-	_ = h.rt.WaitForCall(t, 2*time.Second)
+	call := h.rt.WaitForCall(t, 2*time.Second)
+	h.rt.EmitTurnFinished(runtime.SessionKey{AgentType: call.AgentType, SessionID: call.SessionID}, nil)
+	waitUntil(t, 2*time.Second, "professor returns to idle", func() bool {
+		m, gerr := h.store.GetWorkroomMember(room.ID, "professor")
+		return gerr == nil && m.Status == MemberStatusIdle
+	})
+
+	evMu.Lock()
+	snapshot := append([]string(nil), evActions...)
+	evMu.Unlock()
+	if len(snapshot) < 2 || snapshot[0] != protocol.EventWorkroomUpdated || snapshot[1] != protocol.EventWorkroomMemberStatus {
+		t.Fatalf("expected %s before %s so fast idle events are never clobbered, got %v",
+			protocol.EventWorkroomUpdated, protocol.EventWorkroomMemberStatus, snapshot)
+	}
+	if snapshot[len(snapshot)-1] != protocol.EventWorkroomMemberStatus {
+		t.Fatalf("expected final event to be %s (idle), got %v", protocol.EventWorkroomMemberStatus, snapshot)
+	}
 }
 
 func TestAIDraftCoworkerEffortPropagationAndServiceRuntimeGuards(t *testing.T) {

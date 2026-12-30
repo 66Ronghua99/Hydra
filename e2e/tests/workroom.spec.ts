@@ -143,7 +143,7 @@ test.describe("Workroom End-to-End Audit & Regression Suite", () => {
 
     // Mount demo-repo with Git Worktree isolation enabled.
     await roomModal.getByRole("button", { name: "Mount Directory" }).click();
-    await expect(roomModal.getByRole("button", { name: /demo-repo/ })).toBeVisible();
+    await expect(roomModal.getByRole("button", { name: /^demo-repo(?:\s+git)?$/i })).toBeVisible();
     await roomModal.getByRole("button", { name: "Select", exact: true }).first().click();
 
     const wsCard = roomModal.locator('[data-testid^="workspace-mount-"]').first();

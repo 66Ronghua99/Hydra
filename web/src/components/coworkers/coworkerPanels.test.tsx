@@ -75,6 +75,7 @@ import { CoworkerMemoryPanels } from "./CoworkerMemoryPanels.js";
 import {
   applyMemberStatusToWorkroom,
   mergePostMessageWorkroomSnapshot,
+  mergeWorkroomInList,
 } from "../../lib/workroomState.js";
 
 function makeStubClient(): HydraClient {
@@ -1666,13 +1667,55 @@ describe("WorkroomRightRail", () => {
         makeMember({ coworker_id: "staff-eng", status: "running", last_read_msg_id: 16 }),
       ],
     });
-    const mergedResumed = mergePostMessageWorkroomSnapshot(liveCompletedRoom, resumedHttpRoom);
+    const mergedResumed = mergePostMessageWorkroomSnapshot(
+      liveCompletedRoom,
+      resumedHttpRoom,
+      18
+    );
     expect(mergedResumed.status).toBe("active");
     expect(mergedResumed.pause_reason).toBe("");
     expect(mergedResumed.completion_summary).toBe("");
     expect(mergedResumed.autonomous_turns_since_owner).toBe(0);
     expect(mergedResumed.needs_owner_attention).toBe(false);
     expect(mergedResumed.message_count).toBe(18);
+    expect(mergedResumed.members[0]?.status).toBe("running");
+
+    // Fast-turn race regression: when WS EventWorkroomMemberStatus("idle") arrives BEFORE
+    // the HTTP PostWorkroomMessageResponse for postedMsgId=20 (both carrying last_read_msg_id=20),
+    // mergePostMessageWorkroomSnapshot MUST NOT regress status from "idle" back to stale "running"
+    // even when message_count and updated_at are identical.
+    const liveAlreadyIdleRoom = makeWorkroom({
+      message_count: 20,
+      updated_at: 1700000700,
+      members: [
+        makeMember({ coworker_id: "att-lead", status: "idle", last_read_msg_id: 20, unread_count: 0 }),
+      ],
+    });
+    const staleRunningPostRespRoom = makeWorkroom({
+      message_count: 20,
+      updated_at: 1700000700,
+      members: [
+        makeMember({ coworker_id: "att-lead", status: "running", last_read_msg_id: 20, unread_count: 0 }),
+      ],
+    });
+    const mergedFastTurn = mergePostMessageWorkroomSnapshot(
+      liveAlreadyIdleRoom,
+      staleRunningPostRespRoom,
+      20
+    );
+    expect(mergedFastTurn.members[0]?.status).toBe("idle");
+
+    // Likewise, an out-of-order EventWorkroomUpdated with older message_count/updated_at
+    // must not clobber a newer idle member status back to running at the same last_read_msg_id.
+    const liveRepliedIdleRoom = makeWorkroom({
+      message_count: 21,
+      updated_at: 1700000701,
+      members: [
+        makeMember({ coworker_id: "att-lead", status: "idle", last_read_msg_id: 20, unread_count: 0 }),
+      ],
+    });
+    const mergedWsSummary = mergeWorkroomInList([liveRepliedIdleRoom], staleRunningPostRespRoom);
+    expect(mergedWsSummary[0]?.members[0]?.status).toBe("idle");
   });
 });
 
