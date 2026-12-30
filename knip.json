@@ -44,6 +44,16 @@
       "ignoreBinaries": [
         "sqlite3"
       ]
+    },
+    "apps/mobile": {
+      "entry": [
+        "App.tsx",
+        "src/test/expoStub.ts"
+      ],
+      "project": [
+        "src/**/*.{ts,tsx}",
+        "modules/hydra-peer-transport/*.ts"
+      ]
     }
   }
 }

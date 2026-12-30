@@ -42,6 +42,12 @@ desktop/src-tauri/gen/
 desktop/src-tauri/binaries/*
 !desktop/src-tauri/binaries/.gitkeep
 
+# Mobile App (Expo / React Native)
+apps/mobile/.expo/
+apps/mobile/android/
+apps/mobile/ios/
+apps/mobile/dist/
+
 # OS & editor junk
 .DS_Store
 Thumbs.db

@@ -1,0 +1,34 @@
+{
+  "expo": {
+    "name": "Hydra",
+    "slug": "hydra-mobile",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "newArchEnabled": false,
+    "scheme": "hydra",
+    "android": {
+      "package": "io.hydra.mobile",
+      "versionCode": 1,
+      "adaptiveIcon": {
+        "backgroundColor": "#0B0F17"
+      },
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.ACCESS_WIFI_STATE",
+        "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+        "android.permission.CAMERA"
+      ]
+    },
+    "plugins": [
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Allow Hydra to scan pairing QR codes from your desktop or server."
+        }
+      ],
+      "expo-secure-store"
+    ]
+  }
+}

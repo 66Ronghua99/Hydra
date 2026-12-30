@@ -1,0 +1,32 @@
+{
+  "name": "@hydra/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "main": "index.ts",
+  "scripts": {
+    "start": "expo start",
+    "android": "expo run:android",
+    "prebuild:android": "expo prebuild --platform android --no-install",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@hydra/protocol": "workspace:*",
+    "@react-native-async-storage/async-storage": "1.23.1",
+    "expo": "~52.0.37",
+    "expo-camera": "~16.0.16",
+    "expo-secure-store": "~14.0.1",
+    "expo-status-bar": "~2.0.1",
+    "expo-system-ui": "~4.0.9",
+    "react": "18.3.1",
+    "react-native": "0.76.7",
+    "react-native-get-random-values": "~1.11.0",
+    "react-native-safe-area-context": "4.12.0"
+  },
+  "devDependencies": {
+    "@types/react": "~18.3.12",
+    "babel-preset-expo": "~12.0.9",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}

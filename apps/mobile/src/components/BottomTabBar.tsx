@@ -1,0 +1,124 @@
+import React from "react";
+import { Pressable, StyleSheet, Text, View } from "react-native";
+import { theme } from "../theme";
+import type { MobileTabKey } from "../types/peer";
+
+export interface BottomTabBarProps {
+  activeTab: MobileTabKey;
+  onlinePeerCount: number;
+  pairedPeerCount: number;
+  onSelectTab: (tab: MobileTabKey) => void;
+}
+
+const TABS: ReadonlyArray<{ key: MobileTabKey; label: string; glyph: string }> = [
+  { key: "inbox", label: "Inbox", glyph: "📥" },
+  { key: "sessions", label: "Sessions", glyph: "💬" },
+  { key: "workrooms", label: "Workrooms", glyph: "🧩" },
+  { key: "machines", label: "Machines", glyph: "🖥️" },
+];
+
+export function BottomTabBar({
+  activeTab,
+  onlinePeerCount,
+  pairedPeerCount,
+  onSelectTab,
+}: BottomTabBarProps) {
+  return (
+    <View style={styles.container} accessibilityRole="tablist">
+      {TABS.map((tab) => {
+        const active = activeTab === tab.key;
+        const showMachineBadge = tab.key === "machines" && pairedPeerCount > 0;
+        return (
+          <Pressable
+            key={tab.key}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: active }}
+            onPress={() => onSelectTab(tab.key)}
+            style={({ pressed }) => [
+              styles.tabButton,
+              active && styles.tabButtonActive,
+              pressed && styles.tabButtonPressed,
+            ]}
+          >
+            <View style={styles.iconRow}>
+              <Text style={styles.glyph}>{tab.glyph}</Text>
+              {showMachineBadge && (
+                <View
+                  style={[
+                    styles.badge,
+                    onlinePeerCount > 0 ? styles.badgeOnline : styles.badgeIdle,
+                  ]}
+                >
+                  <Text style={styles.badgeText}>
+                    {onlinePeerCount}/{pairedPeerCount}
+                  </Text>
+                </View>
+              )}
+            </View>
+            <Text style={[styles.label, active && styles.labelActive]}>{tab.label}</Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flexDirection: "row",
+    backgroundColor: theme.surface,
+    borderTopWidth: 1,
+    borderTopColor: theme.border,
+    paddingHorizontal: 8,
+    paddingTop: 8,
+    paddingBottom: 10,
+    gap: 4,
+  },
+  tabButton: {
+    flex: 1,
+    minHeight: 48,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 6,
+  },
+  tabButtonActive: {
+    backgroundColor: theme.accentBg,
+  },
+  tabButtonPressed: {
+    opacity: 0.78,
+  },
+  iconRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  glyph: {
+    fontSize: 16,
+  },
+  badge: {
+    borderRadius: 999,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+  },
+  badgeOnline: {
+    backgroundColor: theme.successBg,
+  },
+  badgeIdle: {
+    backgroundColor: theme.surfaceElevated,
+  },
+  badgeText: {
+    fontSize: 10,
+    fontWeight: "700",
+    color: theme.text,
+  },
+  label: {
+    marginTop: 2,
+    fontSize: 11,
+    fontWeight: "600",
+    color: theme.textMuted,
+  },
+  labelActive: {
+    color: theme.accent,
+  },
+});
