@@ -20,18 +20,29 @@ import {
   type MobileWorkroomStoreState,
 } from "./workroomStore";
 
+export interface WorkroomDeepLinkTarget {
+  machineId: string;
+  roomId: string;
+  nonce: number;
+}
+
 export interface WorkroomsScreenProps {
   bridge: MobilePeerBridge;
+  initialTarget?: WorkroomDeepLinkTarget | null;
+  onConsumeInitialTarget?: () => void;
   onOpenFiles?: (machineId: string, projectPath: string, title?: string) => void;
   onGoToMachines?: () => void;
 }
 
 export function WorkroomsScreen({
   bridge,
+  initialTarget,
+  onConsumeInitialTarget,
   onOpenFiles,
   onGoToMachines,
 }: WorkroomsScreenProps) {
   const storeRef = useRef<MobileWorkroomStore | null>(null);
+  const lastConsumedNonceRef = useRef<number>(0);
   const [storeState, setStoreState] = useState<MobileWorkroomStoreState>(() => ({
     rooms: [],
     loadingList: false,
@@ -48,10 +59,7 @@ export function WorkroomsScreen({
   }));
 
   const onlinePeers = bridge.listOnlinePeers();
-  const onlinePeerKey = useMemo(
-    () => onlinePeers.map((p) => p.machineId).join(","),
-    [onlinePeers]
-  );
+  const onlinePeerKey = onlinePeers.map((p) => p.machineId).join(",");
 
   useEffect(() => {
     const store = new MobileWorkroomStore(bridge);
@@ -70,6 +78,22 @@ export function WorkroomsScreen({
   useEffect(() => {
     void storeRef.current?.refreshAllRooms();
   }, [bridge, onlinePeerKey]);
+
+  useEffect(() => {
+    if (!initialTarget || initialTarget.nonce === lastConsumedNonceRef.current) {
+      return;
+    }
+    lastConsumedNonceRef.current = initialTarget.nonce;
+    const peerName = bridge
+      .listOnlinePeers()
+      .find((p) => p.machineId === initialTarget.machineId)?.machineName;
+    void storeRef.current?.openWorkroom(
+      initialTarget.machineId,
+      initialTarget.roomId,
+      peerName
+    );
+    onConsumeInitialTarget?.();
+  }, [bridge, initialTarget, onConsumeInitialTarget]);
 
   const groupedByMachine = useMemo(() => {
     const map = new Map<

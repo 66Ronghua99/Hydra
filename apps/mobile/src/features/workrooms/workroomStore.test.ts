@@ -514,19 +514,26 @@ describe("MobileWorkroomStore", () => {
     expect(typeof mod.WorkroomChatScreen).toBe("function");
 
     const receivedEvents: Array<{ machineId: string; action?: string }> = [];
-    let eventCb: ((frame: WireFrame) => void) | null = null;
-    const fakeClient = {
-      rpc: vi.fn(async () => ({ ok: true })),
-      requestRawFile: vi.fn(async () => ({ status: "not_modified", path: "", mimeType: "", size: 0, etag: "" })),
-      onEvent: vi.fn((cb: (frame: WireFrame) => void) => {
-        eventCb = cb;
-        return () => {
-          eventCb = null;
-        };
-      }),
-    };
+    let eventCb: ((env: { machineId: string; frame: WireFrame }) => void) | null = null;
+    const rpcSpy = vi.fn(async () => ({ ok: true }));
+    const rawSpy = vi.fn(async () => ({
+      status: "not_modified" as const,
+      path: "img.png",
+      mimeType: "image/png",
+      size: 0,
+      etag: "e1",
+    }));
     const fakeManager = {
       getSnapshots: () => ({
+        m2: {
+          machineId: "m2",
+          connectionState: "disconnected",
+          activeAddress: null,
+          channelKind: "unknown",
+          version: "v0.1.0",
+          mode: "control",
+          lastError: null,
+        },
         m1: {
           machineId: "m1",
           connectionState: "connected",
@@ -537,11 +544,14 @@ describe("MobileWorkroomStore", () => {
           lastError: null,
         },
       }),
-      getClient: (id: string) => (id === "m1" ? fakeClient : null),
-      subscribe: (cb: () => void) => {
-        cb();
-        return () => {};
-      },
+      rpc: rpcSpy,
+      requestRawFile: rawSpy,
+      subscribeEvents: vi.fn((cb: (env: { machineId: string; frame: WireFrame }) => void) => {
+        eventCb = cb;
+        return () => {
+          eventCb = null;
+        };
+      }),
     };
     const bridge = mod.createPeerBridgeFromManager(
       fakeManager as unknown as Parameters<typeof mod.createPeerBridgeFromManager>[0],
@@ -567,11 +577,22 @@ describe("MobileWorkroomStore", () => {
       },
     ]);
 
+    await expect(bridge.rpc("m1", ActionListWorkrooms, {})).resolves.toEqual({ ok: true });
+    expect(rpcSpy).toHaveBeenCalledWith("m1", ActionListWorkrooms, {}, undefined);
+
+    await expect(
+      bridge.requestRawFile("m1", { project_path: "/repo", path: "img.png" }, 5000)
+    ).resolves.toMatchObject({ status: "not_modified", path: "img.png" });
+    expect(rawSpy).toHaveBeenCalledWith("m1", { project_path: "/repo", path: "img.png" }, 5000);
+
     const unsub = bridge.subscribeEvents((machineId, frame) => {
       receivedEvents.push({ machineId, action: frame.action });
     });
     expect(eventCb).not.toBeNull();
-    eventCb!({ type: "event", action: EventWorkroomMessage, machine_id: "m1", payload: {} });
+    eventCb!({
+      machineId: "m1",
+      frame: { type: "event", action: EventWorkroomMessage, machine_id: "m1", payload: {} },
+    });
     expect(receivedEvents).toEqual([{ machineId: "m1", action: EventWorkroomMessage }]);
     unsub();
     expect(eventCb).toBeNull();

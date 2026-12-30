@@ -1,10 +1,8 @@
-import {
-  DirectPeerRPCError,
-  type DirectPeerClient,
-  type DirectPeerRawFileResult,
-  type DirectPeerRPCOptions,
-  type FileReadRawRequest,
-  type WireFrame,
+import type {
+  DirectPeerRawFileResult,
+  DirectPeerRPCOptions,
+  FileReadRawRequest,
+  WireFrame,
 } from "@hydra/protocol/p2p";
 import type { PeerConnectionManager } from "../state/peerConnectionManager";
 import type { PairedPeerRecord } from "../types/peer";
@@ -39,21 +37,12 @@ export interface MobilePeerBridge {
 
 /**
  * Adapts `PeerConnectionManager` + paired peer metadata to `MobilePeerBridge`
- * while keeping per-machine event subscriptions automatically synced as peers
- * connect, reconnect, or are removed.
+ * without duplicating per-socket event listeners.
  */
 export function createPeerBridgeFromManager(
   manager: PeerConnectionManager,
   getPeers: () => ReadonlyArray<PairedPeerRecord>
 ): MobilePeerBridge {
-  const requireClient = (machineId: string): DirectPeerClient => {
-    const client = manager.getClient(machineId);
-    if (!client) {
-      throw new DirectPeerRPCError("ERR_MACHINE_OFFLINE", `Machine ${machineId} is not connected`);
-    }
-    return client;
-  };
-
   return {
     listOnlinePeers(): OnlinePeerSummary[] {
       const snapshots = manager.getSnapshots();
@@ -79,7 +68,7 @@ export function createPeerBridgeFromManager(
       payload?: TReq,
       opts?: DirectPeerRPCOptions
     ): Promise<TResp> {
-      return requireClient(machineId).rpc<TResp, TReq>(action, payload, opts);
+      return manager.rpc<TResp, TReq>(machineId, action, payload, opts);
     },
 
     requestRawFile(
@@ -87,47 +76,13 @@ export function createPeerBridgeFromManager(
       req: FileReadRawRequest,
       timeoutMs?: number
     ): Promise<DirectPeerRawFileResult> {
-      return requireClient(machineId).requestRawFile(req, timeoutMs);
+      return manager.requestRawFile(machineId, req, timeoutMs);
     },
 
     subscribeEvents(listener: (machineId: string, frame: WireFrame) => void): () => void {
-      const unsubByMachine = new Map<
-        string,
-        { client: DirectPeerClient; unsub: () => void }
-      >();
-
-      const reconcile = () => {
-        const activeIds = new Set(Object.keys(manager.getSnapshots()));
-        for (const [id, entry] of unsubByMachine) {
-          const currentClient = manager.getClient(id);
-          if (!activeIds.has(id) || currentClient !== entry.client) {
-            entry.unsub();
-            unsubByMachine.delete(id);
-          }
-        }
-        for (const id of activeIds) {
-          if (unsubByMachine.has(id)) continue;
-          const client = manager.getClient(id);
-          if (!client) continue;
-          const unsub = client.onEvent((frame) => {
-            listener(id, frame);
-          });
-          unsubByMachine.set(id, { client, unsub });
-        }
-      };
-
-      const unsubManager = manager.subscribe(() => {
-        reconcile();
+      return manager.subscribeEvents(({ machineId, frame }) => {
+        listener(machineId, frame);
       });
-      reconcile();
-
-      return () => {
-        unsubManager();
-        for (const entry of unsubByMachine.values()) {
-          entry.unsub();
-        }
-        unsubByMachine.clear();
-      };
     },
   };
 }
