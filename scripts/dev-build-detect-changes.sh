@@ -6,6 +6,8 @@ set -euo pipefail
 # manifest.json (core_unix) and desktop-builds.json (darwin/linux/windows).
 
 REPO_DIR="${REPO_DIR:-.}"
+EVENT_NAME="${EVENT_NAME:-}"
+INPUT_FORCE_REBUILD="${INPUT_FORCE_REBUILD:-false}"
 INPUT_CORE_UNIX="${INPUT_CORE_UNIX:-auto}"
 INPUT_DESKTOP_DARWIN="${INPUT_DESKTOP_DARWIN:-auto}"
 INPUT_DESKTOP_LINUX="${INPUT_DESKTOP_LINUX:-auto}"
@@ -143,7 +145,16 @@ SHORT_SHA="$(git -C "${REPO_DIR}" rev-parse --short=7 HEAD)"
 BUILD_VERSION="dev-$(date -u +%Y%m%d)-${SHORT_SHA}"
 BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-core_present="$(all_assets_present checksums.txt manifest.json uninstall.sh)"
+core_present="$(all_assets_present \
+  checksums.txt \
+  manifest.json \
+  uninstall.sh \
+  hydra-hub-linux-amd64.tar.gz \
+  hydra-agent-linux-amd64.tar.gz \
+  hydra-hub-linux-arm64.tar.gz \
+  hydra-agent-linux-arm64.tar.gz \
+  hydra-hub-darwin-arm64.tar.gz \
+  hydra-agent-darwin-arm64.tar.gz)"
 darwin_present="$(all_assets_present \
   hydra-desktop-checksums.txt \
   desktop-builds.json \
@@ -201,10 +212,17 @@ auto_desktop_darwin="$(evaluate_auto_target "${darwin_present}" "${darwin_base}"
 auto_desktop_linux="$(evaluate_auto_target "${linux_present}" "${linux_base}" "${UNIX_DESKTOP_PATHS[@]}")"
 auto_desktop_windows="$(evaluate_auto_target "${win_present}" "${win_base}" "${WIN_DESKTOP_PATHS[@]}")"
 
-core_unix="$(resolve_toggle "${INPUT_CORE_UNIX}" "${auto_core_unix}")"
-desktop_darwin="$(resolve_toggle "${INPUT_DESKTOP_DARWIN}" "${auto_desktop_darwin}")"
-desktop_linux="$(resolve_toggle "${INPUT_DESKTOP_LINUX}" "${auto_desktop_linux}")"
-desktop_windows="$(resolve_toggle "${INPUT_DESKTOP_WINDOWS}" "${auto_desktop_windows}")"
+if [[ "${INPUT_FORCE_REBUILD}" == "true" ]]; then
+  core_unix="true"
+  desktop_darwin="true"
+  desktop_linux="true"
+  desktop_windows="true"
+else
+  core_unix="$(resolve_toggle "${INPUT_CORE_UNIX}" "${auto_core_unix}")"
+  desktop_darwin="$(resolve_toggle "${INPUT_DESKTOP_DARWIN}" "${auto_desktop_darwin}")"
+  desktop_linux="$(resolve_toggle "${INPUT_DESKTOP_LINUX}" "${auto_desktop_linux}")"
+  desktop_windows="$(resolve_toggle "${INPUT_DESKTOP_WINDOWS}" "${auto_desktop_windows}")"
+fi
 
 emit_output() {
   local key="$1"
@@ -225,4 +243,7 @@ emit_output "build_time" "${BUILD_TIME}"
 emit_output "short_sha" "${SHORT_SHA}"
 emit_output "commit_sha" "${CURRENT_SHA}"
 
-echo "Dev build plan: core_unix=${core_unix} (present=${core_present}, base=${core_base:-none}), darwin=${desktop_darwin} (present=${darwin_present}, base=${darwin_base:-none}), linux=${desktop_linux} (present=${linux_present}, base=${linux_base:-none}), windows=${desktop_windows} (present=${win_present}, base=${win_base:-none}), head=${SHORT_SHA}, version=${BUILD_VERSION}, built=${BUILD_TIME}" >&2
+echo "Dev build plan (event=${EVENT_NAME:-manual}, force=${INPUT_FORCE_REBUILD}): core_unix=${core_unix} (present=${core_present}, base=${core_base:-none}), darwin=${desktop_darwin} (present=${darwin_present}, base=${darwin_base:-none}), linux=${desktop_linux} (present=${linux_present}, base=${linux_base:-none}), windows=${desktop_windows} (present=${win_present}, base=${win_base:-none}), head=${SHORT_SHA}, version=${BUILD_VERSION}, built=${BUILD_TIME}" >&2
+if [[ "${core_unix}" == "false" && "${desktop_darwin}" == "false" && "${desktop_linux}" == "false" && "${desktop_windows}" == "false" ]]; then
+  echo "All 4 dev-latest targets are up to date with complete assets; skipping build and publish." >&2
+fi

@@ -42,11 +42,14 @@ ci_push_branches = ci_on.dig("push", "branches") || []
 raise "ci.yml must only push-trigger on [main], got #{ci_push_branches.inspect}" unless ci_push_branches == ["main"]
 
 raise "dev-build.yml must NOT trigger on push" if dev_on.key?("push")
-raise "dev-build.yml must NOT trigger on schedule (driven by workflow_dispatch / Hydra local bot)" if dev_on.key?("schedule")
+sched = dev_on["schedule"]
+raise "dev-build.yml must define hourly schedule trigger" unless sched.is_a?(Array) && sched.any? { |s| s.is_a?(Hash) && s["cron"].to_s.match?(/^\d+ \* \* \* \*$/) }
 raise "dev-build.yml must trigger on workflow_dispatch" unless dev_on.key?("workflow_dispatch")
+force_in = dev_on.dig("workflow_dispatch", "inputs", "force_rebuild")
+raise "dev-build.yml missing boolean force_rebuild input default false" unless force_in && force_in["type"] == "boolean" && force_in["default"] == false
 run_ver = dev_on.dig("workflow_dispatch", "inputs", "run_verification")
 raise "dev-build.yml missing boolean run_verification input default false" unless run_ver && run_ver["type"] == "boolean" && run_ver["default"] == false
-raise "dev-build.yml missing workflow-level concurrency cancel-in-progress=false" unless dev.dig("concurrency", "cancel-in-progress") == false
+raise "dev-build.yml missing workflow-level concurrency group=dev-build cancel-in-progress=false" unless dev.dig("concurrency", "group") == "dev-build" && dev.dig("concurrency", "cancel-in-progress") == false
 
 %w[publish-dev publish-dev-desktop].each do |pub_job|
   cond = dev.dig("jobs", pub_job, "if").to_s
@@ -80,10 +83,17 @@ dev_on = dev.get("on") or dev.get(True) or {}
 assert "pull_request" in ci_on, "ci.yml missing pull_request trigger"
 assert ci_on.get("push", {}).get("branches") == ["main"], f"unexpected ci push branches: {ci_on.get('push')}"
 assert "push" not in dev_on, "dev-build.yml must NOT trigger on push"
-assert "schedule" not in dev_on, "dev-build.yml must NOT trigger on schedule"
+sched = dev_on.get("schedule") or []
+assert isinstance(sched, list) and any(
+    isinstance(s, dict) and __import__("re").match(r"^\d+ \* \* \* \*$", str(s.get("cron", "")))
+    for s in sched
+), f"dev-build.yml must define hourly schedule trigger, got {sched!r}"
 assert "workflow_dispatch" in dev_on, "dev-build.yml must trigger on workflow_dispatch"
+force_in = dev_on.get("workflow_dispatch", {}).get("inputs", {}).get("force_rebuild", {})
+assert force_in.get("type") == "boolean" and force_in.get("default") is False
 run_ver = dev_on.get("workflow_dispatch", {}).get("inputs", {}).get("run_verification", {})
 assert run_ver.get("type") == "boolean" and run_ver.get("default") is False
+assert dev.get("concurrency", {}).get("group") == "dev-build"
 assert dev.get("concurrency", {}).get("cancel-in-progress") is False
 
 for pub_job in ("publish-dev", "publish-dev-desktop"):
@@ -284,6 +294,12 @@ cat > "${ASSETS_ALL}" <<'EOF'
 checksums.txt
 manifest.json
 uninstall.sh
+hydra-hub-linux-amd64.tar.gz
+hydra-agent-linux-amd64.tar.gz
+hydra-hub-linux-arm64.tar.gz
+hydra-agent-linux-arm64.tar.gz
+hydra-hub-darwin-arm64.tar.gz
+hydra-agent-darwin-arm64.tar.gz
 hydra-desktop-checksums.txt
 desktop-builds.json
 hydra-darwin-arm64.dmg
@@ -396,6 +412,10 @@ write_meta "${BASE_SHA}" "${BASE_SHORT}" "${BASE_SHORT}" "${BASE_SHORT}"
 run_dev_detect "${DEV_OUT}" "${LIB_SHA}" "${ASSETS_ALL}"
 assert_kv "dev_scripts_lib_change_rebuilds_all_4" "${DEV_OUT}" \
   core_unix=true desktop_darwin=true desktop_linux=true desktop_windows=true
+
+# 3j. Smart hourly retry & force_rebuild test suite (macOS bash 3.2+ compatible)
+bash "${SCRIPT_DIR}/test-dev-build-retry.sh"
+pass "dev_build_smart_hourly_retry_suite"
 
 # ---------------------------------------------------------------------------
 # 4. All workflow & composite action YAML validity + zero direct secrets/inputs interpolation in run:
