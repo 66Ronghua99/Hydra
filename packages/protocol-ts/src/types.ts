@@ -148,6 +148,7 @@ export interface LocalPeerStatusResponse {
   available: boolean;
   machine_id: string;
   name: string;
+  machine_pubkey?: string;
   peer_listen: string;
   discoverable: boolean;
   addresses: string[];
@@ -273,6 +274,16 @@ export interface SignedWriteEnvelope<P = unknown> {
   nonce: string;
   payload: P;
   owner_sig: string;
+}
+
+export interface WriteSigner {
+  isUnlocked(): boolean;
+  signWriteEnvelope<P>(
+    machineId: string,
+    action: string,
+    payload: P
+  ): Promise<SignedWriteEnvelope<P>>;
+  lock(clearPersisted?: boolean): Promise<void>;
 }
 
 export const PERMISSION_MODES = [

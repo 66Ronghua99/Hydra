@@ -17,6 +17,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/peer"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/qr"
 )
 
 func resolvePeerAdminSock(configDir string) string {
@@ -36,6 +37,7 @@ func runPairCmd(args []string, globalJSON bool, stdout, stderr io.Writer) error 
 	configDir := fs.String("config-dir", "", "Hydra agent config directory (default: $HYDRA_CONFIG_DIR or ~/.hydra)")
 	ttl := fs.Duration("ttl", peer.DefaultPairingTTL, "Pairing code validity duration (e.g. 5m)")
 	wait := fs.Bool("wait", false, "Wait until a controller completes pairing and print the paired device")
+	showQR := fs.Bool("qr", false, "Print a scannable QR code for Hydra mobile P2P pairing")
 	jsonFlag := fs.Bool("json", globalJSON, "Emit raw JSON output")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -63,23 +65,28 @@ func runPairCmd(args []string, globalJSON bool, stdout, stderr io.Writer) error 
 	if rawStatus, stErr := c.doJSON(http.MethodGet, "/admin/status", nil); stErr == nil {
 		_ = json.Unmarshal(rawStatus, &status)
 	}
+	pairingURI := buildCLIPairingURI(state, status)
 
 	if !*wait {
 		if *jsonFlag {
-			return writePrettyJSON(stdout, map[string]any{
+			out := map[string]any{
 				"pairing": state,
 				"status":  status,
-			})
+			}
+			if pairingURI != "" {
+				out["pairing_uri"] = pairingURI
+			}
+			return writePrettyJSON(stdout, out)
 		}
-		printPairingSummary(stdout, state, status)
+		printPairingSummary(stdout, state, status, pairingURI, *showQR)
 		return nil
 	}
 
 	if *jsonFlag {
-		printPairingSummary(stderr, state, status)
+		printPairingSummary(stderr, state, status, pairingURI, *showQR)
 		fmt.Fprintln(stderr, "Waiting for controller to pair...")
 	} else {
-		printPairingSummary(stdout, state, status)
+		printPairingSummary(stdout, state, status, pairingURI, *showQR)
 		fmt.Fprintln(stdout, "\nWaiting for controller to pair...")
 	}
 
@@ -100,11 +107,15 @@ func runPairCmd(args []string, globalJSON bool, stdout, stderr io.Writer) error 
 		return fmt.Errorf("decode pairing event: %w", err)
 	}
 	if *jsonFlag {
-		return writePrettyJSON(stdout, map[string]any{
+		out := map[string]any{
 			"pairing": state,
 			"status":  status,
 			"paired":  paired,
-		})
+		}
+		if pairingURI != "" {
+			out["pairing_uri"] = pairingURI
+		}
+		return writePrettyJSON(stdout, out)
 	}
 	fmt.Fprintf(stdout, "Paired with %s (%s)\n", paired.ControllerName, paired.ControllerID)
 	return nil
@@ -286,7 +297,39 @@ func parsePositionalPeerSubcmd(name string, args []string, globalJSON bool, stde
 	return posArgs[0], *cfgDirFlag, *jsonFlag, nil
 }
 
-func printPairingSummary(w io.Writer, state protocol.PairingCodeState, status protocol.PeerStatusResponse) {
+func buildCLIPairingURI(state protocol.PairingCodeState, status protocol.PeerStatusResponse) string {
+	if state.Code == "" || status.MachineID == "" || status.MachinePubKey == "" {
+		return ""
+	}
+	addrs := formatPeerEndpoints(status)
+	if len(addrs) == 0 && status.PeerListen != "" {
+		if host, port, err := net.SplitHostPort(strings.TrimSpace(status.PeerListen)); err == nil && host != "" && port != "" {
+			if ip := net.ParseIP(host); ip == nil || !ip.IsUnspecified() {
+				addrs = append(addrs, net.JoinHostPort(host, port))
+			}
+		}
+	}
+	if len(addrs) == 0 {
+		return ""
+	}
+	if len(addrs) > protocol.MaxPeerPairingAddresses {
+		addrs = addrs[:protocol.MaxPeerPairingAddresses]
+	}
+	uri, err := protocol.BuildPeerPairingURI(protocol.PeerPairingPayload{
+		Version:       protocol.PeerPairingURIVersion,
+		Code:          state.Code,
+		MachineID:     status.MachineID,
+		MachinePubKey: status.MachinePubKey,
+		Name:          status.MachineName,
+		Addresses:     addrs,
+	})
+	if err != nil {
+		return ""
+	}
+	return uri
+}
+
+func printPairingSummary(w io.Writer, state protocol.PairingCodeState, status protocol.PeerStatusResponse, pairingURI string, showQR bool) {
 	fmt.Fprintf(w, "Pairing Code:  %s\n", state.Code)
 	fmt.Fprintf(w, "Expires In:    %s\n", (time.Duration(state.RemainingSeconds) * time.Second).String())
 	if status.MachineID != "" {
@@ -299,6 +342,12 @@ func printPairingSummary(w io.Writer, state protocol.PairingCodeState, status pr
 		}
 	} else if status.PeerListen != "" {
 		fmt.Fprintf(w, "Peer Listen:   %s\n", status.PeerListen)
+	}
+	if showQR && pairingURI != "" {
+		if m, err := qr.Encode(pairingURI); err == nil {
+			fmt.Fprintln(w, "\nScan with Hydra Mobile to connect directly:")
+			fmt.Fprint(w, qr.RenderTerminal(m, 2))
+		}
 	}
 }
 

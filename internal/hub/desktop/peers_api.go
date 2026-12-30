@@ -189,14 +189,15 @@ func (h *Handler) handlePeersDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 type localPeerStatusResponse struct {
-	Available    bool                               `json:"available"`
-	MachineID    string                             `json:"machine_id"`
-	Name         string                             `json:"name"`
-	PeerListen   string                             `json:"peer_listen"`
-	Discoverable bool                               `json:"discoverable"`
-	Addresses    []string                           `json:"addresses"`
-	Pairing      protocol.PairingCodeState          `json:"pairing"`
-	Controllers  []protocol.TrustedControllerRecord `json:"controllers"`
+	Available     bool                               `json:"available"`
+	MachineID     string                             `json:"machine_id"`
+	Name          string                             `json:"name"`
+	MachinePubKey string                             `json:"machine_pubkey,omitempty"`
+	PeerListen    string                             `json:"peer_listen"`
+	Discoverable  bool                               `json:"discoverable"`
+	Addresses     []string                           `json:"addresses"`
+	Pairing       protocol.PairingCodeState          `json:"pairing"`
+	Controllers   []protocol.TrustedControllerRecord `json:"controllers"`
 }
 
 func (h *Handler) handleLocalPeerStatus(w http.ResponseWriter, r *http.Request) {
@@ -226,14 +227,15 @@ func (h *Handler) handleLocalPeerStatus(w http.ResponseWriter, r *http.Request) 
 		addrs = []string{}
 	}
 	writeDesktopJSON(w, http.StatusOK, localPeerStatusResponse{
-		Available:    true,
-		MachineID:    st.MachineID,
-		Name:         st.MachineName,
-		PeerListen:   st.PeerListen,
-		Discoverable: st.Discoverable,
-		Addresses:    addrs,
-		Pairing:      pairing,
-		Controllers:  controllers,
+		Available:     true,
+		MachineID:     st.MachineID,
+		Name:          st.MachineName,
+		MachinePubKey: st.MachinePubKey,
+		PeerListen:    st.PeerListen,
+		Discoverable:  st.Discoverable,
+		Addresses:     addrs,
+		Pairing:       pairing,
+		Controllers:   controllers,
 	})
 }
 

@@ -232,12 +232,13 @@ func TestDesktopPeerRESTAPIContractsAuthAndSameOrigin(t *testing.T) {
 		udsMux := http.NewServeMux()
 		udsMux.HandleFunc("/admin/status", func(w http.ResponseWriter, _ *http.Request) {
 			_ = json.NewEncoder(w).Encode(protocol.PeerStatusResponse{
-				MachineID:    "m_local_1",
-				MachineName:  "My Mac",
-				PeerListen:   ":7331",
-				Discoverable: discVal,
-				TailscaleIPs: []string{"100.64.0.1"},
-				LANAddresses: []string{"192.168.1.5"},
+				MachineID:     "m_local_1",
+				MachineName:   "My Mac",
+				MachinePubKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+				PeerListen:    ":7331",
+				Discoverable:  discVal,
+				TailscaleIPs:  []string{"100.64.0.1"},
+				LANAddresses:  []string{"192.168.1.5"},
 			})
 		})
 		udsMux.HandleFunc("/admin/pairing-code", func(w http.ResponseWriter, r *http.Request) {
@@ -268,7 +269,7 @@ func TestDesktopPeerRESTAPIContractsAuthAndSameOrigin(t *testing.T) {
 
 		h.SetPeerServices(peerMgr, discEngine, peerclient.NewLocalAdminClient(sockPath))
 
-		if rr := doReq(http.MethodGet, "/api/local/peer-status", nil, ""); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"available":true`) || !strings.Contains(rr.Body.String(), "100.64.0.1:7331") {
+		if rr := doReq(http.MethodGet, "/api/local/peer-status", nil, ""); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"available":true`) || !strings.Contains(rr.Body.String(), "100.64.0.1:7331") || !strings.Contains(rr.Body.String(), `"machine_pubkey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="`) {
 			t.Fatalf("unexpected local peer-status: %d %s", rr.Code, rr.Body.String())
 		}
 		if rr := doReq(http.MethodPut, "/api/local/discoverable", map[string]bool{"discoverable": false}, pubURL); rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"discoverable":false`) {

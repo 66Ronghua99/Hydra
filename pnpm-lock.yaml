@@ -44,6 +44,9 @@ importers:
       '@noble/ed25519':
         specifier: ^3.3.0
         version: 3.3.0
+      '@noble/hashes':
+        specifier: ^2.5.1
+        version: 2.5.1
       hash-wasm:
         specifier: ^4.12.0
         version: 4.13.0
@@ -791,6 +794,10 @@ packages:
 
   '@noble/ed25519@3.3.0':
     resolution: {integrity: sha512-cnL66ozGwxl0KJqFXpcJ4xqsdl0wlYhqRFqcBlq4rqc/OTJKA6iTW/X9zk1gw1k2OBS+n2ItflVn7+MoiKRYjA==}
+
+  '@noble/hashes@2.5.1':
+    resolution: {integrity: sha512-mhnBGOEFngMqupzVZ3fN0kiDrb5SMM9mXnG3FE4FlUSR+wRlaUr1P5GGvTc7aaiZfW5ZtDwPMILuy7IyNpIE4g==}
+    engines: {node: '>= 20.19.0'}
 
   '@oxc-parser/binding-android-arm-eabi@0.162.0':
     resolution: {integrity: sha512-zQPzW27l3cG4C35bgQRErvfJnpeeO3A0Aj8raXQMH7619SS+Wjlg+m3hB2QQXGPrGP+ea3ZyAI9YLwXcwP3aBA==}
@@ -3383,6 +3390,8 @@ snapshots:
     optional: true
 
   '@noble/ed25519@3.3.0': {}
+
+  '@noble/hashes@2.5.1': {}
 
   '@oxc-parser/binding-android-arm-eabi@0.162.0':
     optional: true
