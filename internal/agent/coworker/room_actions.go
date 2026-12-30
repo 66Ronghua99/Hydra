@@ -97,7 +97,7 @@ func (m *Manager) PostMessage(ctx context.Context, in PostMessageInput) (protoco
 		}
 		_ = m.store.UpdateWorkroomRuntimeState(room.ID, &watchdogFalse, &zero)
 	} else if in.SenderType == SenderTypeCoworker {
-		if containsOwnerRecipient(recipients) || kind == MessageKindEscalation {
+		if containsOwnerRecipient(recipients) {
 			needsOwner := true
 			if updated, uerr := m.store.UpdateWorkroom(room.ID, WorkroomPatch{
 				NeedsOwnerAttention: &needsOwner,
@@ -105,7 +105,11 @@ func (m *Manager) PostMessage(ctx context.Context, in PostMessageInput) (protoco
 				room = updated
 				roomUpdated = true
 			}
-			m.notifyOwner(room.ID, fmt.Sprintf("[%s] %s escalated", room.Title, in.SenderID), singleLinePreview(body, 200))
+			title := fmt.Sprintf("[%s] %s messaged you", room.Title, in.SenderID)
+			if kind == MessageKindEscalation {
+				title = fmt.Sprintf("[%s] %s escalated", room.Title, in.SenderID)
+			}
+			m.notifyOwner(room.ID, title, singleLinePreview(body, 200))
 		}
 	}
 

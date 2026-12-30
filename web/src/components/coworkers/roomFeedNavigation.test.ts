@@ -34,7 +34,7 @@ function makeMsg(
 }
 
 describe("roomFeedNavigation @owner detection", () => {
-  it("matches @owner, owner, mixed-case, whitespace, escalation, and completion", () => {
+  it("matches @owner, owner, mixed-case, whitespace, completion, and Owner-scoped escalations", () => {
     expect(isOwnerRecipientToken("@owner")).toBe(true);
     expect(isOwnerRecipientToken("owner")).toBe(true);
     expect(isOwnerRecipientToken("@Owner")).toBe(true);
@@ -49,14 +49,26 @@ describe("roomFeedNavigation @owner detection", () => {
       true
     );
     expect(
-      isMessageAddressedToOwner(makeMsg(4, { kind: "escalation", recipients: ["all"] }))
+      isMessageAddressedToOwner(
+        makeMsg(4, { sender_type: "coworker", kind: "escalation", recipients: ["@owner"] })
+      )
     ).toBe(true);
     expect(
-      isMessageAddressedToOwner(makeMsg(5, { kind: "completion", recipients: ["lead-bot"] }))
+      isMessageAddressedToOwner(
+        makeMsg(5, { sender_type: "system", kind: "escalation", recipients: ["owner"] })
+      )
+    ).toBe(true);
+    expect(
+      isMessageAddressedToOwner(
+        makeMsg(6, { sender_type: "system", kind: "escalation", recipients: [] })
+      )
+    ).toBe(true);
+    expect(
+      isMessageAddressedToOwner(makeMsg(7, { kind: "completion", recipients: ["lead-bot"] }))
     ).toBe(true);
   });
 
-  it("excludes Owner outgoing messages, @all broadcasts, coworker chatter, and context_refresh", () => {
+  it("excludes Owner outgoing messages, @all broadcasts, internal coworker escalations, and context_refresh", () => {
     expect(
       isMessageAddressedToOwner(
         makeMsg(10, { sender_type: "owner", sender_id: "owner", recipients: ["@owner"] })
@@ -80,17 +92,35 @@ describe("roomFeedNavigation @owner detection", () => {
         makeMsg(15, { kind: "context_refresh", recipients: ["@owner"] })
       )
     ).toBe(false);
+    // Internal coworker-to-Lead escalation without @owner MUST NOT address Owner
+    expect(
+      isMessageAddressedToOwner(
+        makeMsg(16, { sender_type: "coworker", kind: "escalation", recipients: ["xqc"] })
+      )
+    ).toBe(false);
+    expect(
+      isMessageAddressedToOwner(
+        makeMsg(17, { sender_type: "coworker", kind: "escalation", recipients: ["all"] })
+      )
+    ).toBe(false);
+    // System escalation explicitly targeting only a non-owner coworker MUST NOT address Owner
+    expect(
+      isMessageAddressedToOwner(
+        makeMsg(18, { sender_type: "system", kind: "escalation", recipients: ["xqc"] })
+      )
+    ).toBe(false);
 
     const list = [
       makeMsg(1, { sender_type: "owner", recipients: ["lead-bot"] }),
       makeMsg(2, { recipients: ["dev-bot"] }),
       makeMsg(3, { recipients: ["@Owner"] }),
       makeMsg(4, { recipients: ["all"] }),
-      makeMsg(5, { kind: "escalation", recipients: ["all"] }),
-      makeMsg(6, { kind: "context_refresh", recipients: ["@owner"] }),
-      makeMsg(7, { kind: "completion", recipients: ["owner"] }),
+      makeMsg(5, { sender_type: "coworker", kind: "escalation", recipients: ["xqc"] }),
+      makeMsg(6, { sender_type: "system", kind: "escalation", recipients: ["owner"] }),
+      makeMsg(7, { kind: "context_refresh", recipients: ["@owner"] }),
+      makeMsg(8, { kind: "completion", recipients: ["owner"] }),
     ];
-    expect(getOwnerAddressedMessageIds(list)).toEqual([3, 5, 7]);
+    expect(getOwnerAddressedMessageIds(list)).toEqual([3, 6, 8]);
   });
 });
 

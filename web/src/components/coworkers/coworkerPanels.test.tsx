@@ -963,6 +963,16 @@ describe("RoomFeedPanel", () => {
         body_md: "Workroom task complete",
         created_at: 1700000200,
       },
+      {
+        id: 7,
+        room_id: "rm-1",
+        sender_type: "coworker",
+        sender_id: "sec-rev",
+        recipients: ["staff-eng"],
+        kind: "escalation",
+        body_md: "Internal escalation to Lead only",
+        created_at: 1700000220,
+      },
     ];
 
     const html = renderToStaticMarkup(
@@ -976,8 +986,10 @@ describe("RoomFeedPanel", () => {
       />
     );
 
-    // Exactly 3 messages addressed to owner (#3, #5, #6)
+    // Exactly 3 messages addressed to owner (#3, #5, #6); internal coworker->Lead escalation (#7) excluded
     expect((html.match(/data-addressed-to-owner="true"/g) ?? []).length).toBe(3);
+    expect(html).toContain('data-testid="workroom-message-7"');
+    expect(html).not.toContain('data-testid="workroom-message-7" data-workroom-msg-id="7" data-sender-type="coworker" data-addressed-to-owner="true"');
     expect(html).toContain('data-recipient="owner"');
     expect(html).toContain('data-testid="lead-to-owner-badge-3"');
     expect(html).toContain("Lead → You");
