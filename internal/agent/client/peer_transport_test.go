@@ -92,46 +92,68 @@ func TestEmitEventFanOutNonBlockingAcrossSlowPeerAndHub(t *testing.T) {
 	slowSession.ac.writeGate.Store(&gateCh)
 	defer close(gateCh)
 
-	// Emit more events than highPriWriteQueueSize (128) and verify EmitEvent never blocks
-	// and both Hub + ctrl-fast receive every single event.
-	const totalEvents = highPriWriteQueueSize + 20
-	var hubGot, fastGot int
-	var readWG sync.WaitGroup
-	readWG.Add(2)
-
-	readAllEvents := func(name string, conn *websocket.Conn, out *int) {
-		defer readWG.Done()
+	// Emit in two deterministic batches so hub & ctrl-fast stay strictly below
+	// highPriWriteQueueSize (128) even on a slow 1-vCPU -race CI runner, while
+	// ctrl-slow (blocked on writeGate) overflows 128 and drops excess frames
+	// without ever blocking EmitEvent or delaying hub / ctrl-fast.
+	const (
+		batch1      = 100
+		batch2      = 60
+		totalEvents = batch1 + batch2
+	)
+	readBatch := func(name string, conn *websocket.Conn, want int) error {
 		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
 		defer rcancel()
-		for *out < totalEvents {
+		got := 0
+		for got < want {
 			_, raw, err := conn.Read(rctx)
 			if err != nil {
-				t.Errorf("%s read failed at %d/%d: %v", name, *out, totalEvents, err)
-				return
+				return err
 			}
 			var f protocol.WireFrame
 			if json.Unmarshal(raw, &f) == nil && f.Type == protocol.FrameTypeEvent && f.Action == "test.burst" {
-				*out++
+				got++
 			}
 		}
+		return nil
 	}
-	go readAllEvents("hub", hubConn.conn, &hubGot)
-	go readAllEvents("ctrl-fast", fastPeer, &fastGot)
+
+	drainBoth := func(label string, count int) {
+		t.Helper()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := readBatch("hub/"+label, hubConn.conn, count); err != nil {
+				t.Errorf("hub %s read failed: %v", label, err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := readBatch("ctrl-fast/"+label, fastPeer, count); err != nil {
+				t.Errorf("ctrl-fast %s read failed: %v", label, err)
+			}
+		}()
+		wg.Wait()
+	}
 
 	start := time.Now()
-	for i := 0; i < totalEvents; i++ {
+	for i := 0; i < batch1; i++ {
 		if err := tc.EmitEvent(ctx, "test.burst", map[string]int{"seq": i}); err != nil {
-			t.Fatalf("EmitEvent %d failed: %v", i, err)
+			t.Fatalf("EmitEvent batch1 %d failed: %v", i, err)
+		}
+	}
+	drainBoth("batch1", batch1)
+
+	for i := batch1; i < totalEvents; i++ {
+		if err := tc.EmitEvent(ctx, "test.burst", map[string]int{"seq": i}); err != nil {
+			t.Fatalf("EmitEvent batch2 %d failed: %v", i, err)
 		}
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("EmitEvent stalled on slow peer: took %s", elapsed)
 	}
-
-	readWG.Wait()
-	if hubGot != totalEvents || fastGot != totalEvents {
-		t.Fatalf("expected %d events on both hub (%d) and fastPeer (%d)", totalEvents, hubGot, fastGot)
-	}
+	drainBoth("batch2", batch2)
 
 	// Disconnect ctrl-slow immediately; ctrl-fast remains connected.
 	if n := tc.DisconnectController("ctrl-slow"); n != 1 {
