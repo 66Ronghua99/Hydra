@@ -432,4 +432,76 @@ describe("useRoomFeedScrollNavigation virtualized align-start jump & settle", ()
       raf.restore();
     }
   });
+
+  it("calls syncScrollOffset on initial scrollToBottom and restores mid-history scrollTop without yanking on keep-alive visibility return", () => {
+    const raf = installFakeRaf();
+    try {
+      const messages = Array.from({ length: 60 }, (_, i) => makeMsg(i + 1));
+      const syncScrollOffset = vi.fn();
+      const fakeTimeline = {
+        scrollHeight: 9000,
+        clientHeight: 600,
+        scrollTop: 0,
+        contains: () => true,
+        getBoundingClientRect: () => ({ top: 0, bottom: 600, height: 600 }),
+      };
+
+      const bridge: RoomFeedVirtualizerBridge = {
+        getVisibleIndexRange: () => ({ startIndex: 20, endIndex: 28 }),
+        getFirstVisibleAnchor: () => ({ msgId: 21, offsetInItem: 0 }),
+        scrollToIndex: vi.fn(),
+        measure: vi.fn(),
+        syncScrollOffset,
+      };
+
+      let nav = renderHook({
+        roomId: "rm-sync",
+        messages: [],
+        loadingMore: false,
+        isVisible: true,
+      });
+      nav.timelineRef.current = fakeTimeline as unknown as HTMLDivElement;
+      nav.virtualizerBridgeRef.current = bridge;
+
+      // Initial populated load snaps to bottom and syncs virtualizer immediately.
+      nav = renderHook({
+        roomId: "rm-sync",
+        messages: messages.map((m) => ({ ...m, room_id: "rm-sync" })),
+        loadingMore: false,
+        isVisible: true,
+      });
+      expect(fakeTimeline.scrollTop).toBe(9000);
+      expect(syncScrollOffset).toHaveBeenCalledTimes(1);
+
+      // User scrolls up to read mid-history (scrollTop = 2800).
+      fakeTimeline.scrollTop = 2800;
+      nav.handleUserScrollInterrupt({ deltaX: 0, deltaY: -120 } as React.WheelEvent<HTMLDivElement>);
+      nav.handleTimelineScroll();
+
+      // Hide keep-alive tab (display: none zeros scrollTop/clientHeight).
+      syncScrollOffset.mockClear();
+      fakeTimeline.clientHeight = 0;
+      fakeTimeline.scrollTop = 0;
+      nav = renderHook({
+        roomId: "rm-sync",
+        messages: messages.map((m) => ({ ...m, room_id: "rm-sync" })),
+        loadingMore: false,
+        isVisible: false,
+      });
+
+      // Return visible -> restores mid-history scrollTop (2800, NOT yanked to 9000) and calls syncScrollOffset().
+      fakeTimeline.clientHeight = 600;
+      nav = renderHook({
+        roomId: "rm-sync",
+        messages: messages.map((m) => ({ ...m, room_id: "rm-sync" })),
+        loadingMore: false,
+        isVisible: true,
+      });
+      raf.flushAll();
+      expect(fakeTimeline.scrollTop).toBe(2800);
+      expect(syncScrollOffset).toHaveBeenCalledTimes(1);
+    } finally {
+      raf.restore();
+    }
+  });
 });

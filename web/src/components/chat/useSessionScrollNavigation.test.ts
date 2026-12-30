@@ -519,4 +519,91 @@ describe("useSessionScrollNavigation", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("calls syncScrollOffset on instant bottom jump and restores mid-history scrollTop without yanking on keep-alive visibility recovery", () => {
+    const rafQueue: Array<() => void> = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      rafQueue.push(() => cb(0));
+      return rafQueue.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+    try {
+      const msgs = makeMessages(30);
+      const syncScrollOffset = vi.fn();
+      const scrollToIndex = vi.fn();
+      const container = makeScrollContainer({
+        scrollHeight: 9000,
+        scrollTop: 0,
+        clientHeight: 600,
+      });
+
+      let state = renderHook({
+        sessionKey: "m1:agy:sync-test",
+        locale: "en",
+        messageState: { key: "m1:agy:sync-test", list: [] },
+        messages: [],
+        visibleOptimisticUserMsgs: [],
+        displayTail: [],
+        isVisible: true,
+      });
+      state.scrollContainerRef.current = container;
+      state.virtualizerBridgeRef.current = {
+        getVisibleIndexRange: () => ({ startIndex: 0, endIndex: 10 }),
+        scrollToIndex,
+        measure: vi.fn(),
+        syncScrollOffset,
+      };
+
+      // Initial load of 60 messages triggers scrollToBottom("instant") -> calls syncScrollOffset().
+      state = renderHook({
+        sessionKey: "m1:agy:sync-test",
+        locale: "en",
+        messageState: { key: "m1:agy:sync-test", list: msgs },
+        messages: msgs,
+        visibleOptimisticUserMsgs: [],
+        displayTail: [],
+        isVisible: true,
+      });
+      expect(container.scrollTop).toBe(9000);
+      expect(syncScrollOffset).toHaveBeenCalledTimes(1);
+
+      // User scrolls up to read mid-history (scrollTop = 3200).
+      container.scrollTop = 3200;
+      state.handleUserScrollInterrupt({ deltaX: 0, deltaY: -120 } as React.WheelEvent<HTMLDivElement>);
+      state.handleScroll();
+      expect(state.isStickyFollowingBottom()).toBe(false);
+
+      // Hide keep-alive tab (display: none zeros scrollTop/clientHeight in browsers).
+      syncScrollOffset.mockClear();
+      (container as unknown as { clientHeight: number }).clientHeight = 0;
+      container.scrollTop = 0;
+      state = renderHook({
+        sessionKey: "m1:agy:sync-test",
+        locale: "en",
+        messageState: { key: "m1:agy:sync-test", list: msgs },
+        messages: msgs,
+        visibleOptimisticUserMsgs: [],
+        displayTail: [],
+        isVisible: false,
+      });
+
+      // Return visible -> restores saved mid-history scrollTop (3200, NOT yanked to 9000) and calls syncScrollOffset().
+      (container as unknown as { clientHeight: number }).clientHeight = 600;
+      state = renderHook({
+        sessionKey: "m1:agy:sync-test",
+        locale: "en",
+        messageState: { key: "m1:agy:sync-test", list: msgs },
+        messages: msgs,
+        visibleOptimisticUserMsgs: [],
+        displayTail: [],
+        isVisible: true,
+      });
+      while (rafQueue.length > 0) rafQueue.shift()?.();
+      expect(container.scrollTop).toBe(3200);
+      expect(syncScrollOffset).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

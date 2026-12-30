@@ -5,6 +5,7 @@ import { extractTurnJumpItems, type TurnJumpItem } from "../TurnJumpRail.js";
 import type { Locale } from "../../i18n/index.js";
 import type { OptimisticUserMessage } from "../../utils/optimisticMessages.js";
 import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
+import { restoreZeroedScrollTop } from "../../lib/useVirtualizerScrollSync.js";
 
 export const BOTTOM_STICKY_PX = 100;
 export const SMOOTH_SCROLL_LOCK_MS = 1000;
@@ -68,6 +69,7 @@ export interface SessionMessageVirtualizerBridge {
     opts?: { align?: "start" | "center" | "end" | "auto"; behavior?: "auto" | "smooth" }
   ) => void;
   measure: () => void;
+  syncScrollOffset?: () => void;
 }
 
 export interface UseSessionScrollNavigationResult {
@@ -119,6 +121,7 @@ export function useSessionScrollNavigation({
   const initialScrolledKeyRef = useRef<string>("");
   const lastAutoFollowSigRef = useRef<string>("");
   const isNearBottomRef = useRef<boolean>(true);
+  const lastVisibleScrollTopRef = useRef<number | null>(null);
   const programmaticBottomScrollUntilRef = useRef<number>(0);
   const pendingOwnSendScrollRef = useRef<boolean>(false);
   const streamScrollRafRef = useRef<number | null>(null);
@@ -138,6 +141,7 @@ export function useSessionScrollNavigation({
           });
         }
         el.scrollTop = el.scrollHeight;
+        virtualizerBridgeRef.current?.syncScrollOffset?.();
         isNearBottomRef.current = true;
         setShowJumpLatest((prev) => (prev ? false : prev));
         return;
@@ -169,6 +173,7 @@ export function useSessionScrollNavigation({
         Date.now() + 180
       );
       el.scrollTop = el.scrollHeight;
+      virtualizerBridgeRef.current?.syncScrollOffset?.();
     }
   }, []);
 
@@ -276,6 +281,9 @@ export function useSessionScrollNavigation({
     if (!effectiveVisibleRef.current) return;
     const el = scrollContainerRef.current;
     if (!el || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
+    if (el.clientHeight > 0) {
+      lastVisibleScrollTopRef.current = el.scrollTop;
+    }
     const next = reconcileChatBottomScrollState({
       scrollHeight: el.scrollHeight,
       scrollTop: el.scrollTop,
@@ -317,6 +325,7 @@ export function useSessionScrollNavigation({
         jumpRefineRafRef.current = requestAnimationFrame(() => {
           jumpRefineRafRef.current = null;
           virtualizerBridgeRef.current?.scrollToIndex(msgIdx, { align: "start" });
+          virtualizerBridgeRef.current?.syncScrollOffset?.();
         });
       }
     } else {
@@ -373,8 +382,10 @@ export function useSessionScrollNavigation({
     initialScrolledKeyRef.current = "";
     lastAutoFollowSigRef.current = "";
     isNearBottomRef.current = true;
+    lastVisibleScrollTopRef.current = null;
     programmaticBottomScrollUntilRef.current = 0;
     pendingOwnSendScrollRef.current = false;
+    virtualizerBridgeRef.current?.measure();
   }, [sessionKey]);
 
   // Clear highlight timer and pending streaming scroll rAF on unmount.
@@ -420,12 +431,16 @@ export function useSessionScrollNavigation({
       }
       return;
     }
-    if (!wasVisible && isNearBottomRef.current) {
+    if (!wasVisible) {
       const restore = () => {
         visibilityRestoreRafRef.current = null;
-        if (effectiveVisibleRef.current && isNearBottomRef.current) {
+        if (!effectiveVisibleRef.current) return;
+        if (isNearBottomRef.current) {
           scrollToBottom("instant");
+          return;
         }
+        restoreZeroedScrollTop(scrollContainerRef.current, lastVisibleScrollTopRef.current);
+        virtualizerBridgeRef.current?.syncScrollOffset?.();
       };
       if (typeof requestAnimationFrame === "function") {
         visibilityRestoreRafRef.current = requestAnimationFrame(restore);
@@ -436,7 +451,8 @@ export function useSessionScrollNavigation({
   }, [effectiveVisible, scrollToBottom]);
 
   // Keep sticky-bottom pinned when the scroll container shrinks vertically (e.g. when
-  // the bottom "Thinking..." / alert banner mounts), preventing false "Latest" button flashes.
+  // the bottom "Thinking..." / alert banner mounts), preventing false "Latest" button flashes,
+  // and recover virtualizer state when a hidden container (clientHeight === 0) becomes visible.
   useEffect(() => {
     if (typeof ResizeObserver === "undefined") return;
     const el = scrollContainerRef.current;
@@ -444,8 +460,18 @@ export function useSessionScrollNavigation({
     let prevClientHeight = el.clientHeight;
     const observer = new ResizeObserver(() => {
       const nextClientHeight = el.clientHeight;
+      const becameVisible = prevClientHeight <= 0 && nextClientHeight > 0;
       const shrank = prevClientHeight > 0 && nextClientHeight > 0 && nextClientHeight < prevClientHeight;
       prevClientHeight = nextClientHeight;
+      if (becameVisible && effectiveVisibleRef.current) {
+        if (isNearBottomRef.current) {
+          scrollToBottom("instant");
+        } else {
+          restoreZeroedScrollTop(el, lastVisibleScrollTopRef.current);
+          virtualizerBridgeRef.current?.syncScrollOffset?.();
+        }
+        return;
+      }
       if (!shrank || !effectiveVisibleRef.current || !isNearBottomRef.current) return;
       const distanceFromBottom = el.scrollHeight - el.scrollTop - nextClientHeight;
       if (distanceFromBottom > 1) {
@@ -454,13 +480,14 @@ export function useSessionScrollNavigation({
           Date.now() + 180
         );
         el.scrollTop = el.scrollHeight;
+        virtualizerBridgeRef.current?.syncScrollOffset?.();
       }
     });
     observer.observe(el);
     return () => {
       observer.disconnect();
     };
-  }, [sessionKey]);
+  }, [sessionKey, scrollToBottom]);
 
   // Auto-scroll to bottom on initial load (instant) and on new messages / streaming updates (if near bottom).
   useLayoutEffect(() => {

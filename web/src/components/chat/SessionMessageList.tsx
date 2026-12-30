@@ -10,6 +10,11 @@ import {
   isSegmentActivelyStreaming,
   type LiveProjectionState,
 } from "../../lib/conversationProjection.js";
+import {
+  measureVisibleElement,
+  syncVirtualizerViewport,
+  useVirtualizerScrollSync,
+} from "../../lib/useVirtualizerScrollSync.js";
 import type { SessionMessageVirtualizerBridge } from "./useSessionScrollNavigation.js";
 import { useTranslation } from "../../i18n/index.js";
 
@@ -42,6 +47,10 @@ function VirtualizedSessionMessages({
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
   const getScrollElement = useCallback(() => scrollContainerRef.current, [scrollContainerRef]);
+  const getInitialOffset = useCallback(
+    () => scrollContainerRef.current?.scrollTop ?? 0,
+    [scrollContainerRef]
+  );
   const estimateSize = useCallback(
     (index: number) => estimateSessionMessageHeight(messagesRef.current[index]),
     []
@@ -54,11 +63,19 @@ function VirtualizedSessionMessages({
   const virtualizer = useVirtualizer({
     count: messages.length,
     getScrollElement,
+    initialOffset: getInitialOffset,
     estimateSize,
     getItemKey,
+    measureElement: measureVisibleElement,
     overscan: 8,
     gap: 20,
     initialRect: { width: 800, height: 700 },
+  });
+
+  const { syncScrollOffset } = useVirtualizerScrollSync({
+    virtualizer,
+    getScrollElement,
+    count: messages.length,
   });
 
   // Preserve viewport stability when items above the current scroll offset expand/collapse
@@ -96,6 +113,7 @@ function VirtualizedSessionMessages({
       measure: () => {
         virtualizer.measure();
       },
+      syncScrollOffset,
     };
   }
 
@@ -112,7 +130,8 @@ function VirtualizedSessionMessages({
 
   useLayoutEffect(() => {
     onVirtualSizeChange?.();
-  }, [totalSize, onVirtualSizeChange]);
+    syncVirtualizerViewport(virtualizer, getScrollElement(), messagesRef.current.length);
+  }, [totalSize, onVirtualSizeChange, virtualizer, getScrollElement]);
 
   return (
     <div

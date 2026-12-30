@@ -1,6 +1,11 @@
-import React, { useEffect, useLayoutEffect } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { WorkroomMessage } from "@hydra/protocol";
+import {
+  measureVisibleElement,
+  syncVirtualizerViewport,
+  useVirtualizerScrollSync,
+} from "../../lib/useVirtualizerScrollSync.js";
 import type { RoomFeedVirtualizerBridge } from "./useRoomFeedScrollNavigation.js";
 import { isRosterSystemNoticeMessage } from "./workGroupHelpers.js";
 
@@ -33,14 +38,38 @@ export function VirtualizedRoomMessages({
   onVirtualSizeChange,
   renderCard,
 }: VirtualizedRoomMessagesProps) {
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const getScrollElement = useCallback(() => timelineRef.current, [timelineRef]);
+  const getInitialOffset = useCallback(
+    () => timelineRef.current?.scrollTop ?? 0,
+    [timelineRef]
+  );
+  const estimateSize = useCallback(
+    (index: number) => estimateRoomMessageHeight(messagesRef.current[index]),
+    []
+  );
+  const getItemKey = useCallback(
+    (index: number) => messagesRef.current[index]?.id ?? index,
+    []
+  );
+
   const virtualizer = useVirtualizer({
     count: messages.length,
-    getScrollElement: () => timelineRef.current,
-    estimateSize: (index) => estimateRoomMessageHeight(messages[index]),
-    getItemKey: (index) => messages[index]?.id ?? index,
+    getScrollElement,
+    initialOffset: getInitialOffset,
+    estimateSize,
+    getItemKey,
+    measureElement: measureVisibleElement,
     overscan: 8,
     gap: 12,
     initialRect: { width: 800, height: 700 },
+  });
+
+  const { syncScrollOffset } = useVirtualizerScrollSync({
+    virtualizer,
+    getScrollElement,
+    count: messages.length,
   });
 
   // Compensate scrollTop when above-viewport cards expand/collapse (e.g., CodeBlock,
@@ -90,6 +119,7 @@ export function VirtualizedRoomMessages({
     measure: () => {
       virtualizer.measure();
     },
+    syncScrollOffset,
   };
 
   useEffect(() => {
@@ -103,7 +133,8 @@ export function VirtualizedRoomMessages({
 
   useLayoutEffect(() => {
     onVirtualSizeChange();
-  }, [totalSize, onVirtualSizeChange]);
+    syncVirtualizerViewport(virtualizer, getScrollElement(), messagesRef.current.length);
+  }, [totalSize, onVirtualSizeChange, virtualizer, getScrollElement]);
 
   return (
     <div

@@ -18,6 +18,7 @@ import {
   shouldShowFeedJumpBottom,
 } from "./roomFeedNavigation.js";
 import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
+import { restoreZeroedScrollTop } from "../../lib/useVirtualizerScrollSync.js";
 
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
@@ -30,6 +31,7 @@ export interface RoomFeedVirtualizerBridge {
     opts?: { align?: "start" | "center" | "end" | "auto"; behavior?: "auto" | "smooth" }
   ) => void;
   measure: () => void;
+  syncScrollOffset?: () => void;
 }
 
 export interface UseRoomFeedScrollNavigationOptions {
@@ -120,6 +122,7 @@ export function useRoomFeedScrollNavigation({
     scrollHeight: number;
     scrollTop: number;
   } | null>(null);
+  const lastVisibleScrollTopRef = useRef<number | null>(null);
   const prevScrollMetaRef = useRef<{
     roomId: string;
     count: number;
@@ -210,6 +213,9 @@ export function useRoomFeedScrollNavigation({
         scrollHeight: el.scrollHeight,
         scrollTop: el.scrollTop,
       };
+      if (wasVisibleRef.current && el.clientHeight > 0) {
+        lastVisibleScrollTopRef.current = el.scrollTop;
+      }
 
       if (!allowActiveUpdate) return;
       if (ownerMessageIds.length === 0) {
@@ -299,6 +305,7 @@ export function useRoomFeedScrollNavigation({
               : rawTargetTop;
           if (Math.abs(container.scrollTop - clampedTargetTop) > 1) {
             scrollContainerTo(container, clampedTargetTop, "instant");
+            virtualizerBridgeRef.current?.syncScrollOffset?.();
           }
           const nextMetrics = {
             scrollHeight: container.scrollHeight,
@@ -319,6 +326,7 @@ export function useRoomFeedScrollNavigation({
       const bridge = virtualizerBridgeRef.current;
       if (bridge) {
         bridge.scrollToIndex(targetIdx, { align: "start" });
+        bridge.syncScrollOffset?.();
         syncViewportIndicators(false);
         return true;
       }
@@ -348,11 +356,17 @@ export function useRoomFeedScrollNavigation({
         });
       }
       scrollContainerTo(el, el.scrollHeight, behavior);
+      if (behavior === "instant") {
+        virtualizerBridgeRef.current?.syncScrollOffset?.();
+      }
       lastKnownMetricsRef.current = {
         roomId: activeRoomIdRef.current,
         scrollHeight: el.scrollHeight,
         scrollTop: el.scrollTop,
       };
+      if (wasVisibleRef.current && el.clientHeight > 0) {
+        lastVisibleScrollTopRef.current = el.scrollTop;
+      }
     },
     [clearPendingJumpSettle]
   );
@@ -384,11 +398,15 @@ export function useRoomFeedScrollNavigation({
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distanceFromBottom > 1) {
       el.scrollTop = el.scrollHeight;
+      virtualizerBridgeRef.current?.syncScrollOffset?.();
       lastKnownMetricsRef.current = {
         roomId: activeRoomIdRef.current,
         scrollHeight: el.scrollHeight,
         scrollTop: el.scrollTop,
       };
+      if (wasVisibleRef.current && el.clientHeight > 0) {
+        lastVisibleScrollTopRef.current = el.scrollTop;
+      }
     }
   }, [alignJumpTargetToStart]);
 
@@ -635,6 +653,7 @@ export function useRoomFeedScrollNavigation({
       programmaticBottomScrollUntilRef.current = 0;
       prependAnchorRef.current = null;
       lastKnownMetricsRef.current = null;
+      lastVisibleScrollTopRef.current = null;
       virtualizerBridgeRef.current?.measure();
     }
 
@@ -690,6 +709,7 @@ export function useRoomFeedScrollNavigation({
                 if (offsetInItem > 0 && timelineRef.current) {
                   timelineRef.current.scrollTop += offsetInItem;
                 }
+                bridge.syncScrollOffset?.();
               };
               alignAnchor();
               if (
@@ -713,6 +733,7 @@ export function useRoomFeedScrollNavigation({
               el.scrollHeight
             );
             scrollContainerTo(el, nextTop, "instant");
+            virtualizerBridgeRef.current?.syncScrollOffset?.();
           }
           prependAnchorRef.current = null;
           syncViewportIndicators(false);
@@ -765,7 +786,7 @@ export function useRoomFeedScrollNavigation({
       }
       return;
     }
-    if (!wasVisible && (isNearBottomRef.current || needsInitialScrollRef.current)) {
+    if (!wasVisible) {
       const restore = () => {
         visibilityRestoreRafRef.current = null;
         if (!effectiveVisibleRef.current) return;
@@ -773,7 +794,11 @@ export function useRoomFeedScrollNavigation({
           scrollToBottom("instant");
           needsInitialScrollRef.current = false;
           syncViewportIndicators(true);
+          return;
         }
+        restoreZeroedScrollTop(timelineRef.current, lastVisibleScrollTopRef.current);
+        virtualizerBridgeRef.current?.syncScrollOffset?.();
+        syncViewportIndicators(true);
       };
       if (typeof requestAnimationFrame === "function") {
         visibilityRestoreRafRef.current = requestAnimationFrame(restore);
@@ -782,6 +807,34 @@ export function useRoomFeedScrollNavigation({
       }
     }
   }, [effectiveVisible, clearPendingJumpSettle, scrollToBottom, syncViewportIndicators]);
+
+  // Recover virtualizer & scroll position when a hidden timeline (clientHeight === 0)
+  // becomes visible (clientHeight > 0) without yanking scrolled-up readers to the bottom.
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const el = timelineRef.current;
+    if (!el || typeof el.clientHeight !== "number") return;
+    let prevClientHeight = el.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const nextClientHeight = el.clientHeight;
+      const becameVisible = prevClientHeight <= 0 && nextClientHeight > 0;
+      prevClientHeight = nextClientHeight;
+      if (!becameVisible || !effectiveVisibleRef.current) return;
+      if (isNearBottomRef.current || needsInitialScrollRef.current) {
+        scrollToBottom("instant");
+        needsInitialScrollRef.current = false;
+        syncViewportIndicators(true);
+        return;
+      }
+      restoreZeroedScrollTop(el, lastVisibleScrollTopRef.current);
+      virtualizerBridgeRef.current?.syncScrollOffset?.();
+      syncViewportIndicators(true);
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, [roomId, scrollToBottom, syncViewportIndicators]);
 
   return {
     timelineRef,
