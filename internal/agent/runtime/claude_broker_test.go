@@ -977,3 +977,40 @@ done
 		}
 	}
 }
+
+func TestClaudeBrokerConnInstanceIDFencing(t *testing.T) {
+	conn := newClaudeBrokerConn(nil, "claude:s-fence", false, "", nil, nil)
+	conn.SetMinBrokerInstanceID(5)
+
+	// Before EnsureProc binds concrete instance_id:
+	// - stale exits from retired instances (<= 5) must be ignored
+	// - immediate startup crashes of newer instances (> 5) must be accepted
+	// - legacy broker events omitting instance_id (0) remain accepted
+	if conn.MatchesExitInstance(4) {
+		t.Fatalf("expected stale instance 4 (<= min 5) to be rejected")
+	}
+	if conn.MatchesExitInstance(5) {
+		t.Fatalf("expected stale instance 5 (<= min 5) to be rejected")
+	}
+	if !conn.MatchesExitInstance(6) {
+		t.Fatalf("expected newer instance 6 (> min 5) to be accepted before bind")
+	}
+	if !conn.MatchesExitInstance(0) {
+		t.Fatalf("expected legacy instance 0 to remain accepted")
+	}
+
+	// After EnsureProc binds concrete instance_id=6: only exact match (or legacy 0) passes.
+	conn.SetBrokerInstanceID(6)
+	if conn.MatchesExitInstance(5) {
+		t.Fatalf("expected stale instance 5 to be rejected after binding to 6")
+	}
+	if conn.MatchesExitInstance(7) {
+		t.Fatalf("expected unrelated instance 7 to be rejected after binding to 6")
+	}
+	if !conn.MatchesExitInstance(6) {
+		t.Fatalf("expected bound instance 6 to be accepted")
+	}
+	if !conn.MatchesExitInstance(0) {
+		t.Fatalf("expected legacy instance 0 to remain accepted after bind")
+	}
+}

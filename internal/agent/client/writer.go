@@ -36,7 +36,7 @@ type activeConn struct {
 	writerDone chan struct{}
 
 	// Optional test hook/gate for deterministic backpressure tests (nil in production).
-	beforeWriteHook func()
+	beforeWriteHook atomic.Pointer[func()]
 	writeGate       atomic.Pointer[chan struct{}]
 
 	closeReasonMu sync.Mutex
@@ -89,8 +89,8 @@ func (ac *activeConn) writeOne(f outboundFrame) {
 			return
 		}
 	}
-	if ac.beforeWriteHook != nil {
-		ac.beforeWriteHook()
+	if hookPtr := ac.beforeWriteHook.Load(); hookPtr != nil && *hookPtr != nil {
+		(*hookPtr)()
 	}
 	if f.ctx != nil && f.ctx.Err() != nil {
 		if f.done != nil {

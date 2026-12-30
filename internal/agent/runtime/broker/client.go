@@ -574,7 +574,9 @@ func (c *Client) readLoop() {
 		case msgTypeEventProcExited:
 			var ev procExitedEventPayload
 			if err := json.Unmarshal(msg.Payload, &ev); err == nil {
-				if c.handlers.OnProcExited != nil {
+				if c.handlers.OnProcExitedInstance != nil {
+					c.handlers.OnProcExitedInstance(ev.ProcID, ev.AgentType, ev.InstanceID, ev.SessionIDs, ev.ExitErr)
+				} else if c.handlers.OnProcExited != nil {
 					c.handlers.OnProcExited(ev.ProcID, ev.AgentType, ev.SessionIDs, ev.ExitErr)
 				}
 			}

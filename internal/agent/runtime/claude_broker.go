@@ -256,6 +256,10 @@ func (d *ClaudeDriver) spawnBrokerSessionProcess(
 	if procID == "" {
 		procID = broker.ProcIDForSession("claude", req.SessionID)
 	}
+	d.mu.Lock()
+	prevInstanceID := sess.lastBrokerInstanceID
+	d.mu.Unlock()
+
 	proc := &claudeProcess{}
 	conn := newClaudeBrokerConn(
 		client,
@@ -265,6 +269,7 @@ func (d *ClaudeDriver) spawnBrokerSessionProcess(
 		func(line []byte) { d.handleInboundLine(sess, proc, line) },
 		func(exitErr error) { d.onProcessStopped(sess, proc, exitErr) },
 	)
+	conn.SetMinBrokerInstanceID(prevInstanceID)
 	proc.brokerConn = conn
 	if registerFn != nil {
 		registerFn(procID, conn)
@@ -277,6 +282,14 @@ func (d *ClaudeDriver) spawnBrokerSessionProcess(
 		}
 		conn.Detach()
 		return nil, true, err
+	}
+	if snap.InstanceID > 0 {
+		conn.SetBrokerInstanceID(snap.InstanceID)
+		d.mu.Lock()
+		if snap.InstanceID > sess.lastBrokerInstanceID {
+			sess.lastBrokerInstanceID = snap.InstanceID
+		}
+		d.mu.Unlock()
 	}
 	if tail := strings.TrimSpace(snap.StderrTail); tail != "" {
 		conn.AppendStderrLine(tail)
@@ -405,6 +418,10 @@ func (d *ClaudeDriver) attachFromBroker(client *broker.Client, procs []broker.Pr
 				func(line []byte) { d.handleInboundLine(sess, proc, line) },
 				func(exitErr error) { d.onProcessStopped(sess, proc, exitErr) },
 			)
+			if snap.InstanceID > 0 {
+				c.SetBrokerInstanceID(snap.InstanceID)
+				sess.lastBrokerInstanceID = snap.InstanceID
+			}
 			c.SetLastDroppedFrames(snap.DroppedFrames)
 			proc.brokerConn = c
 			conn = c

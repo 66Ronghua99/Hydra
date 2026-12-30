@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
@@ -30,8 +31,9 @@ const (
 // CLI child process groups and preserves stdout/stderr/session state across
 // controller reconnects.
 type Server struct {
-	opts      Options
-	startedAt int64
+	opts           Options
+	startedAt      int64
+	nextInstanceID atomic.Uint64
 
 	ensureMu sync.Mutex
 
@@ -480,6 +482,7 @@ func (s *Server) handleEnsureProc(req EnsureProcRequest) (*ProcSnapshot, error) 
 	if err != nil {
 		return nil, err
 	}
+	proc.instanceID = s.nextInstanceID.Add(1)
 
 	s.mu.Lock()
 	if s.stopped {
@@ -548,6 +551,7 @@ func (s *Server) onProcExited(p *managedProc, exitErrStr string) {
 
 	payload, err := json.Marshal(procExitedEventPayload{
 		ProcID:     p.procID,
+		InstanceID: p.instanceID,
 		AgentType:  p.agentType,
 		SessionIDs: sessionIDs,
 		ExitErr:    exitErrStr,

@@ -22,6 +22,7 @@ import (
 
 type managedProc struct {
 	procID     string
+	instanceID uint64
 	agentType  string
 	appDataDir string
 	binary     string
@@ -426,6 +427,7 @@ func (p *managedProc) snapshot() ProcSnapshot {
 
 	return ProcSnapshot{
 		ProcID:                p.procID,
+		InstanceID:            p.instanceID,
 		AgentType:             p.agentType,
 		AppDataDir:            p.appDataDir,
 		Binary:                p.binary,
