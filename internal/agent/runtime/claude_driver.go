@@ -86,6 +86,7 @@ type claudeSession struct {
 	sessionAllowedTools map[string]bool
 	activeTurnSnapshot   *ActiveTurnSnapshot
 	lastSnapshotLiveRev  uint64
+	lastBrokerClient     *broker.Client
 	lastBrokerInstanceID uint64
 }
 

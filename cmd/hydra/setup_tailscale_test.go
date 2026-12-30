@@ -533,7 +533,7 @@ func main() {
 			return
 		}
 		pid, convErr := strconv.Atoi(strings.TrimSpace(string(b)))
-		if convErr != nil || pid <= 0 {
+		if convErr != nil || pid <= 1 || pid == os.Getpid() {
 			return
 		}
 		_ = syscall.Kill(-pid, syscall.SIGTERM)
@@ -918,7 +918,7 @@ func TestEnsureRootlessDaemonKillsHungProcessOnTimeout(t *testing.T) {
 			return
 		}
 		pid, convErr := strconv.Atoi(strings.TrimSpace(string(b)))
-		if convErr != nil || pid <= 0 {
+		if convErr != nil || pid <= 1 || pid == os.Getpid() {
 			return
 		}
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
