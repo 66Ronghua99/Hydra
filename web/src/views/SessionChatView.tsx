@@ -101,7 +101,7 @@ function SessionChatViewInner({
   client,
   vault,
   session,
-  machine = null,
+  machine,
   pinnedSessions,
   embeddedInTab = false,
   hideAbortButton = false,
@@ -216,6 +216,7 @@ function SessionChatViewInner({
     client,
     session,
     sessionKey,
+    machineOnline: machine === undefined ? true : Boolean(machine?.online),
     syncGeneration,
     abortStateRef,
     activeSessionKeyRef,
@@ -322,7 +323,7 @@ function SessionChatViewInner({
     vault,
     session,
     sessionKey,
-    machine,
+    machine: machine ?? null,
     liveConfig,
     setLiveConfig,
     isActiveTurn,
@@ -622,7 +623,7 @@ function SessionChatViewInner({
       <SessionChatModals
         client={client}
         vault={vault}
-        machine={machine}
+        machine={machine ?? null}
         session={session}
         messages={messages}
         fileModal={fileModal}

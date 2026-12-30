@@ -14,6 +14,7 @@ func TestEnsureStandalonePeerConfigAndValidation(t *testing.T) {
 		t.Fatalf("mkdir home: %v", err)
 	}
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 
 	cfgDir := filepath.Join(tmp, "agent-cfg")
 	discFalse := false

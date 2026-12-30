@@ -171,7 +171,7 @@ func parseServeOptions(args []string) (*serveOptions, error) {
 			effDesktopTokenFile = filepath.Join(effDesktopDataDir, "launch.token")
 		}
 		if effDesktopLocalPeerUDS == "" && effDesktopAgentConfigDir != "" {
-			effDesktopLocalPeerUDS = filepath.Join(effDesktopAgentConfigDir, "peer-admin.sock")
+			effDesktopLocalPeerUDS = peerclient.DefaultLocalAdminEndpoint(effDesktopAgentConfigDir)
 		}
 	}
 
@@ -300,7 +300,7 @@ func buildServeRuntime(opts *serveOptions, st *store.Store, getenv func(string) 
 			return nil, fmt.Errorf("init desktop handler: %w", err)
 		}
 
-		localAdmin := peerclient.NewLocalAdminClient(opts.DesktopLocalPeerUDS)
+		localAdmin := peerclient.NewLocalAdminClientForEndpoint(opts.DesktopLocalPeerUDS)
 		peerMgr, err = peerclient.NewManager(peerclient.ManagerOptions{
 			DataDir: opts.DesktopDataDir,
 			Identity: peerclient.ControllerIdentity{
@@ -319,7 +319,7 @@ func buildServeRuntime(opts *serveOptions, st *store.Store, getenv func(string) 
 		router.SetPeerDirectory(peerMgr)
 
 		var discOpts discovery.EngineOptions
-		if getenv("HYDRA_NO_SERVICE_CTL") == "1" {
+		if getenv != nil && getenv("HYDRA_NO_SERVICE_CTL") == "1" {
 			discOpts.LANBrowseFn = func(_ context.Context, _ time.Duration) ([]discovery.MDNSEntry, bool, error) {
 				return nil, false, nil
 			}

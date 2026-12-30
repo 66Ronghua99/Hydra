@@ -1063,4 +1063,92 @@ describe("useSessionLiveSync", () => {
       rewoundMsgs
     );
   });
+
+  it("skips read_messages and live state RPCs while machineOnline is false and resumes on reconnect", async () => {
+    const { client, rpc } = makeMockClient();
+    const session = makeSession({ session_id: "sess-offline-guard" });
+
+    // Initial render while machine is offline / removed: zero RPCs fired.
+    const offlineParams = makeParams(client, {
+      session,
+      machineOnline: false,
+      syncGeneration: 1,
+    });
+    renderHook(offlineParams);
+    await flushMicrotasks();
+    expect(rpc).not.toHaveBeenCalled();
+
+    // Sync generation bumps while still offline: still zero doomed 503 RPCs.
+    renderHook({ ...offlineParams, syncGeneration: 2 });
+    await flushMicrotasks();
+    expect(rpc).not.toHaveBeenCalled();
+
+    // Machine returns online: immediately loads live state + messages.
+    renderHook({ ...offlineParams, machineOnline: true, syncGeneration: 3 });
+    await flushMicrotasks();
+    const actions = rpc.mock.calls.map((c) => c[1]);
+    expect(actions).toContain("read_messages");
+    expect(actions).toContain("get_session_live_state");
+  });
+
+  it("cancels pending retry timer on offline and refetches on reconnect even with identical syncGeneration", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, rpc } = makeMockClient();
+      let readCalls = 0;
+      rpc.mockImplementation(async (_mid, action) => {
+        if (action === "read_messages") {
+          readCalls += 1;
+          if (readCalls === 1) {
+            return {
+              type: "rpc_response",
+              error: { code: "ERR_INTERNAL", message: "transient error" },
+            };
+          }
+          return {
+            type: "rpc_response",
+            payload: {
+              messages: [
+                { seq: 1, role: "assistant", markdown: "Recovered", timestamp: 20, origin: "local" },
+              ] satisfies ContentMessage[],
+            },
+          };
+        }
+        return {
+          type: "rpc_response",
+          payload: {
+            agent_type: "agy",
+            session_id: "sess-retry-offline",
+            status: "idle",
+            config: mockConfig,
+            pending_interactions: [],
+          } satisfies SessionLiveState,
+        };
+      });
+
+      const session = makeSession({ session_id: "sess-retry-offline" });
+      const baseParams = makeParams(client, {
+        session,
+        machineOnline: true,
+        syncGeneration: 7,
+      });
+
+      // 1. First load fails and schedules the 1500ms retry timer.
+      renderHook(baseParams);
+      await flushMicrotasks();
+      expect(readCalls).toBe(1);
+
+      // 2. Machine goes offline -> pending retry timer must be cancelled immediately.
+      renderHook({ ...baseParams, machineOnline: false });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(readCalls).toBe(1);
+
+      // 3. Machine reconnects with the EXACT SAME syncGeneration (7) -> must refetch!
+      renderHook({ ...baseParams, machineOnline: true });
+      await flushMicrotasks();
+      expect(readCalls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

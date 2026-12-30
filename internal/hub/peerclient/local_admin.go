@@ -3,23 +3,33 @@ package peerclient
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/discovery"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 const (
-	localAdminTimeout      = 5 * time.Second
-	maxLocalAdminBodyBytes = 128 << 10 // 128 KiB
+	localAdminTimeout       = 5 * time.Second
+	maxLocalAdminBodyBytes  = 128 << 10 // 128 KiB
+	maxAdminTokenFileBytes  = 4 << 10   // 4 KiB
+	adminBearerTokenHexLen  = 64
+	adminSocketFileName     = "peer-admin.sock"
+	adminTokenFileName      = "peer-admin.json"
 )
 
 // LocalAdminError captures structured HTTP errors returned by peer-admin.sock.
@@ -36,10 +46,13 @@ func (e *LocalAdminError) Error() string {
 	return e.Message
 }
 
-// LocalAdminClient talks to the local agent-server's peer-admin.sock Unix socket.
+// LocalAdminClient talks to the local agent-server's management endpoint over
+// either a Unix domain socket (peer-admin.sock) or a loopback HTTP endpoint
+// authenticated by an atomic 0600 bearer-token file (peer-admin.json, Windows parity).
 type LocalAdminClient struct {
-	sockPath string
-	hc       *http.Client
+	sockPath      string
+	tokenFilePath string
+	hc            *http.Client
 }
 
 // NewLocalAdminClient constructs a UDS HTTP client targeting sockPath.
@@ -49,6 +62,9 @@ func NewLocalAdminClient(sockPath string) *LocalAdminClient {
 		sockPath: sp,
 		hc: &http.Client{
 			Timeout: localAdminTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 			Transport: &http.Transport{
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 					if sp == "" {
@@ -62,12 +78,62 @@ func NewLocalAdminClient(sockPath string) *LocalAdminClient {
 	}
 }
 
-// SockPath returns the configured peer-admin.sock path.
+// NewLocalAdminTokenClient constructs a loopback HTTP + Bearer token client that
+// dynamically reads <config-dir>/peer-admin.json on each request so agent-server
+// restarts with new ephemeral loopback ports and tokens recover automatically.
+func NewLocalAdminTokenClient(tokenFilePath string) *LocalAdminClient {
+	tf := strings.TrimSpace(tokenFilePath)
+	return &LocalAdminClient{
+		tokenFilePath: tf,
+		hc: &http.Client{
+			Timeout: localAdminTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+			Transport: &http.Transport{
+				DisableKeepAlives: true,
+			},
+		},
+	}
+}
+
+// DefaultLocalAdminEndpoint returns the canonical local peer-admin endpoint
+// path for agentConfigDir (peer-admin.json on Windows, peer-admin.sock on Unix).
+func DefaultLocalAdminEndpoint(agentConfigDir string) string {
+	dir := strings.TrimSpace(agentConfigDir)
+	if dir == "" {
+		return ""
+	}
+	if runtime.GOOS == "windows" {
+		return filepath.Join(dir, adminTokenFileName)
+	}
+	return filepath.Join(dir, adminSocketFileName)
+}
+
+// NewLocalAdminClientForEndpoint picks token-file mode when endpoint ends with
+// ".json" and UDS mode otherwise.
+func NewLocalAdminClientForEndpoint(endpoint string) *LocalAdminClient {
+	trimmed := strings.TrimSpace(endpoint)
+	if strings.HasSuffix(strings.ToLower(trimmed), ".json") {
+		return NewLocalAdminTokenClient(trimmed)
+	}
+	return NewLocalAdminClient(trimmed)
+}
+
+// SockPath returns the configured peer-admin.sock path (empty in token-file mode).
 func (c *LocalAdminClient) SockPath() string {
 	if c == nil {
 		return ""
 	}
 	return c.sockPath
+}
+
+// TokenFilePath returns the configured peer-admin.json path (empty in UDS mode).
+func (c *LocalAdminClient) TokenFilePath() string {
+	if c == nil {
+		return ""
+	}
+	return c.tokenFilePath
 }
 
 // AuthorizeLocal calls POST /admin/authorize-local to grant zero-code local trust.
@@ -156,12 +222,25 @@ func (c *LocalAdminClient) doJSON(ctx context.Context, method, path string, reqB
 		}
 		rdr = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://unix"+path, rdr)
+	targetURL := "http://unix" + path
+	var bearerToken string
+	if c.tokenFilePath != "" {
+		addr, tok, err := readLocalAdminTokenFile(c.tokenFilePath)
+		if err != nil {
+			return err
+		}
+		targetURL = "http://" + addr + path
+		bearerToken = tok
+	}
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, rdr)
 	if err != nil {
 		return err
 	}
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearerToken != "" {
+		req.Header.Set("Authorization", "Bearer "+bearerToken)
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
@@ -215,4 +294,60 @@ func DeriveLoopbackPeerAddr(listenAddr string) string {
 // FormatLocalEndpoints formats Tailscale DNS/IPs and LAN IPs with the local peer port.
 func FormatLocalEndpoints(status protocol.PeerStatusResponse) []string {
 	return discovery.FormatPeerEndpoints(status.PeerListen, status.TailscaleDNS, status.TailscaleIPs, status.LANAddresses)
+}
+
+func readLocalAdminTokenFile(tokenFilePath string) (string, string, error) {
+	linfo, err := os.Lstat(tokenFilePath)
+	if err != nil {
+		return "", "", err
+	}
+	if fssec.IsReparseOrSymlink(linfo) || !linfo.Mode().IsRegular() {
+		return "", "", fmt.Errorf("refusing to read non-regular or symlink admin token file %q", tokenFilePath)
+	}
+	f, err := os.Open(tokenFilePath)
+	if err != nil {
+		return "", "", err
+	}
+	defer f.Close()
+
+	finfo, err := f.Stat()
+	if err != nil {
+		return "", "", err
+	}
+	if !os.SameFile(linfo, finfo) || !finfo.Mode().IsRegular() {
+		return "", "", fmt.Errorf("admin token file changed during open %q", tokenFilePath)
+	}
+	if runtime.GOOS != "windows" && finfo.Mode().Perm()&0o077 != 0 {
+		return "", "", fmt.Errorf("admin token file %q has insecure permissions %04o", tokenFilePath, finfo.Mode().Perm())
+	}
+	if finfo.Size() <= 0 || finfo.Size() > maxAdminTokenFileBytes {
+		return "", "", fmt.Errorf("invalid admin token file size: %d", finfo.Size())
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxAdminTokenFileBytes+1))
+	defer clear(raw)
+	if err != nil {
+		return "", "", err
+	}
+	if len(raw) == 0 || len(raw) > maxAdminTokenFileBytes {
+		return "", "", fmt.Errorf("invalid admin token file byte length: %d", len(raw))
+	}
+	var rec struct {
+		Addr  string `json:"addr"`
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return "", "", fmt.Errorf("decode admin token file: %w", err)
+	}
+	ap, err := netip.ParseAddrPort(strings.TrimSpace(rec.Addr))
+	if err != nil || !ap.Addr().Unmap().IsLoopback() || ap.Port() == 0 {
+		return "", "", fmt.Errorf("admin token file contains non-loopback or invalid address %q", rec.Addr)
+	}
+	tok := strings.TrimSpace(rec.Token)
+	if len(tok) != adminBearerTokenHexLen {
+		return "", "", errors.New("admin token file contains invalid token length")
+	}
+	if _, err := hex.DecodeString(tok); err != nil {
+		return "", "", errors.New("admin token file contains non-hex token")
+	}
+	return ap.String(), tok, nil
 }

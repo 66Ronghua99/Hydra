@@ -134,8 +134,42 @@ func (m *Manager) PairPeer(ctx context.Context, rawAddr string, extraAddrs []str
 	}
 
 	m.startOrRestartWorker(saved.MachineID)
+	m.waitForPeerOnline(pairCtx, saved.MachineID, 2*time.Second)
 	m.broadcastPeersUpdated()
 	return m.enrichRecord(saved), nil
+}
+
+// waitForPeerOnline waits briefly (best-effort) for a newly paired peer's
+// outbound /ws/peer connection to register in relay.Router so the UI's
+// immediate post-pair RPCs succeed without a transient 503 offline flash.
+func (m *Manager) waitForPeerOnline(ctx context.Context, machineID string, maxWait time.Duration) {
+	m.mu.RLock()
+	active := m.started && !m.closed
+	rootCtx := m.rootCtx
+	m.mu.RUnlock()
+	if !active || maxWait <= 0 {
+		return
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, maxWait)
+	defer cancel()
+	var rootDone <-chan struct{}
+	if rootCtx != nil {
+		rootDone = rootCtx.Done()
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, online := m.router.ListMachineRuntimeMeta()[machineID]; online {
+			return
+		}
+		select {
+		case <-waitCtx.Done():
+			return
+		case <-rootDone:
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // ErrorCodeForPairError maps PairPeer errors to their frozen REST API error codes.

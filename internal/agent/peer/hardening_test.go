@@ -280,11 +280,7 @@ func TestAdminUDSCloseWakesBlockedPairingWait(t *testing.T) {
 // TestPeerPairSlowLorisReadTimeout verifies MEDIUM-2: stalled POST /peer/pair
 // request bodies are aborted cleanly by the per-request read deadline (408).
 func TestPeerPairSlowLorisReadTimeout(t *testing.T) {
-	shortDir, err := os.MkdirTemp("/tmp", "hsl-*")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+	shortDir := t.TempDir()
 
 	mPub, mPriv, _ := crypto.GenerateEd25519Keypair()
 	cfg := &config.Config{MachineID: "m_slowloris", Mode: config.ModeControl, PeerEnabled: true}
@@ -344,11 +340,7 @@ func TestPeerPairSlowLorisReadTimeout(t *testing.T) {
 // 1. Concurrent unauthenticated /ws/peer handshakes are capped (503 on overflow).
 // 2. Per-IP auth failures trigger 429 before WS upgrade AND throttle audit.jsonl writes.
 func TestPeerWSHandshakeConcurrencyCapAndAuthFailureRateLimit(t *testing.T) {
-	shortDir, err := os.MkdirTemp("/tmp", "hws-*")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(shortDir) })
+	shortDir := t.TempDir()
 
 	mPub, mPriv, _ := crypto.GenerateEd25519Keypair()
 	cfg := &config.Config{MachineID: "m_ws_limit", Mode: config.ModeControl, PeerEnabled: true}
@@ -547,9 +539,15 @@ func TestPeerKeyRotationDisconnectsOldSession(t *testing.T) {
 // Add/Wait panics and that every concurrent Close() blocks until full drain.
 func TestPeerServerConcurrentCancelCloseAndIncomingWS(t *testing.T) {
 	for round := 0; round < 5; round++ {
-		shortDir, err := os.MkdirTemp("/tmp", "hcc-*")
-		if err != nil {
-			t.Fatalf("MkdirTemp: %v", err)
+		var shortDir string
+		if runtime.GOOS == "windows" {
+			shortDir = t.TempDir()
+		} else {
+			var err error
+			shortDir, err = os.MkdirTemp("/tmp", "hcc-*")
+			if err != nil {
+				t.Fatalf("MkdirTemp: %v", err)
+			}
 		}
 
 		mPub, mPriv, _ := crypto.GenerateEd25519Keypair()
