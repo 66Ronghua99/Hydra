@@ -75,6 +75,7 @@ jobs:
       - name: Checkout repository (full history)
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event_name == 'schedule' && 'dev' || github.ref }}
           fetch-depth: 0
 
       - name: Determine per-platform build plan
@@ -124,6 +125,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.changes.outputs.commit_sha }}
 
       - name: Setup Go & Node workspace
         uses: ./.github/actions/setup-workspace
@@ -143,6 +146,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.changes.outputs.commit_sha }}
 
       - name: Setup desktop toolchain
         uses: ./.github/actions/setup-desktop-toolchain
@@ -249,6 +254,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.changes.outputs.commit_sha }}
 
       - name: Setup desktop toolchain
         uses: ./.github/actions/setup-desktop-toolchain
@@ -327,6 +334,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.changes.outputs.commit_sha }}
 
       - name: Setup desktop toolchain
         uses: ./.github/actions/setup-desktop-toolchain
@@ -433,6 +442,7 @@ jobs:
       - name: Checkout repository (full history)
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.changes.outputs.commit_sha }}
           fetch-depth: 0
 
       - name: Setup Go & Node workspace

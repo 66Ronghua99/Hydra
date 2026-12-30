@@ -167,11 +167,16 @@ run_plan "workflow_dispatch" "true" "${ASSETS_ALL}"
 assert_kv "force_rebuild_forces_all_4_true" "${OUT}" \
   core_unix=true desktop_darwin=true desktop_linux=true desktop_windows=true
 
-# 6. Verify dev-build.yml exposes schedule cron, force_rebuild input via env:, and concurrency guard
+# 6. Verify dev-build.yml exposes schedule cron, force_rebuild input via env:, concurrency guard,
+#    and pins every actions/checkout@v4 ref (changes -> dev on schedule, downstream -> commit_sha).
 python3 - "${DEV_YML}" <<'PYEOF'
+import json
+import shutil
+import subprocess
 import sys
 
-raw = open(sys.argv[1], encoding="utf-8").read()
+yml_path = sys.argv[1]
+raw = open(yml_path, encoding="utf-8").read()
 assert 'cron: "17 * * * *"' in raw, "dev-build.yml missing hourly cron schedule"
 assert "force_rebuild:" in raw, "dev-build.yml missing force_rebuild input"
 assert "INPUT_FORCE_REBUILD: ${{ inputs.force_rebuild || 'false' }}" in raw, (
@@ -180,7 +185,53 @@ assert "INPUT_FORCE_REBUILD: ${{ inputs.force_rebuild || 'false' }}" in raw, (
 assert "group: dev-build" in raw and "cancel-in-progress: false" in raw, (
     "dev-build.yml missing concurrency guard"
 )
+
+if shutil.which("ruby"):
+    doc = json.loads(
+        subprocess.check_output(
+            [
+                "ruby",
+                "-ryaml",
+                "-rjson",
+                "-e",
+                "puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true))",
+                yml_path,
+            ],
+            text=True,
+        )
+    )
+else:
+    import yaml
+
+    doc = yaml.safe_load(raw)
+
+jobs = doc.get("jobs", {})
+expected_refs = {
+    "changes": "${{ github.event_name == 'schedule' && 'dev' || github.ref }}",
+    "test": "${{ needs.changes.outputs.commit_sha }}",
+    "build-desktop-darwin": "${{ needs.changes.outputs.commit_sha }}",
+    "build-desktop-linux": "${{ needs.changes.outputs.commit_sha }}",
+    "build-desktop-windows": "${{ needs.changes.outputs.commit_sha }}",
+    "publish-dev": "${{ needs.changes.outputs.commit_sha }}",
+}
+
+seen_jobs = set()
+for job_id, job in jobs.items():
+    for step in job.get("steps", []) or []:
+        uses = str(step.get("uses", ""))
+        if uses.startswith("actions/checkout@"):
+            seen_jobs.add(job_id)
+            actual_ref = (step.get("with") or {}).get("ref")
+            want_ref = expected_refs.get(job_id)
+            assert want_ref is not None, f"Unexpected checkout job {job_id}"
+            assert actual_ref == want_ref, (
+                f"Job {job_id} checkout ref mismatch: got {actual_ref!r}, want {want_ref!r}"
+            )
+
+assert seen_jobs == set(expected_refs.keys()), (
+    f"Checkout jobs mismatch: seen={sorted(seen_jobs)}, want={sorted(expected_refs.keys())}"
+)
 PYEOF
-pass "dev_build_workflow_schedule_and_force_rebuild_contract"
+pass "dev_build_workflow_schedule_and_checkout_ref_pinning_contract"
 
 echo "All ${PASS_COUNT} dev-build smart hourly retry tests passed."
