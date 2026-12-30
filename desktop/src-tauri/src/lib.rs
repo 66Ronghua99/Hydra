@@ -10,6 +10,7 @@ pub mod process_manager;
 pub mod security;
 pub mod service_install;
 pub mod system;
+pub mod uninstall;
 pub mod win_api;
 
 use std::sync::{Arc, Mutex};
@@ -46,6 +47,11 @@ use crate::security::{
     open_validated_url_in_browser, ZeroizeSecretGuard,
 };
 use crate::system::build_desktop_diagnostics_summary;
+use crate::uninstall::{
+    inspect_local_uninstall_targets_host, prepare_local_uninstall_host,
+    run_local_uninstall_prepared, LocalUninstallInspection, LocalUninstallOptions,
+    LocalUninstallResult,
+};
 
 type DesktopControlSlot = Arc<Mutex<Option<DesktopControlServer>>>;
 
@@ -471,6 +477,40 @@ fn cancel_coding_cli_install(window: WebviewWindow) -> Result<bool, String> {
     run_cancel_coding_cli_install()
 }
 
+#[tauri::command]
+async fn inspect_local_uninstall_targets(
+    window: WebviewWindow,
+) -> Result<LocalUninstallInspection, String> {
+    if !is_trusted_tools_window(&window) {
+        return Err(
+            "Local uninstall inspection is only allowed from a trusted Hydra window".to_string(),
+        );
+    }
+    tauri::async_runtime::spawn_blocking(inspect_local_uninstall_targets_host)
+        .await
+        .map_err(|e| format!("Local uninstall inspection task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn run_local_uninstall(
+    window: WebviewWindow,
+    pm: State<'_, Arc<ProcessManager>>,
+    options: LocalUninstallOptions,
+) -> Result<LocalUninstallResult, String> {
+    if !is_trusted_tools_window(&window) {
+        return Err("Local uninstall is only allowed from a trusted Hydra window".to_string());
+    }
+    let (roots, sandboxed) = prepare_local_uninstall_host(&options)?;
+    if !sandboxed {
+        pm.shutdown_all();
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        run_local_uninstall_prepared(&roots, &options, sandboxed)
+    })
+    .await
+    .map_err(|e| format!("Local uninstall task failed: {e}"))?
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -679,6 +719,8 @@ pub fn run() {
             check_coding_cli_updates,
             install_or_update_coding_cli,
             cancel_coding_cli_install,
+            inspect_local_uninstall_targets,
+            run_local_uninstall,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Hydra Desktop");

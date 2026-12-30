@@ -15,6 +15,8 @@
   --warn-text: #92400e;
   --danger-bg: #fee2e2;
   --danger-text: #991b1b;
+  --danger-btn-bg: #b91c1c;
+  --danger-btn-text: #ffffff;
   --neutral-bg: #e2e8f0;
   --neutral-text: #475569;
 }
@@ -36,6 +38,8 @@
     --warn-text: #fde68a;
     --danger-bg: #7f1d1d;
     --danger-text: #fecaca;
+    --danger-btn-bg: #dc2626;
+    --danger-btn-text: #ffffff;
     --neutral-bg: #334155;
     --neutral-text: #cbd5e1;
   }
@@ -161,6 +165,53 @@ body {
 .btn-secondary {
   background: var(--surface);
   color: var(--text);
+}
+
+.btn-danger {
+  background: var(--danger-btn-bg);
+  color: var(--danger-btn-text);
+  border-color: var(--danger-btn-bg);
+  font-weight: 600;
+}
+
+.uninstall-section {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--surface-subtle);
+  margin-top: 10px;
+}
+
+.uninstall-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.uninstall-check-row {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.uninstall-check-row input[type="checkbox"] {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.uninstall-confirm-box {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  margin-top: 10px;
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .alert {
