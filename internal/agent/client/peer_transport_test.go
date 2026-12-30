@@ -32,7 +32,8 @@ func TestEmitEventFanOutNonBlockingAcrossSlowPeerAndHub(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// 1. Connect Hub tunnel.
+	// 1. Connect Hub tunnel and wait until TunnelClient finishes reading auth_ok
+	// and publishes tc.active so early EmitEvent calls are never dropped for Hub.
 	hubRunDone := make(chan error, 1)
 	go func() { hubRunDone <- tc.Run(ctx) }()
 	hubConn := <-hubAccepted
@@ -40,6 +41,7 @@ func TestEmitEventFanOutNonBlockingAcrossSlowPeerAndHub(t *testing.T) {
 		_ = hubConn.conn.CloseNow()
 		close(hubConn.done)
 	}()
+	_ = waitForActiveConn(t, tc, 3*time.Second)
 
 	// 2. Host an HTTP test server that hands accepted WebSockets directly into tc.ServePeerConn.
 	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
