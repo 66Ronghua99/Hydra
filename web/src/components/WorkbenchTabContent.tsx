@@ -13,7 +13,7 @@ import type {
   MachineInfo,
   ParsedFileLink,
   SessionSummary,
-  VaultKeyManager,
+  WriteSigner,
   WorkroomSummary,
   WorkroomWorkspaceMount,
 } from "@hydra/protocol";
@@ -84,7 +84,7 @@ export interface WorkbenchTabContentProps {
   paneId: PaneId;
   tab: WorkbenchTab;
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machines: MachineInfo[];
   sessions: SessionSummary[];
   machineSessions: SessionSummary[];

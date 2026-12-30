@@ -11,7 +11,7 @@ import {
   type MachineInfo,
   type UpdateMachineConfigPayload,
   type UpdateMachineConfigResponse,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import {
   buildUpdateMachineConfigPayload,
@@ -39,7 +39,7 @@ export interface CommitMachineConfigOptions {
 
 export interface UseMachineConfigStateOptions {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machine: MachineInfo | null;
   onRequestUnlock: () => void;
   onAfterConfigSaved?: () => void;

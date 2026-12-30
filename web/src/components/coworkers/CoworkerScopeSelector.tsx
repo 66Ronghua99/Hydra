@@ -9,7 +9,7 @@ import {
 import type {
   CoworkerScopeSummary,
   HydraClient,
-  VaultKeyManager,
+  WriteSigner,
 } from "@hydra/protocol";
 import { DirectoryPicker } from "../DirectoryPicker.js";
 import { normalizeDirPath, pathBaseName } from "../../utils/pathUtils.js";
@@ -33,7 +33,7 @@ export interface CoworkerScopeSelectorProps {
   coworkerIdPreview?: string;
   disabled?: boolean;
   testIdPrefix?: string;
-  vault?: VaultKeyManager;
+  vault?: WriteSigner;
   onRequestUnlock?: () => void;
   machineReadOnly?: boolean;
   onChange: (next: CoworkerScopeSelection) => void;

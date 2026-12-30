@@ -11,7 +11,7 @@ import {
   type PostWorkroomMessageResponse,
   type PromptAttachment,
   type SessionSummary,
-  type VaultKeyManager,
+  type WriteSigner,
   type WorkroomMember,
   type WorkroomSummary,
   type WorkroomWorkspaceMount,
@@ -45,7 +45,7 @@ const NOOP_SESSION_CB = (_s: SessionSummary) => {};
 
 export interface WorkroomMemberViewProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   activeMachine: MachineInfo | null;
   activeMachineId: string;
   isOnline: boolean;

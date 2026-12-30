@@ -6,14 +6,14 @@ import {
   type MachineInfo,
   type RestartMachineAgentPayload,
   type RestartMachineAgentResponse,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import type { AgentRestartUIState } from "./AgentRestartControls.js";
 import { useTranslation } from "../i18n/index.js";
 
 export interface UseAgentRestartFlowOptions {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machine: MachineInfo | null;
   restartTimeoutMs: number;
   onRequestUnlock: () => void;

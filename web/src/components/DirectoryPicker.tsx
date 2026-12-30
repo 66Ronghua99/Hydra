@@ -22,7 +22,7 @@ import {
   type DirEntry,
   type DirListResponse,
   type HydraClient,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import { shortenPath } from "../views/sorting.js";
 import { useTranslation } from "../i18n/index.js";
@@ -40,7 +40,7 @@ interface Props {
   recentPaths: string[];
   onSelectPath: (path: string) => void;
   onClose?: () => void;
-  vault?: VaultKeyManager;
+  vault?: WriteSigner;
   onRequestUnlock?: () => void;
   machineReadOnly?: boolean;
   allowCreateProject?: boolean;

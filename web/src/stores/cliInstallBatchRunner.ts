@@ -6,7 +6,7 @@ import {
   type HydraClient,
   type InstallMachineCLIPayload,
   type InstallMachineCLIResponse,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import {
   captureCacheEpoch,
@@ -40,7 +40,7 @@ export interface StartMachineCLIBatchUpdateOptions {
   skippedMajorCount: number;
   useMachineProxy?: boolean;
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   batchPollIntervalMs: number;
   errStartFallback: string;
   errFailedFallback: string;

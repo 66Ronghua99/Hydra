@@ -6,7 +6,7 @@ import {
   type AbortWorkroomMemberResponse,
   type EditWorkroomMessageResponse,
   type HydraClient,
-  type VaultKeyManager,
+  type WriteSigner,
   type WithdrawWorkroomMessageResponse,
   type WorkroomMessage,
   type WorkroomSummary,
@@ -22,7 +22,7 @@ export interface WorkroomWithdrawNotice {
 
 export interface UseWorkroomQueuedMessageActionsOptions {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   workroom: WorkroomSummary;
   queuedItems: ReadonlyArray<WorkroomQueuedMessageItem>;

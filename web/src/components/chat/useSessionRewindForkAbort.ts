@@ -9,7 +9,7 @@ import {
   type HydraClient,
   type RewindSessionResponse,
   type SessionSummary,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import type { TranslateFn } from "../../i18n/index.js";
 import type { RewindConfirmOptions } from "../RewindSessionModal.js";
@@ -26,7 +26,7 @@ import type { PendingRewindState } from "./useSessionLiveSync.js";
 
 export interface UseSessionRewindForkAbortParams {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   session: SessionSummary;
   sessionKey: string;
   isActiveTurn: boolean;

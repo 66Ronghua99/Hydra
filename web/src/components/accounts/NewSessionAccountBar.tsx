@@ -8,7 +8,7 @@ import {
   type CLIAccountUpdatedEvent,
   type HydraClient,
   type MachineInfo,
-  type VaultKeyManager,
+  type WriteSigner,
   type WireFrame,
 } from "@hydra/protocol";
 import {
@@ -80,7 +80,7 @@ export function formatAccountOptionLabel(
 
 export interface NewSessionAccountBarProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machine: MachineInfo;
   agent: string;
   onRequestUnlock: () => void;

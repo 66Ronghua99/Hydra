@@ -24,7 +24,7 @@ import {
   type RespondCoworkerSetupInteractionResponse,
   type SendCoworkerSetupPromptResponse,
   type StartCoworkerSetupSessionResponse,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import { ConfirmActionModal } from "../ConfirmActionModal.js";
 import {
@@ -145,7 +145,7 @@ export function isSetupChatBlockedByUntrusted(
 
 export interface CoworkerSetupChatPanelProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   coworker: CoworkerSummary;
   session: CoworkerSetupSessionState | null;

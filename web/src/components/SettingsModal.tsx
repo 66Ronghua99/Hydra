@@ -19,7 +19,7 @@ import type {
   NetworkAccelConfigView,
   SessionSummary,
   SystemUpdatesResponse,
-  VaultKeyManager,
+  WriteSigner,
 } from "@hydra/protocol";
 import { AppearanceSection } from "./AppearanceSection.js";
 import { NotificationsSettingsSection } from "./settings/NotificationsSettingsSection.js";
@@ -49,7 +49,7 @@ export type { SettingsSection };
 
 export interface SettingsModalProps {
   client?: HydraClient;
-  vault?: VaultKeyManager;
+  vault?: WriteSigner;
   machines?: MachineInfo[];
   activeMachine: MachineInfo | null;
   sessions: SessionSummary[];
@@ -77,6 +77,7 @@ export interface SettingsModalProps {
   initialMachineNetworkConfigs?: Record<string, NetworkAccelConfigView>;
   initialAccountsData?: ListCLIAccountsResponse | null;
   mobileHubOriginOverride?: string;
+  isDesktopLocal?: boolean;
 }
 
 export function SettingsModal({
@@ -109,17 +110,24 @@ export function SettingsModal({
   initialMachineNetworkConfigs,
   initialAccountsData = null,
   mobileHubOriginOverride,
+  isDesktopLocal: isDesktopLocalProp,
 }: SettingsModalProps) {
   const storeClient = useAuthVaultStore((s) => s.client);
   const storeVault = useAuthVaultStore((s) => s.vault);
+  const storeIsDesktopLocal = useAuthVaultStore((s) => s.authMeta?.auth_mode === "desktop_local");
   const storeMachines = useFleetStore((s) => s.machines);
   const storeReleaseUpdateAvailable = useFleetStore((s) => s.releaseUpdateAvailable);
   const client = clientProp ?? storeClient;
   const vault = vaultProp ?? storeVault;
+  const isDesktopLocal = isDesktopLocalProp ?? storeIsDesktopLocal;
   const machines = machinesProp ?? storeMachines;
   const releaseUpdateAvailable = releaseUpdateAvailableProp ?? storeReleaseUpdateAvailable;
   const { t } = useTranslation();
-  const initialSection: SettingsSection = initialSectionProp ?? "machine_skills";
+  const requestedInitialSection: SettingsSection = initialSectionProp ?? "machine_skills";
+  const initialSection: SettingsSection =
+    isDesktopLocal && requestedInitialSection === "mobile_tailscale"
+      ? "machine_skills"
+      : requestedInitialSection;
   const detectedCompactMobile = useIsCompactMobile();
   const isMobile = forceMobile ?? detectedCompactMobile;
   const [section, setSection] = useState<SettingsSection>(initialSection);
@@ -197,13 +205,17 @@ export function SettingsModal({
       icon: <Bell className="h-3.5 w-3.5 shrink-0" />,
       hasDot: false,
     },
-    {
-      id: "mobile_tailscale",
-      label: t("settings.nav.mobileTailscale"),
-      summary: t("settings.mobileSummary.mobileTailscale"),
-      icon: <Smartphone className="h-3.5 w-3.5 shrink-0" />,
-      hasDot: false,
-    },
+    ...(!isDesktopLocal
+      ? [
+          {
+            id: "mobile_tailscale" as const,
+            label: t("settings.nav.mobileTailscale"),
+            summary: t("settings.mobileSummary.mobileTailscale"),
+            icon: <Smartphone className="h-3.5 w-3.5 shrink-0" />,
+            hasDot: false,
+          },
+        ]
+      : []),
     {
       id: "machine_skills",
       label: t("settings.nav.machineSkills"),
@@ -257,7 +269,7 @@ export function SettingsModal({
     if (section === "notifications") {
       return <NotificationsSettingsSection compactMobileHeader={compactMobileHeader} />;
     }
-    if (section === "mobile_tailscale") {
+    if (section === "mobile_tailscale" && !isDesktopLocal) {
       return <MobileTailscaleSection hubOriginOverride={mobileHubOriginOverride} />;
     }
     if (section === "machine_skills") {

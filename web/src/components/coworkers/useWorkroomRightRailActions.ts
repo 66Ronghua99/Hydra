@@ -15,7 +15,7 @@ import {
   type HydraClient,
   type ImportGroupToWorkroomResponse,
   type UpdateWorkroomGroupLinkResponse,
-  type VaultKeyManager,
+  type WriteSigner,
   type WorkroomActionResponse,
   type WorkroomGroupSyncMode,
   type WorkroomMember,
@@ -149,7 +149,7 @@ export function resolveRightRailConfirmSpec(
 
 export interface UseWorkroomRightRailActionsParams {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   workroom: WorkroomSummary;
   invitable: ReadonlyArray<CoworkerSummary>;

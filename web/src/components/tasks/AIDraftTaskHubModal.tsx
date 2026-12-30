@@ -20,7 +20,7 @@ import {
   type StartTaskHubDraftResponse,
   type TaskHubDraftJob,
   type TaskHubDraftMode,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import { useTranslation } from "../../i18n/index.js";
 import {
@@ -61,7 +61,7 @@ export type AIDraftModalView = "compose" | "progress" | "preview";
 
 export interface AIDraftTaskHubModalProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   isReadOnly?: boolean;
   scopes: ReadonlyArray<ProjectScopeSummary>;

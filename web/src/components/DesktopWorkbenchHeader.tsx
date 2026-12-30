@@ -32,6 +32,7 @@ export interface DesktopWorkbenchHeaderProps {
   onOpenNewSession: (opts?: { machineId?: string; projectPath?: string; agent?: string }) => void;
   onOpenGuide?: () => void;
   unlocked: boolean;
+  isDesktopLocal?: boolean;
   onToggleUnlock: () => void;
   onLogout: () => void;
 }
@@ -54,6 +55,7 @@ export function DesktopWorkbenchHeader({
   onOpenNewSession,
   onOpenGuide,
   unlocked,
+  isDesktopLocal = false,
   onToggleUnlock,
   onLogout,
 }: DesktopWorkbenchHeaderProps) {
@@ -154,33 +156,37 @@ export function DesktopWorkbenchHeader({
             <span>{locale === "en" ? "EN" : "中"}</span>
           </button>
         </Tooltip>
-        <Tooltip
-          content={unlocked ? t("nav.signingKeyUnlocked") : t("nav.unlockSigningKey")}
-          side="bottom"
-        >
-          <button
-            type="button"
-            onClick={onToggleUnlock}
-            className={`h-7 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium transition ${
-              unlocked
-                ? "border-success-line bg-success-subtle text-success hover:opacity-90"
-                : "border-warning-line bg-warning-subtle text-warning hover:opacity-90"
-            }`}
-          >
-            {unlocked ? <KeyRound className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
-            <span>{unlocked ? t("nav.unlocked") : t("nav.unlockKey")}</span>
-          </button>
-        </Tooltip>
-        <Tooltip content={t("nav.logout")} side="bottom">
-          <button
-            type="button"
-            onClick={onLogout}
-            aria-label={t("nav.logout")}
-            className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition"
-          >
-            <LogOut className="h-3.5 w-3.5" />
-          </button>
-        </Tooltip>
+        {!isDesktopLocal && (
+          <>
+            <Tooltip
+              content={unlocked ? t("nav.signingKeyUnlocked") : t("nav.unlockSigningKey")}
+              side="bottom"
+            >
+              <button
+                type="button"
+                onClick={onToggleUnlock}
+                className={`h-7 inline-flex items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-medium transition ${
+                  unlocked
+                    ? "border-success-line bg-success-subtle text-success hover:opacity-90"
+                    : "border-warning-line bg-warning-subtle text-warning hover:opacity-90"
+                }`}
+              >
+                {unlocked ? <KeyRound className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
+                <span>{unlocked ? t("nav.unlocked") : t("nav.unlockKey")}</span>
+              </button>
+            </Tooltip>
+            <Tooltip content={t("nav.logout")} side="bottom">
+              <button
+                type="button"
+                onClick={onLogout}
+                aria-label={t("nav.logout")}
+                className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            </Tooltip>
+          </>
+        )}
       </div>
     </header>
   );

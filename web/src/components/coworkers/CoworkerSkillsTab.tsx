@@ -22,7 +22,7 @@ import {
   type GetCoworkerSkillResponse,
   type HydraClient,
   type ListCoworkerSkillsResponse,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import { ConfirmActionModal } from "../ConfirmActionModal.js";
 import { MarkdownContent } from "../MarkdownContent.js";
@@ -34,7 +34,7 @@ const NOOP_FILE_LINK = () => {};
 
 export interface CoworkerSkillsTabProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   coworkerId: string;
   scopeRoot: string;

@@ -25,7 +25,7 @@ import {
   type MachineInfo,
   type MachineSkillsStatusResponse,
   type NetworkAccelConfigView,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import type { AccountsSubTab } from "./accounts/AccountsSettingsSection.js";
 import { getActiveClaudeProviderDisplayName } from "./accounts/ClaudeProvidersPanel.js";
@@ -63,7 +63,7 @@ export type MachineSkillsSubTab = "general" | "clis" | "skills";
 
 export interface MachineSkillsSectionProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machine: MachineInfo | null;
   machines?: MachineInfo[];
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;

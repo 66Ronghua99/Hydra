@@ -23,7 +23,7 @@ import {
   type MachineInfo,
   type UpsertClaudeProfilePayload,
   type UpsertClaudeProfileResponse,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import {
   DEFAULT_CLAUDE_PROVIDER_PRESETS,
@@ -51,7 +51,7 @@ export {
 
 export interface ClaudeProvidersPanelProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machine: MachineInfo;
   onRequestUnlock: () => void;
   initialData?: ListClaudeProfilesResponse | null;

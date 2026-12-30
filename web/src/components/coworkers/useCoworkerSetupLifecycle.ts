@@ -9,7 +9,7 @@ import {
   type CoworkerSummary,
   type GetCoworkerSetupSessionResponse,
   type HydraClient,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import type { TranslateFn } from "../../i18n/index.js";
 import {
@@ -20,7 +20,7 @@ import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
 
 export interface UseCoworkerSetupLifecycleOptions {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   coworkerId: string;
   coworkerScopeRoot: string;

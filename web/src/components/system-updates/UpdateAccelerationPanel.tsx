@@ -4,14 +4,14 @@ import type {
   HydraClient,
   MachineInfo,
   NetworkAccelConfigView,
-  VaultKeyManager,
+  WriteSigner,
 } from "@hydra/protocol";
 import { NetworkAccelCard } from "../NetworkAccelCard.js";
 import { useTranslation } from "../../i18n/index.js";
 
 export interface UpdateAccelerationPanelProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machines: MachineInfo[];
   onRequestUnlock: () => void;
   initialHubNetworkConfig?: NetworkAccelConfigView | null;

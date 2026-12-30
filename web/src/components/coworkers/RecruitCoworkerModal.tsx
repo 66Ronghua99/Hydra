@@ -18,7 +18,7 @@ import {
   type CoworkerTemplate,
   type CreateCoworkerResponse,
   type HydraClient,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import {
   CoworkerScopeSelector,
@@ -61,7 +61,7 @@ export {
 
 export interface RecruitCoworkerModalProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   templates?: ReadonlyArray<CoworkerTemplate>;
   knownScopes?: ReadonlyArray<CoworkerScopeSummary>;

@@ -19,7 +19,7 @@ import {
   type HydraClient,
   type UpdateCoworkerGroupRequest,
   type UpdateCoworkerGroupResponse,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import { normalizeDirPath } from "../../utils/pathUtils.js";
 import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
@@ -42,7 +42,7 @@ import { useTranslation } from "../../i18n/index.js";
 
 export interface CoworkerGroupModalProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   coworkers: ReadonlyArray<CoworkerSummary>;
   group?: CoworkerGroup | null;

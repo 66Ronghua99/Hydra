@@ -20,7 +20,7 @@ import type {
   HydraClient,
   MachineCLIItemStatus,
   MachineInfo,
-  VaultKeyManager,
+  WriteSigner,
 } from "@hydra/protocol";
 import { getCLIVisualMeta } from "../../cli/registry.js";
 import { AgentIcon } from "../AgentBadge.js";
@@ -46,7 +46,7 @@ import { useTranslation } from "../../i18n/index.js";
 
 export interface CodingCLIsUpdateCardProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machine: MachineInfo | null;
   onRequestUnlock: () => void;
   onOpenCLIEngines?: () => void;

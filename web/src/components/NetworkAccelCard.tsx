@@ -18,7 +18,7 @@ import type {
   NetworkAccelMode,
   SetHubNetworkConfigPayload,
   SetMachineNetworkConfigPayload,
-  VaultKeyManager,
+  WriteSigner,
 } from "@hydra/protocol";
 import {
   buildSignedSetHubNetworkConfig,
@@ -42,7 +42,7 @@ const MODE_BADGE_KEYS: Record<string, MessageKey> = {
 export interface NetworkAccelCardProps {
   target: "hub" | "machine";
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machine?: MachineInfo | null;
   onRequestUnlock: () => void;
   initialConfig?: NetworkAccelConfigView | null;

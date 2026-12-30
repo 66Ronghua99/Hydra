@@ -18,7 +18,7 @@ import {
   type PreviewWorkroomGroupSyncResponse,
   type SyncWorkroomGroupRequest,
   type SyncWorkroomGroupResponse,
-  type VaultKeyManager,
+  type WriteSigner,
   type WorkroomSummary,
 } from "@hydra/protocol";
 import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
@@ -26,7 +26,7 @@ import { useTranslation } from "../../i18n/index.js";
 
 export interface WorkroomGroupSyncModalProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   workroom: WorkroomSummary;
   groupId: string;

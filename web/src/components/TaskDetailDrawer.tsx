@@ -15,7 +15,7 @@ import {
   type HydraClient,
   type SessionSummary,
   type TaskDetailResponse,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import {
   formatTaskStatus,
@@ -52,7 +52,7 @@ export { TaskDetailWaitingCallout, TaskGroupBadge } from "./tasks/TaskDetailSect
 
 interface Props {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   taskId: string;
   onClose: () => void;

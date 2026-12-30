@@ -6,7 +6,7 @@ import {
   type ParsedFileLink,
   type PromptAttachment,
   type SessionSummary,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import { SessionChatHeader } from "../components/chat/SessionChatHeader.js";
 import { LocalTmuxDrawer } from "../components/chat/LocalTmuxDrawer.js";
@@ -64,7 +64,7 @@ export {
 
 interface Props {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   session: SessionSummary;
   machine?: MachineInfo | null;
   pinnedSessions: SessionSummary[];

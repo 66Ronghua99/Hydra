@@ -15,7 +15,7 @@ import {
   type TaskHubDraftJobEvent,
   type TaskHubDraftMode,
   type TaskSummary,
-  type VaultKeyManager,
+  type WriteSigner,
   type WireFrame,
 } from "@hydra/protocol";
 import { DEFAULT_LOCALE, translate, type Locale, type MessageKey } from "../../i18n/index.js";
@@ -339,7 +339,7 @@ export function summarizeBotsHealth(bots: ReadonlyArray<BotSummary>): BotsHealth
 
 export async function dispatchSignedTaskAction(opts: {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   action: string;
   payload: unknown;

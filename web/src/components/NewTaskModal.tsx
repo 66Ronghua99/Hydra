@@ -6,7 +6,7 @@ import {
   type ProjectScopeSummary,
   type TaskGroupSummary,
   type TaskTypeSummary,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import { useTranslation } from "../i18n/index.js";
 import { formatTaskGroupStatus } from "./tasks/tasksUtils.js";
@@ -62,7 +62,7 @@ export function buildCreateTaskPayload(opts: {
 
 interface Props {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   scopes: ProjectScopeSummary[];
   taskTypes: TaskTypeSummary[];

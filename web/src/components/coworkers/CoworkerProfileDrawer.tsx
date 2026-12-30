@@ -18,7 +18,7 @@ import type {
   CoworkerSummary,
   HydraClient,
   MachineInfo,
-  VaultKeyManager,
+  WriteSigner,
 } from "@hydra/protocol";
 import { CoworkerSkillsTab } from "./CoworkerSkillsTab.js";
 import { CoworkerSetupChatPanel } from "./CoworkerSetupChatPanel.js";
@@ -55,7 +55,7 @@ export type CoworkerProfileDocTab = "soul" | "memory" | "skills" | "setup";
 
 export interface CoworkerProfileDrawerProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   coworker: CoworkerSummary;
   initialDetail?: CoworkerDetail | null;

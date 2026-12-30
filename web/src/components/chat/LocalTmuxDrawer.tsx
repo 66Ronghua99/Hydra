@@ -3,7 +3,7 @@ import {
   ActionTmuxSendKeys,
   ActionTmuxTail,
   type HydraClient,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import { useTranslation } from "../../i18n/index.js";
 
@@ -11,7 +11,7 @@ export const TMUX_QUICK_KEYS = ["y", "n", "Enter", "C-c"] as const;
 
 export interface LocalTmuxDrawerProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   paneId: string;
   onRequestUnlock: () => void;

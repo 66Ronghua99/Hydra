@@ -20,7 +20,7 @@ import {
   type SystemVersionResponse,
   type UpdateManifest,
   type UpdateNodeStatus,
-  type VaultKeyManager,
+  type WriteSigner,
   type WireFrame,
 } from "@hydra/protocol";
 import { DEFAULT_LOCALE, translate, type Locale } from "../i18n/index.js";
@@ -439,7 +439,7 @@ export function reconcileRolloutMachines(
 }
 
 export async function buildSignedFleetUpdateRequest(params: {
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   channel: "release" | "dev";
   manifest: UpdateManifest;
   hub: UpdateNodeStatus;
@@ -689,7 +689,7 @@ export function validateNetworkAccelForm(
 }
 
 export async function buildSignedSetHubNetworkConfig(
-  vault: VaultKeyManager,
+  vault: WriteSigner,
   payload: SetHubNetworkConfigPayload
 ): Promise<SignedWriteEnvelope<SetHubNetworkConfigPayload>> {
   if (!vault.isUnlocked()) {
@@ -721,7 +721,7 @@ export async function buildSignedSetHubNetworkConfig(
 }
 
 export async function buildSignedSetMachineNetworkConfig(
-  vault: VaultKeyManager,
+  vault: WriteSigner,
   machineId: string,
   payload: SetMachineNetworkConfigPayload
 ): Promise<SignedWriteEnvelope<SetMachineNetworkConfigPayload>> {

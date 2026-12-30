@@ -21,7 +21,7 @@ import {
   type MemoryRevision,
   type PromoteMemoryCandidateResponse,
   type RollbackMemoryRevisionResponse,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import { dispatchSignedCoworkerAction, formatRelativeTime } from "./coworkerUtils.js";
 import { ConfirmActionModal } from "../ConfirmActionModal.js";
@@ -31,7 +31,7 @@ import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 export interface CoworkerMemoryPanelsProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   coworkerId: string;
   scopeRoot: string;

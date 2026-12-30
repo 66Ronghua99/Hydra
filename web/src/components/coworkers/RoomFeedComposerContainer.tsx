@@ -6,7 +6,7 @@ import {
   type HydraClient,
   type PostWorkroomMessageRequest,
   type PostWorkroomMessageResponse,
-  type VaultKeyManager,
+  type WriteSigner,
   type WithdrawWorkroomMessageResponse,
   type WorkroomMessage,
   type WorkroomSummary,
@@ -40,7 +40,7 @@ import type { TranslateFn } from "../../i18n/index.js";
 
 export interface RoomFeedComposerContainerProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   workroom: WorkroomSummary;
   messages: ReadonlyArray<WorkroomMessage>;

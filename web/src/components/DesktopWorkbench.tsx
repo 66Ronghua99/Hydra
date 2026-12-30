@@ -3,7 +3,7 @@ import type {
   HydraClient,
   MachineInfo,
   SessionSummary,
-  VaultKeyManager,
+  WriteSigner,
   WorkroomSummary,
   WorkroomWorkspaceMount,
 } from "@hydra/protocol";
@@ -51,13 +51,14 @@ export type { DesktopWorkbenchTourHandle };
 
 interface Props {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machines?: MachineInfo[];
   sessions: SessionSummary[];
   actionableCount: number;
   selectedMachineId: string | null;
   expandedProjectIds: Record<string, boolean>;
   unlocked?: boolean;
+  isDesktopLocal?: boolean;
   bannerErr?: string;
   onDismissBannerErr?: () => void;
   onSelectMachine: (machineId: string) => void;
@@ -112,6 +113,7 @@ export function DesktopWorkbench({
   selectedMachineId,
   expandedProjectIds,
   unlocked: unlockedProp,
+  isDesktopLocal: isDesktopLocalProp,
   bannerErr: bannerErrProp,
   onDismissBannerErr: onDismissBannerErrProp,
   onSelectMachine,
@@ -155,6 +157,7 @@ export function DesktopWorkbench({
   const storeSyncGeneration = useFleetStore((s) => s.syncGeneration);
   const storeReleaseUpdateAvailable = useFleetStore((s) => s.releaseUpdateAvailable);
   const storeUnlocked = useAuthVaultStore((s) => s.unlocked);
+  const storeIsDesktopLocal = useAuthVaultStore((s) => s.authMeta?.auth_mode === "desktop_local");
   const storeTasksNeedsYouByMachine = useNotificationsStore((s) => s.tasksNeedsYouByMachine);
   const storeCoworkersNeedsBossByMachine = useNotificationsStore(
     (s) => s.coworkersNeedsBossByMachine
@@ -168,6 +171,7 @@ export function DesktopWorkbench({
 
   const machines = machinesProp ?? storeMachines;
   const unlocked = unlockedProp ?? storeUnlocked;
+  const isDesktopLocal = isDesktopLocalProp ?? storeIsDesktopLocal;
   const bannerErr = bannerErrProp ?? storeBannerErr;
   const onDismissBannerErr = onDismissBannerErrProp ?? defaultDismissBannerErr;
   const releaseUpdateAvailable = releaseUpdateAvailableProp ?? storeReleaseUpdateAvailable;
@@ -472,6 +476,7 @@ export function DesktopWorkbench({
         onOpenNewSession={onOpenNewSession}
         onOpenGuide={onOpenGuide}
         unlocked={unlocked}
+        isDesktopLocal={isDesktopLocal}
         onToggleUnlock={onToggleUnlock}
         onLogout={onLogout}
       />

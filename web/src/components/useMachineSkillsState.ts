@@ -5,7 +5,7 @@ import {
   type HydraClient,
   type MachineInfo,
   type MachineSkillsStatusResponse,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import { useTranslation } from "../i18n/index.js";
 
@@ -25,7 +25,7 @@ export function defaultSelectedAgents(targets: AgentSkillsTargetStatus[]): strin
 
 export interface UseMachineSkillsStateOptions {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machine: MachineInfo | null;
   onRequestUnlock: () => void;
   onStatusUpdated?: (machineId: string, status: MachineSkillsStatusResponse) => void;

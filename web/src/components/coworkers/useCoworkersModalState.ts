@@ -4,7 +4,7 @@ import {
   type CoworkerGroup,
   type DeleteCoworkerGroupResponse,
   type HydraClient,
-  type VaultKeyManager,
+  type WriteSigner,
   type WorkroomSchedule,
 } from "@hydra/protocol";
 import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
@@ -12,7 +12,7 @@ import type { TranslateFn } from "../../i18n/index.js";
 
 export interface UseCoworkersModalStateParams {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   activeMachineId: string;
   selectedWorkroomId: string | null;
   onRequestUnlock: () => void;

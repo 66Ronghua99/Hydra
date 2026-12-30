@@ -5,7 +5,7 @@ import type {
   HydraClient,
   MachineInfo,
   ParsedFileLink,
-  VaultKeyManager,
+  WriteSigner,
 } from "@hydra/protocol";
 import { ConfirmActionModal } from "./ConfirmActionModal.js";
 import {
@@ -23,7 +23,7 @@ import { useTranslation } from "../i18n/index.js";
 
 interface Props {
   client: HydraClient;
-  vault?: VaultKeyManager;
+  vault?: WriteSigner;
   machine?: MachineInfo | null;
   machineId: string;
   projectPath: string;

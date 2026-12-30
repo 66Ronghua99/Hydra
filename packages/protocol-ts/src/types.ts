@@ -74,6 +74,17 @@ export interface MachineInfo extends Gen.MachineInfo {
   tmux_available?: boolean;
 }
 
+export type AuthMode = "remote_web" | "desktop_local";
+
+export interface AuthMeResponse {
+  auth_mode?: AuthMode;
+  vault_salt: string;
+  owner_pubkey: string;
+  controller_id?: string;
+  controller_pubkey?: string;
+  controller_name?: string;
+}
+
 export interface FleetMachineCommand {
   machine_id: string;
   command: SignedWriteEnvelope<SelfUpdateRequest>;

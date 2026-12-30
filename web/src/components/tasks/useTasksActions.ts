@@ -6,7 +6,7 @@ import {
   type DismissTaskHubDraftResponse,
   type HydraClient,
   type TaskHubDraftJob,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import type { TranslateFn } from "../../i18n/index.js";
 import type { SignedActionItem } from "./BotRegistryPanels.js";
@@ -14,7 +14,7 @@ import { dispatchSignedTaskAction } from "./tasksUtils.js";
 
 export interface UseTasksActionsOptions {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   refreshAll: () => Promise<void>;
   onRequestUnlock: () => void;

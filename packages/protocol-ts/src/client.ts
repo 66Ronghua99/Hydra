@@ -16,6 +16,7 @@ import {
   ActionSubmitCLILoginCode,
   ActionSwitchCLIAccount,
   ActionUpdateCLIAccount,
+  type AuthMeResponse,
   type CachedSnapshot,
   type CancelCLILoginRequest,
   type CancelCLILoginResponse,
@@ -403,11 +404,44 @@ export class HydraClient {
     return resp.json();
   }
 
-  async me(): Promise<{ vault_salt: string; owner_pubkey: string } | null> {
+  async me(): Promise<AuthMeResponse | null> {
     const resp = await this.fetchWithAuth(`${this.baseURL}/api/auth/me`);
     if (resp.status === 401) return null;
     if (!resp.ok) throw new Error(await extractErrorText(resp));
     return resp.json();
+  }
+
+  async bootstrapDesktopSession(token: string): Promise<{ ok: boolean }> {
+    const resp = await fetch(`${this.baseURL}/api/desktop/bootstrap`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token }),
+    });
+    if (!resp.ok) throw new Error(await extractErrorText(resp));
+    return resp.json();
+  }
+
+  async desktopSignWrite<P>(
+    machineId: string,
+    action: string,
+    payload: P
+  ): Promise<SignedWriteEnvelope<P>> {
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/desktop/sign`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        machine_id: machineId,
+        action,
+        payload,
+      }),
+    });
+    if (!resp.ok) throw new Error(await extractErrorText(resp));
+    const data = (await resp.json()) as { envelope?: SignedWriteEnvelope<P> };
+    if (!data?.envelope || typeof data.envelope !== "object") {
+      throw new Error("Desktop sign response missing envelope");
+    }
+    return data.envelope;
   }
 
   async listMachines(signal?: AbortSignal): Promise<MachineInfo[]> {

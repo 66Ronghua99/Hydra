@@ -19,7 +19,7 @@ import {
   type MachineInfo,
   type SetMachineAPIKeyResponse,
   type DeleteMachineAPIKeyResponse,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import { AgentBadge } from "../AgentBadge.js";
 import { useTranslation } from "../../i18n/index.js";
@@ -52,7 +52,7 @@ export function validateAPIKeyDraft(
 
 export interface OfficialAPIKeysPanelProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machine: MachineInfo;
   onRequestUnlock: () => void;
   initialKeys?: MachineAPIKeyItem[] | null;

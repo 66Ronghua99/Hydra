@@ -4,7 +4,7 @@ import type {
   CLICatalog,
   CoworkerSummary,
   HydraClient,
-  VaultKeyManager,
+  WriteSigner,
 } from "@hydra/protocol";
 import type { TranslateFn } from "../../i18n/index.js";
 import { MarkdownContent } from "../MarkdownContent.js";
@@ -15,7 +15,7 @@ import type { CoworkerEditorFields } from "./useCoworkerProfileState.js";
 
 export interface CoworkerProfileEditorFormProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   summary: CoworkerSummary;
   fields: CoworkerEditorFields;

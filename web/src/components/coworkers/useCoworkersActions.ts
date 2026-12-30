@@ -23,7 +23,7 @@ import {
   type TriggerWorkroomScheduleResponse,
   type UpdateWorkroomScheduleRequest,
   type UpdateWorkroomScheduleResponse,
-  type VaultKeyManager,
+  type WriteSigner,
   type WorkroomActionResponse,
   type WorkroomMessage,
   type WorkroomSchedule,
@@ -80,7 +80,7 @@ export interface InlineDiffModalState {
 
 export interface UseCoworkersActionsOptions {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   activeMachine: MachineInfo | null;
   activeMachineId: string;
   selectedWorkroom: WorkroomSummary | null;

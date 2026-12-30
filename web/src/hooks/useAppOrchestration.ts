@@ -21,7 +21,9 @@ import {
   pruneRuntimeMemoryCaches,
 } from "../cache/cacheLifecycle.js";
 import {
+  bootstrapDesktopTokenIfPresent,
   executeSessionTeardown,
+  isDesktopLocalAuth,
   useAuthVaultStore,
   type AuthMeta,
 } from "../stores/authVaultStore.js";
@@ -38,6 +40,7 @@ import { useCoworkerNotifications } from "./useCoworkerNotifications.js";
 export function useAppOrchestration(isDesktop: boolean) {
   const { t } = useTranslation();
   const client = useAuthVaultStore((s) => s.client);
+  const remoteVault = useAuthVaultStore((s) => s.remoteVault);
   const vault = useAuthVaultStore((s) => s.vault);
   const authMeta = useAuthVaultStore((s) => s.authMeta);
   const checkedAuth = useAuthVaultStore((s) => s.checkedAuth);
@@ -306,11 +309,17 @@ export function useAppOrchestration(isDesktop: boolean) {
     let cancelled = false;
     void (async () => {
       try {
+        await bootstrapDesktopTokenIfPresent(client);
+        if (cancelled) return;
         const me = await client.me();
         if (cancelled) return;
+        if (isDesktopLocalAuth(me)) {
+          useAuthVaultStore.getState().activateDesktopLocal(me);
+          return;
+        }
         useAuthVaultStore.getState().setAuthMeta(me);
         if (me) {
-          const loaded = await vault.tryLoadPersisted(me.owner_pubkey).catch(() => false);
+          const loaded = await remoteVault.tryLoadPersisted(me.owner_pubkey).catch(() => false);
           if (!cancelled) useAuthVaultStore.getState().setUnlocked(loaded);
         }
       } catch {
@@ -322,7 +331,7 @@ export function useAppOrchestration(isDesktop: boolean) {
     return () => {
       cancelled = true;
     };
-  }, [client, vault]);
+  }, [client, remoteVault]);
 
   useEffect(() => {
     if (!authMeta || !activeMachineId || !activeMachine?.online) return;
@@ -536,10 +545,13 @@ export function useAppOrchestration(isDesktop: boolean) {
     async (meta: AuthMeta) => {
       useUiModalStore.getState().setBannerErr("");
       useAuthVaultStore.getState().setAuthMeta(meta);
-      const loaded = await vault.tryLoadPersisted(meta.owner_pubkey).catch(() => false);
+      if (isDesktopLocalAuth(meta)) {
+        return;
+      }
+      const loaded = await remoteVault.tryLoadPersisted(meta.owner_pubkey).catch(() => false);
       useAuthVaultStore.getState().setUnlocked(loaded);
     },
-    [vault]
+    [remoteVault]
   );
 
   const handleLogout = useCallback(async () => {

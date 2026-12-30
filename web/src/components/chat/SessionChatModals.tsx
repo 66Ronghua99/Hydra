@@ -4,7 +4,7 @@ import type {
   MachineInfo,
   ParsedFileLink,
   SessionSummary,
-  VaultKeyManager,
+  WriteSigner,
 } from "@hydra/protocol";
 import { FileViewerModal } from "../FileViewerModal.js";
 import {
@@ -17,7 +17,7 @@ import type { FileLinkCandidate } from "../../utils/resolveProjectFileLink.js";
 
 export interface SessionChatModalsProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machine: MachineInfo | null;
   session: SessionSummary;
   messages: ContentMessage[];

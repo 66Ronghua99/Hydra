@@ -11,7 +11,7 @@ import {
   type FileRenameRequest,
   type FileTreeEntry,
   type HydraClient,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import type { FileTreeDialogState } from "../components/FileTreeActionDialogs.js";
 import {
@@ -25,7 +25,7 @@ import { useTranslation, type MessageKey } from "../i18n/index.js";
 
 interface UseFileTreeCrudOptions {
   client: HydraClient;
-  vault?: VaultKeyManager;
+  vault?: WriteSigner;
   machineId: string;
   projectPath: string;
   workroomId?: string;

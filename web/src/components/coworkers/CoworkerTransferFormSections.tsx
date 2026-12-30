@@ -13,7 +13,7 @@ import type {
   CoworkerScopeSummary,
   HydraClient,
   MachineInfo,
-  VaultKeyManager,
+  WriteSigner,
 } from "@hydra/protocol";
 import { CoworkerScopeSelector, type CoworkerScopeMode } from "./CoworkerScopeSelector.js";
 import type {
@@ -90,7 +90,7 @@ export function renderTransferScopeAndInputSection(opts: {
   t: TranslateFn;
   mode: CoworkerTransferModalMode;
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   targetMachine: MachineInfo;
   targetKnownScopes: ReadonlyArray<CoworkerScopeSummary>;
   scopeMode: CoworkerScopeMode;
