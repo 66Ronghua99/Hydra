@@ -751,18 +751,23 @@ export function useCoworkersData({
       }
       if (resp.workroom) {
         const incoming = resp.workroom;
+        const postedMsgId = resp.message?.id;
         workroomsInitializedForMachineRef.current = activeMachineId;
-        workroomCache.applyWorkroomUpdatedEvent(activeMachineId, incoming);
+        const cachedRoom = workroomCache.getWorkroom(activeMachineId, incoming.id)?.workroom;
+        workroomCache.applyWorkroomUpdatedEvent(
+          activeMachineId,
+          mergePostMessageWorkroomSnapshot(cachedRoom, incoming, postedMsgId)
+        );
         setWorkrooms((prev) => {
           const existing = prev.find((r) => r.id === incoming.id);
           return mergeWorkroomInList(
             prev,
-            mergePostMessageWorkroomSnapshot(existing, incoming)
+            mergePostMessageWorkroomSnapshot(existing, incoming, postedMsgId)
           );
         });
         if (selectedWorkroomIdRef.current === incoming.id) {
           setSelectedWorkroomDetail((prev) =>
-            mergePostMessageWorkroomSnapshot(prev, incoming)
+            mergePostMessageWorkroomSnapshot(prev, incoming, postedMsgId)
           );
         }
       }

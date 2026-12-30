@@ -63,7 +63,7 @@ async function createRoomWithLead(
   }
 
   await roomModal.getByRole("button", { name: "Mount Directory" }).click();
-  await expect(roomModal.getByRole("button", { name: /demo-repo/ })).toBeVisible();
+  await expect(roomModal.getByRole("button", { name: /^demo-repo(?:\s+git)?$/i })).toBeVisible();
   await roomModal.getByRole("button", { name: "Select", exact: true }).first().click();
 
   await roomModal.getByRole("button", { name: "Create Workroom" }).click();
@@ -152,6 +152,8 @@ test.describe("Workroom Queued Message Controls E2E", () => {
       page.getByRole("button", { name: /^(Unlocked|Signing Key Unlocked)$/i }),
     ).toBeVisible();
     await openCoworkersView(page);
+    await page.getByTestId("coworkers-tab-workrooms").click();
+    await page.getByText("Queued Controls Room").first().click();
     await expect(page.getByTestId("workroom-queued-dock")).toBeVisible();
     await expect(page.getByTestId(`workroom-queued-item-${msgAId}`)).toContainText("EDITED_QUEUED_A");
     await expect(page.getByTestId(`workroom-message-${msgAId}`)).toContainText("EDITED_QUEUED_A");
@@ -173,7 +175,10 @@ test.describe("Workroom Queued Message Controls E2E", () => {
     // must scroll the entire edit form (including Cancel / Save buttons) into the max-h-44 dock viewport.
     const originalViewport = page.viewportSize() ?? { width: 1440, height: 900 };
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.getByRole("button", { name: /^Coworkers/i }).first().click();
+    await page
+      .getByRole("navigation", { name: "Primary navigation" })
+      .getByRole("button", { name: /Coworkers/i })
+      .click();
     await expect(page.getByTestId("mobile-workrooms-list")).toBeVisible();
     await page.getByTestId("mobile-workrooms-list").getByText("Queued Controls Room").first().click();
     await expect(page.getByTestId(`msg-card-edit-${msgBId}`)).toBeVisible();

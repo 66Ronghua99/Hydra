@@ -114,6 +114,13 @@ func (m *Manager) PostMessage(ctx context.Context, in PostMessageInput) (protoco
 	}
 
 	m.emitWorkroomMessage(room.ID, msg)
+	// Broadcast the room-level metadata update strictly BEFORE scheduleDelivery
+	// launches async deliverTurn goroutines so a fast turn's idle status event
+	// can never race ahead of this workroom.updated frame on the WebSocket stream.
+	// scheduleDelivery then synchronously emits running status before spawning deliverTurn.
+	if roomUpdated {
+		m.emitWorkroomUpdated(room)
+	}
 
 	scheduledAny := false
 	if room.Status == WorkroomStatusActive && !m.isReadOnly() {
@@ -124,16 +131,12 @@ func (m *Manager) PostMessage(ctx context.Context, in PostMessageInput) (protoco
 		}
 	}
 
-	// Re-read room after synchronous scheduleDelivery transitions so neither
-	// workroom.updated nor PostWorkroomMessageResponse can carry a stale pre-wakeup
-	// "idle" member snapshot that clobbers the live "running" status on clients.
+	// Re-read room after synchronous scheduleDelivery transitions so
+	// PostWorkroomMessageResponse reflects the live post-wakeup member state.
 	if scheduledAny {
 		if freshRoom, ferr := m.store.GetWorkroom(room.ID); ferr == nil {
 			room = freshRoom
 		}
-	}
-	if roomUpdated {
-		m.emitWorkroomUpdated(room)
 	}
 
 	return msg, room, nil
