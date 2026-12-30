@@ -16,6 +16,8 @@ import type {
 import { ManualPairModal } from "../components/ManualPairModal";
 import { PeerCard } from "../components/PeerCard";
 import { QrScannerModal } from "../components/QrScannerModal";
+import { MobileSettingsModal } from "../features/settings/MobileSettingsModal";
+import { getActiveControllerPublicKeyBase64 } from "../security/controllerIdentity";
 
 export interface MachinesScreenProps {
   controllerId: string;
@@ -38,6 +40,7 @@ export function MachinesScreen({
 }: MachinesScreenProps) {
   const [qrOpen, setQrOpen] = useState(false);
   const [manualOpen, setManualOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [manualAddress, setManualAddress] = useState("");
   const [manualHostLabel, setManualHostLabel] = useState<string | undefined>(undefined);
 
@@ -84,7 +87,7 @@ export function MachinesScreen({
   return (
     <View style={styles.root}>
       <View style={styles.topBar}>
-        <View>
+        <View style={styles.titleWrap}>
           <Text style={styles.heading}>Machines</Text>
           <Text style={styles.subheading} numberOfLines={1}>
             Direct TLS 1.3 P2P · {controllerId}
@@ -106,6 +109,14 @@ export function MachinesScreen({
             style={({ pressed }) => [styles.secondaryPill, pressed && styles.pressed]}
           >
             <Text style={styles.secondaryPillText}>Manual</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Settings and Diagnostics"
+            onPress={() => setSettingsOpen(true)}
+            style={({ pressed }) => [styles.gearBtn, pressed && styles.pressed]}
+          >
+            <Text style={styles.gearBtnText}>⚙</Text>
           </Pressable>
         </View>
       </View>
@@ -209,6 +220,20 @@ export function MachinesScreen({
         onClose={() => setManualOpen(false)}
         onSubmit={onPairManually}
       />
+
+      <MobileSettingsModal
+        visible={settingsOpen}
+        controllerId={controllerId}
+        publicKeyBase64={getActiveControllerPublicKeyBase64()}
+        peers={peers}
+        snapshots={snapshots}
+        onReconnectAll={() => {
+          for (const peer of peers) {
+            onReconnectPeer(peer.machine_id);
+          }
+        }}
+        onClose={() => setSettingsOpen(false)}
+      />
     </View>
   );
 }
@@ -227,6 +252,10 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: theme.borderSubtle,
     gap: 10,
+  },
+  titleWrap: {
+    flex: 1,
+    minWidth: 0,
   },
   heading: {
     fontSize: 22,
@@ -266,6 +295,20 @@ const styles = StyleSheet.create({
   secondaryPillText: {
     fontSize: 13,
     fontWeight: "600",
+    color: theme.text,
+  },
+  gearBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: theme.border,
+    backgroundColor: theme.surface,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  gearBtnText: {
+    fontSize: 16,
     color: theme.text,
   },
   scrollContent: {

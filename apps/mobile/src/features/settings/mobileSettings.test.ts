@@ -1,0 +1,248 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import {
+  Ed25519ControllerSigner,
+  decodeBase64Strict,
+} from "@hydra/protocol/p2p";
+import {
+  getActiveControllerPublicKeyBase64,
+  loadOrCreateControllerIdentity,
+} from "../../security/controllerIdentity";
+import type { PlainKVStore } from "../../storage/peerStore";
+import type { PairedPeerRecord, PeerRuntimeSnapshot } from "../../types/peer";
+import {
+  MOBILE_APP_VERSION,
+  MobilePreferencesStore,
+  buildSanitizedDiagnosticsSummary,
+  computeEd25519Fingerprint,
+  getSettingsCopy,
+  sanitizeDiagnosticText,
+  sha256Bytes,
+} from "./mobileSettings";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const APP_JSON_PATH = path.resolve(__dirname, "../../../app.json");
+
+function makeMemoryKV(): { store: PlainKVStore; map: Map<string, string> } {
+  const map = new Map<string, string>();
+  return {
+    map,
+    store: {
+      getItem: async (k) => map.get(k) ?? null,
+      setItem: async (k, v) => {
+        map.set(k, v);
+      },
+    },
+  };
+}
+
+describe("Mobile Settings & Diagnostics", () => {
+  it("keeps MOBILE_APP_VERSION aligned with app.json and enforces strict minimal Android permissions", () => {
+    const appJson = JSON.parse(fs.readFileSync(APP_JSON_PATH, "utf8")) as {
+      expo: {
+        name: string;
+        slug: string;
+        version: string;
+        icon: string;
+        splash: { image: string; backgroundColor: string };
+        android: {
+          package: string;
+          adaptiveIcon: { foregroundImage: string; backgroundColor: string };
+          permissions: string[];
+        };
+      };
+    };
+
+    expect(appJson.expo.name).toBe("Hydra");
+    expect(appJson.expo.slug).toBe("hydra-mobile");
+    expect(appJson.expo.version).toBe(MOBILE_APP_VERSION);
+    expect(appJson.expo.android.package).toBe("io.hydra.mobile");
+    expect(appJson.expo.android.permissions.slice().sort()).toEqual([
+      "android.permission.ACCESS_NETWORK_STATE",
+      "android.permission.ACCESS_WIFI_STATE",
+      "android.permission.CAMERA",
+      "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+      "android.permission.INTERNET",
+    ]);
+
+    // Verify all configured brand PNG assets exist on disk and are valid PNGs
+    for (const rel of [
+      appJson.expo.icon,
+      appJson.expo.splash.image,
+      appJson.expo.android.adaptiveIcon.foregroundImage,
+    ]) {
+      const abs = path.resolve(path.dirname(APP_JSON_PATH), rel);
+      const buf = fs.readFileSync(abs);
+      expect(buf.subarray(0, 8)).toEqual(
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+      );
+    }
+  });
+
+  it("computes exact FIPS 180-4 SHA-256 Ed25519 public key fingerprints matching Node crypto", async () => {
+    // Standard SHA-256 test vector ("abc")
+    const abcDigest = sha256Bytes(new TextEncoder().encode("abc"));
+    const nodeAbc = crypto.createHash("sha256").update("abc").digest();
+    expect(Buffer.from(abcDigest).toString("hex")).toBe(nodeAbc.toString("hex"));
+
+    const signer = Ed25519ControllerSigner.generate({
+      randomBytes: (len) => new Uint8Array(crypto.randomBytes(len)),
+    });
+    const pubB64 = signer.getPublicKeyBase64();
+    const expectedHex = crypto
+      .createHash("sha256")
+      .update(decodeBase64Strict(pubB64))
+      .digest("hex")
+      .slice(0, 16)
+      .toUpperCase();
+    const expectedFp = `SHA256:${expectedHex.slice(0, 4)}:${expectedHex.slice(4, 8)}:${expectedHex.slice(8, 12)}:${expectedHex.slice(12, 16)}`;
+
+    expect(computeEd25519Fingerprint(pubB64)).toBe(expectedFp);
+    expect(computeEd25519Fingerprint("")).toBe("Unavailable");
+    expect(computeEd25519Fingerprint("not-valid-base64!!!")).toBe("Invalid key");
+
+    // Verify loadOrCreateControllerIdentity populates cached public key (never private seed)
+    const secMap = new Map<string, string>();
+    const identity = await loadOrCreateControllerIdentity({
+      secureStore: {
+        getItemAsync: async (k) => secMap.get(k) ?? null,
+        setItemAsync: async (k, v) => {
+          secMap.set(k, v);
+        },
+        deleteItemAsync: async (k) => {
+          secMap.delete(k);
+        },
+      },
+      randomBytes: (len) => new Uint8Array(crypto.randomBytes(len)),
+    });
+    expect(getActiveControllerPublicKeyBase64()).toBe(identity.publicKeyBase64);
+    expect(getActiveControllerPublicKeyBase64()).not.toBe(identity.signer.exportSeedBase64());
+  });
+
+  it("generates sanitized diagnostics summary that NEVER leaks seeds, tokens, pairing codes, or raw IPs", () => {
+    const signer = Ed25519ControllerSigner.generate({
+      randomBytes: (len) => new Uint8Array(crypto.randomBytes(len)),
+    });
+    const secretSeedB64 = signer.exportSeedBase64();
+    const secretToken = "tok_super_secret_987654321";
+    const secretPairingCode = "482917";
+
+    const peers: PairedPeerRecord[] = [
+      {
+        machine_id: "m_mac_studio_abcdef1234",
+        name: "Mac Studio",
+        machine_pubkey: signer.getPublicKeyBase64(),
+        addresses: ["192.168.1.42:7331", "100.64.0.10:7331"],
+        os: "darwin",
+        version: "v0.1.1",
+        mode: "control",
+        paired_at: 1700000000,
+      },
+      {
+        machine_id: "m_gpu_box_99887766",
+        name: "GPU Box",
+        machine_pubkey: signer.getPublicKeyBase64(),
+        addresses: ["100.64.0.22:7331"],
+        os: "linux",
+        version: "v0.1.1",
+        mode: "readonly",
+        paired_at: 1700000001,
+      },
+      {
+        machine_id: "m_offline_node",
+        name: "Offline Box",
+        machine_pubkey: signer.getPublicKeyBase64(),
+        addresses: ["10.0.0.88:7331"],
+        os: "linux",
+        paired_at: 1700000002,
+      },
+    ];
+
+    const snapshots: Record<string, PeerRuntimeSnapshot> = {
+      m_mac_studio_abcdef1234: {
+        machineId: "m_mac_studio_abcdef1234",
+        connectionState: "connected",
+        activeAddress: "192.168.1.42:7331",
+        channelKind: "lan",
+        version: "v0.1.1",
+        mode: "control",
+        lastError: null,
+      },
+      m_gpu_box_99887766: {
+        machineId: "m_gpu_box_99887766",
+        connectionState: "connected",
+        activeAddress: "100.64.0.22:7331",
+        channelKind: "tailscale",
+        version: "v0.1.1",
+        mode: "readonly",
+        lastError: null,
+      },
+      m_offline_node: {
+        machineId: "m_offline_node",
+        connectionState: "reconnecting",
+        activeAddress: null,
+        channelKind: null,
+        version: "",
+        mode: "",
+        lastError: `auth failed Bearer ${secretToken} code=${secretPairingCode} hydra://pair?v=1&c=${secretPairingCode}&k=abc seed=${secretSeedB64}`,
+      },
+    };
+
+    const report = buildSanitizedDiagnosticsSummary({
+      locale: "en",
+      controllerId: "ctrl-mobile-0011223344556677",
+      publicKeyBase64: signer.getPublicKeyBase64(),
+      keystoreBacked: true,
+      peers,
+      snapshots,
+      generatedAtIso: "2026-12-31T00:00:00.000Z",
+    });
+
+    expect(report.stats).toEqual({
+      pairedCount: 3,
+      onlineCount: 2,
+      reconnectingCount: 1,
+      offlineCount: 0,
+      lanCount: 1,
+      tailscaleCount: 1,
+      directCount: 0,
+    });
+    expect(report.text).toContain("Hosts: 2/3 online (1 reconnecting, 0 offline)");
+    expect(report.text).toContain("Channels: LAN=1, Tailscale=1, Direct=0");
+    expect(report.text).toContain("Key Storage: android-keystore");
+
+    // Hard security assertions: zero secret/IP/code leakage
+    expect(report.text).not.toContain(secretSeedB64);
+    expect(report.text).not.toContain(secretToken);
+    expect(report.text).not.toContain(secretPairingCode);
+    expect(report.text).not.toContain("hydra://pair");
+    expect(report.text).not.toContain("192.168.1.42");
+    expect(report.text).not.toContain("100.64.0.22");
+    expect(report.text).not.toContain("10.0.0.88");
+
+    expect(
+      sanitizeDiagnosticText("pair code 654321 token=abc123")
+    ).toBe("pair code [REDACTED_CODE] token=[REDACTED]");
+  });
+
+  it("persists English and Simplified Chinese language preferences safely and handles corrupt storage", async () => {
+    const { store, map } = makeMemoryKV();
+    const prefs = new MobilePreferencesStore(store);
+
+    // Default locale
+    expect(await prefs.load()).toEqual({ locale: "en" });
+    expect(getSettingsCopy("en").title).toBe("Settings & Diagnostics");
+
+    // Persist zh-CN
+    expect(await prefs.setLocale("zh-CN")).toEqual({ locale: "zh-CN" });
+    expect(await prefs.load()).toEqual({ locale: "zh-CN" });
+    expect(getSettingsCopy("zh-CN").title).toBe("设置与诊断");
+
+    // Corrupt storage falls back cleanly to English
+    map.set("hydra.mobile.preferences.v1", "{bad-json");
+    expect(await prefs.load()).toEqual({ locale: "en" });
+  });
+});

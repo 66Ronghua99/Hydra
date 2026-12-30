@@ -306,6 +306,9 @@ hydra-darwin-arm64.dmg
 hydra-darwin-arm64.app.tar.gz
 hydra-linux-amd64.deb
 hydra-windows-amd64-setup.exe
+hydra-android.apk
+hydra-android.apk.sha256
+mobile-builds.json
 EOF
 
 ASSETS_NO_LINUX="${TMP_ROOT}/assets-no-linux.txt"
@@ -316,6 +319,7 @@ write_meta() {
   local darwin_sha="$2"
   local linux_sha="$3"
   local win_sha="$4"
+  local android_sha="${5:-${darwin_sha}}"
   printf '{"schema_version":1,"commit":"%s"}\n' "${core_sha}" > "${TMP_ROOT}/manifest.json"
   cat > "${TMP_ROOT}/desktop-builds.json" <<EOF
 {
@@ -324,6 +328,14 @@ write_meta() {
     "darwin-arm64": { "commit": "${darwin_sha}" },
     "linux-amd64": { "commit": "${linux_sha}" },
     "windows-amd64": { "commit": "${win_sha}" }
+  }
+}
+EOF
+  cat > "${TMP_ROOT}/mobile-builds.json" <<EOF
+{
+  "schema_version": 1,
+  "platforms": {
+    "android": { "commit": "${android_sha}" }
   }
 }
 EOF
@@ -337,16 +349,19 @@ run_dev_detect() {
   local in_darwin="${5:-auto}"
   local in_linux="${6:-auto}"
   local in_win="${7:-auto}"
+  local in_android="${8:-auto}"
   git -C "${REPO}" checkout -q "${target_sha}"
   : > "${out_file}"
   REPO_DIR="${REPO}" \
   EXISTING_ASSETS_FILE="${assets_file}" \
   MANIFEST_JSON_PATH="${TMP_ROOT}/manifest.json" \
   DESKTOP_BUILDS_JSON_PATH="${TMP_ROOT}/desktop-builds.json" \
+  MOBILE_BUILDS_JSON_PATH="${TMP_ROOT}/mobile-builds.json" \
   INPUT_CORE_UNIX="${in_core}" \
   INPUT_DESKTOP_DARWIN="${in_darwin}" \
   INPUT_DESKTOP_LINUX="${in_linux}" \
   INPUT_DESKTOP_WINDOWS="${in_win}" \
+  INPUT_MOBILE_ANDROID="${in_android}" \
   GITHUB_OUTPUT="${out_file}" \
     "${DEV_DETECT}" 2>/dev/null
 }
@@ -486,8 +501,10 @@ METADATA_FILES = {
     "manifest.json",
     "hydra-desktop-checksums.txt",
     "desktop-builds.json",
+    "hydra-android.apk.sha256",
+    "mobile-builds.json",
 }
-BINARY_SUFFIXES = (".tar.gz", ".dmg", ".deb", ".exe", ".sh")
+BINARY_SUFFIXES = (".tar.gz", ".dmg", ".deb", ".exe", ".sh", ".apk")
 
 def extract_run_blocks(text):
     lines = text.splitlines()
@@ -594,8 +611,8 @@ for wf_path in sys.argv[1:]:
         if branch_has_meta and not branch_has_bin:
             raise SystemExit(f"{wf_name}: metadata upload without preceding binary upload")
     if wf_name == "dev-build.yml":
-        assert wf_bin_cmds == 3 and wf_meta_cmds == 3, (
-            f"dev-build.yml expected 3 binary & 3 metadata publish commands (publish-dev if/else + publish-dev-desktop), got bin={wf_bin_cmds}, meta={wf_meta_cmds}"
+        assert wf_bin_cmds == 4 and wf_meta_cmds == 4, (
+            f"dev-build.yml expected 4 binary & 4 metadata publish commands (publish-dev if/else + publish-dev-desktop + publish-dev-mobile), got bin={wf_bin_cmds}, meta={wf_meta_cmds}"
         )
     elif wf_name == "release.yml":
         assert wf_bin_cmds == 1 and wf_meta_cmds == 1, (
