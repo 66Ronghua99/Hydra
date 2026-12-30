@@ -115,6 +115,36 @@ func TestHydraPairAndPeerCLIAgainstRealUDS(t *testing.T) {
 		t.Fatalf("expected Tailscale & LAN addresses in hydra pair output, got:\n%s", outStr)
 	}
 
+	// 1b. `hydra pair --qr` renders terminal QR block art; `hydra pair --json` emits valid `pairing_uri`.
+	stdout.Reset()
+	if err := runPairCmd([]string{"--config-dir", cfgDir, "--ttl", "3m", "--qr"}, false, &stdout, &stderr); err != nil {
+		t.Fatalf("runPairCmd --qr: %v", err)
+	}
+	qrOut := stdout.String()
+	if !strings.Contains(qrOut, "Scan with Hydra Mobile") || !strings.Contains(qrOut, "█") {
+		t.Fatalf("expected terminal QR code output for --qr, got:\n%s", qrOut)
+	}
+
+	stdout.Reset()
+	if err := runPairCmd([]string{"--config-dir", cfgDir, "--ttl", "3m", "--json"}, false, &stdout, &stderr); err != nil {
+		t.Fatalf("runPairCmd --json: %v", err)
+	}
+	var jsonOut struct {
+		Pairing    protocol.PairingCodeState `json:"pairing"`
+		Status     protocol.PeerStatusResponse `json:"status"`
+		PairingURI string                    `json:"pairing_uri"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &jsonOut); err != nil {
+		t.Fatalf("decode hydra pair --json: %v\nraw: %s", err, stdout.String())
+	}
+	parsedURI, err := protocol.ParsePeerPairingURI(jsonOut.PairingURI)
+	if err != nil {
+		t.Fatalf("ParsePeerPairingURI(%q): %v", jsonOut.PairingURI, err)
+	}
+	if parsedURI.Code != jsonOut.Pairing.Code || parsedURI.MachineID != cfg.MachineID || parsedURI.MachinePubKey != crypto.EncodePublicKey(mPub) {
+		t.Fatalf("parsed pairing_uri mismatch: %+v", parsedURI)
+	}
+
 	// 2. `hydra pair --config-dir <dir> --wait` blocks until remote POST /peer/pair completes, then prints device name.
 	ctrlPub, _, _ := crypto.GenerateEd25519Keypair()
 	tlsHTTP := &http.Client{

@@ -301,6 +301,7 @@ describe("PairThisDeviceModal rendering & states", () => {
       available: true,
       machine_id: "m_self",
       name: "Cory-MacBook",
+      machine_pubkey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
       peer_listen: "0.0.0.0:7331",
       discoverable: true,
       addresses: ["100.64.0.10:7331", "192.168.1.20:7331"],
@@ -338,6 +339,9 @@ describe("PairThisDeviceModal rendering & states", () => {
     expect(html).toContain('aria-checked="true"');
     expect(html).toContain("100.64.0.10:7331");
     expect(html).toContain("482 917");
+    expect(html).toContain('data-testid="local-pairing-qr-panel"');
+    expect(html).toContain('data-testid="local-pairing-qr-svg"');
+    expect(html).toContain("Scan with Hydra Mobile to connect directly");
     expect(html).toContain("Cancel Code");
     expect(html).toContain('data-testid="controller-local-badge-ctrl_self"');
     expect(html).not.toContain('data-testid="revoke-controller-btn-ctrl_self"');

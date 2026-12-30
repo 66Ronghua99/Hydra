@@ -35,6 +35,11 @@ var versionSpecsM = []versionSpecM{
 	{8, 242, 22, 2, 38, 2, 39, []int{6, 24, 42}},
 	{9, 292, 22, 3, 36, 2, 37, []int{6, 26, 46}},
 	{10, 346, 26, 4, 43, 1, 44, []int{6, 28, 50}},
+	{11, 404, 30, 1, 50, 4, 51, []int{6, 30, 54}},
+	{12, 466, 22, 6, 36, 2, 37, []int{6, 32, 58}},
+	{13, 532, 22, 8, 37, 1, 38, []int{6, 34, 62}},
+	{14, 581, 24, 4, 40, 5, 41, []int{6, 26, 46, 66}},
+	{15, 655, 24, 5, 41, 5, 42, []int{6, 26, 48, 70}},
 }
 
 var (
@@ -135,7 +140,7 @@ func NormalizeHubOrigin(raw string) (string, error) {
 	return fmt.Sprintf("%s://%s", scheme, cleanHost), nil
 }
 
-// Encode encodes text in ISO/IEC 18004 Byte mode at ECC Level M (Versions 1..10).
+// Encode encodes text in ISO/IEC 18004 Byte mode at ECC Level M (Versions 1..15).
 func Encode(text string) (*Matrix, error) {
 	if text == "" {
 		return nil, fmt.Errorf("QR payload must not be empty")
@@ -261,7 +266,7 @@ func selectVersionM(byteLen int) (versionSpecM, error) {
 			return spec, nil
 		}
 	}
-	return versionSpecM{}, fmt.Errorf("input (%d bytes) exceeds QR Version 10-M capacity", byteLen)
+	return versionSpecM{}, fmt.Errorf("input (%d bytes) exceeds QR Version 15-M capacity", byteLen)
 }
 
 func encodeDataCodewords(raw []byte, spec versionSpecM) []byte {

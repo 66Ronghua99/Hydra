@@ -126,9 +126,22 @@ describe("Shared Go <-> TS Golden JSON Contract Vectors", () => {
     for (const entry of allActions) {
       expect(ns[entry.name], `missing or mismatched action ${entry.name}`).toBe(entry.value);
     }
+    for (const entry of golden.action_classification_vectors.control_writes) {
+      expect(
+        Protocol.isControlWriteAction(entry.value),
+        `expected isControlWriteAction(${entry.value}) === true`
+      ).toBe(true);
+    }
+    for (const entry of golden.action_classification_vectors.read_only_actions) {
+      expect(
+        Protocol.isControlWriteAction(entry.value),
+        `expected isControlWriteAction(${entry.value}) === false`
+      ).toBe(false);
+    }
     expect(golden.action_classification_vectors.events.length).toBeGreaterThanOrEqual(22);
     for (const entry of golden.action_classification_vectors.events) {
       expect(ns[entry.name], `missing or mismatched event ${entry.name}`).toBe(entry.value);
+      expect(Protocol.isControlWriteAction(entry.value)).toBe(false);
     }
   });
 

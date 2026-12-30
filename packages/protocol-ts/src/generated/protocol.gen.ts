@@ -2094,6 +2094,47 @@ export interface MachineConfigUpdatedEvent {
 }
 
 //////////
+// source: peer_qr.go
+
+/**
+ * PeerPairingURIScheme is the frozen custom URI scheme for Hydra P2P QR pairing.
+ */
+export const PeerPairingURIScheme = "hydra";
+/**
+ * PeerPairingURIHost is the frozen URI authority for Hydra P2P QR pairing.
+ */
+export const PeerPairingURIHost = "pair";
+/**
+ * PeerPairingURIVersion is the frozen schema version for `hydra://pair?v=1&...`.
+ */
+export const PeerPairingURIVersion = 1;
+/**
+ * MaxPeerPairingURILength caps pairing URI payloads to prevent abuse and QR overflow.
+ */
+export const MaxPeerPairingURILength = 1024;
+/**
+ * MaxPeerPairingAddresses caps the number of candidate endpoints embedded in a pairing URI.
+ */
+export const MaxPeerPairingAddresses = 8;
+/**
+ * MaxPeerPairingNameRunes caps the human-readable machine name length in a pairing URI.
+ */
+export const MaxPeerPairingNameRunes = 128;
+/**
+ * PeerPairingPayload represents the frozen `hydra://pair?v=1&...` QR pairing contract.
+ * Embedding MachinePubKey (`k`) lets mobile clients pin the peer's Ed25519 TLS 1.3
+ * public key from the very first `/peer/pair` HTTPS request (mitigating LAN MITM).
+ */
+export interface PeerPairingPayload {
+  version: number /* int */;
+  code: string;
+  machine_id: string;
+  machine_pubkey: string;
+  name?: string;
+  addresses: string[];
+}
+
+//////////
 // source: peer_types.go
 
 /**

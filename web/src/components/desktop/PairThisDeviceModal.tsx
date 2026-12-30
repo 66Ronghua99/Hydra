@@ -17,6 +17,7 @@ import type {
   TrustedControllerRecord,
 } from "@hydra/protocol";
 import { ConfirmActionModal } from "../ConfirmActionModal.js";
+import { PeerPairingQrCode } from "./PeerPairingQrCode.js";
 import { useTranslation } from "../../i18n/index.js";
 import {
   computeRemainingSeconds,
@@ -437,6 +438,13 @@ export function PairThisDeviceModal({
                           time: formatCountdownSeconds(remainingSeconds),
                         })}
                       </div>
+                      <PeerPairingQrCode
+                        code={activeCode}
+                        machineId={status.machine_id}
+                        machinePubKey={status.machine_pubkey}
+                        name={status.name}
+                        addresses={status.addresses}
+                      />
                       <div className="flex items-center justify-center gap-2 pt-1">
                         <button
                           type="button"

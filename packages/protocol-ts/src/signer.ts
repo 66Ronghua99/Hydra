@@ -11,7 +11,8 @@ import {
   zeroWrappedRecord,
   type WrappedEd25519KeyRecord,
 } from "./ed25519Compat.js";
-import type { SignedWriteEnvelope } from "./types.js";
+import type { SignedWriteEnvelope, WriteSigner } from "./types.js";
+export type { WriteSigner } from "./types.js";
 import {
   VAULT_IDB_NAME,
   clearKeyFromIDB,
@@ -110,16 +111,6 @@ async function verifyNativeKeyMatchesPublicKey(
   crypto.getRandomValues(challenge);
   const sig = await subtle.sign({ name: "Ed25519" }, privateKey, challenge);
   return subtle.verify({ name: "Ed25519" }, pubKey, sig, challenge);
-}
-
-export interface WriteSigner {
-  isUnlocked(): boolean;
-  signWriteEnvelope<P>(
-    machineId: string,
-    action: string,
-    payload: P
-  ): Promise<SignedWriteEnvelope<P>>;
-  lock(clearPersisted?: boolean): Promise<void>;
 }
 
 export interface DesktopSignClient {
