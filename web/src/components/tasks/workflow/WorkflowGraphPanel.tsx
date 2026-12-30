@@ -1,5 +1,5 @@
 import React, { useCallback, useMemo, useState } from "react";
-import type { SessionSummary, TaskGroupSummary, TaskSummary } from "@hydra/protocol";
+import type { BotSummary, SessionSummary, TaskGroupSummary, TaskSummary } from "@hydra/protocol";
 import { WorkflowEdgeLayer } from "./WorkflowEdgeLayer.js";
 import { WorkflowGroupFrameCard } from "./WorkflowGroupFrameCard.js";
 import { WorkflowMiniMap } from "./WorkflowMiniMap.js";
@@ -28,6 +28,7 @@ export interface WorkflowGraphPanelProps {
   machineId: string;
   tasks: TaskSummary[];
   groups: TaskGroupSummary[];
+  bots?: BotSummary[];
   hasActiveFilter: boolean;
   includeProjectBadge?: boolean;
   busyAction?: boolean;
@@ -50,6 +51,7 @@ export function WorkflowGraphPanel({
   machineId,
   tasks,
   groups,
+  bots,
   hasActiveFilter,
   includeProjectBadge = false,
   busyAction = false,
@@ -62,6 +64,16 @@ export function WorkflowGraphPanel({
 }: WorkflowGraphPanelProps) {
   const { t, locale } = useTranslation();
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
+
+  const botKindById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const b of bots ?? []) {
+      if (b.kind) {
+        map.set(b.id, b.kind);
+      }
+    }
+    return map;
+  }, [bots]);
 
   const layout = useMemo(
     () => layoutWorkflowGraph(tasks, groups, { hasActiveFilter }),
@@ -209,11 +221,13 @@ export function WorkflowGraphPanel({
               {layout.nodes.map((node) => {
                 const isHighlighted = Boolean(lineage?.nodeIds.has(node.id));
                 const isDimmed = Boolean(lineage && !isHighlighted);
+                const botId = node.task.assigned_bot_id || node.task.target_bot_id || "";
                 return (
                   <WorkflowNodeCard
                     key={node.id}
                     node={node}
                     machineId={machineId}
+                    botKind={botId ? botKindById.get(botId) : undefined}
                     dimmed={isDimmed}
                     highlighted={isHighlighted}
                     compactFx={compactFx}

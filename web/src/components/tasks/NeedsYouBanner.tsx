@@ -15,6 +15,7 @@ import {
 } from "./tasksUtils.js";
 import { InteractionCard } from "../InteractionCard.js";
 import { buildRuntimeInteractionResolvePayload } from "../TaskDetailDrawer.js";
+import { HumanFormAskCard } from "./HumanFormAskCard.js";
 import { DEFAULT_LOCALE, translate, useTranslation, type Locale } from "../../i18n/index.js";
 
 export interface NeedsYouBannerProps {
@@ -221,28 +222,14 @@ function renderNeedsYouBody({
             if (ask.kind === "runtime_interaction" && ask.interaction) {
               const interaction = ask.interaction;
               return (
-                <div
+                <BannerInteractiveAskCard
                   key={ask.id}
-                  data-testid={`runtime-interaction-banner-ask-${ask.id}`}
-                  className="rounded-lg border border-warning-line bg-surface p-2.5 space-y-2"
+                  ask={ask}
+                  task={task}
+                  locale={locale}
+                  testId={`runtime-interaction-banner-ask-${ask.id}`}
+                  onSelectTask={onSelectTask}
                 >
-                  <button
-                    type="button"
-                    onClick={() => onSelectTask(ask.task_id)}
-                    className="w-full min-w-0 text-left"
-                  >
-                    <div className="flex items-center gap-1.5 text-[11px] text-warning">
-                      <span className="font-mono">{formatTaskAskKind(ask.kind, locale)}</span>
-                      {task?.project_name && (
-                        <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
-                          {task.project_name}
-                        </span>
-                      )}
-                      <span className="text-fg font-medium truncate">
-                        {task?.title || ask.task_id}
-                      </span>
-                    </div>
-                  </button>
                   <InteractionCard
                     interactions={[interaction]}
                     submittingId={busyAction ? interaction.interaction_id : null}
@@ -253,7 +240,26 @@ function renderNeedsYouBody({
                       )
                     }
                   />
-                </div>
+                </BannerInteractiveAskCard>
+              );
+            }
+            if (ask.kind === "human_form") {
+              return (
+                <BannerInteractiveAskCard
+                  key={ask.id}
+                  ask={ask}
+                  task={task}
+                  locale={locale}
+                  testId={`human-form-banner-ask-${ask.id}`}
+                  onSelectTask={onSelectTask}
+                >
+                  <HumanFormAskCard
+                    ask={ask}
+                    busy={busyAction}
+                    compact
+                    onSubmitAction={onSignedAction}
+                  />
+                </BannerInteractiveAskCard>
               );
             }
             const isRemoteFetchAsk =
@@ -508,6 +514,50 @@ function CompactNeedsYouBanner({
       expanded={expanded}
       onToggleExpanded={() => setExpanded((v) => !v)}
     />
+  );
+}
+
+interface BannerInteractiveAskCardProps {
+  ask: TaskAskItem;
+  task: TaskSummary | undefined;
+  locale: Locale;
+  testId: string;
+  onSelectTask: (taskId: string) => void;
+  children: React.ReactNode;
+}
+
+function BannerInteractiveAskCard({
+  ask,
+  task,
+  locale,
+  testId,
+  onSelectTask,
+  children,
+}: BannerInteractiveAskCardProps) {
+  return (
+    <div
+      data-testid={testId}
+      className="rounded-lg border border-warning-line bg-surface p-2.5 space-y-2"
+    >
+      <button
+        type="button"
+        onClick={() => onSelectTask(ask.task_id)}
+        className="w-full min-w-0 text-left"
+      >
+        <div className="flex items-center gap-1.5 text-[11px] text-warning">
+          <span className="font-mono">{formatTaskAskKind(ask.kind, locale)}</span>
+          {task?.project_name && (
+            <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary">
+              {task.project_name}
+            </span>
+          )}
+          <span className="text-fg font-medium truncate">
+            {task?.title || ask.task_id}
+          </span>
+        </div>
+      </button>
+      {children}
+    </div>
   );
 }
 

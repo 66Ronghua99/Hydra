@@ -10,6 +10,7 @@ import {
 } from "@hydra/protocol";
 import { useTranslation } from "../i18n/index.js";
 import { formatTaskGroupStatus } from "./tasks/tasksUtils.js";
+import { TypedFieldsForm, buildTypedFieldsPayload } from "./tasks/TypedFieldsForm.js";
 
 export function filterSelectableTaskGroups(
   taskGroups: ReadonlyArray<TaskGroupSummary> | undefined,
@@ -154,29 +155,10 @@ export function NewTaskModal({
       return;
     }
 
-    const fieldsPayload: Record<string, unknown> = {};
-    if (selectedTypeSpec?.fields) {
-      for (const [k, schema] of Object.entries(selectedTypeSpec.fields)) {
-        const raw = (fieldValues[k] ?? "").trim();
-        if (!raw) continue;
-        if (schema.type === "string[]") {
-          fieldsPayload[k] = raw
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean);
-        } else if (schema.type === "boolean") {
-          fieldsPayload[k] = raw === "true";
-        } else if (schema.type === "number") {
-          const num = Number(raw);
-          if (!Number.isFinite(num)) {
-            setErr(t("tasks.newModal.invalidNumber", { field: k }));
-            return;
-          }
-          fieldsPayload[k] = num;
-        } else {
-          fieldsPayload[k] = raw;
-        }
-      }
+    const fieldsRes = buildTypedFieldsPayload(selectedTypeSpec?.fields, fieldValues, t);
+    if (!fieldsRes.ok) {
+      setErr(fieldsRes.error);
+      return;
     }
 
     const payload = buildCreateTaskPayload({
@@ -184,7 +166,7 @@ export function NewTaskModal({
       title,
       scopeRoot,
       taskGroupId: effectiveTaskGroupId,
-      fields: fieldsPayload,
+      fields: fieldsRes.fields,
       bodyMD,
       narrowWorkspace,
       requireCompleteApproval,
@@ -328,69 +310,14 @@ export function NewTaskModal({
 
           {/* Dynamic typed fields */}
           {selectedTypeSpec?.fields && Object.keys(selectedTypeSpec.fields).length > 0 && (
-            <div className="space-y-2 rounded-xl border border-line-subtle bg-surface-subtle p-3">
-              <div className="text-[10.5px] font-medium uppercase tracking-wider text-fg-muted">
-                {t("tasks.newModal.typedFields")}
-              </div>
-              {Object.entries(selectedTypeSpec.fields).map(([fname, fschema]) => (
-                <label key={fname} className="block space-y-1 text-xs">
-                  <span className="text-fg-secondary font-mono text-[11px]">
-                    {fname}
-                    {fschema.required && <span className="text-warning ml-0.5">*</span>}
-                    {fschema.description && (
-                      <span className="font-sans text-fg-muted ml-1.5">
-                        — {fschema.description}
-                      </span>
-                    )}
-                  </span>
-                  {fschema.type === "enum" && fschema.values ? (
-                    <select
-                      value={fieldValues[fname] ?? String(fschema.default ?? "")}
-                      onChange={(e) =>
-                        setFieldValues((prev) => ({ ...prev, [fname]: e.target.value }))
-                      }
-                      className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg"
-                    >
-                      <option value="">{t("tasks.newModal.defaultOption")}</option>
-                      {fschema.values.map((v) => (
-                        <option key={v} value={v}>
-                          {v}
-                        </option>
-                      ))}
-                    </select>
-                  ) : fschema.type === "boolean" ? (
-                    <select
-                      value={fieldValues[fname] ?? (fschema.default !== undefined ? String(fschema.default) : "")}
-                      onChange={(e) =>
-                        setFieldValues((prev) => ({ ...prev, [fname]: e.target.value }))
-                      }
-                      className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg"
-                    >
-                      <option value="">{t("tasks.newModal.defaultOption")}</option>
-                      <option value="true">true</option>
-                      <option value="false">false</option>
-                    </select>
-                  ) : (
-                    <input
-                      type="text"
-                      required={Boolean(fschema.required && fschema.default === undefined)}
-                      placeholder={
-                        fschema.type === "string[]"
-                          ? t("tasks.newModal.commaSeparatedPlaceholder")
-                          : fschema.default !== undefined
-                          ? String(fschema.default)
-                          : fschema.type
-                      }
-                      value={fieldValues[fname] ?? ""}
-                      onChange={(e) =>
-                        setFieldValues((prev) => ({ ...prev, [fname]: e.target.value }))
-                      }
-                      className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg placeholder:text-fg-faint"
-                    />
-                  )}
-                </label>
-              ))}
-            </div>
+            <TypedFieldsForm
+              fields={selectedTypeSpec.fields}
+              values={fieldValues}
+              heading={t("tasks.newModal.typedFields")}
+              onChange={(fname, next) =>
+                setFieldValues((prev) => ({ ...prev, [fname]: next }))
+              }
+            />
           )}
 
           <label className="block space-y-1 text-xs">

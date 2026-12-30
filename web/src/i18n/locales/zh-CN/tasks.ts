@@ -36,7 +36,26 @@ export const ZH_CN_TASKS = {
   "tasks.askKind.bot_question": "Bot 提问",
   "tasks.askKind.gate_exhausted": "门禁重试耗尽",
   "tasks.askKind.human_finish": "完成确认",
+  "tasks.askKind.human_form": "人工表单",
   "tasks.askKind.approval_complete": "完成审批",
+
+  // Workflow executor kinds
+  "tasks.executorKind.agent": "Agent",
+  "tasks.executorKind.script": "脚本",
+  "tasks.executorKind.human": "人工",
+
+  // Human form ask card
+  "tasks.humanForm.inputsLabel": "上游输入：",
+  "tasks.humanForm.fieldsHeading": "待填写字段",
+  "tasks.humanForm.requiredField": "字段「{{field}}」为必填项。",
+  "tasks.humanForm.submitBranch": "提交 → {{target}}",
+  "tasks.humanForm.submitFinish": "提交并完结",
+
+  // Script output log panel
+  "tasks.detail.scriptOutput": "脚本输出日志",
+  "tasks.detail.scriptExitCode": "退出码 {{code}}",
+  "tasks.detail.scriptDuration": "{{ms}}ms",
+  "tasks.detail.scriptTimedOut": "已超时",
 
   "tasks.eventKind.command": "命令",
   "tasks.eventKind.file": "文件",

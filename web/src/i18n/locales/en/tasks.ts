@@ -34,7 +34,26 @@ export const EN_TASKS = {
   "tasks.askKind.bot_question": "bot_question",
   "tasks.askKind.gate_exhausted": "gate_exhausted",
   "tasks.askKind.human_finish": "human_finish",
+  "tasks.askKind.human_form": "human_form",
   "tasks.askKind.approval_complete": "approval_complete",
+
+  // Workflow executor kinds
+  "tasks.executorKind.agent": "Agent",
+  "tasks.executorKind.script": "Script",
+  "tasks.executorKind.human": "Human",
+
+  // Human form ask card
+  "tasks.humanForm.inputsLabel": "Inputs:",
+  "tasks.humanForm.fieldsHeading": "Form Fields",
+  "tasks.humanForm.requiredField": "Field \"{{field}}\" is required.",
+  "tasks.humanForm.submitBranch": "Submit → {{target}}",
+  "tasks.humanForm.submitFinish": "Submit & Finish",
+
+  // Script output log panel
+  "tasks.detail.scriptOutput": "Script Output",
+  "tasks.detail.scriptExitCode": "exit {{code}}",
+  "tasks.detail.scriptDuration": "{{ms}}ms",
+  "tasks.detail.scriptTimedOut": "timed out",
 
   "tasks.eventKind.command": "command",
   "tasks.eventKind.file": "file",

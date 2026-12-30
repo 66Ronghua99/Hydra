@@ -233,6 +233,7 @@ export function TasksProjectContent({
                 machineId={machineId}
                 tasks={scopedTasks as TaskSummary[]}
                 groups={scopedTaskGroups as TaskGroupSummary[]}
+                bots={scopedBots as BotSummary[]}
                 hasActiveFilter={statusFilter !== "all" || groupFilter !== "all"}
                 busyAction={busyAction}
                 onSelectTask={onSelectTask}

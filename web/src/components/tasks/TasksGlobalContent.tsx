@@ -168,6 +168,7 @@ export function TasksGlobalContent({
               machineId={machineId}
               tasks={scopedTasks as TaskSummary[]}
               groups={scopedTaskGroups as TaskGroupSummary[]}
+              bots={allBots as BotSummary[]}
               hasActiveFilter={statusFilter !== "all"}
               includeProjectBadge
               busyAction={busyAction}

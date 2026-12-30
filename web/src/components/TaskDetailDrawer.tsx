@@ -30,11 +30,13 @@ import {
   formatWaitingReason,
 } from "./tasks/taskDetailHelpers.js";
 import {
+  TaskDetailScriptOutputPanel,
   TaskDetailWaitingCallout,
   TaskGroupBadge,
   renderTaskDetailAuditTimeline,
   renderTaskDetailOpenAsks,
 } from "./tasks/TaskDetailSections.js";
+import { ExecutorKindBadge } from "./tasks/ExecutorKindBadge.js";
 import { useTranslation } from "../i18n/index.js";
 
 export { statusBadgeClass };
@@ -254,10 +256,19 @@ export function TaskDetailDrawer({
                       </strong>
                     </span>
                     {detail.task.assigned_cli && (
-                      <span className="font-mono text-[11px] text-fg-muted">
-                        ({detail.task.assigned_cli})
-                      </span>
+                      <ExecutorKindBadge
+                        assignedCli={detail.task.assigned_cli}
+                        compact
+                        testId="task-detail-executor-badge"
+                      />
                     )}
+                    {detail.task.assigned_cli &&
+                      detail.task.assigned_cli !== "script" &&
+                      detail.task.assigned_cli !== "human" && (
+                        <span className="font-mono text-[11px] text-fg-muted">
+                          ({detail.task.assigned_cli})
+                        </span>
+                      )}
                     {detail.task.branch_name && (
                       <span className="inline-flex items-center gap-1 rounded border border-line-subtle bg-surface px-1.5 py-0.5 font-mono text-[11px] text-info">
                         <GitBranch className="h-3 w-3" />
@@ -336,9 +347,12 @@ export function TaskDetailDrawer({
                   </div>
                 )}
 
-                {detail.task.deliverables && Object.keys(detail.task.deliverables).length > 0 && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {Object.entries(detail.task.deliverables).map(([k, v]) => {
+                {detail.task.deliverables &&
+                  Object.keys(detail.task.deliverables).some((k) => k !== "output_tail") && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {Object.entries(detail.task.deliverables)
+                        .filter(([k]) => k !== "output_tail")
+                        .map(([k, v]) => {
                       let safeHref: string | null = null;
                       try {
                         const parsed = new URL(v.trim());
@@ -401,6 +415,8 @@ export function TaskDetailDrawer({
                     })}
                   </div>
                 )}
+
+                <TaskDetailScriptOutputPanel detail={detail} />
 
                 {detail.fields && Object.keys(detail.fields).length > 0 && (
                   <div className="text-[11px] text-fg-muted space-y-1 pt-1 border-t border-line-subtle">
