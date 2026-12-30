@@ -62,6 +62,54 @@ describe("desktopBootstrap utilities", () => {
     expect(bootstrapDesktopSession).toHaveBeenCalledWith("abc123");
   });
 
+  it("coalesces overlapping StrictMode double-mount bootstrap calls until cookie exchange settles", async () => {
+    const loc = {
+      pathname: "/",
+      search: "?desktop_token=strict_mode_nonce",
+      hash: "",
+    };
+    const replaceState = vi.fn((_state: unknown, _title: string, nextUrl: string) => {
+      const parsed = new URL(nextUrl, "http://127.0.0.1:18443");
+      loc.pathname = parsed.pathname;
+      loc.search = parsed.search;
+      loc.hash = parsed.hash;
+    });
+    vi.stubGlobal("window", {
+      location: loc,
+      history: { state: null, replaceState },
+    });
+
+    let resolveExchange!: (v: { ok: boolean }) => void;
+    const bootstrapDesktopSession = vi.fn(
+      () =>
+        new Promise<{ ok: boolean }>((resolve) => {
+          resolveExchange = resolve;
+        })
+    );
+
+    // Mount #1 starts exchange and scrubs URL synchronously.
+    const first = bootstrapDesktopTokenIfPresent({ bootstrapDesktopSession });
+    expect(loc.search).toBe("");
+    expect(bootstrapDesktopSession).toHaveBeenCalledTimes(1);
+
+    // Mount #2 fires immediately under React 18 StrictMode after URL is already scrubbed.
+    let secondSettled = false;
+    const second = bootstrapDesktopTokenIfPresent({ bootstrapDesktopSession }).then(() => {
+      secondSettled = true;
+    });
+
+    // Yield microtasks: Mount #2 MUST wait for Mount #1's cookie exchange instead of racing ahead.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(secondSettled).toBe(false);
+    expect(bootstrapDesktopSession).toHaveBeenCalledTimes(1);
+
+    resolveExchange({ ok: true });
+    await Promise.all([first, second]);
+    expect(secondSettled).toBe(true);
+    expect(bootstrapDesktopSession).toHaveBeenCalledTimes(1);
+  });
+
   it("identifies desktop_local auth mode strictly", () => {
     expect(isDesktopLocalAuth({ auth_mode: "desktop_local" })).toBe(true);
     expect(isDesktopLocalAuth({ auth_mode: "remote_web" })).toBe(false);

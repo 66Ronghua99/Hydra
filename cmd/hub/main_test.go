@@ -237,6 +237,11 @@ func TestParseServeOptionsDesktopLocalFailClosed(t *testing.T) {
 			wantSub: "--allow-funnel",
 		},
 		{
+			name:    "rejects explicit --secure-cookies=true with --desktop-local",
+			args:    []string{"--desktop-local", "--addr", "127.0.0.1:18443", "--secure-cookies=true", "--desktop-data-dir", dir},
+			wantSub: "--secure-cookies=false",
+		},
+		{
 			name:    "rejects --desktop-data-dir without --desktop-local",
 			args:    []string{"--desktop-data-dir", dir},
 			wantSub: "require --desktop-local",
@@ -246,6 +251,13 @@ func TestParseServeOptionsDesktopLocalFailClosed(t *testing.T) {
 			args:    []string{"--desktop-token-file", filepath.Join(dir, "launch.token")},
 			wantSub: "require --desktop-local",
 		},
+	}
+
+	// Default zero-flag desktop-local cold start succeeds (auto-defaults secure-cookies=false).
+	if opts, err := parseServeOptions([]string{"--desktop-local", "--desktop-data-dir", dir}); err != nil {
+		t.Fatalf("default --desktop-local cold start failed: %v", err)
+	} else if opts.SecureCookies || opts.Addr != "127.0.0.1:8080" || opts.PublicURL != "http://127.0.0.1:8080" {
+		t.Fatalf("unexpected default --desktop-local options: %+v", opts)
 	}
 
 	for _, tc := range cases {

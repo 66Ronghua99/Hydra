@@ -48,6 +48,9 @@ func validateDesktopLocalConfig(
 	if scheme != "http" {
 		return fmt.Errorf("--desktop-local requires http:// --public-url (got %q)", cfg.PublicURL)
 	}
+	if cfg.SecureCookies {
+		return fmt.Errorf("--desktop-local requires --secure-cookies=false over http:// loopback")
+	}
 	if pubU.RawQuery != "" || pubU.Fragment != "" || (pubU.Path != "" && pubU.Path != "/") {
 		return fmt.Errorf("--desktop-local requires clean loopback --public-url origin without path/query/fragment (got %q)", cfg.PublicURL)
 	}
@@ -113,7 +116,7 @@ func isLoopbackHostString(host string) bool {
 		return true
 	}
 	addr, err := netip.ParseAddr(h)
-	if err != nil {
+	if err != nil || addr.Zone() != "" {
 		return false
 	}
 	return addr.Unmap().IsLoopback()

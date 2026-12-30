@@ -93,6 +93,7 @@ export const useAuthVaultStore = create<AuthVaultState>((set, get) => ({
     set((state) => ({
       authMeta,
       vault: state.remoteVault,
+      unlocked: state.remoteVault.isUnlocked(),
     }));
   },
 

@@ -165,6 +165,20 @@ func TestValidateConfigDesktopLocal(t *testing.T) {
 			},
 			wantSub: "path/query/fragment",
 		},
+		{
+			name: "secure-cookies=true rejected in desktop-local mode",
+			cfg: Config{
+				DesktopLocal:  true,
+				SecureCookies: true,
+				Addr:          "127.0.0.1:18080",
+				PublicURL:     "http://127.0.0.1:18080",
+			},
+			wantSub: "--secure-cookies=false",
+		},
+	}
+
+	if isLoopbackHostString("::1%en0") {
+		t.Fatalf("expected IPv6 loopback with zone ID to be rejected by isLoopbackHostString")
 	}
 
 	for _, tc := range invalidCases {

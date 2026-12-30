@@ -7,6 +7,8 @@ export interface ExtractedDesktopToken {
   cleanedUrl: string | null;
 }
 
+let pendingBootstrap: Promise<void> | null = null;
+
 /**
  * Extracts `?desktop_token=...` from a Location-like object and builds the
  * cleaned URL with the one-time token parameter removed.
@@ -34,12 +36,16 @@ export function extractDesktopTokenFromLocation(
 /**
  * If the current URL contains `?desktop_token=...`, strips the parameter from
  * browser history immediately and exchanges the one-time token for a loopback
- * desktop session cookie. Failures are ignored so callers can still probe
- * `/api/auth/me` (e.g., if an existing desktop session cookie is already valid).
+ * desktop session cookie. Concurrent/re-entrant calls (e.g. React 18 StrictMode
+ * double-mount after replaceState clears the URL) await the shared in-flight
+ * promise so callers never race ahead to `client.me()` before the cookie lands.
  */
 export async function bootstrapDesktopTokenIfPresent(
   client: Pick<HydraClient, "bootstrapDesktopSession">
 ): Promise<void> {
+  if (pendingBootstrap) {
+    return pendingBootstrap;
+  }
   if (typeof window === "undefined") {
     return;
   }
@@ -54,10 +60,20 @@ export async function bootstrapDesktopTokenIfPresent(
   if (!token) {
     return;
   }
+  const run = (async () => {
+    try {
+      await client.bootstrapDesktopSession(token);
+    } catch {
+      // Proceed to client.me(); an already-valid desktop cookie still succeeds.
+    }
+  })();
+  pendingBootstrap = run;
   try {
-    await client.bootstrapDesktopSession(token);
-  } catch {
-    // Proceed to client.me(); an already-valid desktop cookie still succeeds.
+    await run;
+  } finally {
+    if (pendingBootstrap === run) {
+      pendingBootstrap = null;
+    }
   }
 }
 

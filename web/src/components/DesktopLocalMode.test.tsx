@@ -68,13 +68,14 @@ describe("desktop_local vs remote_web bootstrap & UI isolation", () => {
     expect(useAuthVaultStore.getState().showUnlock).toBe(false);
     expect(useAuthVaultStore.getState().unlocked).toBe(true);
 
-    // Switching back to remote_web restores VaultKeyManager and allows unlock modal.
+    // Switching back to remote_web restores VaultKeyManager, syncs unlocked to remoteVault, and allows unlock modal.
     useAuthVaultStore.getState().setAuthMeta({
       auth_mode: "remote_web",
       vault_salt: "c2FsdA==",
       owner_pubkey: "remoteOwnerPubKey==",
     });
     expect(useAuthVaultStore.getState().vault).toBeInstanceOf(VaultKeyManager);
+    expect(useAuthVaultStore.getState().unlocked).toBe(false);
     useAuthVaultStore.getState().setShowUnlock(true);
     expect(useAuthVaultStore.getState().showUnlock).toBe(true);
   });

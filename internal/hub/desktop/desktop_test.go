@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/66Ronghua99/Hydra/internal/crypto"
 	"github.com/66Ronghua99/Hydra/internal/hub/auth"
@@ -97,6 +98,49 @@ func TestLoadOrCreateIdentityPersistenceAndGuards(t *testing.T) {
 	}
 	if _, err := LoadOrCreateIdentity(corruptDir); err == nil {
 		t.Fatalf("expected mismatched public_key to fail closed")
+	}
+
+	// Reject empty public_key fail-closed.
+	parsed.PublicKey = ""
+	missingPub, _ := json.Marshal(parsed)
+	if err := os.WriteFile(filepath.Join(corruptDir, ControllerKeyFileName), missingPub, 0o600); err != nil {
+		t.Fatalf("write empty pubkey: %v", err)
+	}
+	if _, err := LoadOrCreateIdentity(corruptDir); err == nil {
+		t.Fatalf("expected empty public_key to fail closed")
+	}
+
+	// Rune-safe truncation preserves valid UTF-8 on long multi-byte hostnames.
+	longUTF8 := strings.Repeat("龙", 60) // 180 bytes (> maxControllerNameLen=128)
+	trunc := normalizeControllerName(longUTF8)
+	if len(trunc) > maxControllerNameLen || !utf8.ValidString(trunc) || trunc == "" {
+		t.Fatalf("invalid UTF-8 truncation: len=%d valid=%v val=%q", len(trunc), utf8.ValidString(trunc), trunc)
+	}
+
+	// Concurrent cold start in an empty directory converges on a single persistent identity.
+	raceDir := t.TempDir()
+	const goroutines = 8
+	ids := make([]*Identity, goroutines)
+	errs := make([]error, goroutines)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			ids[idx], errs[idx] = LoadOrCreateIdentity(raceDir)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i := 0; i < goroutines; i++ {
+		if errs[i] != nil {
+			t.Fatalf("concurrent LoadOrCreateIdentity[%d] failed: %v", i, errs[i])
+		}
+		if ids[i].ControllerID != ids[0].ControllerID || ids[i].PublicKeyB64 != ids[0].PublicKeyB64 {
+			t.Fatalf("concurrent LoadOrCreateIdentity diverged: [%d]=%s vs [0]=%s", i, ids[i].ControllerID, ids[0].ControllerID)
+		}
 	}
 }
 
@@ -196,8 +240,34 @@ func TestDesktopBootstrapGetSingleUseAndCookieRefresh(t *testing.T) {
 		t.Fatalf("wrong token expected 401, got %d", badRec.Code)
 	}
 
-	// 2. Valid token sets HttpOnly SameSite=Lax Path=/ cookie and redirects 302 -> /.
+	// 1b. Cross-site / same-site / duplicate Sec-Fetch-Site rejected with 403 before consuming token.
+	for _, tc := range []struct {
+		name string
+		vals []string
+	}{
+		{name: "cross-site", vals: []string{"cross-site"}},
+		{name: "same-site", vals: []string{"same-site"}},
+		{name: "duplicate", vals: []string{"none", "same-origin"}},
+	} {
+		req := httptest.NewRequest(http.MethodGet, h.publicURL+"/api/desktop/bootstrap?token="+h.token, nil)
+		for _, v := range tc.vals {
+			req.Header.Add("Sec-Fetch-Site", v)
+		}
+		rec := httptest.NewRecorder()
+		h.mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("GET bootstrap Sec-Fetch-Site %s expected 403, got %d", tc.name, rec.Code)
+		}
+	}
+
+	// 1c. NewHandler rejects empty publicURL fail-closed.
+	if _, err := NewHandler(h.identity, &BootstrapManager{}, auth.NewService(nil, false, nil), "   "); err == nil {
+		t.Fatalf("expected NewHandler to reject empty publicURL")
+	}
+
+	// 2. Valid token with Sec-Fetch-Site: none sets HttpOnly SameSite=Lax Path=/ cookie and redirects 302 -> /.
 	okReq := httptest.NewRequest(http.MethodGet, h.publicURL+"/api/desktop/bootstrap?token="+h.token, nil)
+	okReq.Header.Set("Sec-Fetch-Site", "none")
 	okRec := httptest.NewRecorder()
 	h.mux.ServeHTTP(okRec, okReq)
 	if okRec.Code != http.StatusFound || okRec.Header().Get("Location") != "/" {

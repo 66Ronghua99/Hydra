@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/fssec"
+	"github.com/66Ronghua99/Hydra/internal/hub/security"
 )
 
 const (
@@ -132,11 +133,15 @@ func NewHandler(identity *Identity, bootstrap *BootstrapManager, auth SessionAut
 	if auth == nil {
 		return nil, fmt.Errorf("desktop session auth is required")
 	}
+	trimmedPubURL := strings.TrimSpace(publicURL)
+	if trimmedPubURL == "" {
+		return nil, fmt.Errorf("desktop publicURL is required")
+	}
 	return &Handler{
 		identity:  identity,
 		bootstrap: bootstrap,
 		auth:      auth,
-		publicURL: strings.TrimSpace(publicURL),
+		publicURL: trimmedPubURL,
 		now:       time.Now,
 	}, nil
 }
@@ -152,6 +157,18 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 func (h *Handler) handleBootstrapGet(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+
+	rawSecSite, siteOK := security.SingleHeaderValue(r.Header, "Sec-Fetch-Site")
+	if !siteOK {
+		writeDesktopError(w, http.StatusForbidden, "duplicate Sec-Fetch-Site header")
+		return
+	}
+	switch strings.ToLower(rawSecSite) {
+	case "", "none", "same-origin":
+	default:
+		writeDesktopError(w, http.StatusForbidden, "cross-site bootstrap request blocked")
+		return
+	}
 
 	// Preserve existing valid desktop session across page reloads/redirects.
 	if _, ok := h.auth.ValidateRequest(r); ok {

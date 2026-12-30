@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/66Ronghua99/Hydra/internal/crypto"
 	"github.com/66Ronghua99/Hydra/internal/fssec"
@@ -62,20 +63,9 @@ func LoadOrCreateIdentity(dataDir string) (*Identity, error) {
 	}
 
 	keyPath := filepath.Join(trimmedDir, ControllerKeyFileName)
-	info, err := os.Lstat(keyPath)
-	if err == nil {
-		if fssec.IsReparseOrSymlink(info) {
-			return nil, fmt.Errorf("refusing to load symlink or reparse point %q", keyPath)
-		}
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("controller key path %q is not a regular file", keyPath)
-		}
-		if restrictErr := fssec.RestrictFile(keyPath); restrictErr != nil {
-			return nil, fmt.Errorf("restrict controller key file: %w", restrictErr)
-		}
-		return loadIdentityFile(keyPath)
-	}
-	if !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(keyPath); err == nil {
+		return loadVerifiedExistingIdentity(keyPath)
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("stat controller key file: %w", err)
 	}
 
@@ -87,6 +77,7 @@ func loadIdentityFile(keyPath string) (*Identity, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read controller key: %w", err)
 	}
+	defer clear(raw)
 	var persisted persistedControllerKey
 	if err := json.Unmarshal(raw, &persisted); err != nil {
 		return nil, fmt.Errorf("decode controller key: %w", err)
@@ -97,6 +88,10 @@ func loadIdentityFile(keyPath string) (*Identity, error) {
 	controllerID := strings.TrimSpace(persisted.ControllerID)
 	if controllerID == "" {
 		return nil, fmt.Errorf("controller key missing controller_id")
+	}
+	persistedPub := strings.TrimSpace(persisted.PublicKey)
+	if persistedPub == "" {
+		return nil, fmt.Errorf("controller key missing public_key")
 	}
 	seed, err := base64.StdEncoding.Strict().DecodeString(strings.TrimSpace(persisted.PrivateKeySeed))
 	if err != nil {
@@ -110,7 +105,7 @@ func loadIdentityFile(keyPath string) (*Identity, error) {
 	priv := ed25519.NewKeyFromSeed(seed)
 	pub := priv.Public().(ed25519.PublicKey)
 	pubB64 := crypto.EncodePublicKey(pub)
-	if persistedPub := strings.TrimSpace(persisted.PublicKey); persistedPub != "" && persistedPub != pubB64 {
+	if persistedPub != pubB64 {
 		return nil, fmt.Errorf("controller key public_key does not match private seed")
 	}
 
@@ -151,8 +146,26 @@ func createIdentityFile(keyPath string) (*Identity, error) {
 	raw = append(raw, '\n')
 	defer clear(raw)
 
-	if err := fssec.WriteFileAtomic(keyPath, raw, 0o600); err != nil {
-		return nil, fmt.Errorf("write controller key: %w", err)
+	// Stage the fully synced 0600 file in the same directory and atomically
+	// link it into keyPath without overwriting an existing file so concurrent
+	// cold starts never clobber each other or expose partially written bytes.
+	tmpPath := filepath.Join(filepath.Dir(keyPath), ".controller.key.tmp."+uuid.NewString())
+	if err := fssec.WriteFileAtomic(tmpPath, raw, 0o600); err != nil {
+		return nil, fmt.Errorf("write temporary controller key: %w", err)
+	}
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	if linkErr := os.Link(tmpPath, keyPath); linkErr != nil {
+		if errors.Is(linkErr, os.ErrExist) {
+			return loadVerifiedExistingIdentity(keyPath)
+		}
+		// Fallback for filesystems without hard-link support: exclusive O_CREATE|O_EXCL.
+		if exclErr := writeFileExclusive(keyPath, raw); exclErr != nil {
+			if errors.Is(exclErr, os.ErrExist) {
+				return loadVerifiedExistingIdentity(keyPath)
+			}
+			return nil, fmt.Errorf("write controller key: %w", exclErr)
+		}
 	}
 	return &Identity{
 		ControllerID:   controllerID,
@@ -161,6 +174,45 @@ func createIdentityFile(keyPath string) (*Identity, error) {
 		PublicKeyB64:   pubB64,
 		PrivateKey:     priv,
 	}, nil
+}
+
+func loadVerifiedExistingIdentity(keyPath string) (*Identity, error) {
+	info, err := os.Lstat(keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("stat existing controller key: %w", err)
+	}
+	if fssec.IsReparseOrSymlink(info) {
+		return nil, fmt.Errorf("refusing to load symlink or reparse point %q", keyPath)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("controller key path %q is not a regular file", keyPath)
+	}
+	if err := fssec.RestrictFile(keyPath); err != nil {
+		return nil, fmt.Errorf("restrict existing controller key: %w", err)
+	}
+	return loadIdentityFile(keyPath)
+}
+
+func writeFileExclusive(keyPath string, raw []byte) error {
+	f, err := os.OpenFile(keyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(keyPath)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(keyPath)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(keyPath)
+		return err
+	}
+	return fssec.RestrictFile(keyPath)
 }
 
 func normalizeControllerName(raw string) string {
@@ -173,8 +225,27 @@ func normalizeControllerName(raw string) string {
 	if name == "" {
 		name = defaultControllerName
 	}
-	if len(name) > maxControllerNameLen {
-		name = name[:maxControllerNameLen]
+	return truncateUTF8(name, maxControllerNameLen)
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
 	}
-	return name
+	cut := 0
+	for i := range s {
+		if i > maxBytes {
+			break
+		}
+		cut = i
+	}
+	if cut == 0 {
+		for _, r := range s {
+			if utf8.RuneLen(r) <= maxBytes {
+				cut = utf8.RuneLen(r)
+			}
+			break
+		}
+	}
+	return s[:cut]
 }
