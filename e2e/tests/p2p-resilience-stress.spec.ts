@@ -1,7 +1,13 @@
 import path from "node:path";
 import { test as base, expect, type Page } from "@playwright/test";
 import { ensureQABinariesDir, startDesktopLocalHub } from "../src/desktop-hub.js";
-import { createAgySession, sendChatTurn, setMachineMode, waitForTurnIdle } from "../src/fixtures.js";
+import {
+  createAgySession,
+  isBenignWebKitResizeObserverError,
+  sendChatTurn,
+  setMachineMode,
+  waitForTurnIdle,
+} from "../src/fixtures.js";
 import {
   runHydraPairCLI,
   startStandalonePeerNode,
@@ -27,13 +33,10 @@ function attachStrictErrorGuards(
   const allowHttp = opts?.allowHttp ?? [];
 
   page.on("pageerror", (err) => {
-    const msg = err.message || String(err);
-    if (
-      /ResizeObserver loop (completed with undelivered notifications|limit exceeded)/i.test(msg)
-    ) {
+    if (isBenignWebKitResizeObserverError(err)) {
       return;
     }
-    pageErrors.push(msg);
+    pageErrors.push(err.message || String(err));
   });
   page.on("console", (msg) => {
     if (msg.type() !== "error") return;
@@ -383,7 +386,7 @@ test.describe("P2P Chaos Resilience, Multi-Node Concurrency Stress & Security Bo
     const errors = attachStrictErrorGuards(page, {
       allowConsole: [
         /status of 400.*\/api\/peers\/pair/i,
-        /status of 403|ERR_READ_ONLY|read[- ]?only/i,
+        /status of 403|ERR_MACHINE_READONLY|read[- ]?only/i,
       ],
     });
 
@@ -432,17 +435,18 @@ test.describe("P2P Chaos Resilience, Multi-Node Concurrency Stress & Security Bo
         /Incorrect 6-digit pairing code/i,
       );
 
-      // (c) Mint a second code (invalidating/superseding firstCode) and try stale firstCode -> rejected!
+      // (c) Mint a second code (invalidating/superseding firstCode) and unconditionally assert stale firstCode is rejected.
       let freshCode = runHydraPairCLI(binDir, nodeB);
       if (freshCode === firstCode) {
         freshCode = runHydraPairCLI(binDir, nodeB);
       }
-      if (freshCode !== firstCode) {
-        await page.getByTestId("pairing-code-input").fill(firstCode);
-        await page.getByTestId("pair-submit-btn").click();
-        await expect(page.getByTestId("pair-error-alert")).toBeVisible();
-        await expect(page.getByTestId("add-device-modal")).toBeVisible();
-      }
+      expect(freshCode, "re-minted 6-digit pairing code must differ from firstCode").not.toBe(
+        firstCode,
+      );
+      await page.getByTestId("pairing-code-input").fill(firstCode);
+      await page.getByTestId("pair-submit-btn").click();
+      await expect(page.getByTestId("pair-error-alert")).toBeVisible();
+      await expect(page.getByTestId("add-device-modal")).toBeVisible();
 
       // (d) Valid fresh 6-digit code succeeds cleanly!
       await page.getByTestId("pairing-code-input").fill(freshCode);
@@ -466,37 +470,113 @@ test.describe("P2P Chaos Resilience, Multi-Node Concurrency Stress & Security Bo
       await sessionTab.click();
       await expect(visibleTimeline.getByText(`FAKE_ACP_REPLY: ${seedPrompt}`)).toBeVisible();
 
-      // Write RPCs must be blocked while in Read-Only mode (composer disabled OR explicit rejection).
+      // (a) UI guard: composer stays editable (for local slash commands), while submit button MUST be disabled.
       const blockedPrompt = "SEC_RO_MUST_NOT_EXECUTE";
       const composer = page.locator("textarea:visible").last();
-      const sendBtn = page
-        .locator('button[aria-label*="Send"]:visible, button[aria-label*="Queue"]:visible')
-        .last();
-      if (await composer.isEnabled().catch(() => false)) {
-        await composer.fill(blockedPrompt);
-        if (await sendBtn.isEnabled().catch(() => false)) {
-          await sendBtn.click();
-          await expect(page.getByText(/read[- ]?only|ERR_READ_ONLY/i).first()).toBeVisible();
-        }
-      } else {
-        await expect(composer).toBeDisabled();
-      }
+      const sendBtn = page.getByTestId("composer-submit-button");
+      await expect(composer).toBeVisible();
+      await expect(composer).toBeEnabled();
+      await composer.fill(blockedPrompt);
+      await expect(sendBtn).toBeDisabled();
+
+      // (b) Direct backend ControlGuard verification: a real Ed25519-signed send_prompt write RPC
+      //     dispatched through the desktop gateway MUST be rejected by remote agent-server with ERR_MACHINE_READONLY.
+      const directWriteResult = await page.evaluate(
+        async ({ machineId, text }) => {
+          type RPCErrorPayload = { code?: string; message?: string } | null;
+          const listResp = await fetch(
+            `/api/machines/${encodeURIComponent(machineId)}/rpc`,
+            {
+              method: "POST",
+              credentials: "include",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "list_sessions_summary", payload: {} }),
+            },
+          );
+          const listData = (await listResp.json()) as {
+            error?: { code?: string; message?: string };
+            payload?: { mode?: string; sessions?: Array<{ session_id?: string }> };
+          };
+          const sessionId = listData.payload?.sessions?.[0]?.session_id ?? "";
+          if (!listResp.ok || listData.error || !sessionId || listData.payload?.mode !== "readonly") {
+            return {
+              stage: "list_sessions_summary" as const,
+              status: listResp.status,
+              error: (listData.error ?? null) as RPCErrorPayload,
+              detail: `mode=${listData.payload?.mode ?? "none"} sessionId=${sessionId || "missing"}`,
+            };
+          }
+
+          const signResp = await fetch("/api/desktop/sign", {
+            method: "POST",
+            credentials: "include",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              machine_id: machineId,
+              action: "send_prompt",
+              payload: { session_id: sessionId, text },
+            }),
+          });
+          const signData = (await signResp.json()) as {
+            envelope?: Record<string, unknown>;
+            error?: string;
+          };
+          if (!signResp.ok || !signData.envelope) {
+            return {
+              stage: "desktop_sign" as const,
+              status: signResp.status,
+              error: null as RPCErrorPayload,
+              detail: signData.error ?? "missing envelope",
+            };
+          }
+
+          const rpcResp = await fetch(
+            `/api/machines/${encodeURIComponent(machineId)}/rpc`,
+            {
+              method: "POST",
+              credentials: "include",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                action: "send_prompt",
+                payload: signData.envelope,
+              }),
+            },
+          );
+          const rpcData = (await rpcResp.json()) as {
+            error?: { code?: string; message?: string };
+          };
+          return {
+            stage: "send_prompt" as const,
+            status: rpcResp.status,
+            error: (rpcData.error ?? null) as RPCErrorPayload,
+            detail: "",
+          };
+        },
+        { machineId: nodeB.machineId, text: blockedPrompt },
+      );
+      expect(
+        directWriteResult.stage,
+        `unexpected stage failure: ${JSON.stringify(directWriteResult)}`,
+      ).toBe("send_prompt");
+      expect(directWriteResult.error?.code).toBe("ERR_MACHINE_READONLY");
+      expect(directWriteResult.error?.message).toMatch(/read[- ]?only/i);
       await expect(visibleTimeline.getByText(`FAKE_ACP_REPLY: ${blockedPrompt}`)).toHaveCount(0);
 
-      // New Session must also be disabled or fail closed with read-only alert.
+      // (c) Deterministic New Session flow: modal opens and submitting a signed create_session RPC
+      //     fails closed with remote ControlGuard's ERR_MACHINE_READONLY alert.
       const newSessionBtn = page.getByRole("button", { name: "New Session" });
-      if ((await newSessionBtn.isVisible().catch(() => false)) && (await newSessionBtn.isEnabled())) {
-        await newSessionBtn.click();
-        const dialog = page.getByRole("dialog", { name: "New Session" });
-        if (await dialog.isVisible().catch(() => false)) {
-          await dialog.getByLabel("CLI Agent").selectOption("agy");
-          await dialog.locator("#hydra-project-path-input").fill(nodeB.projectDir);
-          await dialog.locator("textarea").fill("SEC_RO_BLOCKED_NEW_SESSION");
-          await dialog.getByRole("button", { name: "Create Session" }).click();
-          await expect(dialog.getByRole("alert")).toContainText(/read[- ]?only|ERR_READ_ONLY/i);
-          await dialog.getByRole("button", { name: "Close" }).click();
-        }
-      }
+      await expect(newSessionBtn).toBeVisible();
+      await expect(newSessionBtn).toBeEnabled();
+      await newSessionBtn.click();
+      const dialog = page.getByRole("dialog", { name: "New Session" });
+      await expect(dialog).toBeVisible();
+      await dialog.getByLabel("CLI Agent").selectOption("agy");
+      await dialog.locator("#hydra-project-path-input").fill(nodeB.projectDir);
+      await dialog.locator("textarea").fill("SEC_RO_BLOCKED_NEW_SESSION");
+      await dialog.getByRole("button", { name: "Create Session" }).click();
+      await expect(dialog.getByRole("alert")).toContainText(/ERR_MACHINE_READONLY/i);
+      await dialog.getByRole("button", { name: "Close" }).click();
+      await expect(dialog).toHaveCount(0);
 
       // 3. Switching back to Control mode immediately restores signed writes.
       await setMachineMode(page, "control");

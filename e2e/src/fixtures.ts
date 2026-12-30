@@ -10,6 +10,13 @@ import {
 } from "./qa-env.js";
 import { generateTOTP } from "./totp.js";
 
+export function isBenignWebKitResizeObserverError(err: Error): boolean {
+  const message = (err.message || "").trim();
+  return /^ResizeObserver loop (completed with undelivered notifications|limit exceeded)\.?$/i.test(
+    message,
+  );
+}
+
 export interface ErrorGuard {
   allowConsoleError(pattern: RegExp): void;
   allowHttpError(pattern: RegExp): void;
@@ -78,14 +85,10 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
         consoleErrors.push(url ? `${text} (${url})` : text);
       };
       const onPageError = (err: Error) => {
-        const msg = err.stack || err.message || String(err);
-        // Benign W3C ResizeObserver spec notification emitted by WebKit when a virtualized
-        // list's ResizeObserver triggers a same-frame layout recalculation.
-        if (
-          /ResizeObserver loop (completed with undelivered notifications|limit exceeded)/i.test(msg)
-        ) {
+        if (isBenignWebKitResizeObserverError(err)) {
           return;
         }
+        const msg = err.stack || err.message || String(err);
         pageErrors.push(msg);
       };
       const onResponse = (resp: { status(): number; url(): string }) => {

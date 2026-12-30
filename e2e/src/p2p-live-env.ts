@@ -7,7 +7,30 @@ import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
 import { findFreeLoopbackPort } from "./desktop-hub.js";
-import { buildSanitizedQAEnv, killProcessGroup, REPO_ROOT } from "./qa-env.js";
+import { buildSanitizedQAEnv, isPidAlive, killProcessGroup, REPO_ROOT } from "./qa-env.js";
+
+async function hardKillProcessGroup(pid: number, timeoutMs = 5_000): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 1) return;
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already exited.
+    }
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  if (isPidAlive(pid)) {
+    throw new Error(`Peer node process ${pid} still alive after SIGKILL`);
+  }
+}
 
 /** Allocates a free ephemeral UDP port on 127.0.0.1 for isolated sandbox mDNS tests. */
 export async function findFreeLoopbackUDPPort(): Promise<number> {
@@ -220,6 +243,8 @@ export async function startStandalonePeerNode(
     HYDRA_OMP_SESSIONS_DIR: emptyDir,
     HYDRA_KIMI_DIR: emptyDir,
   });
+  let activePid: number | null = null;
+
   const spawnNodeProcess = (): ChildProcess => {
     const fd = fs.openSync(logPath, "a");
     const child = spawn(
@@ -241,15 +266,40 @@ export async function startStandalonePeerNode(
       },
     );
     fs.closeSync(fd);
+    const childPid = child.pid ?? null;
+    activePid = childPid;
+    child.once("exit", () => {
+      if (activePid === childPid) {
+        activePid = null;
+      }
+    });
     return child;
   };
 
   let currentProc = spawnNodeProcess();
 
-  const killCurrentOnly = async () => {
-    if (currentProc.pid) {
-      await killProcessGroup(currentProc.pid);
+  const takeActivePid = (): number | null => {
+    const pid = activePid;
+    activePid = null;
+    return pid !== null && Number.isInteger(pid) && pid > 1 ? pid : null;
+  };
+
+  const terminateCurrent = async (mode: "graceful" | "hard"): Promise<void> => {
+    const pid = takeActivePid();
+    if (pid !== null) {
+      if (mode === "hard") {
+        await hardKillProcessGroup(pid);
+      } else {
+        await killProcessGroup(pid);
+      }
     }
+    if (fs.existsSync(adminEndpointPath)) {
+      fs.rmSync(adminEndpointPath, { force: true });
+    }
+  };
+
+  const stop = async () => {
+    await terminateCurrent("graceful");
     try {
       spawnSync(agentServerBin, ["runtime", "kill-all", "--config-dir", configDir], {
         cwd: REPO_ROOT,
@@ -260,13 +310,6 @@ export async function startStandalonePeerNode(
     } catch {
       // Best-effort cleanup of any detached runtime broker.
     }
-    if (fs.existsSync(adminEndpointPath)) {
-      fs.rmSync(adminEndpointPath, { force: true });
-    }
-  };
-
-  const stop = async () => {
-    await killCurrentOnly();
     fs.rmSync(rootDir, { recursive: true, force: true });
   };
 
@@ -286,10 +329,10 @@ export async function startStandalonePeerNode(
       logPath,
       proc: currentProc,
       crash: async () => {
-        await killCurrentOnly();
+        await terminateCurrent("hard");
       },
       restart: async () => {
-        await killCurrentOnly();
+        await terminateCurrent("graceful");
         currentProc = spawnNodeProcess();
         handle.proc = currentProc;
         await waitForPeerNodeReady(peerPort, adminEndpointPath);
