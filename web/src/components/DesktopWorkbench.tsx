@@ -67,6 +67,7 @@ interface Props {
   onDismissError?: (s: SessionSummary) => Promise<string | null> | void;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
   onOpenAddMachine: () => void;
+  onRemovePeer?: (machineId: string) => Promise<void> | void;
   onOpenSettings?: (section?: SettingsSection) => void;
   skillsNeedsUpdate?: boolean;
   releaseUpdateAvailable?: boolean;
@@ -122,6 +123,7 @@ export function DesktopWorkbench({
   onDismissError,
   onToggleMode,
   onOpenAddMachine,
+  onRemovePeer,
   onOpenSettings,
   skillsNeedsUpdate = false,
   releaseUpdateAvailable: releaseUpdateAvailableProp,
@@ -470,6 +472,7 @@ export function DesktopWorkbench({
         onSelectMachine={onSelectMachine}
         onToggleMode={onToggleMode}
         onOpenAddMachine={onOpenAddMachine}
+        onRemovePeer={onRemovePeer}
         onOpenSettings={onOpenSettings ? handleOpenSettingsDefault : undefined}
         skillsNeedsUpdate={skillsNeedsUpdate}
         releaseUpdateAvailable={releaseUpdateAvailable}

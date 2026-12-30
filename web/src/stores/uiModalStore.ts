@@ -29,6 +29,8 @@ export interface UiModalState {
   newSessionDefaults: NewSessionDefaults | null;
   createdSessionForDesktop: SessionSummary | null;
   enrollModal: EnrollModalState | null;
+  addDeviceModalOpen: boolean;
+  pairThisDeviceModalOpen: boolean;
   bannerErr: string;
   guideOpen: boolean;
   guideDismissedInSession: boolean;
@@ -41,6 +43,8 @@ export interface UiModalState {
   setNewSessionDefaults: (defaults: NewSessionDefaults | null) => void;
   setCreatedSessionForDesktop: (session: SessionSummary | null) => void;
   setEnrollModal: (enroll: EnrollModalState | null) => void;
+  setAddDeviceModalOpen: (open: boolean) => void;
+  setPairThisDeviceModalOpen: (open: boolean) => void;
   setBannerErr: (err: string) => void;
   setGuideOpen: (open: boolean) => void;
   setGuideDismissedInSession: (dismissed: boolean) => void;
@@ -61,6 +65,8 @@ export const useUiModalStore = create<UiModalState>((set) => ({
   newSessionDefaults: null,
   createdSessionForDesktop: null,
   enrollModal: null,
+  addDeviceModalOpen: false,
+  pairThisDeviceModalOpen: false,
   bannerErr: "",
   guideOpen: false,
   guideDismissedInSession: false,
@@ -78,6 +84,8 @@ export const useUiModalStore = create<UiModalState>((set) => ({
   setNewSessionDefaults: (newSessionDefaults) => set({ newSessionDefaults }),
   setCreatedSessionForDesktop: (createdSessionForDesktop) => set({ createdSessionForDesktop }),
   setEnrollModal: (enrollModal) => set({ enrollModal }),
+  setAddDeviceModalOpen: (addDeviceModalOpen) => set({ addDeviceModalOpen }),
+  setPairThisDeviceModalOpen: (pairThisDeviceModalOpen) => set({ pairThisDeviceModalOpen }),
   setBannerErr: (bannerErr) => set({ bannerErr }),
   setGuideOpen: (guideOpen) => set({ guideOpen }),
   setGuideDismissedInSession: (guideDismissedInSession) => set({ guideDismissedInSession }),
@@ -131,6 +139,8 @@ export const useUiModalStore = create<UiModalState>((set) => ({
       settingsModalSection: null,
       settingsModalExplicit: false,
       enrollModal: null,
+      addDeviceModalOpen: false,
+      pairThisDeviceModalOpen: false,
       newSessionDefaults: null,
       createdSessionForDesktop: null,
       pendingWorkroomTarget: null,

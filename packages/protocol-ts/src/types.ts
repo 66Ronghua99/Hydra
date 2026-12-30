@@ -72,7 +72,94 @@ export interface RPCError {
 
 export interface MachineInfo extends Gen.MachineInfo {
   tmux_available?: boolean;
+  is_local?: boolean;
+  addresses?: string[];
+  active_address?: string;
+  peer_port?: number;
 }
+
+export type PeerDiscoverySource = "tailscale" | "lan" | "manual";
+
+export type PeerAPIErrorCode =
+  | "ERR_INVALID_ADDRESS"
+  | "ERR_NOT_DISCOVERABLE"
+  | "ERR_PEER_UNREACHABLE"
+  | "ERR_INVALID_CODE"
+  | "ERR_CODE_EXPIRED"
+  | "ERR_PAIRING_LOCKED"
+  | "ERR_RATE_LIMITED"
+  | "ERR_CANNOT_REMOVE_LOCAL";
+
+export interface DiscoveredPeer {
+  machine_id: string;
+  name: string;
+  os: string;
+  arch?: string;
+  version?: string;
+  machine_pubkey: string;
+  addresses: string[];
+  sources: PeerDiscoverySource[];
+  pairable: boolean;
+  already_paired: boolean;
+  is_self: boolean;
+}
+
+export interface DiscoverPeersResponse {
+  peers: DiscoveredPeer[];
+  tailscale_available: boolean;
+  lan_available: boolean;
+  scanned_at: number;
+}
+
+export interface ProbePeerResponse {
+  peer: DiscoveredPeer;
+}
+
+export interface KnownPeerRecord {
+  machine_id: string;
+  name: string;
+  machine_pubkey: string;
+  os: string;
+  arch?: string;
+  version?: string;
+  addresses: string[];
+  paired_at: number;
+  is_local: boolean;
+  online?: boolean;
+  active_address?: string;
+}
+
+export interface PairPeerRequest {
+  address: string;
+  addresses?: string[];
+  code: string;
+}
+
+export interface PairPeerResponse {
+  peer: KnownPeerRecord;
+}
+
+export interface ListPeersResponse {
+  peers: KnownPeerRecord[];
+}
+
+export interface LocalPeerStatusResponse {
+  available: boolean;
+  machine_id: string;
+  name: string;
+  peer_listen: string;
+  discoverable: boolean;
+  addresses: string[];
+  pairing: Gen.PairingCodeState;
+  controllers: Gen.TrustedControllerRecord[];
+}
+
+export interface RevokeLocalControllerResponse {
+  ok: boolean;
+  disconnected: number;
+}
+
+export const EventPeersUpdated = "peers.updated" as const;
 
 export type AuthMode = "remote_web" | "desktop_local";
 

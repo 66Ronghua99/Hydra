@@ -22,6 +22,7 @@ import {
   type CancelCLILoginResponse,
   type DeleteCLIAccountRequest,
   type DeleteCLIAccountResponse,
+  type DiscoverPeersResponse,
   type DismissErrorPayload,
   type DismissErrorResponse,
   type ErrorCode,
@@ -41,12 +42,19 @@ import {
   type GetCLILoginStatusResponse,
   type ListCLIAccountsRequest,
   type ListCLIAccountsResponse,
+  type ListPeersResponse,
+  type LocalPeerStatusResponse,
   type MachineInfo,
   type MediaStreamTicketResult,
   type NetworkAccelConfigView,
+  type PairPeerRequest,
+  type PairPeerResponse,
+  type PairingCodeState,
+  type ProbePeerResponse,
   type RawMediaFileResult,
   type RefreshCLIAccountRequest,
   type RefreshCLIAccountResponse,
+  type RevokeLocalControllerResponse,
   type SessionSummary,
   type SetHubNetworkConfigPayload,
   type SetMachineNetworkConfigPayload,
@@ -159,23 +167,45 @@ function mapStatusToErrorCode(status: number): ErrorCode {
   }
 }
 
-async function extractErrorText(resp: Response): Promise<string> {
+export class HydraAPIError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly rawError: string;
+
+  constructor(message: string, status: number, code?: string, rawError?: string) {
+    super(message);
+    this.name = "HydraAPIError";
+    this.status = status;
+    this.code = code;
+    this.rawError = rawError ?? message;
+  }
+}
+
+async function parseResponseError(resp: Response): Promise<HydraAPIError> {
   const text = await resp.text();
   try {
     const parsed = JSON.parse(text) as { code?: unknown; error?: unknown };
     const errText = typeof parsed.error === "string" ? parsed.error.trim() : "";
     const codeText = typeof parsed.code === "string" ? parsed.code.trim() : "";
     if (errText && codeText) {
-      return `${codeText}: ${errText}`;
+      return new HydraAPIError(`${codeText}: ${errText}`, resp.status, codeText, errText);
     }
     if (errText) {
-      return errText;
+      return new HydraAPIError(errText, resp.status, codeText || undefined, errText);
+    }
+    if (codeText) {
+      return new HydraAPIError(codeText, resp.status, codeText, codeText);
     }
   } catch {
     // fall through to raw text
   }
   const trimmed = text.trim();
-  return trimmed || `HTTP ${resp.status} ${resp.statusText}`.trim();
+  const fallback = trimmed || `HTTP ${resp.status} ${resp.statusText}`.trim();
+  return new HydraAPIError(fallback, resp.status, undefined, fallback);
+}
+
+async function extractErrorText(resp: Response): Promise<string> {
+  return (await parseResponseError(resp)).message;
 }
 
 // Reuse one long-lived IndexedDB handle per IDBFactory for the primary cache DB
@@ -461,6 +491,106 @@ export class HydraClient {
       }
     );
     if (!resp.ok) throw new Error(await extractErrorText(resp));
+    return resp.json();
+  }
+
+  async discoverPeers(opts?: {
+    refresh?: boolean;
+    signal?: AbortSignal;
+  }): Promise<DiscoverPeersResponse> {
+    const query = opts?.refresh ? "?refresh=1" : "";
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/peers/discover${query}`, {
+      signal: opts?.signal,
+    });
+    if (!resp.ok) throw await parseResponseError(resp);
+    return resp.json();
+  }
+
+  async probePeer(address: string, signal?: AbortSignal): Promise<ProbePeerResponse> {
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/peers/probe`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ address }),
+      signal,
+    });
+    if (!resp.ok) throw await parseResponseError(resp);
+    return resp.json();
+  }
+
+  async pairPeer(req: PairPeerRequest): Promise<PairPeerResponse> {
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/peers/pair`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(req),
+    });
+    if (!resp.ok) throw await parseResponseError(resp);
+    return resp.json();
+  }
+
+  async listPeers(signal?: AbortSignal): Promise<ListPeersResponse> {
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/peers`, {
+      signal,
+    });
+    if (!resp.ok) throw await parseResponseError(resp);
+    return resp.json();
+  }
+
+  async removePeer(machineId: string): Promise<{ ok: boolean }> {
+    const resp = await this.fetchWithAuth(
+      `${this.baseURL}/api/peers/${encodeURIComponent(machineId)}`,
+      {
+        method: "DELETE",
+      }
+    );
+    if (!resp.ok) throw await parseResponseError(resp);
+    return resp.json();
+  }
+
+  async getLocalPeerStatus(signal?: AbortSignal): Promise<LocalPeerStatusResponse> {
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/local/peer-status`, {
+      signal,
+    });
+    if (!resp.ok) throw await parseResponseError(resp);
+    return resp.json();
+  }
+
+  async setLocalDiscoverable(discoverable: boolean): Promise<{ discoverable: boolean }> {
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/local/discoverable`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ discoverable }),
+    });
+    if (!resp.ok) throw await parseResponseError(resp);
+    return resp.json();
+  }
+
+  async generateLocalPairingCode(ttlSeconds?: number): Promise<PairingCodeState> {
+    const body = ttlSeconds !== undefined ? { ttl_seconds: ttlSeconds } : {};
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/local/pairing-code`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) throw await parseResponseError(resp);
+    return resp.json();
+  }
+
+  async cancelLocalPairingCode(): Promise<PairingCodeState> {
+    const resp = await this.fetchWithAuth(`${this.baseURL}/api/local/pairing-code/cancel`, {
+      method: "POST",
+    });
+    if (!resp.ok) throw await parseResponseError(resp);
+    return resp.json();
+  }
+
+  async revokeLocalController(controllerId: string): Promise<RevokeLocalControllerResponse> {
+    const resp = await this.fetchWithAuth(
+      `${this.baseURL}/api/local/controllers/${encodeURIComponent(controllerId)}`,
+      {
+        method: "DELETE",
+      }
+    );
+    if (!resp.ok) throw await parseResponseError(resp);
     return resp.json();
   }
 

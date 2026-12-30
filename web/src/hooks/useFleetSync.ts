@@ -3,6 +3,7 @@ import {
   ActionSetPin,
   EventMachineCLIInstallUpdated,
   EventMachineConfigUpdated,
+  EventPeersUpdated,
   EventSessionQueueUpdated,
   EventTaskHubDraftJobUpdated,
   type HydraClient,
@@ -162,6 +163,9 @@ export function startFleetSyncSession(deps: FleetSyncSessionDeps): () => void {
         if (!cameOnline) {
           return;
         }
+      } else if (frame.action === EventPeersUpdated) {
+        deps.scheduleRefresh();
+        return;
       } else if (frame.action === EventMachineConfigUpdated) {
         deps.applyMachineConfigUpdatedEvent?.(frame.machine_id, frame.payload);
         return;

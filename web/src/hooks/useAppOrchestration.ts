@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react"
 import {
   ActionGetMachineSkillsStatus,
   ActionSetMachineMode,
+  type KnownPeerRecord,
   type MachineSkillsStatusResponse,
   type SessionSummary,
 } from "@hydra/protocol";
@@ -49,6 +50,8 @@ export function useAppOrchestration(isDesktop: boolean) {
   const settingsModalSection = useUiModalStore((s) => s.settingsModalSection);
   const newSessionDefaults = useUiModalStore((s) => s.newSessionDefaults);
   const enrollModal = useUiModalStore((s) => s.enrollModal);
+  const addDeviceModalOpen = useUiModalStore((s) => s.addDeviceModalOpen);
+  const pairThisDeviceModalOpen = useUiModalStore((s) => s.pairThisDeviceModalOpen);
   const guideOpen = useUiModalStore((s) => s.guideOpen);
   const guideDismissedInSession = useUiModalStore((s) => s.guideDismissedInSession);
   const pendingTourHandoff = useUiModalStore((s) => s.pendingTourHandoff);
@@ -442,7 +445,7 @@ export function useAppOrchestration(isDesktop: boolean) {
       showUnlock,
       settingsOpen: Boolean(settingsModalSection),
       newSessionOpen: Boolean(newSessionDefaults),
-      enrollOpen: Boolean(enrollModal),
+      enrollOpen: Boolean(enrollModal) || addDeviceModalOpen || pairThisDeviceModalOpen,
       dismissedInSession: guideDismissedInSession,
       seenVersion: loadDashboardGuideSeenVersion(),
       pendingTourHandoff,
@@ -462,6 +465,8 @@ export function useAppOrchestration(isDesktop: boolean) {
     settingsModalSection,
     newSessionDefaults,
     enrollModal,
+    addDeviceModalOpen,
+    pairThisDeviceModalOpen,
     guideDismissedInSession,
     pendingTourHandoff,
     beginTourSession,
@@ -658,6 +663,10 @@ export function useAppOrchestration(isDesktop: boolean) {
 
   const openAddMachine = useCallback(async () => {
     useUiModalStore.getState().setBannerErr("");
+    if (isDesktopLocalAuth(useAuthVaultStore.getState().authMeta)) {
+      useUiModalStore.getState().setAddDeviceModalOpen(true);
+      return;
+    }
     try {
       const res = await client.createPairingToken();
       useUiModalStore.getState().setEnrollModal({
@@ -672,6 +681,24 @@ export function useAppOrchestration(isDesktop: boolean) {
         .setBannerErr(e instanceof Error ? e.message : t("app.failedPairingToken"));
     }
   }, [client, t]);
+
+  const handlePeerPaired = useCallback(
+    async (peer: KnownPeerRecord) => {
+      await refreshAll();
+      if (peer.machine_id) {
+        selectMachine(peer.machine_id);
+      }
+    },
+    [refreshAll, selectMachine]
+  );
+
+  const handleRemovePeer = useCallback(
+    async (machineId: string) => {
+      await client.removePeer(machineId);
+      handleMachineRevoked(machineId);
+    },
+    [client, handleMachineRevoked]
+  );
 
   return {
     allSessions,
@@ -695,6 +722,8 @@ export function useAppOrchestration(isDesktop: boolean) {
     handleTogglePin,
     handleDismissError,
     openAddMachine,
+    handlePeerPaired,
+    handleRemovePeer,
     taskNotifications,
     coworkerNotifications,
   };

@@ -7,6 +7,7 @@ import { ZH_CN_COWORKERS } from "./coworkers.js";
 import { ZH_CN_TASKS } from "./tasks.js";
 import { ZH_CN_SETTINGS } from "./settings.js";
 import { ZH_CN_ONBOARDING } from "./onboarding.js";
+import { ZH_CN_DESKTOP_DEVICES } from "./desktopDevices.js";
 
 export const ZH_CN_MESSAGES = {
   ...ZH_CN_COMMON,
@@ -17,4 +18,5 @@ export const ZH_CN_MESSAGES = {
   ...ZH_CN_TASKS,
   ...ZH_CN_SETTINGS,
   ...ZH_CN_ONBOARDING,
+  ...ZH_CN_DESKTOP_DEVICES,
 } satisfies Record<MessageKey, string>;

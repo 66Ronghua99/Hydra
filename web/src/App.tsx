@@ -11,7 +11,7 @@ import {
   useMobileBackLayer,
 } from "./components/mobile/MobileBackStackContext.js";
 import { TaskApprovalToast } from "./components/TaskApprovalToast.js";
-import { EnrollMachineModal } from "./components/EnrollMachineModal.js";
+import { DesktopDeviceModalsHost } from "./components/desktop/DesktopDeviceModalsHost.js";
 import { DashboardSpotlightTour } from "./components/tour/DashboardSpotlightTour.js";
 import { useAppOrchestration } from "./hooks/useAppOrchestration.js";
 import { useAuthVaultStore } from "./stores/authVaultStore.js";
@@ -81,6 +81,8 @@ function AppContent({ isDesktop }: { isDesktop: boolean }) {
   const settingsModalExplicit = useUiModalStore((s) => s.settingsModalExplicit);
   const newSessionDefaults = useUiModalStore((s) => s.newSessionDefaults);
   const enrollModal = useUiModalStore((s) => s.enrollModal);
+  const addDeviceModalOpen = useUiModalStore((s) => s.addDeviceModalOpen);
+  const pairThisDeviceModalOpen = useUiModalStore((s) => s.pairThisDeviceModalOpen);
   const guideOpen = useUiModalStore((s) => s.guideOpen);
 
   const {
@@ -105,6 +107,8 @@ function AppContent({ isDesktop }: { isDesktop: boolean }) {
     handleTogglePin,
     handleDismissError,
     openAddMachine,
+    handlePeerPaired,
+    handleRemovePeer,
     taskNotifications,
     coworkerNotifications,
   } = useAppOrchestration(isDesktop);
@@ -156,6 +160,14 @@ function AppContent({ isDesktop }: { isDesktop: boolean }) {
     () => useUiModalStore.getState().setEnrollModal(null),
     []
   );
+  const closeAddDeviceModal = useCallback(
+    () => useUiModalStore.getState().setAddDeviceModalOpen(false),
+    []
+  );
+  const closePairThisDeviceModal = useCallback(
+    () => useUiModalStore.getState().setPairThisDeviceModalOpen(false),
+    []
+  );
 
   useMobileBackLayer({
     id: "app:new-session-modal",
@@ -205,6 +217,7 @@ function AppContent({ isDesktop }: { isDesktop: boolean }) {
           onDismissError={handleDismissError}
           onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
           onOpenAddMachine={() => void openAddMachine()}
+          onRemovePeer={handleRemovePeer}
           onOpenSettings={openSettings}
           skillsNeedsUpdate={activeMachineSkillsNeedsUpdate}
           onOpenNewSession={(opts) => useUiModalStore.getState().setNewSessionDefaults(opts ?? {})}
@@ -251,6 +264,7 @@ function AppContent({ isDesktop }: { isDesktop: boolean }) {
           onSelectMachine={navigation.selectMachine}
           onToggleMode={(id, mode) => void toggleMachineMode(id, mode)}
           onOpenAddMachine={() => void openAddMachine()}
+          onRemovePeer={handleRemovePeer}
           onOpenSettings={openSettings}
           onOpenGuide={beginTourSession}
           onToggleUnlock={toggleUnlock}
@@ -344,7 +358,18 @@ function AppContent({ isDesktop }: { isDesktop: boolean }) {
         />
       )}
 
-      {enrollModal && <EnrollMachineModal enroll={enrollModal} onClose={closeEnrollModal} />}
+      <DesktopDeviceModalsHost
+        client={client}
+        isDesktop={isDesktop}
+        isDesktopLocal={isDesktopLocal}
+        enrollModal={enrollModal}
+        addDeviceOpen={addDeviceModalOpen}
+        pairThisDeviceOpen={pairThisDeviceModalOpen}
+        onCloseEnroll={closeEnrollModal}
+        onCloseAddDevice={closeAddDeviceModal}
+        onClosePairThisDevice={closePairThisDeviceModal}
+        onPeerPaired={handlePeerPaired}
+      />
 
       {guideOpen && (
         <DashboardSpotlightTour

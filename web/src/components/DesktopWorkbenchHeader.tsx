@@ -26,6 +26,7 @@ export interface DesktopWorkbenchHeaderProps {
   onSelectMachine: (machineId: string) => void;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
   onOpenAddMachine: () => void;
+  onRemovePeer?: (machineId: string) => Promise<void> | void;
   onOpenSettings?: () => void;
   skillsNeedsUpdate: boolean;
   releaseUpdateAvailable: boolean;
@@ -49,6 +50,7 @@ export function DesktopWorkbenchHeader({
   onSelectMachine,
   onToggleMode,
   onOpenAddMachine,
+  onRemovePeer,
   onOpenSettings,
   skillsNeedsUpdate,
   releaseUpdateAvailable,
@@ -105,7 +107,9 @@ export function DesktopWorkbenchHeader({
           onSelectMachine={onSelectMachine}
           onToggleMode={onToggleMode}
           onOpenAddMachine={onOpenAddMachine}
+          onRemovePeer={onRemovePeer}
           onOpenSettings={onOpenSettings}
+          isDesktopLocal={isDesktopLocal}
           skillsNeedsUpdate={skillsNeedsUpdate}
           releaseUpdateAvailable={releaseUpdateAvailable}
         />
