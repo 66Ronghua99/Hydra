@@ -36,6 +36,7 @@ const MAX_SERVICE_FILE_BYTES: u64 = 128 * 1024;
 const LOGIN_SHELL_PROBE_TIMEOUT_MS: u64 = 1500;
 #[cfg(unix)]
 const MAX_LOGIN_SHELL_ENV_BYTES: usize = 128 * 1024;
+#[cfg(any(unix, test))]
 const LOGIN_SHELL_ENV_WHITELIST: &[&str] = &[
     "PATH",
     "HTTP_PROXY",
@@ -149,6 +150,7 @@ pub fn safe_login_shell_env() -> BTreeMap<String, String> {
 
 /// Parses NUL-delimited `KEY=VALUE` output from `env -0`, keeping ONLY the strict
 /// 8-key whitelist and rejecting any entry containing ASCII control characters.
+#[cfg(any(unix, test))]
 pub(crate) fn parse_whitelisted_login_shell_env(raw: &[u8]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for chunk in raw.split(|&b| b == 0) {

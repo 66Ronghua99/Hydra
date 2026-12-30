@@ -18,7 +18,9 @@ use crate::security::{
 };
 #[cfg(unix)]
 use crate::security::sanitized_command;
-use crate::system::{augmented_search_dirs, find_hydra_binary, split_systemd_tokens, ServiceStatus};
+#[cfg(not(windows))]
+use crate::system::split_systemd_tokens;
+use crate::system::{augmented_search_dirs, find_hydra_binary, ServiceStatus};
 
 fn default_tailscale_network_mode() -> HubNetworkMode {
     HubNetworkMode::Tailscale
