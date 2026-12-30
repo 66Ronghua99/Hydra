@@ -113,6 +113,16 @@ export function SystemUpdatesSection({
       null
   );
 
+  const codingCliMachine = activeMachine ?? machines[0] ?? null;
+  const initialCodingCliMachineIdRef = useRef<string | null>(
+    codingCliMachine?.machine_id ?? null
+  );
+  const effectiveInitialCodingCliStatus =
+    codingCliMachine &&
+    codingCliMachine.machine_id === initialCodingCliMachineIdRef.current
+      ? initialCodingCliStatus
+      : null;
+
   const releaseLoadedRef = useRef(Boolean(initialReleaseData));
   const rolloutCheckRef = useRef(Boolean(initialRollout));
   const reqSeqRef = useRef<Record<UpdateTab, number>>({ release: 0, dev: 0 });
@@ -595,14 +605,15 @@ export function SystemUpdatesSection({
           />
         )}
 
-        {/* Coding CLIs Update Summary (active machine, non-blocking) */}
+        {/* Coding CLIs Update Summary (selected machine, non-blocking) */}
         <CodingCLIsUpdateCard
+          key={codingCliMachine?.machine_id ?? "none"}
           client={client}
           vault={vault}
-          machine={activeMachine ?? machines[0] ?? null}
+          machine={codingCliMachine}
           onRequestUnlock={onRequestUnlock}
           onOpenCLIEngines={onOpenCLIEngines}
-          initialCliStatus={initialCodingCliStatus}
+          initialCliStatus={effectiveInitialCodingCliStatus}
         />
 
         {/* Update Acceleration — Hub & Machines */}

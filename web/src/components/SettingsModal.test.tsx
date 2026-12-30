@@ -20,6 +20,10 @@ import {
 import { defaultSelectedAgents } from "./MachineSkillsSection.js";
 import { SettingsModal } from "./SettingsModal.js";
 import {
+  resolveSettingsMachine,
+  resolveSettingsMachineScopedProps,
+} from "./settings/SettingsMachineSwitcher.js";
+import {
   THEME_REGISTRY,
   THEME_STORAGE_KEY,
   ThemeProvider,
@@ -1749,5 +1753,308 @@ describe("SettingsModal — Appearance section", () => {
     expect(html).toContain('data-testid="windows-managed-cli-note"');
     expect(html).toContain("Managed by Hydra Desktop");
     expect(html).not.toContain("`hydra` binary not found in PATH");
+  });
+});
+
+describe("SettingsModal — in-modal machine switcher & zero-crosstalk isolation", () => {
+  const localMachine: MachineInfo = {
+    ...mockMachine,
+    machine_id: "m-local",
+    name: "Local MacBook",
+    is_local: true,
+    online: true,
+    mode: "control",
+  };
+  const remoteReadonlyMachine: MachineInfo = {
+    ...mockMachine,
+    machine_id: "m-remote-ro",
+    name: "Remote Linux GPU",
+    os: "linux",
+    arch: "amd64",
+    is_local: false,
+    online: true,
+    mode: "readonly",
+  };
+  const offlineMachine: MachineInfo = {
+    ...mockMachine,
+    machine_id: "m-offline",
+    name: "Dormant Server",
+    os: "linux",
+    arch: "amd64",
+    is_local: false,
+    online: false,
+    mode: "control",
+  };
+
+  it("resolves selected machine with safe revocation fallback to active or online machine", () => {
+    const fleet = [offlineMachine, localMachine, remoteReadonlyMachine];
+
+    // Defaults to activeMachine when no explicit override is set
+    expect(resolveSettingsMachine(fleet, null, localMachine)?.machine_id).toBe("m-local");
+
+    // Explicit selection overrides parent activeMachine
+    expect(resolveSettingsMachine(fleet, "m-remote-ro", localMachine)?.machine_id).toBe(
+      "m-remote-ro"
+    );
+
+    // Revoked selectedMachineId safely falls back to parent activeMachine if still present
+    expect(resolveSettingsMachine(fleet, "m-revoked", localMachine)?.machine_id).toBe("m-local");
+
+    // If both selected and active are revoked, prefers first online machine over offline
+    expect(
+      resolveSettingsMachine(
+        [offlineMachine, remoteReadonlyMachine],
+        "m-revoked",
+        localMachine
+      )?.machine_id
+    ).toBe("m-remote-ro");
+
+    // Falls back to first machine when all remaining machines are offline
+    expect(
+      resolveSettingsMachine([offlineMachine], "m-revoked", localMachine)?.machine_id
+    ).toBe("m-offline");
+
+    // Empty fleet falls back to activeMachine or null
+    expect(resolveSettingsMachine([], "m-revoked", localMachine)?.machine_id).toBe("m-local");
+    expect(resolveSettingsMachine([], null, null)).toBeNull();
+  });
+
+  it("prevents data crosstalk by clearing parent initial snapshots whenever another machine is selected", () => {
+    const skillsSnapshot = {
+      managed_dir: "/Users/local/.hydra/skills",
+      bundle_hash: "hash-local",
+      hydra_cli_available: true,
+      hydra_cli_path: "/usr/local/bin/hydra",
+      skills: [],
+      targets: [],
+      needs_update: false,
+    };
+    const netSnapshot: NetworkAccelConfigView = {
+      mode: "proxy",
+      proxy_url: "http://127.0.0.1:7890",
+      effective_source: "config",
+    };
+    const accountsSnapshot = {
+      machine_id: "m-local",
+      enabled: true,
+      allow_remote_login: true,
+      keepalive_interval_sec: 1800,
+      clis: [],
+    };
+
+    const sameMachine = resolveSettingsMachineScopedProps({
+      machines: [localMachine, remoteReadonlyMachine],
+      selectedMachineId: "m-local",
+      activeMachine: localMachine,
+      initialSkillsStatus: skillsSnapshot,
+      initialMachineNetworkConfig: netSnapshot,
+      initialAccountsData: accountsSnapshot,
+    });
+    expect(sameMachine.effectiveMachine?.machine_id).toBe("m-local");
+    expect(sameMachine.sectionKey).toBe("m-local");
+    expect(sameMachine.isUsingParentActiveMachine).toBe(true);
+    expect(sameMachine.scopedInitialSkillsStatus).toBe(skillsSnapshot);
+    expect(sameMachine.scopedInitialMachineNetworkConfig).toBe(netSnapshot);
+    expect(sameMachine.scopedInitialAccountsData).toBe(accountsSnapshot);
+
+    const switchedMachine = resolveSettingsMachineScopedProps({
+      machines: [localMachine, remoteReadonlyMachine],
+      selectedMachineId: "m-remote-ro",
+      activeMachine: localMachine,
+      initialSkillsStatus: skillsSnapshot,
+      initialMachineNetworkConfig: netSnapshot,
+      initialAccountsData: accountsSnapshot,
+    });
+    expect(switchedMachine.effectiveMachine?.machine_id).toBe("m-remote-ro");
+    expect(switchedMachine.sectionKey).toBe("m-remote-ro");
+    expect(switchedMachine.isUsingParentActiveMachine).toBe(false);
+    expect(switchedMachine.scopedInitialSkillsStatus).toBeNull();
+    expect(switchedMachine.scopedInitialMachineNetworkConfig).toBeNull();
+    expect(switchedMachine.scopedInitialAccountsData).toBeNull();
+
+    // After selected machine is revoked and activeMachine is also gone, fallback does not leak snapshots
+    const revokedFallback = resolveSettingsMachineScopedProps({
+      machines: [remoteReadonlyMachine],
+      selectedMachineId: "m-revoked",
+      activeMachine: localMachine,
+      initialSkillsStatus: skillsSnapshot,
+      initialMachineNetworkConfig: netSnapshot,
+      initialAccountsData: accountsSnapshot,
+    });
+    expect(revokedFallback.effectiveMachine?.machine_id).toBe("m-remote-ro");
+    expect(revokedFallback.sectionKey).toBe("m-remote-ro");
+    expect(revokedFallback.scopedInitialSkillsStatus).toBeNull();
+    expect(revokedFallback.scopedInitialMachineNetworkConfig).toBeNull();
+    expect(revokedFallback.scopedInitialAccountsData).toBeNull();
+  });
+
+  it("renders machine switcher with This Device / Read-only / Offline indicators on machine-scoped desktop sections and hides it on global sections", () => {
+    const fleet = [localMachine, remoteReadonlyMachine, offlineMachine];
+
+    const localHtml = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault()}
+        machines={fleet}
+        activeMachine={localMachine}
+        sessions={[]}
+        initialSection="machine_skills"
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(localHtml).toContain('data-testid="settings-machine-switcher"');
+    expect(localHtml).toContain('data-testid="settings-machine-switcher-btn"');
+    expect(localHtml).toContain('data-testid="settings-machine-switcher-local-badge"');
+    expect(localHtml).toContain("This Device");
+    expect(localHtml).not.toContain('data-testid="settings-machine-switcher-ro-badge"');
+
+    const roAccountsHtml = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault()}
+        machines={fleet}
+        activeMachine={remoteReadonlyMachine}
+        sessions={[]}
+        initialSection="accounts"
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(roAccountsHtml).toContain('data-testid="settings-machine-switcher"');
+    expect(roAccountsHtml).toContain("Remote Linux GPU");
+    expect(roAccountsHtml).toContain('data-testid="settings-machine-switcher-ro-badge"');
+    expect(roAccountsHtml).toContain("Read-only");
+    expect(roAccountsHtml).not.toContain('data-testid="settings-machine-switcher-local-badge"');
+
+    const updatesOfflineHtml = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault()}
+        machines={fleet}
+        activeMachine={offlineMachine}
+        sessions={[]}
+        initialSection="system_updates"
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(updatesOfflineHtml).toContain('data-testid="settings-machine-switcher"');
+    expect(updatesOfflineHtml).toContain("Dormant Server");
+    expect(updatesOfflineHtml).toContain('aria-label="Offline"');
+
+    // Global sections hide the machine switcher
+    for (const globalSection of ["appearance", "notifications"] as const) {
+      const globalHtml = renderToStaticMarkup(
+        <SettingsModal
+          client={makeClient()}
+          vault={makeVault()}
+          machines={fleet}
+          activeMachine={localMachine}
+          sessions={[]}
+          initialSection={globalSection}
+          onToggleMode={() => {}}
+          onRequestUnlock={() => {}}
+          onClose={() => {}}
+        />
+      );
+      expect(globalHtml).not.toContain('data-testid="settings-machine-switcher"');
+    }
+
+    // Empty machines hides switcher
+    const emptyHtml = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault()}
+        machines={[]}
+        activeMachine={null}
+        sessions={[]}
+        initialSection="machine_skills"
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(emptyHtml).not.toContain('data-testid="settings-machine-switcher"');
+  });
+
+  it("renders inline compact machine switcher inside MobileTopBar for machine-scoped sections only without adding extra rows", () => {
+    const fleet = [localMachine, remoteReadonlyMachine];
+
+    const detailMachineHtml = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault()}
+        machines={fleet}
+        activeMachine={localMachine}
+        sessions={[]}
+        forceMobile
+        initialMobileView="detail"
+        initialSection="machine_skills"
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(detailMachineHtml).toContain('data-testid="mobile-settings-top-bar"');
+    expect(detailMachineHtml).toContain('data-testid="mobile-settings-machine-switcher"');
+    expect(detailMachineHtml).toContain("Local MacBook");
+    expect(detailMachineHtml).not.toContain('data-testid="mobile-settings-machine-bar"');
+
+    const detailAccountsHtml = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault()}
+        machines={fleet}
+        activeMachine={remoteReadonlyMachine}
+        sessions={[]}
+        forceMobile
+        initialMobileView="detail"
+        initialSection="accounts"
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(detailAccountsHtml).toContain('data-testid="mobile-settings-machine-switcher"');
+    expect(detailAccountsHtml).toContain("Remote Linux GPU");
+    expect(detailAccountsHtml).toContain('data-testid="settings-machine-switcher-ro-badge"');
+
+    const detailAppearanceHtml = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault()}
+        machines={fleet}
+        activeMachine={localMachine}
+        sessions={[]}
+        forceMobile
+        initialMobileView="detail"
+        initialSection="appearance"
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(detailAppearanceHtml).not.toContain('data-testid="mobile-settings-machine-switcher"');
+
+    const indexHtml = renderToStaticMarkup(
+      <SettingsModal
+        client={makeClient()}
+        vault={makeVault()}
+        machines={fleet}
+        activeMachine={localMachine}
+        sessions={[]}
+        forceMobile
+        initialMobileView="index"
+        initialSection="machine_skills"
+        onToggleMode={() => {}}
+        onRequestUnlock={() => {}}
+        onClose={() => {}}
+      />
+    );
+    expect(indexHtml).not.toContain('data-testid="mobile-settings-machine-switcher"');
   });
 });
