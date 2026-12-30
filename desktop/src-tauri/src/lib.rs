@@ -3,6 +3,7 @@ pub mod cli_registry;
 pub mod cli_updater;
 pub mod companion_state;
 pub mod config;
+pub mod desktop_control;
 pub mod desktop_runtime;
 pub mod installer;
 pub mod process_manager;
@@ -11,8 +12,7 @@ pub mod service_install;
 pub mod system;
 pub mod win_api;
 
-use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -29,20 +29,61 @@ use crate::companion_state::{
     load_default_companion_preferences, save_default_companion_preferences, CompanionPreferences,
     CompanionPreferencesPatch,
 };
+use crate::desktop_control::{
+    apply_desktop_update_with_restart_plan, DesktopControlServer, LiveDesktopControlBackend,
+    DESKTOP_CONTROL_FILE_NAME,
+};
 use crate::desktop_runtime::{
     validate_desktop_bootstrap_url, DesktopBootstrapResult, DesktopRuntime, DesktopRuntimeState,
 };
 use crate::installer::{
-    apply_companion_update as run_apply_companion_update,
-    check_companion_update as run_check_companion_update, spawn_macos_relaunch_after_exit,
-    ApplyUpdateResult, InstallNetworkOptions, UpdateCheckResult,
+    check_companion_update as run_check_companion_update, ApplyUpdateResult, InstallNetworkOptions,
+    UpdateCheckResult,
 };
 use crate::process_manager::ProcessManager;
 use crate::security::{
     has_control_chars, hydra_home_dir, is_sandboxed_service_env, open_hydra_logs_dir,
-    open_validated_url_in_browser, sanitized_command, ZeroizeSecretGuard,
+    open_validated_url_in_browser, ZeroizeSecretGuard,
 };
 use crate::system::build_desktop_diagnostics_summary;
+
+type DesktopControlSlot = Arc<Mutex<Option<DesktopControlServer>>>;
+
+fn ensure_desktop_control_server(
+    slot: &DesktopControlSlot,
+    app: &AppHandle,
+    pm: &Arc<ProcessManager>,
+) -> Result<std::path::PathBuf, String> {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref existing) = *guard {
+        return Ok(existing.control_file_path().to_path_buf());
+    }
+    let hydra_dir = hydra_home_dir()?;
+    let control_file = hydra_dir.join("desktop").join(DESKTOP_CONTROL_FILE_NAME);
+    let exit_app_handle = app.clone();
+    let exit_slot = Arc::clone(slot);
+    let backend = Arc::new(LiveDesktopControlBackend::new(
+        hydra_dir,
+        Arc::clone(pm),
+        Arc::new(move || {
+            shutdown_desktop_control(&exit_slot);
+            exit_app_handle.exit(0);
+        }),
+    ));
+    let server = DesktopControlServer::start(control_file.clone(), backend)?;
+    *guard = Some(server);
+    Ok(control_file)
+}
+
+fn shutdown_desktop_control(slot: &DesktopControlSlot) {
+    let server = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    if let Some(srv) = server {
+        srv.shutdown();
+    }
+}
 
 /// Returns true ONLY for built-in Tauri bundled app origins (and the Vite dev origin in
 /// debug builds). Never allows `http://127.0.0.1:<gateway_port>` or arbitrary external URLs
@@ -182,6 +223,7 @@ async fn run_desktop_workbench_bootstrap(
     app: AppHandle,
     pm: State<'_, Arc<ProcessManager>>,
     runtime: State<'_, Arc<DesktopRuntime>>,
+    desktop_control: State<'_, DesktopControlSlot>,
     restart_managed_agent: bool,
 ) -> Result<DesktopBootstrapResult, String> {
     if !is_trusted_main_window(&window) {
@@ -191,9 +233,11 @@ async fn run_desktop_workbench_bootstrap(
     }
     let mgr = Arc::clone(pm.inner());
     let rt = Arc::clone(runtime.inner());
+    let ctrl_slot = Arc::clone(desktop_control.inner());
     let emit_app = app.clone();
     let launch = tauri::async_runtime::spawn_blocking(move || {
-        rt.bootstrap(&mgr, restart_managed_agent, |st| {
+        let control_file = ensure_desktop_control_server(&ctrl_slot, &emit_app, &mgr)?;
+        rt.bootstrap_with_control(&mgr, restart_managed_agent, Some(&control_file), |st| {
             let _ = emit_app.emit("hydra://desktop-phase", st);
         })
     })
@@ -226,8 +270,9 @@ async fn bootstrap_desktop_workbench(
     app: AppHandle,
     pm: State<'_, Arc<ProcessManager>>,
     runtime: State<'_, Arc<DesktopRuntime>>,
+    desktop_control: State<'_, DesktopControlSlot>,
 ) -> Result<DesktopBootstrapResult, String> {
-    run_desktop_workbench_bootstrap(window, app, pm, runtime, false).await
+    run_desktop_workbench_bootstrap(window, app, pm, runtime, desktop_control, false).await
 }
 
 #[tauri::command]
@@ -236,8 +281,9 @@ async fn retry_desktop_workbench(
     app: AppHandle,
     pm: State<'_, Arc<ProcessManager>>,
     runtime: State<'_, Arc<DesktopRuntime>>,
+    desktop_control: State<'_, DesktopControlSlot>,
 ) -> Result<DesktopBootstrapResult, String> {
-    run_desktop_workbench_bootstrap(window, app, pm, runtime, true).await
+    run_desktop_workbench_bootstrap(window, app, pm, runtime, desktop_control, true).await
 }
 
 #[tauri::command]
@@ -345,6 +391,7 @@ async fn apply_companion_update(
     window: WebviewWindow,
     app: AppHandle,
     pm: State<'_, Arc<ProcessManager>>,
+    desktop_control: State<'_, DesktopControlSlot>,
     channel: Option<String>,
     mirror_url: Option<String>,
     proxy_url: Option<String>,
@@ -352,86 +399,30 @@ async fn apply_companion_update(
     if !is_trusted_tools_window(&window) {
         return Err("Applying updates is only allowed from a trusted Hydra window".to_string());
     }
-    let mut res = tauri::async_runtime::spawn_blocking(move || {
-        run_apply_companion_update(InstallNetworkOptions {
-            channel,
-            mirror_url,
-            proxy_url,
-        })
+    let pm_arc = Arc::clone(pm.inner());
+    let ctrl_slot = Arc::clone(desktop_control.inner());
+    let exit_handle = app.clone();
+    let (res, post_hook) = tauri::async_runtime::spawn_blocking(move || {
+        let hydra_dir = hydra_home_dir()?;
+        apply_desktop_update_with_restart_plan(
+            &hydra_dir,
+            InstallNetworkOptions {
+                channel,
+                mirror_url,
+                proxy_url,
+            },
+            pm_arc,
+            move || {
+                shutdown_desktop_control(&ctrl_slot);
+                exit_handle.exit(0);
+            },
+        )
     })
     .await
     .map_err(|e| format!("Desktop update task failed: {e}"))??;
 
-    // On Windows (`[W-UPD-1]`): validate installer path is non-reparse regular file BEFORE stopping
-    // sidecars; stop managed desktop processes temporarily (recoverable if spawn fails), then spawn
-    // verified installer directly and exit app so NSIS can cleanly replace the executable.
-    if res.strategy == "windows_nsis_installer" && !is_sandboxed_service_env() {
-        let target_path = Path::new(&res.target_path);
-        let meta = crate::security::assert_not_reparse_or_symlink(target_path)?;
-        if !meta.is_file() {
-            return Err(format!(
-                "Verified installer path '{}' is not a regular file",
-                target_path.display()
-            ));
-        }
-        pm.stop_all_temporarily();
-        sanitized_command(target_path)
-            .spawn()
-            .map_err(|e| format!("Failed to launch verified installer '{}': {e}", res.target_path))?;
-        if let Ok(hydra_dir) = hydra_home_dir() {
-            let _ = crate::companion_state::update_companion_preferences_at(
-                &hydra_dir,
-                CompanionPreferencesPatch {
-                    last_applied_companion_sha256: Some(res.sha256.clone()),
-                    ..Default::default()
-                },
-            );
-        }
-        pm.shutdown_all();
-        res.restarted = true;
-        res.message = format!(
-            "Verified installer launched from {}. Hydra will exit so the installer can complete the upgrade.",
-            res.target_path
-        );
-        let exit_handle = app.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            exit_handle.exit(0);
-        });
-    } else if res.strategy == "macos_self_replace" && !is_sandboxed_service_env() {
-        let target_path = Path::new(&res.target_path);
-        let meta = crate::security::assert_not_reparse_or_symlink(target_path)?;
-        let is_app_bundle = target_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.ends_with(".app") && n != ".app")
-            .unwrap_or(false);
-        if !meta.is_dir() || !is_app_bundle {
-            return Err(format!(
-                "Replaced macOS bundle path '{}' is not a valid .app directory",
-                target_path.display()
-            ));
-        }
-        spawn_macos_relaunch_after_exit(target_path, std::process::id())?;
-        if let Ok(hydra_dir) = hydra_home_dir() {
-            let _ = crate::companion_state::update_companion_preferences_at(
-                &hydra_dir,
-                CompanionPreferencesPatch {
-                    last_applied_companion_sha256: Some(res.sha256.clone()),
-                    ..Default::default()
-                },
-            );
-        }
-        res.restarted = true;
-        res.message =
-            "Updated Hydra. Closing this version and launching the new version...".to_string();
-        let exit_handle = app.clone();
-        let pm_for_exit = Arc::clone(pm.inner());
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            pm_for_exit.shutdown_all();
-            exit_handle.exit(0);
-        });
+    if let Some(hook) = post_hook {
+        std::thread::spawn(hook);
     }
 
     Ok(res)
@@ -589,6 +580,9 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                     }
                 }
                 "quit" => {
+                    if let Some(ctrl) = app.try_state::<DesktopControlSlot>() {
+                        shutdown_desktop_control(ctrl.inner());
+                    }
                     if let Some(ref mgr) = pm {
                         mgr.shutdown_all();
                     }
@@ -637,10 +631,12 @@ pub fn run() {
     win_api::harden_dll_search_path();
     let process_manager = Arc::new(ProcessManager::new());
     let desktop_runtime = Arc::new(DesktopRuntime::new());
+    let desktop_control: DesktopControlSlot = Arc::new(Mutex::new(None));
 
     let mut builder = tauri::Builder::default()
         .manage(Arc::clone(&process_manager))
         .manage(Arc::clone(&desktop_runtime))
+        .manage(Arc::clone(&desktop_control))
         .plugin(build_navigation_guard_plugin(Arc::clone(&desktop_runtime)));
     // Only enforce OS single-instance lock outside sandboxed QA/test runs (`[W-SBX-1]`).
     if !is_sandboxed_service_env() {
@@ -698,6 +694,9 @@ pub fn run() {
             }
         }
         tauri::RunEvent::Exit => {
+            if let Some(ctrl) = app_handle.try_state::<DesktopControlSlot>() {
+                shutdown_desktop_control(ctrl.inner());
+            }
             if let Some(pm) = app_handle.try_state::<Arc<ProcessManager>>() {
                 pm.shutdown_all();
             }

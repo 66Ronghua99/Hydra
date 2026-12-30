@@ -29,6 +29,7 @@ import {
   type UpdateTab,
 } from "../utils/systemUpdates.js";
 import { CodingCLIsUpdateCard } from "./system-updates/CodingCLIsUpdateCard.js";
+import { DesktopAppUpdateCard } from "./system-updates/DesktopAppUpdateCard.js";
 import { FleetRolloutProgressCard } from "./system-updates/FleetRolloutProgressCard.js";
 import { FleetTargetsChecklist } from "./system-updates/FleetTargetsChecklist.js";
 import { UpdateAccelerationPanel } from "./system-updates/UpdateAccelerationPanel.js";
@@ -61,6 +62,7 @@ export interface SystemUpdatesSectionProps {
   initialMachineNetworkConfigs?: Record<string, NetworkAccelConfigView>;
   initialCodingCliStatus?: GetMachineCLIStatusResponse | null;
   compactMobileHeader?: boolean;
+  isDesktopLocal?: boolean;
 }
 
 interface ChannelState {
@@ -87,6 +89,7 @@ export function SystemUpdatesSection({
   initialMachineNetworkConfigs,
   initialCodingCliStatus = null,
   compactMobileHeader = false,
+  isDesktopLocal = false,
 }: SystemUpdatesSectionProps) {
   const { t, locale } = useTranslation();
   const formatChannel = (ch: string) =>
@@ -99,6 +102,7 @@ export function SystemUpdatesSection({
   const [submitErr, setSubmitErr] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [continueOnAgentError, setContinueOnAgentError] = useState(true);
+  const [desktopRefreshNonce, setDesktopRefreshNonce] = useState(0);
 
   const [selectionByTab, setSelectionByTab] = useState<Record<UpdateTab, FleetSelection>>(() => ({
     release: defaultFleetSelection(initialReleaseData),
@@ -291,7 +295,9 @@ export function SystemUpdatesSection({
     releaseState.data?.hub ?? devState.data?.hub ?? null;
 
   const toggleHubSelection = () => {
-    if (!activeData || !isNodeSelectable(activeData.hub) || rolloutRunning) return;
+    if (isDesktopLocal || !activeData || !isNodeSelectable(activeData.hub) || rolloutRunning) {
+      return;
+    }
     setSelectionByTab((prev) => ({
       ...prev,
       [activeTab]: { ...prev[activeTab], selectHub: !prev[activeTab].selectHub },
@@ -314,9 +320,10 @@ export function SystemUpdatesSection({
     });
   };
 
-  const selectedCount = (selection.selectHub ? 1 : 0) + selection.selectedMachineIds.length;
+  const effectiveSelectHub = isDesktopLocal ? false : selection.selectHub;
+  const selectedCount = (effectiveSelectHub ? 1 : 0) + selection.selectedMachineIds.length;
   const targetSummary = formatTargetSummary(
-    selection.selectHub,
+    effectiveSelectHub,
     selection.selectedMachineIds.length,
     locale
   );
@@ -347,7 +354,7 @@ export function SystemUpdatesSection({
     resetReconnect();
     try {
       let targetData = prevData;
-      let targetSelectHub = prevSelection.selectHub;
+      let targetSelectHub = isDesktopLocal ? false : prevSelection.selectHub;
       let targetSelectedMachineIds = prevSelection.selectedMachineIds;
 
       if (targetChannel === "dev") {
@@ -379,6 +386,9 @@ export function SystemUpdatesSection({
         }
 
         const freshSelection = pruneFleetSelectionForFreshUpdates(prevSelection, prevData, fresh);
+        if (isDesktopLocal) {
+          freshSelection.selectHub = false;
+        }
         if (isLatestReq) {
           setSelectionByTab((prev) => ({
             ...prev,
@@ -481,7 +491,7 @@ export function SystemUpdatesSection({
         </div>
 
         <div className="flex items-center gap-2">
-          {hubSummaryNode && (
+          {!isDesktopLocal && hubSummaryNode && (
             <span className="text-[11px] font-mono text-fg-muted hidden sm:inline">
               {t("updates.headerSummary", {
                 version: hubSummaryNode.version || "dev-local",
@@ -495,7 +505,10 @@ export function SystemUpdatesSection({
             <button
               type="button"
               disabled={releaseState.loading || submitting}
-              onClick={() => void loadChannelUpdates("release", true)}
+              onClick={() => {
+                setDesktopRefreshNonce((n) => n + 1);
+                void loadChannelUpdates("release", true);
+              }}
               title={t("updates.refreshReleaseTitle")}
               aria-label={t("updates.refreshReleaseTitle")}
               className="h-7 px-2 inline-flex items-center gap-1.5 rounded-lg border border-line text-[11px] text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition"
@@ -514,8 +527,16 @@ export function SystemUpdatesSection({
           compactMobileHeader ? "px-3 py-3" : "px-5 py-4"
         }`}
       >
-        {/* Current Fleet Banner */}
-        {hubSummaryNode && (
+        {/* Local Hydra Desktop App In-App Updater (Desktop local mode only) */}
+        {isDesktopLocal && (
+          <DesktopAppUpdateCard
+            activeTab={activeTab}
+            refreshNonce={desktopRefreshNonce}
+          />
+        )}
+
+        {/* Current Fleet Banner (Remote Web Server Hub only) */}
+        {!isDesktopLocal && hubSummaryNode && (
           <div className="rounded-xl border border-line-subtle bg-surface-subtle px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
               <Server className="h-3.5 w-3.5 text-accent-text shrink-0" />
@@ -586,19 +607,26 @@ export function SystemUpdatesSection({
           devData={devState.data}
           devLoading={devState.loading}
           devUpdateAvailable={devUpdateAvail}
-          onCheckDevUpdates={() => void loadChannelUpdates("dev", true)}
+          onCheckDevUpdates={() => {
+            setDesktopRefreshNonce((n) => n + 1);
+            void loadChannelUpdates("dev", true);
+          }}
         />
 
-        {/* Fleet Checklist (Hub + Machines) */}
+        {/* Fleet Checklist (Hub + Machines in Remote Web; Remote Nodes only in Desktop mode) */}
         {activeData?.available && activeData.manifest && (
           <FleetTargetsChecklist
             manifestVersion={activeData.manifest.version}
             hub={activeData.hub}
             machines={activeData.machines}
-            selection={selection}
+            selection={{
+              selectHub: effectiveSelectHub,
+              selectedMachineIds: selection.selectedMachineIds,
+            }}
             activeSessionCount={activeSessionCount}
             rolloutRunning={rolloutRunning}
             continueOnAgentError={continueOnAgentError}
+            isDesktopLocal={isDesktopLocal}
             onToggleHub={toggleHubSelection}
             onToggleMachine={toggleMachineSelection}
             onContinueOnAgentErrorChange={setContinueOnAgentError}

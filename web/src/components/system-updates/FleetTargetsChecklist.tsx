@@ -26,6 +26,7 @@ export interface FleetTargetsChecklistProps {
   activeSessionCount: number;
   rolloutRunning: boolean;
   continueOnAgentError: boolean;
+  isDesktopLocal?: boolean;
   onToggleHub: () => void;
   onToggleMachine: (machineId: string) => void;
   onContinueOnAgentErrorChange: (checked: boolean) => void;
@@ -37,7 +38,7 @@ function targetRowClass(selectable: boolean, checked: boolean): string {
       ? checked
         ? "bg-accent-subtle cursor-pointer"
         : "hover:bg-hover cursor-pointer"
-      : "opacity-65 cursor-not-allowed"
+      : "opacity-75 cursor-not-allowed"
   }`;
 }
 
@@ -51,18 +52,21 @@ function NodeEligibilityBadge({
   ineligibleReason: string;
 }) {
   const { t } = useTranslation();
+  const isDesktopManaged = /hydra\s+(desktop|companion)/i.test(ineligibleReason);
   return (
     <div className="shrink-0 text-right">
       {!selectable ? (
-        <span className="inline-block rounded-md border border-line bg-hover px-2 py-0.5 text-[10.5px] text-fg-muted">
-          {ineligibleReason}
+        <span className="inline-block whitespace-nowrap rounded-md border border-line bg-hover px-2 py-0.5 text-[10.5px] font-medium text-fg-muted">
+          {isDesktopManaged
+            ? t("updates.targets.managedByDesktop")
+            : t("updates.targets.unavailable")}
         </span>
       ) : updateAvailable ? (
-        <span className="inline-block rounded-md border border-warning-line bg-warning-subtle px-2 py-0.5 text-[10.5px] font-medium text-warning">
+        <span className="inline-block whitespace-nowrap rounded-md border border-warning-line bg-warning-subtle px-2 py-0.5 text-[10.5px] font-medium text-warning">
           {t("updates.targets.updateAvailable")}
         </span>
       ) : (
-        <span className="inline-block rounded-md border border-success-line bg-success-subtle px-2 py-0.5 text-[10.5px] font-medium text-success">
+        <span className="inline-block whitespace-nowrap rounded-md border border-success-line bg-success-subtle px-2 py-0.5 text-[10.5px] font-medium text-success">
           {t("updates.targets.upToDate")}
         </span>
       )}
@@ -78,6 +82,7 @@ export function FleetTargetsChecklist({
   activeSessionCount,
   rolloutRunning,
   continueOnAgentError,
+  isDesktopLocal = false,
   onToggleHub,
   onToggleMachine,
   onContinueOnAgentErrorChange,
@@ -86,7 +91,7 @@ export function FleetTargetsChecklist({
   const formatChannel = (ch: string) => (Object.hasOwn(CHANNEL_KEYS, ch) ? t(CHANNEL_KEYS[ch]!) : ch);
   const formatMode = (mode: string) => (Object.hasOwn(MODE_KEYS, mode) ? t(MODE_KEYS[mode]!) : mode);
 
-  const hubSelectable = isNodeSelectable(hub);
+  const hubSelectable = !isDesktopLocal && isNodeSelectable(hub);
   const hubChecked = hubSelectable && selection.selectHub;
   const hubReason = !hubSelectable
     ? hub.ineligible_reason || t("updates.targets.noHubArtifact")
@@ -94,8 +99,12 @@ export function FleetTargetsChecklist({
 
   return (
     <div className="space-y-2.5">
-      <div className="flex items-center justify-between gap-2">
-        <div className="text-xs font-semibold text-fg">{t("updates.targets.heading")}</div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-xs font-semibold text-fg">
+          {isDesktopLocal
+            ? t("updates.targets.headingDesktop")
+            : t("updates.targets.heading")}
+        </div>
         <span className="text-[11px] text-fg-muted">
           {t("updates.targets.targetLabel")}
           <code className="font-mono text-fg-secondary">{manifestVersion}</code>
@@ -117,46 +126,66 @@ export function FleetTargetsChecklist({
       )}
 
       <div className="rounded-xl border border-line-subtle bg-surface-subtle divide-y divide-line-subtle">
-        {/* Hub Row */}
-        <label className={targetRowClass(hubSelectable, hubChecked)}>
-          <div className="flex items-start gap-2.5 min-w-0">
-            <input
-              type="checkbox"
-              checked={hubChecked}
-              disabled={!hubSelectable || rolloutRunning}
-              onChange={onToggleHub}
-              aria-label={t("updates.targets.selectHubAria")}
-              className="mt-0.5 h-3.5 w-3.5 rounded border-line-strong bg-input accent-accent shrink-0"
-            />
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="h-2 w-2 rounded-full bg-success-solid shrink-0" />
-                <span className="text-xs font-semibold text-fg">
-                  {hub.name || t("updates.target.hub")}
-                </span>
-                <span className="rounded bg-accent-subtle border border-accent-line px-1.5 py-0.5 text-[10px] font-medium text-accent-text">
-                  {t("updates.role.hub")}
-                </span>
-                {hub.os && hub.arch && (
-                  <span className="text-[10.5px] font-mono text-fg-muted">
-                    {hub.os}/{hub.arch}
+        {/* Hub Row (Remote Web Server Hub only; hidden in Desktop local mode) */}
+        {!isDesktopLocal && (
+          <label
+            data-testid="fleet-target-hub-row"
+            className={targetRowClass(hubSelectable, hubChecked)}
+          >
+            <div className="flex items-start gap-2.5 flex-1 min-w-0">
+              <input
+                type="checkbox"
+                checked={hubChecked}
+                disabled={!hubSelectable || rolloutRunning}
+                onChange={onToggleHub}
+                aria-label={t("updates.targets.selectHubAria")}
+                className="mt-0.5 h-3.5 w-3.5 rounded border-line-strong bg-input accent-accent shrink-0"
+              />
+              <div className="flex-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-full bg-success-solid shrink-0" />
+                  <span className="text-xs font-semibold text-fg">
+                    {hub.name || t("updates.target.hub")}
                   </span>
+                  <span className="rounded bg-accent-subtle border border-accent-line px-1.5 py-0.5 text-[10px] font-medium text-accent-text">
+                    {t("updates.role.hub")}
+                  </span>
+                  {hub.os && hub.arch && (
+                    <span className="text-[10.5px] font-mono text-fg-muted">
+                      {hub.os}/{hub.arch}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] font-mono text-fg-muted mt-0.5 break-words">
+                  {hub.version || "dev-local"}
+                  {hub.channel ? ` · ${formatChannel(hub.channel)}` : ""}
+                  {hub.commit ? ` · ${shortCommit(hub.commit)}` : ""}
+                </div>
+                {!hubSelectable && hubReason && (
+                  <p
+                    data-testid="node-ineligible-reason"
+                    className="text-[11px] text-fg-muted leading-snug break-words mt-1"
+                  >
+                    {hubReason}
+                  </p>
                 )}
               </div>
-              <div className="text-[11px] font-mono text-fg-muted mt-0.5">
-                {hub.version || "dev-local"}
-                {hub.channel ? ` · ${formatChannel(hub.channel)}` : ""}
-                {hub.commit ? ` · ${shortCommit(hub.commit)}` : ""}
-              </div>
             </div>
-          </div>
 
-          <NodeEligibilityBadge
-            selectable={hubSelectable}
-            updateAvailable={hub.update_available}
-            ineligibleReason={hubReason}
-          />
-        </label>
+            <NodeEligibilityBadge
+              selectable={hubSelectable}
+              updateAvailable={hub.update_available}
+              ineligibleReason={hubReason}
+            />
+          </label>
+        )}
+
+        {/* Empty state for Desktop mode when no machines are present */}
+        {isDesktopLocal && machines.length === 0 && (
+          <div className="px-3.5 py-3 text-xs text-fg-muted">
+            {t("updates.targets.noRemoteNodes")}
+          </div>
+        )}
 
         {/* Machine Rows */}
         {machines.map((m) => {
@@ -169,7 +198,7 @@ export function FleetTargetsChecklist({
             : "";
           return (
             <label key={m.machine_id || m.name} className={targetRowClass(selectable, checked)}>
-              <div className="flex items-start gap-2.5 min-w-0">
+              <div className="flex items-start gap-2.5 flex-1 min-w-0">
                 <input
                   type="checkbox"
                   checked={checked}
@@ -178,14 +207,14 @@ export function FleetTargetsChecklist({
                   aria-label={t("updates.targets.selectMachineAria", { name: m.name })}
                   className="mt-0.5 h-3.5 w-3.5 rounded border-line-strong bg-input accent-accent shrink-0"
                 />
-                <div className="min-w-0">
+                <div className="flex-1 min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span
                       className={`h-2 w-2 rounded-full shrink-0 ${
                         m.online ? "bg-success-solid" : "bg-fg-faint"
                       }`}
                     />
-                    <span className="text-xs font-semibold text-fg">{m.name}</span>
+                    <span className="text-xs font-semibold text-fg break-words">{m.name}</span>
                     {!m.online && (
                       <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-fg-muted">
                         {t("common.offline")}
@@ -209,7 +238,7 @@ export function FleetTargetsChecklist({
                       </span>
                     )}
                   </div>
-                  <div className="text-[11px] font-mono text-fg-muted mt-0.5">
+                  <div className="text-[11px] font-mono text-fg-muted mt-0.5 break-words">
                     {m.online ? (
                       <>
                         {m.version || t("updates.targets.unknownVersion")}
@@ -220,6 +249,14 @@ export function FleetTargetsChecklist({
                       t("updates.targets.offlineInspect")
                     )}
                   </div>
+                  {!selectable && reason && (
+                    <p
+                      data-testid="node-ineligible-reason"
+                      className="text-[11px] text-fg-muted leading-snug break-words mt-1"
+                    >
+                      {reason}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -243,7 +280,9 @@ export function FleetTargetsChecklist({
           className="h-3.5 w-3.5 rounded border-line-strong bg-input accent-accent shrink-0"
         />
         <span className="text-xs text-fg-secondary">
-          {t("updates.targets.continueOnAgentError")}
+          {isDesktopLocal
+            ? t("updates.targets.continueOnAgentErrorDesktop")
+            : t("updates.targets.continueOnAgentError")}
         </span>
       </label>
     </div>

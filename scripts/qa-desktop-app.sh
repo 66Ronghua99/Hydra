@@ -331,7 +331,11 @@ stop_and_verify_clean_teardown() {
   if [[ -e "$token_file" ]]; then
     fail "[$label] Stale launch.token remained after app exit: $token_file"
   fi
-  log "[$label] Clean teardown verified: 0 residual child processes, 0 residual launch.token."
+  local ctrl_file="$sandbox_home/.hydra/desktop/desktop-control.json"
+  if [[ -e "$ctrl_file" ]]; then
+    fail "[$label] Stale desktop-control.json remained after app exit: $ctrl_file"
+  fi
+  log "[$label] Clean teardown verified: 0 residual child processes, 0 residual launch.token, 0 residual desktop-control.json."
 }
 
 verify_child_env_order_and_whitelist() {
@@ -461,6 +465,39 @@ PROF
   agent_pid="$(find_sandbox_pid "$sandbox_home" "agent-server")"
   [[ -n "$agent_pid" ]] || fail "[Scenario A] Could not find spawned sandbox agent-server PID"
   verify_child_env_order_and_whitelist "$agent_pid" "$sandbox_home"
+
+  local ctrl_file="$hydra_dir/desktop/desktop-control.json"
+  [[ -f "$ctrl_file" ]] || fail "[Scenario A] desktop-control.json was not created at $ctrl_file"
+  python3 - "$ctrl_file" <<'PY'
+import json, os, stat, sys, urllib.request
+p = sys.argv[1]
+mode = stat.S_IMODE(os.lstat(p).st_mode)
+if mode != 0o600:
+    sys.exit(f"FAIL: desktop-control.json mode is {oct(mode)}, expected 0o600")
+rec = json.load(open(p))
+addr, tok = rec.get("addr", ""), rec.get("token", "")
+if not addr.startswith("127.0.0.1:") or len(tok) != 64:
+    sys.exit(f"FAIL: invalid desktop-control.json contents: {rec!r}")
+# Verify unauthorized request is rejected (401) and bad channel with valid token returns 400 (proves live bridge without external network dependency)
+req_unauth = urllib.request.Request(f"http://{addr}/desktop-update/status")
+try:
+    urllib.request.urlopen(req_unauth, timeout=3)
+    sys.exit("FAIL: unauthenticated request to desktop-control succeeded!")
+except urllib.error.HTTPError as e:
+    if e.code != 401:
+        sys.exit(f"FAIL: expected 401 for unauthenticated desktop-control, got {e.code}")
+req_bad_ch = urllib.request.Request(
+    f"http://{addr}/desktop-update/status?channel=invalid",
+    headers={"Authorization": f"Bearer {tok}", "Host": addr},
+)
+try:
+    urllib.request.urlopen(req_bad_ch, timeout=3)
+    sys.exit("FAIL: invalid channel request should have returned 400")
+except urllib.error.HTTPError as e:
+    if e.code != 400:
+        sys.exit(f"FAIL: expected 400 for authenticated invalid channel check, got {e.code}")
+print(f"[qa-desktop-app] desktop-control.json verified (0600, live loopback bridge at {addr}, 401/400 auth & validation OK)")
+PY
 
   stop_and_verify_clean_teardown "$app_pid" "$sandbox_home" "Scenario A"
 }

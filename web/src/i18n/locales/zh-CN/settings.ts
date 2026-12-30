@@ -490,8 +490,29 @@ export const ZH_CN_SETTINGS = {
   "updates.rollout.timeout": "等待 Hub 重启重连超时。",
   "updates.rollout.retryConnection": "重试连接",
 
+  // DesktopAppUpdateCard (Desktop local in-app updater)
+  "updates.desktopApp.title": "Hydra 桌面端（本机）",
+  "updates.desktopApp.checking": "正在检查 Hydra 桌面端更新...",
+  "updates.desktopApp.currentLabel": "当前版本：",
+  "updates.desktopApp.updateAndRestart": "更新并自动重启 Hydra",
+  "updates.desktopApp.downloadUpdate": "下载更新包",
+  "updates.desktopApp.applying": "正在更新...",
+  "updates.desktopApp.confirmRestartDesc":
+    "下载并校验 SHA-256 后自动重启 Hydra 至 {{version}}？",
+  "updates.desktopApp.confirmRestartBtn": "确认并重启",
+  "updates.desktopApp.restartingTitle": "正在重启 Hydra...",
+  "updates.desktopApp.restartingDesc":
+    "新版本正在启动，就绪后当前页面将自动重连。",
+  "updates.desktopApp.sessionBrokerDetached":
+    "更新重启期间，正在运行的本地会话由 runtime-broker 保活，不会中断。",
+  "updates.desktopApp.sessionLocalRestart":
+    "安装器重启将短暂中断 Windows 本机活跃回合（远端主机不受影响）。",
+  "updates.desktopApp.errCheckFailed": "检查 Hydra 桌面端更新失败",
+  "updates.desktopApp.errApplyFailed": "执行 Hydra 桌面端更新失败",
+
   // FleetTargetsChecklist
   "updates.targets.heading": "更新目标（先更新各主机 → 最后更新 Hub）",
+  "updates.targets.headingDesktop": "远端节点更新",
   "updates.targets.targetLabel": "目标版本：",
   "updates.targets.activeSessionsOne":
     "当前有 1 个活跃会话正在运行或等待输入，更新期间所选节点会短暂重启。",
@@ -503,9 +524,13 @@ export const ZH_CN_SETTINGS = {
   "updates.targets.noAgentArtifact": "无匹配的主机代理构建产物",
   "updates.targets.updateAvailable": "有可用更新",
   "updates.targets.upToDate": "已是最新",
+  "updates.targets.unavailable": "不可用",
+  "updates.targets.managedByDesktop": "桌面端管理",
+  "updates.targets.noRemoteNodes": "暂未配对其他远端节点。",
   "updates.targets.unknownVersion": "未知版本",
   "updates.targets.offlineInspect": "离线 — 重新连接主机代理后可查看版本",
   "updates.targets.continueOnAgentError": "某台主机更新失败时，继续更新其余节点与 Hub",
+  "updates.targets.continueOnAgentErrorDesktop": "某台节点更新失败时，继续更新其余节点",
 
   // UpdateAccelerationPanel
   "updates.accel.heading": "更新加速 — Hub 与主机",
