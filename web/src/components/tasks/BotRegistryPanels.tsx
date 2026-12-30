@@ -22,6 +22,7 @@ import {
   summarizeBotsHealth,
 } from "./tasksUtils.js";
 import { DEFAULT_LOCALE, translate, useTranslation, type Locale } from "../../i18n/index.js";
+import { ExecutorKindBadge, resolveExecutorKind } from "./ExecutorKindBadge.js";
 
 export interface ColdStartCardProps {
   targetScope: string;
@@ -247,6 +248,7 @@ export function BotCardView({
           />
           <span className="sr-only">({status.label})</span>
           <span className="text-xs font-medium text-fg truncate">{b.name}</span>
+          <ExecutorKindBadge kind={b.kind} compact testId={`bot-kind-badge-${b.id}`} />
           {showScopeBadge && (
             <span className="rounded border border-line-subtle bg-elevated px-1.5 py-0.5 text-[10px] text-fg-secondary shrink-0">
               {scopeLabel}
@@ -423,11 +425,15 @@ export function BotCardView({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-fg-muted">
-            <span className="rounded bg-elevated px-1.5 py-0.5 font-mono text-fg-secondary">
-              {b.runtime.cli}
-              {b.runtime.model ? ` · ${b.runtime.model}` : ""}
-              {b.runtime.effort ? ` (${b.runtime.effort})` : ""}
-            </span>
+            {resolveExecutorKind(b.kind) === "agent" ? (
+              <span className="rounded bg-elevated px-1.5 py-0.5 font-mono text-fg-secondary">
+                {b.runtime.cli}
+                {b.runtime.model ? ` · ${b.runtime.model}` : ""}
+                {b.runtime.effort ? ` (${b.runtime.effort})` : ""}
+              </span>
+            ) : (
+              <ExecutorKindBadge kind={b.kind} />
+            )}
             <span className="rounded bg-elevated px-1.5 py-0.5 text-fg-secondary">
               {t("tasks.bots.wsChip", { mode: b.workspace.mode })}
             </span>

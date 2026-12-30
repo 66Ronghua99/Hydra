@@ -22,6 +22,7 @@ import {
 } from "./tasksUtils.js";
 import { InteractionCard } from "../InteractionCard.js";
 import { Tooltip } from "../Tooltip.js";
+import { HumanFormAskCard } from "./HumanFormAskCard.js";
 import {
   buildRuntimeInteractionResolvePayload,
   classifyGateEvent,
@@ -157,6 +158,30 @@ export function renderTaskDetailOpenAsks(opts: {
                     buildRuntimeInteractionResolvePayload(ask.id, interaction.kind, payload)
                   )
                 }
+              />
+            </div>
+          );
+        }
+
+        if (ask.kind === "human_form") {
+          return (
+            <div
+              key={ask.id}
+              data-testid={`human-form-drawer-ask-${ask.id}`}
+              className="rounded-xl border border-warning-line bg-warning-subtle p-3 space-y-2.5"
+            >
+              <div className="flex items-center gap-2 text-xs font-semibold text-warning">
+                <ShieldAlert className="h-4 w-4 text-warning shrink-0" />
+                <span>
+                  {t("tasks.detail.needsYouKind", {
+                    kind: formatTaskAskKind(ask.kind, locale),
+                  })}
+                </span>
+              </div>
+              <HumanFormAskCard
+                ask={ask}
+                busy={busy}
+                onSubmitAction={onSendSigned}
               />
             </div>
           );
@@ -320,6 +345,101 @@ export function renderTaskDetailOpenAsks(opts: {
           </div>
         );
       })}
+    </div>
+  );
+}
+
+const MAX_SCRIPT_OUTPUT_PANEL_CHARS = 16384;
+
+export function TaskDetailScriptOutputPanel({
+  detail,
+}: {
+  detail: TaskDetailResponse;
+}) {
+  const { t } = useTranslation();
+  const isScriptTask =
+    detail.task.assigned_cli === "script" ||
+    detail.runs.some((r) => r.agent_type === "script");
+  if (!isScriptTask) return null;
+
+  const latestScriptEvent = [...detail.events]
+    .reverse()
+    .find(
+      (ev) =>
+        ev.kind === "lifecycle" &&
+        ev.detail &&
+        (typeof ev.detail.output_tail === "string" ||
+          typeof ev.detail.exit_code === "number")
+    );
+
+  const eventOutputTail =
+    typeof latestScriptEvent?.detail?.output_tail === "string"
+      ? latestScriptEvent.detail.output_tail
+      : "";
+  const deliverableOutputTail =
+    typeof detail.task.deliverables?.output_tail === "string"
+      ? detail.task.deliverables.output_tail
+      : "";
+  const rawOutputTail = (eventOutputTail || deliverableOutputTail).trim();
+  const outputTail =
+    rawOutputTail.length > MAX_SCRIPT_OUTPUT_PANEL_CHARS
+      ? rawOutputTail.slice(-MAX_SCRIPT_OUTPUT_PANEL_CHARS)
+      : rawOutputTail;
+
+  if (!outputTail && !latestScriptEvent) return null;
+
+  const exitCode =
+    typeof latestScriptEvent?.detail?.exit_code === "number"
+      ? latestScriptEvent.detail.exit_code
+      : null;
+  const durationMs =
+    typeof latestScriptEvent?.detail?.duration_ms === "number"
+      ? latestScriptEvent.detail.duration_ms
+      : null;
+  const timedOut = latestScriptEvent?.detail?.timed_out === true;
+
+  return (
+    <div
+      data-testid="script-output-panel"
+      className="space-y-1.5 pt-1 border-t border-line-subtle"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="inline-flex items-center gap-1.5 font-medium text-fg-muted uppercase tracking-wider text-[10px]">
+          <Terminal className="h-3 w-3 text-info shrink-0" />
+          <span>{t("tasks.detail.scriptOutput")}</span>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+          {exitCode !== null && (
+            <span
+              className={`rounded border px-1.5 py-0.5 ${
+                exitCode === 0 && !timedOut
+                  ? "border-success-line bg-success-subtle text-success"
+                  : "border-danger-line bg-danger-subtle text-danger"
+              }`}
+            >
+              {t("tasks.detail.scriptExitCode", { code: exitCode })}
+            </span>
+          )}
+          {durationMs !== null && (
+            <span className="rounded border border-line-subtle bg-surface px-1.5 py-0.5 text-fg-muted tabular-nums">
+              {t("tasks.detail.scriptDuration", { ms: durationMs })}
+            </span>
+          )}
+          {timedOut && (
+            <span className="rounded border border-danger-line bg-danger-subtle px-1.5 py-0.5 text-danger">
+              {t("tasks.detail.scriptTimedOut")}
+            </span>
+          )}
+        </div>
+      </div>
+      {outputTail && (
+        <pre
+          data-testid="script-output-pre"
+          className="font-mono text-[11px] leading-relaxed text-code-fg bg-code border border-line-subtle rounded-lg p-2.5 overflow-x-auto max-h-56 whitespace-pre-wrap break-words"
+        >
+          {outputTail}
+        </pre>
+      )}
     </div>
   );
 }

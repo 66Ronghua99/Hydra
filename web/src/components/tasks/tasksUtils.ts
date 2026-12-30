@@ -63,6 +63,7 @@ const TASK_ASK_KIND_KEYS: Record<string, MessageKey> = {
   bot_question: "tasks.askKind.bot_question",
   gate_exhausted: "tasks.askKind.gate_exhausted",
   human_finish: "tasks.askKind.human_finish",
+  human_form: "tasks.askKind.human_form",
   approval_complete: "tasks.askKind.approval_complete",
 };
 

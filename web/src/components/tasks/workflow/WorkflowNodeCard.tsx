@@ -6,12 +6,14 @@ import {
   Clock,
   GitBranch,
   Lock,
+  Terminal,
   User,
   XCircle,
 } from "lucide-react";
 import type { SessionSummary, TaskStatus } from "@hydra/protocol";
 import { AgentIcon } from "../../AgentBadge.js";
 import { formatWaitingReason, type WaitingReasonMeta } from "../../TaskDetailDrawer.js";
+import { ExecutorKindBadge, resolveExecutorKind } from "../ExecutorKindBadge.js";
 import { formatTaskStatus } from "../tasksUtils.js";
 import type { WorkflowNode } from "./workflowTypes.js";
 import { DEFAULT_LOCALE, useTranslation, type Locale } from "../../../i18n/index.js";
@@ -152,6 +154,7 @@ function renderStatusGlyph(status: TaskStatus, accent: string): React.ReactNode 
 export interface WorkflowNodeCardProps {
   node: WorkflowNode;
   machineId: string;
+  botKind?: string;
   dimmed?: boolean;
   highlighted?: boolean;
   compactFx?: boolean;
@@ -171,6 +174,7 @@ export interface WorkflowNodeCardProps {
 export function WorkflowNodeCard({
   node,
   machineId,
+  botKind,
   dimmed = false,
   highlighted = false,
   compactFx = false,
@@ -188,6 +192,9 @@ export function WorkflowNodeCard({
   const showLiveJump = Boolean(task.active_session_id) && isRunning;
   const botLabel = task.assigned_bot_id || task.target_bot_id;
   const isHumanFinish = task.type === "finish" && !botLabel;
+  const executorKind = isHumanFinish
+    ? "human"
+    : resolveExecutorKind(botKind, task.assigned_cli);
 
   const waiting = task.status === "ready" ? formatWaitingReason(task.waiting_reason, locale) : null;
   const showNeedsYouStrip = !waiting && ((task.open_ask_count ?? 0) > 0 || task.status === "needs_you");
@@ -369,12 +376,13 @@ export function WorkflowNodeCard({
           {task.title}
         </div>
 
-        {/* Footer row: Bot/Human badge, branch chip, and direct Live jump */}
+        {/* Footer row: Bot/Script/Human badge, branch chip, and direct Live jump */}
         <div className="flex items-center justify-between gap-1.5 min-w-0">
           <div className="flex items-center gap-1.5 min-w-0 flex-1">
             {isHumanFinish ? (
               <span
                 data-testid={`workflow-human-badge-${task.id}`}
+                data-executor-kind="human"
                 className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium shrink-0"
                 style={{
                   backgroundColor: "var(--wf-attention-surface)",
@@ -386,23 +394,35 @@ export function WorkflowNodeCard({
                 <span>{t("workflow.node.human")}</span>
               </span>
             ) : (
-              <span
-                data-testid={`workflow-bot-badge-${task.id}`}
-                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium min-w-0 max-w-[120px] truncate"
-                style={{
-                  backgroundColor: "var(--wf-chip-bg)",
-                  border: "1px solid var(--wf-chip-border)",
-                  color: "var(--wf-text-secondary)",
-                }}
-                title={botLabel || t("workflow.node.pendingBot")}
-              >
-                {task.assigned_cli ? (
-                  <AgentIcon agent={task.assigned_cli} size="xs" decorative />
-                ) : (
-                  <Bot aria-hidden="true" className="h-2.5 w-2.5 shrink-0" />
-                )}
-                <span className="truncate">{botLabel || t("workflow.node.pendingBot")}</span>
-              </span>
+              <>
+                <ExecutorKindBadge
+                  kind={executorKind}
+                  compact
+                  testId={`workflow-kind-badge-${task.id}`}
+                />
+                <span
+                  data-testid={`workflow-bot-badge-${task.id}`}
+                  data-executor-kind={executorKind}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium min-w-0 max-w-[110px] truncate"
+                  style={{
+                    backgroundColor: "var(--wf-chip-bg)",
+                    border: "1px solid var(--wf-chip-border)",
+                    color: "var(--wf-text-secondary)",
+                  }}
+                  title={botLabel || t("workflow.node.pendingBot")}
+                >
+                  {executorKind === "script" ? (
+                    <Terminal aria-hidden="true" className="h-2.5 w-2.5 shrink-0 text-info" />
+                  ) : executorKind === "human" ? (
+                    <User aria-hidden="true" className="h-2.5 w-2.5 shrink-0 text-warning" />
+                  ) : task.assigned_cli ? (
+                    <AgentIcon agent={task.assigned_cli} size="xs" decorative />
+                  ) : (
+                    <Bot aria-hidden="true" className="h-2.5 w-2.5 shrink-0" />
+                  )}
+                  <span className="truncate">{botLabel || t("workflow.node.pendingBot")}</span>
+                </span>
+              </>
             )}
 
             {task.branch_name && (
