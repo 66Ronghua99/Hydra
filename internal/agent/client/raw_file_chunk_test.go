@@ -315,7 +315,9 @@ func TestHandleFileReadRawMidStreamRPCTimeoutKeepsTunnelAlive(t *testing.T) {
 		}
 		return map[string]any{"entries": entries}, nil
 	})
-	const midStreamTimeout = 100 * time.Millisecond
+	// Give ample headroom for ReadMediaRaw + SHA-256 + chunk 0 deflate under -race CI load
+	// before chunk 1 deterministically blocks inside writeOne's beforeWriteHook.
+	const midStreamTimeout = 500 * time.Millisecond
 	tc.setRPCTimeoutOverride(midStreamTimeout)
 	tc.initialBackoffOverride = 20 * time.Millisecond
 
@@ -421,7 +423,7 @@ func TestHandleFileReadRawMidStreamRPCTimeoutKeepsTunnelAlive(t *testing.T) {
 	}
 
 	// Hold chunk 1 past midStreamTimeout so rpcCtx deterministically expires mid-stream.
-	time.Sleep(midStreamTimeout + 80*time.Millisecond)
+	time.Sleep(midStreamTimeout + 100*time.Millisecond)
 
 	// Restore normal per-action RPC timeout before subsequent Ping / file_tree checks,
 	// then unblock writeLoop so the expired chunk 1 frame is dropped cleanly without
