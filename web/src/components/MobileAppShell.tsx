@@ -79,6 +79,7 @@ export interface MobileAppShellProps {
   onSelectMachine: (machineId: string) => void;
   onToggleMode: (machineId: string, nextMode: "control" | "readonly") => void;
   onOpenAddMachine: () => void;
+  onRemovePeer?: (machineId: string) => Promise<void> | void;
   onOpenSettings: (section?: SettingsSection) => void;
   onOpenGuide?: () => void;
   onToggleUnlock: () => void;
@@ -152,6 +153,7 @@ export function MobileAppShell({
   onSelectMachine,
   onToggleMode,
   onOpenAddMachine,
+  onRemovePeer,
   onOpenSettings,
   onOpenGuide,
   onToggleUnlock,
@@ -242,7 +244,9 @@ export function MobileAppShell({
               onSelectMachine={onSelectMachine}
               onToggleMode={onToggleMode}
               onOpenAddMachine={onOpenAddMachine}
+              onRemovePeer={onRemovePeer}
               onOpenSettings={() => onOpenSettings()}
+              isDesktopLocal={isDesktopLocal}
               skillsNeedsUpdate={skillsNeedsUpdate}
               releaseUpdateAvailable={releaseUpdateAvailable}
               compact

@@ -6,6 +6,7 @@ import { EN_COWORKERS } from "./coworkers.js";
 import { EN_TASKS } from "./tasks.js";
 import { EN_SETTINGS } from "./settings.js";
 import { EN_ONBOARDING } from "./onboarding.js";
+import { EN_DESKTOP_DEVICES } from "./desktopDevices.js";
 
 export const EN_MESSAGES = {
   ...EN_COMMON,
@@ -16,6 +17,7 @@ export const EN_MESSAGES = {
   ...EN_TASKS,
   ...EN_SETTINGS,
   ...EN_ONBOARDING,
+  ...EN_DESKTOP_DEVICES,
 } as const;
 
 export type MessageKey = keyof typeof EN_MESSAGES;
