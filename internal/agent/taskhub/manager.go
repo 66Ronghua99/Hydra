@@ -88,6 +88,8 @@ type RunTokenContext struct {
 	MaxHops              int
 	CanEmit              bool
 	AllowedEmits         map[string]bool
+	AllowZeroEmit        bool
+	SilentCompletion     bool
 	CanNotify            bool
 	WorkDir              string
 	WorkspaceMode        string

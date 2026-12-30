@@ -181,6 +181,15 @@ func (m *Manager) resumeRunTimeoutWatchdog(rc *RunTokenContext) {
 }
 
 func (m *Manager) finalizeTaskCompleted(ctx context.Context, taskID, runID, expectedStatus, summary string, deliverables map[string]string) {
+	silentCompletion := false
+	allowZeroEmit := false
+	m.mu.Lock()
+	if rc := m.runsByID[runID]; rc != nil {
+		silentCompletion = rc.SilentCompletion
+		allowZeroEmit = rc.AllowZeroEmit
+	}
+	m.mu.Unlock()
+
 	m.revokeRunGraceful(runID)
 	ok, err := m.store.UpdateTaskResultIfStatus(ctx, taskID, expectedStatus, TaskStatusCompleted, summary, deliverables)
 	if err != nil || !ok {
@@ -200,6 +209,9 @@ func (m *Manager) finalizeTaskCompleted(ctx context.Context, taskID, runID, expe
 
 	// Precompute child start-approval flags OUTSIDE SQLite write transaction (no git subprocess inside tx!).
 	stagedChildren, _ := m.store.ListStagedChildren(ctx, taskID)
+	if allowZeroEmit && len(stagedChildren) == 0 {
+		silentCompletion = true
+	}
 	statusMap := make(map[string]string, len(stagedChildren))
 	notifyMap := make(map[string]bool, len(stagedChildren))
 	finishSummaryMap := make(map[string]string)
@@ -296,12 +308,16 @@ func (m *Manager) finalizeTaskCompleted(ctx context.Context, taskID, runID, expe
 
 	if updated, err := m.store.GetTask(ctx, taskID); err == nil {
 		m.emitTaskUpdated(*updated)
-		m.checkRootChainCompletion(ctx, updated.RootID)
+		m.checkRootChainCompletionWithOptions(ctx, updated.RootID, silentCompletion)
 	}
 	m.triggerSchedule()
 }
 
 func (m *Manager) checkRootChainCompletion(ctx context.Context, rootID string) {
+	m.checkRootChainCompletionWithOptions(ctx, rootID, false)
+}
+
+func (m *Manager) checkRootChainCompletionWithOptions(ctx context.Context, rootID string, forceSilent bool) {
 	chain, err := m.store.ListTasksByRoot(ctx, rootID)
 	if err != nil || len(chain) == 0 {
 		return
@@ -322,7 +338,9 @@ func (m *Manager) checkRootChainCompletion(ctx context.Context, rootID string) {
 	}
 
 	notify := true
-	if _, bot, _, err := m.resolveBotForTask(ctx, root.ProjectRoot, root.Type, root.AssignedBotID); err == nil && bot != nil {
+	if forceSilent {
+		notify = false
+	} else if _, bot, _, err := m.resolveBotForTask(ctx, root.ProjectRoot, root.Type, root.AssignedBotID); err == nil && bot != nil {
 		notify = bot.Permissions.Actions.NotifyOwner
 	}
 

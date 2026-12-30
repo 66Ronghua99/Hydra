@@ -471,8 +471,13 @@ func loadBotsInto(baseDir, botsRelDir, scopeRoot string, reg *ScopeRegistry) err
 		if strings.TrimSpace(spec.Name) == "" {
 			spec.Name = spec.ID
 		}
+		spec.Kind = strings.ToLower(strings.TrimSpace(spec.Kind))
 		if strings.TrimSpace(spec.Workspace.Mode) == "" {
-			spec.Workspace.Mode = WorkspaceReadOnly
+			if spec.EffectiveKind() == BotKindHuman {
+				spec.Workspace.Mode = WorkspaceNone
+			} else {
+				spec.Workspace.Mode = WorkspaceReadOnly
+			}
 		}
 		if strings.TrimSpace(spec.Permissions.CLIPermission) == "" {
 			spec.Permissions.CLIPermission = "default"
@@ -480,6 +485,26 @@ func loadBotsInto(baseDir, botsRelDir, scopeRoot string, reg *ScopeRegistry) err
 		spec.ScopeRoot = scopeRoot
 		spec.DirPath = entryPath
 		spec.MemoryPath = filepath.Join(entryPath, "MEMORY.md")
+
+		if spec.EffectiveKind() == BotKindScript && spec.Script != nil {
+			if scriptRel := strings.TrimSpace(spec.Script.File); scriptRel != "" {
+				cleanRel, pathErr := validateScriptRelativePath(scriptRel)
+				if pathErr != nil {
+					spec.ScriptLoadErr = pathErr.Error()
+				} else {
+					scriptBytes, scriptErr := readFileNoSymlink(entryPath, cleanRel, maxScriptFileBytes)
+					if scriptErr != nil {
+						if os.IsNotExist(scriptErr) {
+							spec.ScriptLoadErr = fmt.Sprintf("script.file %q not found in bot directory", scriptRel)
+						} else {
+							return fmt.Errorf("read script.file %q for bot %q: %w", scriptRel, spec.ID, scriptErr)
+						}
+					} else {
+						spec.ScriptContent = string(scriptBytes)
+					}
+				}
+			}
+		}
 
 		soulRel := filepath.Join(botsRelDir, entry.Name(), "SOUL.md")
 		soulBytes, sErr := readFileNoSymlink(resolvedBase, soulRel, maxSoulFileBytes)
@@ -542,18 +567,75 @@ func ComputeBotConfigHash(bot BotSpec, soulMD string, referencedTypes map[string
 			return "", fmt.Errorf("trigger %q fields: %w", tr.ID, err)
 		}
 	}
+	if bot.Form != nil {
+		for fn, fs := range bot.Form.Fields {
+			if err := validateJSONSafeValue(fs.Default); err != nil {
+				return "", fmt.Errorf("form field %q default: %w", fn, err)
+			}
+		}
+	}
 
 	sortedAccepts := append([]string(nil), bot.Accepts...)
 	sort.Strings(sortedAccepts)
 	sortedEmits := append([]string(nil), bot.Emits...)
 	sort.Strings(sortedEmits)
 
+	type scriptHashEnvelope struct {
+		Cmd            string `json:"cmd,omitempty"`
+		File           string `json:"file,omitempty"`
+		FileSHA256     string `json:"file_sha256,omitempty"`
+		TimeoutSec     int    `json:"timeout_sec,omitempty"`
+		SilentIfNoEmit bool   `json:"silent_if_no_emit,omitempty"`
+	}
+
+	var hashKind string
+	var hashScript *scriptHashEnvelope
+	var hashForm *BotHumanFormSpec
+
+	effKind := bot.EffectiveKind()
+	if effKind != BotKindAgent {
+		hashKind = effKind
+	}
+	if effKind == BotKindScript && bot.Script != nil {
+		sh := &scriptHashEnvelope{
+			Cmd:            bot.Script.Cmd,
+			File:           strings.TrimSpace(bot.Script.File),
+			TimeoutSec:     bot.Script.TimeoutSec,
+			SilentIfNoEmit: bot.Script.SilentIfNoEmit,
+		}
+		if sh.File != "" {
+			var fileBytes []byte
+			if bot.DirPath != "" && bot.ScriptLoadErr == "" {
+				b, rErr := readFileNoSymlink(bot.DirPath, sh.File, maxScriptFileBytes)
+				if rErr != nil {
+					return "", fmt.Errorf("hash script.file %q: %w", sh.File, rErr)
+				}
+				fileBytes = b
+			} else if bot.ScriptLoadErr == "" {
+				fileBytes = []byte(bot.ScriptContent)
+			}
+			if bot.ScriptLoadErr == "" {
+				fsum := sha256.Sum256(fileBytes)
+				sh.FileSHA256 = hex.EncodeToString(fsum[:])
+			} else {
+				sh.FileSHA256 = "missing:" + bot.ScriptLoadErr
+			}
+		}
+		hashScript = sh
+	}
+	if effKind == BotKindHuman && bot.Form != nil {
+		hashForm = bot.Form
+	}
+
 	type hashEnvelope struct {
 		ID          string                  `json:"id"`
+		Kind        string                  `json:"kind,omitempty"`
 		Name        string                  `json:"name"`
 		Accepts     []string                `json:"accepts"`
 		Emits       []string                `json:"emits"`
 		Runtime     BotRuntimeSpec          `json:"runtime"`
+		Script      *scriptHashEnvelope     `json:"script,omitempty"`
+		Form        *BotHumanFormSpec       `json:"form,omitempty"`
 		Workspace   BotWorkspaceSpec        `json:"workspace"`
 		Permissions BotPermissionsSpec      `json:"permissions"`
 		Gates       BotGatesSpec            `json:"gates"`
@@ -564,10 +646,13 @@ func ComputeBotConfigHash(bot BotSpec, soulMD string, referencedTypes map[string
 	}
 	env := hashEnvelope{
 		ID:          bot.ID,
+		Kind:        hashKind,
 		Name:        bot.Name,
 		Accepts:     sortedAccepts,
 		Emits:       sortedEmits,
 		Runtime:     bot.Runtime,
+		Script:      hashScript,
+		Form:        hashForm,
 		Workspace:   bot.Workspace,
 		Permissions: bot.Permissions,
 		Gates:       bot.Gates,

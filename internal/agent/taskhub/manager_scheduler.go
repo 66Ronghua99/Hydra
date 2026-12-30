@@ -22,7 +22,7 @@ import (
 // --- Scheduler & Execution ---
 
 func (m *Manager) scheduleOnce(ctx context.Context) {
-	if m.isReadOnly() || m.isShuttingDown() || ctx.Err() != nil || m.rt == nil {
+	if m.isReadOnly() || m.isShuttingDown() || ctx.Err() != nil {
 		return
 	}
 	// Fast short-circuit: if zero non-archived ready tasks exist anywhere in tasks.db
@@ -94,6 +94,9 @@ func (m *Manager) scheduleRegistryForScope(
 	for _, id := range botIDs {
 		bot := reg.Bots[id]
 		if rep.BotErrs[id] != "" {
+			continue
+		}
+		if bot.EffectiveKind() == BotKindAgent && m.rt == nil {
 			continue
 		}
 		trustStatus, enabled := m.trustStateForBot(ctx, bot)
@@ -328,6 +331,11 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 		return
 	}
 
+	if bot.EffectiveKind() == BotKindHuman {
+		m.launchHumanRun(ctx, task, run, bot, eff)
+		return
+	}
+
 	token := mintRunToken()
 	tokenFile, err := m.writeRunTokenFile(run.ID, token)
 	if err != nil {
@@ -376,6 +384,7 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 		MaxHops:            maxHops,
 		CanEmit:            eff.EmitTasks,
 		AllowedEmits:       allowedEmits,
+		AllowZeroEmit:      bot.EffectiveKind() == BotKindScript && bot.Script != nil && bot.Script.SilentIfNoEmit,
 		CanNotify:          eff.NotifyOwner,
 		WorkspaceMode:      eff.WorkspaceMode,
 		ProjectRoot:        task.ProjectRoot,
@@ -409,7 +418,7 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 	}
 	var resolvedBase ResolvedBase
 
-	wantResume := !allowLocalFallback && run.Attempt > 1 &&
+	wantResume := bot.EffectiveKind() == BotKindAgent && !allowLocalFallback && run.Attempt > 1 &&
 		task.NextAttemptMode != RetryStrategyFresh &&
 		(task.NextAttemptMode == RetryStrategyResume || bot.Budget.EffectiveRetryStrategy() == RetryStrategyResume)
 	if wantResume {
@@ -626,6 +635,11 @@ func (m *Manager) launchRun(ctx context.Context, task Task, run TaskRun, bot Bot
 
 	if wtPath != "" || branchName != "" {
 		_ = m.store.UpdateRunDetails(ctx, run.ID, eff.CLI, "", wtPath, branchName, wtInherited)
+	}
+
+	if bot.EffectiveKind() == BotKindScript {
+		m.launchScriptRun(ctx, runCtx, task, run, bot, eff, rc, wtPath, branchName, wtInherited)
+		return
 	}
 
 	preamble := m.buildBotPreamble(task, run, bot, reg, rc)
