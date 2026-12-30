@@ -588,4 +588,150 @@ test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick
     await expectCardVisibleInTimeline(timeline, ownerCard2);
     await expectCardTopAlignedInTimeline(timeline, ownerCard2);
   });
+
+  test("renders the last message in viewport with zero manual scrolling on cold load of a 54-message Workroom and preserves mid-scroll across keep-alive tab switch", async ({
+    page,
+    qaEnv,
+  }) => {
+    test.setTimeout(120_000);
+
+    await loginAndUnlock(page, qaEnv);
+    await setMachineMode(page, "control");
+
+    const navBtn = page.getByRole("button", { name: /Coworkers/i }).first();
+    await expect(navBtn).toBeVisible();
+    await navBtn.click();
+    await expect(page.getByTestId("coworkers-view")).toBeVisible();
+
+    await recruitCoworker(page, { id: "virt-lead", name: "Virt Lead", title: "Lead" });
+    await recruitCoworker(page, { id: "virt-dev", name: "Virt Dev", title: "Dev" });
+
+    const beforeRoomIds = listWorkroomTokenIds(qaEnv);
+
+    await page.getByTestId("coworkers-tab-workrooms").click();
+    await page.getByTestId("btn-new-workroom").click();
+    const roomModal = page.getByRole("dialog", { name: "New Workroom" });
+    await expect(roomModal).toBeVisible();
+    await roomModal.getByLabel("Workroom Title").fill("Long Virtualized Room");
+    await roomModal.getByLabel(/Goal/i).fill("Verify zero-blank initial paint for 50+ messages.");
+    await roomModal.getByTestId("workroom-member-option-virt-lead").getByRole("button").first().click();
+    await roomModal.getByTestId("workroom-member-option-virt-dev").getByRole("button").first().click();
+    const leadBtn = roomModal
+      .getByTestId("workroom-member-option-virt-lead")
+      .getByRole("button", { name: /Lead/i });
+    if (await leadBtn.isVisible().catch(() => false)) {
+      if (((await leadBtn.textContent()) ?? "").trim() === "Set Lead") {
+        await leadBtn.click();
+      }
+    }
+    await roomModal.getByRole("button", { name: "Create Workroom" }).click();
+    await expect(roomModal).toBeHidden();
+
+    // Seed first owner message so room UDS token materializes.
+    await sendOwnerFeedMessage(page, "@virt-lead LONG_ROOM_SEED_0 [cw-idle]");
+    await expect(
+      page.locator('article[data-testid^="workroom-message-"]').filter({ hasText: "LONG_ROOM_SEED_0" }),
+    ).toBeVisible();
+
+    let roomId = "";
+    await expect
+      .poll(() => {
+        const after = listWorkroomTokenIds(qaEnv);
+        for (const id of after) {
+          if (!beforeRoomIds.has(id)) {
+            roomId = id;
+            return id;
+          }
+        }
+        return "";
+      })
+      .not.toBe("");
+
+    // Seed 54 messages via coworker CLI (all idle-tagged so fake-acp finishes cleanly without runaway turns).
+    // Include an @owner message every 15 messages or post as alternating coworkers with [cw-idle].
+    for (let i = 1; i <= 54; i++) {
+      postCoworkerMessageViaCLI(qaEnv, {
+        roomId,
+        coworkerId: i % 2 === 1 ? "virt-lead" : "virt-dev",
+        to: "@owner",
+        kind: "message",
+        body: makeTallBody(`LONG_ROOM_MSG_${i}`, 5),
+      });
+    }
+
+    // Cold browser reload -> open Coworkers -> open Long Virtualized Room -> ZERO manual scroll!
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(
+      page.getByRole("button", { name: /^(Unlocked|Signing Key Unlocked)$/i }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: /Coworkers/i }).first().click();
+    await expect(page.getByTestId("coworkers-view")).toBeVisible();
+    await page.getByRole("button", { name: /Long Virtualized Room/i }).first().click();
+
+    const timeline = page.getByTestId("room-feed-timeline");
+    await expect(timeline).toBeVisible();
+
+    // ZERO manual scrolling: the 54th message card must be immediately visible in the viewport!
+    const lastCard = timeline
+      .locator('article[data-testid^="workroom-message-"]')
+      .filter({ hasText: "LONG_ROOM_MSG_54" })
+      .first();
+    await expect(lastCard).toBeVisible({ timeout: 20_000 });
+    await expectCardVisibleInTimeline(timeline, lastCard);
+
+    const coldMetrics = await getTimelineScrollMetrics(timeline);
+    expect(coldMetrics.scrollHeight - coldMetrics.clientHeight).toBeGreaterThan(2000);
+    expect(coldMetrics.distanceFromBottom).toBeLessThanOrEqual(4);
+
+    // Scroll mid-history (2600px), switch to Inbox tab (keep-alive hides Coworkers), then switch back.
+    await timeline.evaluate((el) => {
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
+      el.scrollTop = 2600;
+      el.dispatchEvent(new Event("scroll", { bubbles: false }));
+    });
+    await expect
+      .poll(async () =>
+        timeline.evaluate((el) => {
+          const cRect = el.getBoundingClientRect();
+          return Array.from(el.querySelectorAll('article[data-testid^="workroom-message-"]')).filter(
+            (card) => {
+              const r = card.getBoundingClientRect();
+              return r.bottom > cRect.top + 8 && r.top < cRect.bottom - 8;
+            },
+          ).length;
+        }),
+      )
+      .toBeGreaterThan(0);
+
+    const beforeHideMetrics = await getTimelineScrollMetrics(timeline);
+    expect(beforeHideMetrics.scrollTop).toBeGreaterThan(500);
+    expect(beforeHideMetrics.distanceFromBottom).toBeGreaterThan(500);
+
+    await page.getByRole("button", { name: "Inbox" }).first().click();
+    await expect(page.getByRole("heading", { name: "Inbox" })).toBeVisible();
+    await page.getByRole("button", { name: /Coworkers/i }).first().click();
+    await expect(timeline).toBeVisible();
+
+    // ZERO manual scroll: viewport must immediately show visible cards and keep scrollTop near beforeHideMetrics!
+    await expect
+      .poll(async () =>
+        timeline.evaluate((el) => {
+          const cRect = el.getBoundingClientRect();
+          return Array.from(el.querySelectorAll('article[data-testid^="workroom-message-"]')).filter(
+            (card) => {
+              const r = card.getBoundingClientRect();
+              return r.bottom > cRect.top + 8 && r.top < cRect.bottom - 8;
+            },
+          ).length;
+        }),
+      )
+      .toBeGreaterThan(0);
+
+    const restoredMetrics = await getTimelineScrollMetrics(timeline);
+    expect(Math.abs(restoredMetrics.scrollTop - beforeHideMetrics.scrollTop)).toBeLessThanOrEqual(
+      120,
+    );
+    expect(restoredMetrics.scrollTop).toBeGreaterThan(500);
+    expect(restoredMetrics.distanceFromBottom).toBeGreaterThan(500);
+  });
 });
