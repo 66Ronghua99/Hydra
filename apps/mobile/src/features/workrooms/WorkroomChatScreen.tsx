@@ -102,7 +102,7 @@ export function WorkroomChatScreen({
   const submittingRef = useRef(false);
   const mountedRef = useRef(true);
   const listRef = useRef<FlatList<WorkroomMessage> | null>(null);
-  const prevMsgCountRef = useRef(0);
+  const prevTailMsgIdRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -118,15 +118,19 @@ export function WorkroomChatScreen({
     [draft, members, workroom?.lead_coworker_id]
   );
 
+  const tailMsgId = messages.length > 0 ? messages[messages.length - 1]!.id : 0;
+
   useEffect(() => {
-    const prevCount = prevMsgCountRef.current;
-    prevMsgCountRef.current = messages.length;
-    if (messages.length > prevCount && prevCount > 0) {
+    const prevTailId = prevTailMsgIdRef.current;
+    prevTailMsgIdRef.current = tailMsgId;
+    // Only auto-scroll on genuinely newer tail messages so prepending older history
+    // via "Load earlier messages" never yanks the user back to the bottom.
+    if (tailMsgId > prevTailId && prevTailId > 0) {
       requestAnimationFrame(() => {
         listRef.current?.scrollToEnd({ animated: true });
       });
     }
-  }, [messages.length]);
+  }, [tailMsgId]);
 
   const handleInsertMention = (targetId: string) => {
     setDraft((prev) => applyMentionSuggestion(prev, targetId));

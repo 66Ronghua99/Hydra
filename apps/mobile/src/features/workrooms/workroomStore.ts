@@ -122,6 +122,8 @@ export class MobileWorkroomStore {
     this.inFlightSend = false;
     this.unsubEvents?.();
     this.unsubEvents = null;
+    this.seenMsgIdsByRoomKey.clear();
+    this.roomsByMachine.clear();
     this.listeners.clear();
   }
 

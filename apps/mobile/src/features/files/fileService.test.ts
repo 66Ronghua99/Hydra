@@ -78,6 +78,8 @@ describe("Read-only MobileFileService, HYB1 images & Git Diff parser", () => {
     expect(() => normalizeProjectRelPath("../.env")).toThrow(DirectPeerRPCError);
     expect(() => normalizeProjectRelPath("src/../../etc/passwd")).toThrow(DirectPeerRPCError);
     expect(() => normalizeProjectRelPath("src/\u0000evil.ts")).toThrow(DirectPeerRPCError);
+    expect(() => normalizeProjectRelPath("\nsrc/app.ts")).toThrow(DirectPeerRPCError);
+    expect(() => normalizeProjectRelPath("src/app.ts\t")).toThrow(DirectPeerRPCError);
     expect(isPreviewableImagePath("assets/logo.PNG")).toBe(true);
     expect(isPreviewableImagePath("docs/diagram.svg")).toBe(false);
     expect(formatFileSize(512)).toBe("512 B");

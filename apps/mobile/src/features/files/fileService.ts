@@ -93,6 +93,12 @@ export interface MobileGitDiffResult {
  * or control characters.
  */
 export function normalizeProjectRelPath(raw: string): string {
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    throw new DirectPeerRPCError(
+      "ERR_PATH_FORBIDDEN",
+      `Invalid relative project path: ${raw}`
+    );
+  }
   const trimmed = raw.trim().replace(/\\/g, "/");
   const stripped = trimmed.replace(/^\/+|\/+$/g, "");
   if (!stripped || stripped === ".") {
@@ -100,7 +106,7 @@ export function normalizeProjectRelPath(raw: string): string {
   }
   const segments = stripped.split("/").filter(Boolean);
   for (const seg of segments) {
-    if (seg === ".." || seg === "." || /[\x00-\x1f\x7f]/.test(seg)) {
+    if (seg === ".." || seg === ".") {
       throw new DirectPeerRPCError(
         "ERR_PATH_FORBIDDEN",
         `Invalid relative project path: ${raw}`

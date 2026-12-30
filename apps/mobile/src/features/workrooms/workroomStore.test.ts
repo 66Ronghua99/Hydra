@@ -263,6 +263,47 @@ describe("Workroom helpers (@mention, ctx%, stale running guard)", () => {
     const mergedNextTurn = mergeWorkroomSummarySafe(settled, nextTurnRoom);
     expect(mergedNextTurn.members[0]!.status).toBe("running");
 
+    // Same-second new message #21 posted to a paused room with member still at last_read_msg_id=20:
+    // must transition idle -> running AND resume paused -> active even when updated_at === last_active_at.
+    const pausedRoom = makeRoom({
+      status: "paused",
+      pause_reason: "needs_owner",
+      message_count: 20,
+      updated_at: 1700000300,
+      members: [
+        makeMember({
+          coworker_id: "xqc",
+          status: "idle",
+          last_read_msg_id: 20,
+          last_active_at: 1700000300,
+        }),
+      ],
+    });
+    const resumedSameSecond = makeRoom({
+      status: "active",
+      pause_reason: "",
+      message_count: 21,
+      updated_at: 1700000300,
+      members: [
+        makeMember({
+          coworker_id: "xqc",
+          status: "running",
+          last_read_msg_id: 20,
+          last_active_at: 1700000300,
+        }),
+      ],
+    });
+    const mergedFromNewPost = mergeWorkroomSummarySafe(pausedRoom, resumedSameSecond, 21);
+    expect(mergedFromNewPost.status).toBe("active");
+    expect(mergedFromNewPost.pause_reason).toBe("");
+    expect(mergedFromNewPost.members[0]!.status).toBe("running");
+
+    // Also allow when EventWorkroomMessage(#21) already bumped prev.message_count to 21 in the same second.
+    const prevAfterMsgEvent = { ...pausedRoom, message_count: 21 };
+    const mergedAfterMsgEvent = mergeWorkroomSummarySafe(prevAfterMsgEvent, resumedSameSecond, 21);
+    expect(mergedAfterMsgEvent.status).toBe("active");
+    expect(mergedAfterMsgEvent.members[0]!.status).toBe("running");
+
     const summary = summarizeWorkroomMembers([
       makeMember({ coworker_id: "xqc", status: "running", unread_count: 2 }),
       makeMember({ coworker_id: "zerg", status: "idle", unread_count: 1 }),

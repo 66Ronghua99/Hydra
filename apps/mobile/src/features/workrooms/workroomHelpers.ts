@@ -57,10 +57,24 @@ function isStaleRunningMemberSnapshot(
     return true;
   }
 
-  // If this merge came from PostWorkroomMessageResponse(postedMsgId) and the member
-  // already advanced to >= postedMsgId and settled back to idle/error, do not revert.
-  if (postedMsgId !== undefined && postedMsgId > 0 && cur.last_read_msg_id >= postedMsgId) {
-    return true;
+  const prevRoomNewer =
+    prevRoom.updated_at > incomingRoom.updated_at ||
+    (prevRoom.message_count > incomingRoom.message_count &&
+      prevRoom.updated_at >= incomingRoom.updated_at);
+
+  // If this merge came from PostWorkroomMessageResponse(postedMsgId):
+  // - Once the member has already read >= postedMsgId and settled back to idle/error,
+  //   the late running snapshot must not clobber the settled state.
+  // - Conversely, if cur.last_read_msg_id < postedMsgId and prevRoom is not newer,
+  //   the new message is waking the member (even within the same unix second), so allow
+  //   idle -> running (and paused -> active) cleanly.
+  if (postedMsgId !== undefined && postedMsgId > 0) {
+    if (cur.last_read_msg_id >= postedMsgId) {
+      return true;
+    }
+    if (!prevRoomNewer) {
+      return false;
+    }
   }
 
   const curActiveAt = cur.last_active_at ?? 0;
@@ -69,13 +83,21 @@ function isStaleRunningMemberSnapshot(
     return true;
   }
 
-  // Same message watermark and room is not strictly newer: a settled idle/error
-  // member with 0 unread (or equal/newer updated_at) should not be reverted by a
-  // stale running workroom summary snapshot.
-  const prevRoomNewerOrEqual =
-    prevRoom.message_count > incomingRoom.message_count ||
-    prevRoom.updated_at >= incomingRoom.updated_at;
-  if (prevRoomNewerOrEqual && curActiveAt >= incActiveAt) {
+  // An incoming WorkroomUpdated carrying a strictly newer message or timestamp is a
+  // legitimate new turn wakeup, not a stale snapshot from an earlier turn.
+  if (
+    incomingRoom.message_count > prevRoom.message_count ||
+    incomingRoom.updated_at > prevRoom.updated_at
+  ) {
+    return false;
+  }
+
+  if (
+    prevRoomNewer ||
+    (prevRoom.message_count === incomingRoom.message_count &&
+      prevRoom.updated_at >= incomingRoom.updated_at &&
+      curActiveAt >= incActiveAt)
+  ) {
     return true;
   }
 
