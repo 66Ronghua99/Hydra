@@ -267,6 +267,7 @@ pub fn build_embedded_agent_args(config_dir: &Path) -> Result<Vec<String>, Strin
         "serve".to_string(),
         "--config-dir".to_string(),
         config_dir.to_string_lossy().into_owned(),
+        "--peer-enabled".to_string(),
     ])
 }
 
@@ -1213,6 +1214,7 @@ mod tests {
         let agent_args = build_embedded_agent_args(&dir).unwrap();
         assert_eq!(agent_args[0], "serve");
         assert_eq!(agent_args[1], "--config-dir");
+        assert!(agent_args.contains(&"--peer-enabled".to_string()));
         let _ = fs::remove_dir_all(&dir);
     }
 

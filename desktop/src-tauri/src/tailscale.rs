@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -64,6 +65,16 @@ pub fn extract_tailscale_serve_auth_url(output: &str) -> Option<String> {
     None
 }
 
+/// Builds a sanitized `Command` for invoking the Tailscale CLI with
+/// `TAILSCALE_BE_CLI=1` so macOS Finder-launched bundles invoking
+/// `/Applications/Tailscale.app/Contents/MacOS/Tailscale` run in CLI mode
+/// instead of attempting to launch a duplicate GUI instance.
+fn tailscale_command(bin: &Path) -> Command {
+    let mut cmd = sanitized_command(bin);
+    cmd.env("TAILSCALE_BE_CLI", "1");
+    cmd
+}
+
 pub fn query_tailscale_status() -> TailscaleStatus {
     let bin = match find_tailscale_binary() {
         Some(b) => b,
@@ -82,7 +93,7 @@ pub fn query_tailscale_status() -> TailscaleStatus {
         ..Default::default()
     };
 
-    let output = match sanitized_command(&bin).args(["status", "--json"]).output() {
+    let output = match tailscale_command(&bin).args(["status", "--json"]).output() {
         Ok(o) => o,
         Err(e) => {
             status.error = Some(format!("Failed to execute tailscale status: {e}"));
@@ -118,7 +129,7 @@ pub fn query_tailscale_status() -> TailscaleStatus {
     }
 
     if status.running && status.logged_in {
-        if let Ok(serve_out) = sanitized_command(&bin)
+        if let Ok(serve_out) = tailscale_command(&bin)
             .args(["serve", "status", "--json"])
             .output()
         {
@@ -155,7 +166,7 @@ pub fn configure_tailscale_serve_https(
         .ok_or_else(|| "Tailscale CLI not found; install Tailscale first".to_string())?;
 
     let https_flag = format!("--https={https_port}");
-    let out = sanitized_command(&bin)
+    let out = tailscale_command(&bin)
         .args(["serve", "--bg", &https_flag, &clean_target])
         .output()
         .map_err(|e| format!("Failed to invoke tailscale serve: {e}"))?;
@@ -284,7 +295,7 @@ pub(crate) fn disable_tailscale_serve_https_with_bin(
     };
 
     // Step 2a: Read-only status probe to determine self DNS name & running state.
-    let status_out = sanitized_command(bin)
+    let status_out = tailscale_command(bin)
         .args(["status", "--json"])
         .output()
         .map_err(|e| format!("Failed to execute tailscale status: {e}"))?;
@@ -316,7 +327,7 @@ pub(crate) fn disable_tailscale_serve_https_with_bin(
         .unwrap_or("");
 
     // Step 2b: Read-only `tailscale serve status --json` inspection & ownership match.
-    let serve_out = sanitized_command(bin)
+    let serve_out = tailscale_command(bin)
         .args(["serve", "status", "--json"])
         .output()
         .map_err(|e| format!("Failed to inspect tailscale serve status: {e}"))?;
@@ -347,7 +358,7 @@ pub(crate) fn disable_tailscale_serve_https_with_bin(
 
     // Step 3: Precise single-port deactivation ONLY (`--https=<port> off`).
     let https_flag = format!("--https={https_port}");
-    let off_out = sanitized_command(bin)
+    let off_out = tailscale_command(bin)
         .args(["serve", &https_flag, "off"])
         .output()
         .map_err(|e| {
@@ -365,7 +376,7 @@ pub(crate) fn disable_tailscale_serve_https_with_bin(
     }
 
     // Step 4: Post-verification that the mapping is actually gone (Fail-Closed).
-    let verify_out = sanitized_command(bin)
+    let verify_out = tailscale_command(bin)
         .args(["serve", "status", "--json"])
         .output()
         .map_err(|e| {
@@ -716,5 +727,19 @@ exit 2
         assert!(fail_err.contains("tailscale serve --https=443 off"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tailscale_command_sets_be_cli_env() {
+        let cmd = tailscale_command(Path::new("/Applications/Tailscale.app/Contents/MacOS/Tailscale"));
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|val| val.to_string_lossy().into_owned())))
+            .collect();
+        assert!(
+            envs.iter().any(|(k, v)| k == "TAILSCALE_BE_CLI" && v.as_deref() == Some("1")),
+            "expected TAILSCALE_BE_CLI=1 in tailscale_command env, got {:?}",
+            envs
+        );
     }
 }

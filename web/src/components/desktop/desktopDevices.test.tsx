@@ -249,6 +249,48 @@ describe("AddDeviceModal rendering & states", () => {
     expect(codeStepHtml).toContain("linux-gpu-box");
     expect(codeStepHtml).toContain('data-testid="pairing-code-input"');
     expect(codeStepHtml).toContain("Pair Device");
+    expect(codeStepHtml).not.toContain('data-testid="pair-code-guidance"');
+  });
+
+  it("allows connecting discovered peers with pairable=false and displays pairing-code guidance", () => {
+    const unpairablePeer: DiscoveredPeer = {
+      ...discoveredRemotePeer,
+      machine_id: "m_win_idle",
+      name: "Windows-Studio",
+      os: "windows",
+      pairable: false,
+    };
+    const listHtml = renderToStaticMarkup(
+      <AddDeviceModal
+        client={mockClient}
+        onPaired={() => {}}
+        onClose={() => {}}
+        initialDiscoverData={{
+          peers: [discoveredRemotePeer, unpairablePeer],
+          tailscale_available: true,
+          lan_available: true,
+          scanned_at: 1735500000,
+        }}
+      />
+    );
+    expect(listHtml).toContain('data-testid="peer-ready-badge-m_remote_gpu"');
+    expect(listHtml).toContain("Ready to pair");
+    expect(listHtml).toContain('data-testid="peer-connect-btn-m_win_idle"');
+    expect(listHtml).not.toContain('data-testid="peer-ready-badge-m_win_idle"');
+    expect(listHtml).not.toContain("Discovery Only");
+
+    const guideHtml = renderToStaticMarkup(
+      <AddDeviceModal
+        client={mockClient}
+        onPaired={() => {}}
+        onClose={() => {}}
+        initialDiscoverData={discoverFixture}
+        initialSelectedPeer={unpairablePeer}
+      />
+    );
+    expect(guideHtml).toContain('data-testid="pair-code-guidance"');
+    expect(guideHtml).toContain("Windows-Studio");
+    expect(guideHtml).toContain("hydra pair");
   });
 });
 
