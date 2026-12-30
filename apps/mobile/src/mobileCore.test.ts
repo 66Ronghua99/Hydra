@@ -164,6 +164,7 @@ class MockNativePeerTransport implements HydraPeerTransportNative {
   addListener(eventName: "onWebSocketClose", listener: (ev: NativeWebSocketCloseEvent) => void): { remove(): void };
   addListener(eventName: "onMdnsPeerFound", listener: (ev: NativeMdnsPeerFoundEvent) => void): { remove(): void };
   addListener(eventName: "onMdnsPeerLost", listener: (ev: NativeMdnsPeerLostEvent) => void): { remove(): void };
+  addListener(eventName: "onMdnsDiscoveryStopped", listener: () => void): { remove(): void };
   addListener(eventName: string, listener: (ev: any) => void): { remove(): void } {
     let set = this.listeners.get(eventName);
     if (!set) {
@@ -366,6 +367,27 @@ describe("PeerPairingService (QR pinned + manual channel-bound)", () => {
     }
     expect(caught).toBeInstanceOf(PeerPairingError);
     expect((caught as PeerPairingError).code).toBe("ERR_PAIRING_LOCKED");
+
+    // probePeerInfo rejects malformed JSON and missing machine_pubkey safely.
+    native.peerInfoHandler = async () => ({
+      status: 200,
+      certPubKeyB64: identity.publicKeyBase64,
+      body: "{bad json",
+    });
+    await expect(svc.probePeerInfo("100.64.0.2")).rejects.toMatchObject({
+      name: "PeerPairingError",
+      code: "ERR_INVALID_RESPONSE",
+    });
+
+    native.peerInfoHandler = async () => ({
+      status: 200,
+      certPubKeyB64: identity.publicKeyBase64,
+      body: JSON.stringify({ machine_id: "m1" }),
+    });
+    await expect(svc.probePeerInfo("100.64.0.2")).rejects.toMatchObject({
+      name: "PeerPairingError",
+      code: "ERR_INVALID_RESPONSE",
+    });
   });
 });
 
@@ -496,21 +518,43 @@ describe("Native WebSocket bridge + DirectPeerClient + PeerConnectionManager", (
     expect(Array.from(binaryFrames[0])).toEqual([137, 80, 78, 71, 13]);
 
     mgr.dispose();
+    wsFactory.dispose();
     expect(Object.keys(mgr.getSnapshots())).toHaveLength(0);
+    // All 4 native WebSocket event listeners must be cleanly detached after dispose().
+    expect(native.listeners.get("onWebSocketOpen")?.size ?? 0).toBe(0);
+    expect(native.listeners.get("onWebSocketMessage")?.size ?? 0).toBe(0);
+    expect(native.listeners.get("onWebSocketError")?.size ?? 0).toBe(0);
+    expect(native.listeners.get("onWebSocketClose")?.size ?? 0).toBe(0);
   });
 });
 
 describe("MobileMdnsBrowser lifecycle", () => {
-  it("tracks discovered and lost LAN peers and always releases native discovery on stop", async () => {
+  it("tracks discovered and lost LAN peers, rejects untrusted addresses, syncs native stop, and releases on stop", async () => {
     const native = new MockNativePeerTransport();
     const browser = new MobileMdnsBrowser(native);
     const updates: number[] = [];
+    const onStopped = vi.fn();
 
     await browser.start({
       onPeersChange: (list) => updates.push(list.length),
+      onStopped,
       onError: vi.fn(),
     });
     expect(native.mdnsStarted).toBe(true);
+    expect(browser.isScanning()).toBe(true);
+
+    // Malformed/untrusted LAN mDNS address must be ignored.
+    native.emit("onMdnsPeerFound", {
+      serviceName: "hydra-evil",
+      machineId: "m_evil",
+      name: "Evil Host",
+      os: "linux",
+      arch: "amd64",
+      version: "v0.1.0",
+      port: 7331,
+      address: "https://evil.example/ws?foo=bar",
+    });
+    expect(updates).toEqual([0]);
 
     native.emit("onMdnsPeerFound", {
       serviceName: "hydra-mac",
@@ -525,6 +569,12 @@ describe("MobileMdnsBrowser lifecycle", () => {
     native.emit("onMdnsPeerLost", { serviceName: "hydra-mac" });
 
     expect(updates).toEqual([0, 1, 0]);
+
+    // Simulate native watchdog stopping discovery; UI callback must fire and subscriptions detach.
+    native.emit("onMdnsDiscoveryStopped", {});
+    expect(browser.isScanning()).toBe(false);
+    expect(onStopped).toHaveBeenCalledTimes(1);
+    expect(native.listeners.get("onMdnsPeerFound")?.size ?? 0).toBe(0);
 
     browser.stop();
     expect(native.mdnsStarted).toBe(false);

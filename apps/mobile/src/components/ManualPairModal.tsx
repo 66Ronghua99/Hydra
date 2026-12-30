@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -32,31 +32,44 @@ export function ManualPairModal({
   const [code, setCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     if (visible) {
       setAddress(initialAddress);
       setCode("");
+      submittingRef.current = false;
       setSubmitting(false);
       setErrorMsg(null);
     }
   }, [visible, initialAddress]);
 
   const handlePair = async () => {
-    if (submitting) return;
+    if (submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     setErrorMsg(null);
     try {
       await onSubmit(address, code);
+      submittingRef.current = false;
+      setSubmitting(false);
       onClose();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Pairing failed.");
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
 
   return (
-    <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
+    <Modal
+      visible={visible}
+      animationType="slide"
+      transparent
+      onRequestClose={() => {
+        if (!submittingRef.current) onClose();
+      }}
+    >
       <KeyboardAvoidingView
         behavior={Platform.OS === "ios" ? "padding" : "height"}
         style={styles.backdrop}

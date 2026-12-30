@@ -1,3 +1,4 @@
+import { validatePeerHostPort } from "@hydra/protocol/p2p";
 import {
   getHydraPeerTransport,
   type HydraPeerTransportNative,
@@ -7,6 +8,7 @@ import type { DiscoveredMdnsPeer } from "../types/peer";
 
 export interface MdnsBrowserCallbacks {
   onPeersChange: (peers: DiscoveredMdnsPeer[]) => void;
+  onStopped?: () => void;
   onError?: (err: Error) => void;
 }
 
@@ -44,6 +46,13 @@ export class MobileMdnsBrowser {
 
     this.subs = [
       this.nativeMod.addListener("onMdnsPeerFound", (ev) => {
+        let validatedAddress: string;
+        try {
+          validatedAddress = validatePeerHostPort(ev.address);
+        } catch {
+          // Drop untrusted/malformed LAN mDNS advertisements.
+          return;
+        }
         const peer: DiscoveredMdnsPeer = {
           serviceName: ev.serviceName,
           machineId: ev.machineId,
@@ -52,7 +61,7 @@ export class MobileMdnsBrowser {
           arch: ev.arch,
           version: ev.version,
           port: ev.port,
-          address: ev.address,
+          address: validatedAddress,
           discoveredAt: Date.now(),
         };
         this.peersByService.set(ev.serviceName, peer);
@@ -61,6 +70,13 @@ export class MobileMdnsBrowser {
       this.nativeMod.addListener("onMdnsPeerLost", (ev) => {
         if (this.peersByService.delete(ev.serviceName)) {
           callbacks.onPeersChange(this.sortedPeers());
+        }
+      }),
+      this.nativeMod.addListener("onMdnsDiscoveryStopped", () => {
+        this.clearSubscriptions();
+        if (this.scanning) {
+          this.scanning = false;
+          callbacks.onStopped?.();
         }
       }),
     ];
@@ -76,6 +92,17 @@ export class MobileMdnsBrowser {
 
   stop(): void {
     this.scanning = false;
+    this.clearSubscriptions();
+    if (this.nativeMod) {
+      try {
+        this.nativeMod.stopMdnsDiscovery();
+      } catch {
+        // Ignore stop errors.
+      }
+    }
+  }
+
+  private clearSubscriptions(): void {
     for (const sub of this.subs) {
       try {
         sub.remove();
@@ -84,13 +111,6 @@ export class MobileMdnsBrowser {
       }
     }
     this.subs = [];
-    if (this.nativeMod) {
-      try {
-        this.nativeMod.stopMdnsDiscovery();
-      } catch {
-        // Ignore stop errors.
-      }
-    }
   }
 
   private sortedPeers(): DiscoveredMdnsPeer[] {

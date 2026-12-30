@@ -22,7 +22,8 @@ class HydraPeerTransportModule : Module() {
       "onWebSocketError",
       "onWebSocketClose",
       "onMdnsPeerFound",
-      "onMdnsPeerLost"
+      "onMdnsPeerLost",
+      "onMdnsDiscoveryStopped"
     )
 
     AsyncFunction("peerInfo") { address: String, expectedPubKeyB64: String?, timeoutMs: Double? ->

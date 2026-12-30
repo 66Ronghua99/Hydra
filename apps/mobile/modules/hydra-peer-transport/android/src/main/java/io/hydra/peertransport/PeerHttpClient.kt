@@ -3,9 +3,11 @@ package io.hydra.peertransport
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.TlsVersion
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicReference
+import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
 
 data class PeerHttpResult(
   val status: Int,
@@ -98,13 +100,11 @@ object PeerHttpClient {
     val expectedPubKey = expectedPubKeyB64?.takeIf { it.isNotBlank() }?.let {
       Ed25519CertVerifier.decodePubKeyBase64Strict(it)
     }
-    val capturedPubKey = AtomicReference<ByteArray?>(null)
     val client = PinnedOkHttpFactory.build(
       expectedPubKey = expectedPubKey,
       connectTimeoutMs = timeoutMs,
       readTimeoutMs = timeoutMs,
-      writeTimeoutMs = timeoutMs,
-      onCapturedPubKey = { capturedPubKey.set(it) }
+      writeTimeoutMs = timeoutMs
     )
     try {
       val req = Request.Builder()
@@ -112,7 +112,7 @@ object PeerHttpClient {
         .get()
         .header("Accept", "application/json")
         .build()
-      return executeCapped(client, req, capturedPubKey)
+      return executeCapped(client, req, expectedPubKey)
     } finally {
       client.dispatcher.executorService.shutdown()
       client.connectionPool.evictAll()
@@ -130,13 +130,11 @@ object PeerHttpClient {
     val expectedPubKey = expectedPubKeyB64?.takeIf { it.isNotBlank() }?.let {
       Ed25519CertVerifier.decodePubKeyBase64Strict(it)
     }
-    val capturedPubKey = AtomicReference<ByteArray?>(null)
     val client = PinnedOkHttpFactory.build(
       expectedPubKey = expectedPubKey,
       connectTimeoutMs = timeoutMs,
       readTimeoutMs = timeoutMs,
-      writeTimeoutMs = timeoutMs,
-      onCapturedPubKey = { capturedPubKey.set(it) }
+      writeTimeoutMs = timeoutMs
     )
     try {
       val req = Request.Builder()
@@ -144,7 +142,7 @@ object PeerHttpClient {
         .post(bodyJson.toRequestBody(JSON_MEDIA_TYPE))
         .header("Accept", "application/json")
         .build()
-      return executeCapped(client, req, capturedPubKey)
+      return executeCapped(client, req, expectedPubKey)
     } finally {
       client.dispatcher.executorService.shutdown()
       client.connectionPool.evictAll()
@@ -154,11 +152,28 @@ object PeerHttpClient {
   private fun executeCapped(
     client: okhttp3.OkHttpClient,
     request: Request,
-    capturedPubKey: AtomicReference<ByteArray?>
+    expectedPubKey: ByteArray?
   ): PeerHttpResult {
     client.newCall(request).execute().use { resp ->
-      val pubKeyBytes = capturedPubKey.get()
-        ?: throw IOException("TLS handshake did not yield a verified Ed25519 peer public key")
+      val handshake = resp.handshake
+        ?: throw IOException("peer HTTP response missing TLS handshake")
+      if (handshake.tlsVersion != TlsVersion.TLS_1_3) {
+        throw IOException(
+          "peer HTTP response did not negotiate TLS 1.3 (got ${handshake.tlsVersion})"
+        )
+      }
+      val x509Chain = handshake.peerCertificates
+        .filterIsInstance<X509Certificate>()
+        .toTypedArray()
+      val pubKeyBytes = try {
+        if (expectedPubKey != null) {
+          Ed25519CertVerifier.verifyPinnedPubKey(x509Chain, expectedPubKey)
+        } else {
+          Ed25519CertVerifier.extractAndVerifyEd25519PubKey(x509Chain)
+        }
+      } catch (e: CertificateException) {
+        throw IOException("peer TLS certificate verification failed: ${e.message}", e)
+      }
       val certPubKeyB64 = Ed25519CertVerifier.encodePubKeyBase64(pubKeyBytes)
 
       val rawBody = resp.body?.byteStream()?.use { stream ->

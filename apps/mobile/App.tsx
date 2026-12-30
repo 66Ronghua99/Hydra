@@ -12,7 +12,10 @@ import {
 import { PeerConnectionManager } from "./src/state/peerConnectionManager";
 import { PairedPeerStore } from "./src/storage/peerStore";
 import { theme } from "./src/theme";
-import { createNativePeerWebSocketFactory } from "./src/transport/nativePeerWebSocket";
+import {
+  createNativePeerWebSocketFactory,
+  type DisposablePeerWebSocketFactory,
+} from "./src/transport/nativePeerWebSocket";
 import { PeerPairingService } from "./src/transport/pairingService";
 import type {
   MobileTabKey,
@@ -39,14 +42,22 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
+    let activeWsFactory: DisposablePeerWebSocketFactory | null = null;
+    let activeIdentity: MobileControllerIdentity | null = null;
+
     (async () => {
       try {
         const [id, savedPeers] = await Promise.all([
           loadOrCreateControllerIdentity(),
           peerStoreRef.current!.list(),
         ]);
-        if (cancelled) return;
+        if (cancelled) {
+          void id.signer.lock();
+          return;
+        }
+        activeIdentity = id;
         const wsFactory = createNativePeerWebSocketFactory();
+        activeWsFactory = wsFactory;
         const mgr = new PeerConnectionManager(id, wsFactory);
         connMgrRef.current = mgr;
         mgr.subscribe((nextSnaps) => {
@@ -66,6 +77,10 @@ export default function App() {
       cancelled = true;
       connMgrRef.current?.dispose();
       connMgrRef.current = null;
+      activeWsFactory?.dispose();
+      activeWsFactory = null;
+      void activeIdentity?.signer.lock();
+      activeIdentity = null;
     };
   }, []);
 

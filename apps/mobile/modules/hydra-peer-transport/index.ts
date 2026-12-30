@@ -88,6 +88,10 @@ export interface HydraPeerTransportNative {
     eventName: "onMdnsPeerLost",
     listener: (ev: NativeMdnsPeerLostEvent) => void
   ): NativeEventSubscription;
+  addListener(
+    eventName: "onMdnsDiscoveryStopped",
+    listener: () => void
+  ): NativeEventSubscription;
 }
 
 let cachedModule: HydraPeerTransportNative | null | undefined;

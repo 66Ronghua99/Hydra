@@ -63,6 +63,9 @@ importers:
       babel-preset-expo:
         specifier: ~12.0.9
         version: 12.0.12(@babel/core@7.29.17)(@babel/preset-env@7.29.20(@babel/core@7.29.17))
+      expo-modules-autolinking:
+        specifier: ~2.0.8
+        version: 2.0.8
       typescript:
         specifier: ^5.7.0
         version: 5.9.3

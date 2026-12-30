@@ -20,6 +20,10 @@ const WS_CLOSED = 3;
 
 let nextSocketSeq = 1;
 
+export interface DisposablePeerWebSocketFactory extends PeerWebSocketFactory {
+  dispose(): void;
+}
+
 /**
  * Bridges native OkHttp TLS-1.3 Ed25519-pinned WebSockets (`HydraPeerTransport`)
  * to `@hydra/protocol/p2p`'s `PeerWebSocketFactory` interface, supporting both
@@ -27,11 +31,12 @@ let nextSocketSeq = 1;
  */
 export function createNativePeerWebSocketFactory(
   nativeModuleOverride?: HydraPeerTransportNative | null
-): PeerWebSocketFactory {
+): DisposablePeerWebSocketFactory {
   const nativeMod = nativeModuleOverride !== undefined ? nativeModuleOverride : getHydraPeerTransport();
 
   const activeSockets = new Map<string, NativeBridgedWebSocket>();
   let subscriptions: NativeEventSubscription[] | null = null;
+  let disposed = false;
 
   const ensureSubscriptions = (mod: HydraPeerTransportNative) => {
     if (subscriptions) return;
@@ -53,7 +58,10 @@ export function createNativePeerWebSocketFactory(
     ];
   };
 
-  return (params: PeerWebSocketConnectParams): PeerWebSocketLike => {
+  const factory = ((params: PeerWebSocketConnectParams): PeerWebSocketLike => {
+    if (disposed) {
+      throw new Error("Native peer WebSocket factory has been disposed");
+    }
     if (!nativeMod) {
       throw new Error("Native HydraPeerTransport module is unavailable on this platform");
     }
@@ -71,7 +79,33 @@ export function createNativePeerWebSocketFactory(
       socket.handleClose(1006, err instanceof Error ? err.message : String(err));
     }
     return socket;
+  }) as DisposablePeerWebSocketFactory;
+
+  factory.dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    const socketsToClose = Array.from(activeSockets.values());
+    activeSockets.clear();
+    for (const sock of socketsToClose) {
+      try {
+        sock.close(1000, "factory_disposed");
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+    if (subscriptions) {
+      for (const sub of subscriptions) {
+        try {
+          sub.remove();
+        } catch {
+          // Ignore teardown errors.
+        }
+      }
+      subscriptions = null;
+    }
   };
+
+  return factory;
 }
 
 class NativeBridgedWebSocket implements PeerWebSocketLike {

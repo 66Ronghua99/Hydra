@@ -66,11 +66,28 @@ object Ed25519CertVerifier {
       throw CertificateException("failed to parse peer TLS certificate DER", e)
     }
 
-    val sigAlgOid = bcCert.signatureAlgorithm?.algorithm?.id
+    val outerSigAlg = bcCert.signatureAlgorithm
+      ?: throw CertificateException("peer TLS certificate missing outer signature algorithm")
+    val sigAlgOid = outerSigAlg.algorithm?.id
     if (sigAlgOid != ED25519_OID) {
       throw CertificateException(
         "peer TLS certificate signature algorithm is not Ed25519 (got $sigAlgOid)"
       )
+    }
+    if (outerSigAlg.parameters != null) {
+      throw CertificateException("peer TLS certificate Ed25519 outer signature algorithm must omit parameters")
+    }
+
+    val innerSigAlg = bcCert.tbsCertificate?.signature
+      ?: throw CertificateException("peer TLS certificate missing TBSCertificate signature algorithm")
+    val innerSigAlgOid = innerSigAlg.algorithm?.id
+    if (innerSigAlgOid != ED25519_OID) {
+      throw CertificateException(
+        "peer TLS certificate TBSCertificate signature algorithm is not Ed25519 (got $innerSigAlgOid)"
+      )
+    }
+    if (innerSigAlg.parameters != null) {
+      throw CertificateException("peer TLS certificate Ed25519 TBSCertificate signature algorithm must omit parameters")
     }
 
     val spkiDer = try {
@@ -95,16 +112,19 @@ object Ed25519CertVerifier {
       throw CertificateException("invalid Ed25519 signature length: ${sigBytes.size}")
     }
 
-    val tbsDer = try {
-      bcCert.tbsCertificate.getEncoded("DER")
+    val tbsBytes = try {
+      leaf.tbsCertificate
     } catch (e: Exception) {
-      throw CertificateException("failed to encode peer TBSCertificate", e)
+      throw CertificateException("failed to read raw peer TBSCertificate bytes", e)
+    }
+    if (tbsBytes == null || tbsBytes.isEmpty()) {
+      throw CertificateException("peer TLS certificate missing TBSCertificate bytes")
     }
 
     val validSig = try {
       val signer = Ed25519Signer()
       signer.init(false, Ed25519PublicKeyParameters(rawPubKey, 0))
-      signer.update(tbsDer, 0, tbsDer.size)
+      signer.update(tbsBytes, 0, tbsBytes.size)
       signer.verifySignature(sigBytes)
     } catch (e: Exception) {
       throw CertificateException("peer TLS certificate self-signature verification error", e)
@@ -274,6 +294,7 @@ object PinnedOkHttpFactory {
       .hostnameVerifier(verifier)
       .followRedirects(false)
       .followSslRedirects(false)
+      .retryOnConnectionFailure(false)
       .connectTimeout(connectTimeoutMs.coerceIn(1_000L, 60_000L), TimeUnit.MILLISECONDS)
       .readTimeout(readTimeoutMs.coerceIn(0L, 120_000L), TimeUnit.MILLISECONDS)
       .writeTimeout(writeTimeoutMs.coerceIn(1_000L, 60_000L), TimeUnit.MILLISECONDS)

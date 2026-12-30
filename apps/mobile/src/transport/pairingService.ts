@@ -146,14 +146,35 @@ export class PeerPairingService {
     if (res.status < 200 || res.status >= 300) {
       throw mapPairHttpFailure(res.status, res.body);
     }
-    const info = JSON.parse(res.body) as PeerInfoResponse;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(res.body);
+    } catch {
+      throw new PeerPairingError(
+        "ERR_INVALID_RESPONSE",
+        "Peer returned malformed JSON from /peer/info."
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new PeerPairingError(
+        "ERR_INVALID_RESPONSE",
+        "Peer returned unexpected /peer/info payload."
+      );
+    }
+    const info = parsed as Partial<PeerInfoResponse>;
+    if (typeof info.machine_pubkey !== "string" || !info.machine_pubkey.trim()) {
+      throw new PeerPairingError(
+        "ERR_INVALID_RESPONSE",
+        "Peer /peer/info response missing machine_pubkey."
+      );
+    }
     if (!constantTimeEqualPubKey(res.certPubKeyB64, info.machine_pubkey)) {
       throw new PeerPairingError(
         "ERR_PUBKEY_MISMATCH",
         "TLS certificate public key did not match peer identity (channel binding failed)."
       );
     }
-    return info;
+    return info as PeerInfoResponse;
   }
 
   /**

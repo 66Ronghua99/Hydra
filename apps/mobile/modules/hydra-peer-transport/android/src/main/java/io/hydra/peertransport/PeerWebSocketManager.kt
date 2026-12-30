@@ -9,13 +9,20 @@ import okio.ByteString
 import okio.ByteString.Companion.toByteString
 import org.bouncycastle.util.encoders.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 
 class PeerWebSocketManager(
   private val emitEvent: (eventName: String, body: Map<String, Any?>) -> Unit
 ) {
-  private data class SocketEntry(
+  companion object {
+    // Hard cap matching Hydra's 10 MiB media payload + framing overhead, preventing
+    // malicious or corrupt peers from exhausting the JS/bridge heap on a single frame.
+    const val MAX_BINARY_FRAME_BYTES = 12 * 1024 * 1024
+  }
+
+  private class SocketEntry(
     val client: OkHttpClient,
-    val webSocket: WebSocket
+    val webSocket: AtomicReference<WebSocket?> = AtomicReference(null)
   )
 
   private val sockets = ConcurrentHashMap<String, SocketEntry>()
@@ -39,7 +46,9 @@ class PeerWebSocketManager(
       .url(normalizedUrl)
       .build()
 
-    lateinit var entry: SocketEntry
+    val entry = SocketEntry(client)
+    sockets[socketId] = entry
+
     val listener = object : WebSocketListener() {
       override fun onOpen(webSocket: WebSocket, response: Response) {
         if (sockets[socketId] !== entry) return
@@ -60,6 +69,34 @@ class PeerWebSocketManager(
 
       override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
         if (sockets[socketId] !== entry) return
+        if (bytes.size > MAX_BINARY_FRAME_BYTES) {
+          if (sockets.remove(socketId, entry)) {
+            val msg = "binary frame size ${bytes.size} exceeds $MAX_BINARY_FRAME_BYTES byte limit"
+            entry.webSocket.set(null)
+            try {
+              webSocket.close(1009, "message too big")
+            } catch (_: Exception) {
+              webSocket.cancel()
+            }
+            shutdownClient(entry.client)
+            emitEvent(
+              "onWebSocketError",
+              mapOf(
+                "socketId" to socketId,
+                "message" to msg
+              )
+            )
+            emitEvent(
+              "onWebSocketClose",
+              mapOf(
+                "socketId" to socketId,
+                "code" to 1009,
+                "reason" to msg
+              )
+            )
+          }
+          return
+        }
         emitEvent(
           "onWebSocketMessage",
           mapOf(
@@ -76,6 +113,7 @@ class PeerWebSocketManager(
 
       override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
         if (sockets.remove(socketId, entry)) {
+          entry.webSocket.set(null)
           shutdownClient(entry.client)
           emitEvent(
             "onWebSocketClose",
@@ -90,6 +128,7 @@ class PeerWebSocketManager(
 
       override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
         if (sockets.remove(socketId, entry)) {
+          entry.webSocket.set(null)
           shutdownClient(entry.client)
           val msg = t.message ?: t.javaClass.simpleName
           emitEvent(
@@ -111,29 +150,43 @@ class PeerWebSocketManager(
       }
     }
 
-    val ws = client.newWebSocket(request, listener)
-    entry = SocketEntry(client, ws)
-    sockets[socketId] = entry
+    val ws = try {
+      client.newWebSocket(request, listener)
+    } catch (e: Throwable) {
+      if (sockets.remove(socketId, entry)) {
+        shutdownClient(entry.client)
+      }
+      throw e
+    }
+    entry.webSocket.set(ws)
+    if (sockets[socketId] !== entry) {
+      // Closed or failed concurrently before webSocket reference was published.
+      entry.webSocket.set(null)
+      ws.cancel()
+    }
   }
 
   fun sendText(socketId: String, text: String): Boolean {
-    val entry = sockets[socketId] ?: return false
-    return entry.webSocket.send(text)
+    val ws = sockets[socketId]?.webSocket?.get() ?: return false
+    return ws.send(text)
   }
 
   fun sendBinaryBase64(socketId: String, base64Data: String): Boolean {
-    val entry = sockets[socketId] ?: return false
+    val ws = sockets[socketId]?.webSocket?.get() ?: return false
     val raw = Base64.decode(base64Data)
-    return entry.webSocket.send(raw.toByteString(0, raw.size))
+    return ws.send(raw.toByteString(0, raw.size))
   }
 
   fun close(socketId: String, code: Int = 1000, reason: String = "") {
     val entry = sockets.remove(socketId) ?: return
     val safeCode = if (code in 1000..4999) code else 1000
-    try {
-      entry.webSocket.close(safeCode, reason.take(120))
-    } catch (_: Exception) {
-      entry.webSocket.cancel()
+    val ws = entry.webSocket.getAndSet(null)
+    if (ws != null) {
+      try {
+        ws.close(safeCode, reason.take(120))
+      } catch (_: Exception) {
+        ws.cancel()
+      }
     }
     shutdownClient(entry.client)
   }

@@ -7,6 +7,7 @@ import android.net.wifi.WifiManager
 import java.net.Inet6Address
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
@@ -106,45 +107,55 @@ class MdnsDiscoveryManager(
   }
 
   fun stop() {
-    synchronized(lock) {
+    val wasActive = synchronized(lock) {
       stopLocked()
+    }
+    if (wasActive) {
+      emitEvent("onMdnsDiscoveryStopped", emptyMap())
     }
   }
 
   fun destroy() {
-    stop()
+    synchronized(lock) {
+      stopLocked()
+    }
     resolveExecutor.shutdownNow()
     watchdogScheduler.shutdownNow()
   }
 
   @Suppress("DEPRECATION")
   private fun enqueueResolve(nsd: NsdManager, serviceInfo: NsdServiceInfo) {
-    resolveExecutor.submit {
-      val stillActive = synchronized(lock) { active }
-      if (!stillActive) return@submit
+    if (resolveExecutor.isShutdown) return
+    try {
+      resolveExecutor.submit {
+        val stillActive = synchronized(lock) { active }
+        if (!stillActive) return@submit
 
-      val latch = CountDownLatch(1)
-      try {
-        nsd.resolveService(
-          serviceInfo,
-          object : NsdManager.ResolveListener {
-            override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
-              latch.countDown()
-            }
-
-            override fun onServiceResolved(resolved: NsdServiceInfo) {
-              try {
-                emitResolvedService(resolved)
-              } finally {
+        val latch = CountDownLatch(1)
+        try {
+          nsd.resolveService(
+            serviceInfo,
+            object : NsdManager.ResolveListener {
+              override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
                 latch.countDown()
               }
+
+              override fun onServiceResolved(resolved: NsdServiceInfo) {
+                try {
+                  emitResolvedService(resolved)
+                } finally {
+                  latch.countDown()
+                }
+              }
             }
-          }
-        )
-        latch.await(3, TimeUnit.SECONDS)
-      } catch (_: Exception) {
-        latch.countDown()
+          )
+          latch.await(3, TimeUnit.SECONDS)
+        } catch (_: Exception) {
+          latch.countDown()
+        }
       }
+    } catch (_: RejectedExecutionException) {
+      // Executor was shut down concurrently during module teardown.
     }
   }
 
@@ -191,7 +202,8 @@ class MdnsDiscoveryManager(
     )
   }
 
-  private fun stopLocked() {
+  private fun stopLocked(): Boolean {
+    val wasActive = active
     active = false
     watchdogFuture?.cancel(false)
     watchdogFuture = null
@@ -219,5 +231,6 @@ class MdnsDiscoveryManager(
         // Ignore double-release.
       }
     }
+    return wasActive
   }
 }

@@ -1,12 +1,21 @@
 package io.hydra.peertransport
 
+import org.bouncycastle.asn1.ASN1EncodableVector
+import org.bouncycastle.asn1.ASN1ObjectIdentifier
+import org.bouncycastle.asn1.DERBitString
+import org.bouncycastle.asn1.DERNull
+import org.bouncycastle.asn1.DERSequence
 import org.bouncycastle.asn1.x500.X500Name
+import org.bouncycastle.asn1.x509.AlgorithmIdentifier
+import org.bouncycastle.asn1.x509.Certificate
+import org.bouncycastle.asn1.x509.TBSCertificate
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertThrows
 import org.junit.BeforeClass
@@ -229,6 +238,107 @@ class Ed25519PeerTrustManagerTest {
     }
     assertThrows(IllegalArgumentException::class.java) {
       Ed25519CertVerifier.decodePubKeyBase64Strict("not-valid-b64!")
+    }
+  }
+
+  @Test
+  fun rejectsOuterOrInnerEd25519AlgorithmParametersAndInnerAlgorithmMismatch() {
+    val kp = generateEd25519KeyPair()
+    val validCert = createSelfSignedCert(kp, "Ed25519")
+    val bcCert = Certificate.getInstance(validCert.encoded)
+    val cf = java.security.cert.CertificateFactory.getInstance("X.509", BouncyCastleProvider.PROVIDER_NAME)
+
+    // Case 1: Outer Ed25519 signatureAlgorithm contains forbidden ASN.1 NULL parameters (RFC 8410 §6).
+    val algWithNull = AlgorithmIdentifier(
+      ASN1ObjectIdentifier(Ed25519CertVerifier.ED25519_OID),
+      DERNull.INSTANCE
+    )
+    val outerWithNullVec = ASN1EncodableVector().apply {
+      add(bcCert.tbsCertificate)
+      add(algWithNull)
+      add(bcCert.signature)
+    }
+    val outerWithNullCert = cf.generateCertificate(
+      DERSequence(outerWithNullVec).getEncoded("DER").inputStream()
+    ) as X509Certificate
+
+    val tm = Ed25519PeerTrustManager(rawEd25519PubKey(kp))
+    assertThrows(CertificateException::class.java) {
+      tm.checkServerTrusted(arrayOf(outerWithNullCert), "ECDHE_ECDSA")
+    }
+
+    // Case 2: Inner TBSCertificate signature algorithm carries forbidden ASN.1 NULL parameters
+    // (even with a freshly generated valid Ed25519 signature over that TBSCertificate).
+    val origTbsSeq = bcCert.tbsCertificate.toASN1Primitive() as org.bouncycastle.asn1.ASN1Sequence
+    val mutatedTbsVec = ASN1EncodableVector()
+    for (i in 0 until origTbsSeq.size()) {
+      // TBSCertificate index 2 is `signature AlgorithmIdentifier` (v3 cert has [0] version at index 0, serial at 1).
+      if (i == 2) {
+        mutatedTbsVec.add(algWithNull)
+      } else {
+        mutatedTbsVec.add(origTbsSeq.getObjectAt(i))
+      }
+    }
+    val mutatedTbsDer = DERSequence(mutatedTbsVec).getEncoded("DER")
+    val signer = java.security.Signature.getInstance("Ed25519", BouncyCastleProvider.PROVIDER_NAME)
+    signer.initSign(kp.private)
+    signer.update(mutatedTbsDer)
+    val freshSig = signer.sign()
+
+    val innerWithNullVec = ASN1EncodableVector().apply {
+      add(TBSCertificate.getInstance(mutatedTbsDer))
+      add(bcCert.signatureAlgorithm)
+      add(DERBitString(freshSig))
+    }
+    val innerWithNullCert = cf.generateCertificate(
+      DERSequence(innerWithNullVec).getEncoded("DER").inputStream()
+    ) as X509Certificate
+
+    assertThrows(CertificateException::class.java) {
+      tm.checkServerTrusted(arrayOf(innerWithNullCert), "ECDHE_ECDSA")
+    }
+
+    // Case 3: Inner TBSCertificate signature algorithm OID disagrees with outer Ed25519 OID
+    // (e.g., sha256WithRSAEncryption 1.2.840.113549.1.1.11) while signed by the Ed25519 key.
+    val wrongInnerAlg = AlgorithmIdentifier(ASN1ObjectIdentifier("1.2.840.113549.1.1.11"))
+    val mismatchTbsVec = ASN1EncodableVector()
+    for (i in 0 until origTbsSeq.size()) {
+      if (i == 2) {
+        mismatchTbsVec.add(wrongInnerAlg)
+      } else {
+        mismatchTbsVec.add(origTbsSeq.getObjectAt(i))
+      }
+    }
+    val mismatchTbsDer = DERSequence(mismatchTbsVec).getEncoded("DER")
+    signer.initSign(kp.private)
+    signer.update(mismatchTbsDer)
+    val mismatchSig = signer.sign()
+
+    val mismatchCertVec = ASN1EncodableVector().apply {
+      add(TBSCertificate.getInstance(mismatchTbsDer))
+      add(bcCert.signatureAlgorithm)
+      add(DERBitString(mismatchSig))
+    }
+    val mismatchCert = cf.generateCertificate(
+      DERSequence(mismatchCertVec).getEncoded("DER").inputStream()
+    ) as X509Certificate
+
+    assertThrows(CertificateException::class.java) {
+      tm.checkServerTrusted(arrayOf(mismatchCert), "ECDHE_ECDSA")
+    }
+  }
+
+  @Test
+  fun pinnedOkHttpClientDisablesConnectionRetriesAndRedirects() {
+    val kp = generateEd25519KeyPair()
+    val client = PinnedOkHttpFactory.build(expectedPubKey = rawEd25519PubKey(kp))
+    try {
+      assertFalse(client.retryOnConnectionFailure)
+      assertFalse(client.followRedirects)
+      assertFalse(client.followSslRedirects)
+    } finally {
+      client.dispatcher.executorService.shutdown()
+      client.connectionPool.evictAll()
     }
   }
 }

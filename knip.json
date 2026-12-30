@@ -53,6 +53,9 @@
       "project": [
         "src/**/*.{ts,tsx}",
         "modules/hydra-peer-transport/*.ts"
+      ],
+      "ignoreDependencies": [
+        "expo-modules-autolinking"
       ]
     }
   }

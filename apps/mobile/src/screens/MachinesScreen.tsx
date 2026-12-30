@@ -69,6 +69,7 @@ export function MachinesScreen({
     await browser.start(
       {
         onPeersChange: (next) => setMdnsPeers(next),
+        onStopped: () => setScanning(false),
         onError: (err) => {
           setMdnsError(err.message);
           setScanning(false);
