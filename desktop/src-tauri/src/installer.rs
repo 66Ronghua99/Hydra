@@ -15,9 +15,11 @@ use tar::{Archive, EntryType};
 use url::Url;
 
 use crate::companion_state::{companion_prefs_path, read_companion_preferences};
+#[cfg(target_os = "macos")]
+use crate::security::sanitized_command;
 use crate::security::{
     has_control_chars, hydra_home_dir, is_blocked_ssrf_ip, is_reparse_or_symlink, redact_proxy_url,
-    sanitized_command, shell_single_quote, validate_mirror_url, validate_proxy_url,
+    shell_single_quote, validate_mirror_url, validate_proxy_url,
 };
 
 pub fn embedded_companion_version() -> &'static str {
