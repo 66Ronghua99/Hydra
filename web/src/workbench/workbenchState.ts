@@ -70,16 +70,67 @@ export function reconcileKeepAliveTabIds(
   return kept;
 }
 
-export function inboxTab(): WorkbenchTab {
-  return { id: "inbox", kind: "inbox", title: "Inbox" };
+export type PerMachineSectionTabKind = "inbox" | "tasks" | "coworkers";
+
+export interface SectionTabMachineOptions {
+  machineId?: string | null;
+  machineName?: string | null;
 }
 
-export function tasksTab(): WorkbenchTab {
-  return { id: "tasks", kind: "tasks", title: "Workflow" };
+export function isPerMachineSectionTab(
+  tab: Pick<WorkbenchTab, "kind">
+): tab is Extract<WorkbenchTab, { kind: PerMachineSectionTabKind }> {
+  return tab.kind === "inbox" || tab.kind === "tasks" || tab.kind === "coworkers";
 }
 
-export function coworkersTab(): WorkbenchTab {
-  return { id: "coworkers", kind: "coworkers", title: "Coworkers" };
+function normalizeMachineScope(opts?: SectionTabMachineOptions): {
+  machineId?: string;
+  machineName?: string;
+} {
+  const machineId = opts?.machineId?.trim() || undefined;
+  const machineName = machineId ? opts?.machineName?.trim() || undefined : undefined;
+  return { machineId, machineName };
+}
+
+export function buildSectionTabId(
+  kind: PerMachineSectionTabKind,
+  machineId?: string | null
+): string {
+  const trimmed = machineId?.trim();
+  return trimmed ? `${kind}:${trimmed}` : kind;
+}
+
+export function inboxTab(opts?: SectionTabMachineOptions): WorkbenchTab {
+  const { machineId, machineName } = normalizeMachineScope(opts);
+  return {
+    id: buildSectionTabId("inbox", machineId),
+    kind: "inbox",
+    ...(machineId ? { machineId } : {}),
+    ...(machineName ? { machineName } : {}),
+    title: "Inbox",
+  };
+}
+
+export function tasksTab(opts?: SectionTabMachineOptions): WorkbenchTab {
+  const { machineId, machineName } = normalizeMachineScope(opts);
+  return {
+    id: buildSectionTabId("tasks", machineId),
+    kind: "tasks",
+    ...(machineId ? { machineId } : {}),
+    ...(machineName ? { machineName } : {}),
+    title: "Workflow",
+  };
+}
+
+export function coworkersTab(opts?: SectionTabMachineOptions): WorkbenchTab {
+  const { machineId, machineName } = normalizeMachineScope(opts);
+  return {
+    id: buildSectionTabId("coworkers", machineId),
+    kind: "coworkers",
+    ...(machineId ? { machineId } : {}),
+    ...(machineName ? { machineName } : {}),
+    title: "Coworkers",
+  };
 }
 
 export function sessionTabFromSummary(s: SessionSummary): WorkbenchTab {
@@ -156,8 +207,10 @@ export function diffTab(opts: {
   };
 }
 
-export function createInitialWorkbenchState(): WorkbenchState {
-  const initial = inboxTab();
+export function createInitialWorkbenchState(
+  initialMachine?: SectionTabMachineOptions
+): WorkbenchState {
+  const initial = inboxTab(initialMachine);
   return {
     leftSidebarOpen: true,
     rightSidebarOpen: false,
@@ -171,6 +224,65 @@ export function createInitialWorkbenchState(): WorkbenchState {
     activePaneId: "primary",
     splitRatio: DEFAULT_SPLIT_RATIO,
   };
+}
+
+/**
+ * Smoothly migrates legacy/cold-start unscoped `inbox` / `tasks` / `coworkers` tabs
+ * (without `machineId`) to the resolved active machine once machines load, without
+ * creating duplicate tabs if a scoped tab for that machine already exists.
+ */
+export function bindUnscopedSectionTabsToMachine(
+  state: WorkbenchState,
+  machineId: string,
+  machineName?: string | null
+): WorkbenchState {
+  const trimmedId = machineId.trim();
+  if (!trimmedId) return state;
+  const trimmedName = machineName?.trim() || undefined;
+  let changed = false;
+
+  const nextPanes = state.panes.map((pane) => {
+    let paneChanged = false;
+    let nextActiveTabId = pane.activeTabId;
+    const seenIds = new Set<string>();
+    for (const tab of pane.tabs) {
+      if (!isPerMachineSectionTab(tab) || tab.machineId) {
+        seenIds.add(tab.id);
+      }
+    }
+
+    const nextTabs: WorkbenchTab[] = [];
+    for (const tab of pane.tabs) {
+      if (isPerMachineSectionTab(tab) && !tab.machineId) {
+        paneChanged = true;
+        const nextId = buildSectionTabId(tab.kind, trimmedId);
+        if (seenIds.has(nextId)) {
+          if (nextActiveTabId === tab.id) {
+            nextActiveTabId = nextId;
+          }
+          continue;
+        }
+        seenIds.add(nextId);
+        if (nextActiveTabId === tab.id) {
+          nextActiveTabId = nextId;
+        }
+        nextTabs.push({
+          ...tab,
+          id: nextId,
+          machineId: trimmedId,
+          ...(trimmedName ? { machineName: trimmedName } : {}),
+        });
+      } else {
+        nextTabs.push(tab);
+      }
+    }
+
+    if (!paneChanged) return pane;
+    changed = true;
+    return { ...pane, tabs: nextTabs, activeTabId: nextActiveTabId };
+  });
+
+  return changed ? { ...state, panes: nextPanes } : state;
 }
 
 export function clampSplitRatio(ratio: number): number {
@@ -210,6 +322,26 @@ export function openWorkbenchTab(
           activePaneId: pane.id,
           panes: state.panes.map((p) => (p.id === pane.id ? upsertTabInPane(p, tab) : p)),
         };
+      }
+    }
+    // Smoothly upgrade an unscoped legacy tab of the same section kind in place instead of
+    // leaving both legacy `"inbox"` and scoped `"inbox:m1"` open simultaneously.
+    if (isPerMachineSectionTab(tab) && tab.machineId) {
+      for (const pane of state.panes) {
+        const legacyIdx = pane.tabs.findIndex(
+          (t) => t.kind === tab.kind && isPerMachineSectionTab(t) && !t.machineId
+        );
+        if (legacyIdx >= 0) {
+          const nextTabs = [...pane.tabs];
+          nextTabs[legacyIdx] = tab;
+          return {
+            ...state,
+            activePaneId: pane.id,
+            panes: state.panes.map((p) =>
+              p.id === pane.id ? { ...p, tabs: nextTabs, activeTabId: tab.id } : p
+            ),
+          };
+        }
       }
     }
     const targetId = getPane(state, state.activePaneId)?.id ?? state.panes[0].id;
@@ -280,7 +412,8 @@ export function focusWorkbenchPane(state: WorkbenchState, paneId: PaneId): Workb
 export function closeWorkbenchTab(
   state: WorkbenchState,
   paneId: PaneId,
-  tabId: string
+  tabId: string,
+  fallbackMachine?: SectionTabMachineOptions
 ): WorkbenchState {
   const pane = getPane(state, paneId);
   if (!pane) return state;
@@ -301,7 +434,7 @@ export function closeWorkbenchTab(
       };
     }
     // Only 1 pane left and now empty -> fall back cleanly to Inbox tab
-    const fallback = inboxTab();
+    const fallback = inboxTab(fallbackMachine);
     return {
       ...state,
       panes: [{ id: "primary", tabs: [fallback], activeTabId: fallback.id }],
@@ -545,22 +678,27 @@ export function renameWorkbenchSessionTab(
 }
 
 /**
- * Closes all machine-scoped tabs (`session`, `project`, `file`, `diff`) belonging to
- * machines in `removedMachineIds` so revoked/removed machines never retain kept-alive
- * views or DOM state. Re-scans `next.panes` dynamically so split-pane collapse/promotion
- * (`secondary` -> `primary`) can never orphan remaining tabs.
+ * Closes all machine-scoped tabs (`inbox`, `tasks`, `coworkers`, `session`, `project`,
+ * `file`, `diff`) belonging to machines in `removedMachineIds` so revoked/removed
+ * machines never retain kept-alive views or DOM state. Re-scans `next.panes` dynamically
+ * so split-pane collapse/promotion (`secondary` -> `primary`) can never orphan remaining tabs.
  */
 export function closeWorkbenchTabsForRemovedMachines(
   state: WorkbenchState,
-  removedMachineIds: ReadonlySet<string>
+  removedMachineIds: ReadonlySet<string>,
+  fallbackMachine?: SectionTabMachineOptions
 ): WorkbenchState {
   if (removedMachineIds.size === 0) return state;
+  const safeFallback =
+    fallbackMachine?.machineId && !removedMachineIds.has(fallbackMachine.machineId)
+      ? fallbackMachine
+      : undefined;
   let next = state;
   while (true) {
     let target: { paneId: PaneId; tabId: string } | null = null;
     for (const pane of next.panes) {
       const match = pane.tabs.find(
-        (tab) => "machineId" in tab && removedMachineIds.has(tab.machineId)
+        (tab) => "machineId" in tab && Boolean(tab.machineId) && removedMachineIds.has(tab.machineId!)
       );
       if (match) {
         target = { paneId: pane.id, tabId: match.id };
@@ -568,11 +706,52 @@ export function closeWorkbenchTabsForRemovedMachines(
       }
     }
     if (!target) break;
-    const closed = closeWorkbenchTab(next, target.paneId, target.tabId);
+    const closed = closeWorkbenchTab(next, target.paneId, target.tabId, safeFallback);
     if (closed === next) break;
     next = closed;
   }
   return next;
+}
+
+/**
+ * Resolves the active `CoworkersContextSnapshot` for the currently focused workbench tab
+ * (or sibling split pane's `coworkers` tab when an `inbox`/`tasks` tab is focused),
+ * isolating multiple mounted per-machine `CoworkersView` tabs cleanly.
+ */
+export function resolveCoworkersContextForWorkbench(
+  state: WorkbenchState,
+  coworkersCtxByTabId: Readonly<Record<string, CoworkersContextSnapshot>>
+): CoworkersContextSnapshot | null {
+  const focusedTab = getActiveTab(state);
+  const lookup = (tab: WorkbenchTab | null | undefined): CoworkersContextSnapshot | null => {
+    if (!tab || tab.kind !== "coworkers") return null;
+    const direct = coworkersCtxByTabId[tab.id];
+    if (direct && (!tab.machineId || direct.machineId === tab.machineId)) {
+      return direct;
+    }
+    if (tab.machineId) {
+      for (const snap of Object.values(coworkersCtxByTabId)) {
+        if (snap.machineId === tab.machineId) return snap;
+      }
+    }
+    return null;
+  };
+
+  if (focusedTab?.kind === "coworkers") {
+    return lookup(focusedTab);
+  }
+  if (
+    (focusedTab?.kind === "inbox" || focusedTab?.kind === "tasks") &&
+    state.panes.length > 1
+  ) {
+    for (const pane of state.panes) {
+      if (pane.id === state.activePaneId) continue;
+      const siblingTab = pane.tabs.find((t) => t.id === pane.activeTabId);
+      const ctx = lookup(siblingTab);
+      if (ctx) return ctx;
+    }
+  }
+  return null;
 }
 
 function projectContextFromTab(

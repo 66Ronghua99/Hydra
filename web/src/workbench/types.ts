@@ -6,16 +6,22 @@ export type WorkbenchTab =
   | {
       id: string;
       kind: "inbox";
+      machineId?: string;
+      machineName?: string;
       title: string;
     }
   | {
       id: string;
       kind: "tasks";
+      machineId?: string;
+      machineName?: string;
       title: string;
     }
   | {
       id: string;
       kind: "coworkers";
+      machineId?: string;
+      machineName?: string;
       title: string;
     }
   | {

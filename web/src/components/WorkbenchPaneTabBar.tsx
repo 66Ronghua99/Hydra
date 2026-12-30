@@ -20,6 +20,7 @@ import {
   computeTabOverflowState,
   EMPTY_OVERFLOW,
   resolvePaneLabel,
+  resolveSectionTabMachineBadge,
   resolveTabDisplayTitle,
   scrollActiveTabIntoView,
   scrollTabStripByDirection,
@@ -130,8 +131,13 @@ function WorkbenchPaneTabBarInner({
 
   const tabLayoutSignature = useMemo(
     () =>
-      pane.tabs.map((t) => `${t.id}:${resolveTabDisplayTitle(t, sessions, locale)}`).join("|"),
-    [pane.tabs, sessions, locale]
+      pane.tabs
+        .map(
+          (t) =>
+            `${t.id}:${resolveTabDisplayTitle(t, sessions, locale)}:${resolveSectionTabMachineBadge(t, machines) ?? ""}`
+        )
+        .join("|"),
+    [pane.tabs, sessions, machines, locale]
   );
 
   useEffect(() => {
@@ -289,6 +295,10 @@ function WorkbenchPaneTabBarInner({
               dropIndicator.index === pane.tabs.length;
 
             const displayTitle = resolveTabDisplayTitle(tab, sessions, locale);
+            const machineBadge = resolveSectionTabMachineBadge(tab, machines);
+            const accessibleTitle = machineBadge
+              ? `${displayTitle} · ${machineBadge}`
+              : displayTitle;
             const tabTooltipData = buildWorkbenchTabTooltipData(tab, sessions, machines, locale);
 
             return (
@@ -344,7 +354,9 @@ function WorkbenchPaneTabBarInner({
                   }}
                   onDragEnd={onEndTabDrag}
                   onClick={() => onSelectTab(pane.id, tab.id)}
-                  className={`group relative h-full min-w-[88px] max-w-[200px] shrink-0 flex items-center gap-1.5 px-2.5 border-r border-line-subtle cursor-grab active:cursor-grabbing transition text-[11.5px] ${
+                  className={`group relative h-full min-w-[88px] ${
+                    machineBadge ? "max-w-[260px]" : "max-w-[200px]"
+                  } shrink-0 flex items-center gap-1.5 px-2.5 border-r border-line-subtle cursor-grab active:cursor-grabbing transition text-[11.5px] ${
                     isBeingDragged ? "opacity-45" : ""
                   } ${
                     isActiveTab
@@ -373,7 +385,21 @@ function WorkbenchPaneTabBarInner({
                     />
                   )}
                   {renderTabIcon(tab)}
-                  <span className="truncate font-medium flex-1">{displayTitle}</span>
+                  <span
+                    className={
+                      machineBadge ? "shrink-0 font-medium" : "truncate font-medium flex-1"
+                    }
+                  >
+                    {displayTitle}
+                  </span>
+                  {machineBadge && (
+                    <span
+                      data-testid="tab-machine-name"
+                      className="truncate rounded border border-line bg-surface-subtle/80 px-1.5 py-0.25 text-[10px] font-medium text-fg-secondary max-w-[120px] min-w-0"
+                    >
+                      {machineBadge}
+                    </span>
+                  )}
                   {dirtyTabIds?.has(tab.id) && (
                     <span
                       data-testid="tab-unsaved-dot"
@@ -381,11 +407,14 @@ function WorkbenchPaneTabBarInner({
                       className="h-1.5 w-1.5 rounded-full bg-warning-solid shrink-0"
                     />
                   )}
-                  <Tooltip content={t("workbench.closeTab", { title: displayTitle })} side="bottom">
+                  <Tooltip
+                    content={t("workbench.closeTab", { title: accessibleTitle })}
+                    side="bottom"
+                  >
                     <button
                       type="button"
                       draggable={false}
-                      aria-label={t("workbench.closeTab", { title: displayTitle })}
+                      aria-label={t("workbench.closeTab", { title: accessibleTitle })}
                       onMouseDown={(ev) => ev.preventDefault()}
                       onDragStart={(ev) => ev.preventDefault()}
                       onClick={(ev) => {
@@ -467,6 +496,7 @@ function WorkbenchPaneTabBarInner({
                 tabs={pane.tabs}
                 activeTabId={pane.activeTabId}
                 sessions={sessions}
+                machines={machines}
                 renderTabIcon={renderTabIcon}
                 onSelectTab={handleSelectFromMenu}
                 onCloseTab={(tabId) => onCloseTab(pane.id, tabId)}

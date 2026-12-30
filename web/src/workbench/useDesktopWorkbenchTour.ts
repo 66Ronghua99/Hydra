@@ -7,6 +7,7 @@ import {
   openWorkbenchTab,
   selectWorkbenchTab,
   tasksTab,
+  type SectionTabMachineOptions,
 } from "./workbenchState.js";
 
 export interface DesktopWorkbenchTourHandle {
@@ -26,7 +27,8 @@ interface DesktopWorkbenchTourSnapshot {
 export function useDesktopWorkbenchTour(
   tourHandleRef: React.MutableRefObject<DesktopWorkbenchTourHandle | null> | undefined,
   wbRef: React.MutableRefObject<WorkbenchState>,
-  setWb: React.Dispatch<React.SetStateAction<WorkbenchState>>
+  setWb: React.Dispatch<React.SetStateAction<WorkbenchState>>,
+  activeMachineRef?: React.MutableRefObject<SectionTabMachineOptions | null>
 ): void {
   const tourSnapshotRef = useRef<DesktopWorkbenchTourSnapshot | null>(null);
 
@@ -49,8 +51,13 @@ export function useDesktopWorkbenchTour(
         setWb((prev) => (prev.leftSidebarOpen ? prev : { ...prev, leftSidebarOpen: true }));
       },
       showTab: (kind) => {
+        const scope = activeMachineRef?.current ?? undefined;
         const targetTab =
-          kind === "coworkers" ? coworkersTab() : kind === "tasks" ? tasksTab() : inboxTab();
+          kind === "coworkers"
+            ? coworkersTab(scope)
+            : kind === "tasks"
+              ? tasksTab(scope)
+              : inboxTab(scope);
         setWb((prev) => {
           const alreadyExists = prev.panes.some((p) =>
             p.tabs.some((t) => t.id === targetTab.id)
@@ -78,12 +85,13 @@ export function useDesktopWorkbenchTour(
           const activePaneNow =
             prev.panes.find((p) => p.id === prev.activePaneId) ?? prev.panes[0];
           const currentActiveId = activePaneNow?.activeTabId ?? null;
+          const fallbackScope = activeMachineRef?.current ?? undefined;
 
           for (const tempId of tempIdsToClose) {
             if (keepCurrentTab && tempId === currentActiveId) continue;
             for (const pane of next.panes) {
               if (pane.tabs.some((t) => t.id === tempId)) {
-                next = closeWorkbenchTab(next, pane.id, tempId);
+                next = closeWorkbenchTab(next, pane.id, tempId, fallbackScope);
               }
             }
           }
@@ -111,5 +119,5 @@ export function useDesktopWorkbenchTour(
         tourHandleRef.current = null;
       }
     };
-  }, [tourHandleRef, wbRef, setWb]);
+  }, [tourHandleRef, wbRef, setWb, activeMachineRef]);
 }

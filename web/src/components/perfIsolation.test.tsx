@@ -1122,4 +1122,42 @@ describe("Keep-Alive TabVisibilityContext isolation (P1 regressions)", () => {
     resetHarness();
     clearAllRuntimeMemoryCaches();
   });
+
+  it("keeps multiple per-machine coworkers tabs bounded in LRU keep-alive and evicts removed machines immediately", () => {
+    let st = createInitialWorkbenchState({ machineId: "m1", machineName: "Node-A" });
+    st = openWorkbenchTab(st, { id: "coworkers:m1", kind: "coworkers", machineId: "m1", title: "Coworkers" });
+    st = openWorkbenchTab(st, { id: "coworkers:m2", kind: "coworkers", machineId: "m2", title: "Coworkers" });
+    st = openWorkbenchTab(st, { id: "tasks:m1", kind: "tasks", machineId: "m1", title: "Workflow" });
+    st = openWorkbenchTab(st, { id: "inbox:m2", kind: "inbox", machineId: "m2", title: "Inbox" });
+
+    // Both coworkers tabs stay eligible for keep-alive while inbox/tasks unmount immediately when inactive
+    expect(isKeepAliveEligibleTab({ kind: "coworkers" })).toBe(true);
+    expect(isKeepAliveEligibleTab({ kind: "inbox" })).toBe(false);
+    expect(isKeepAliveEligibleTab({ kind: "tasks" })).toBe(false);
+
+    let kept = reconcileKeepAliveTabIds([], st.panes[0].tabs, "coworkers:m1", MAX_KEEP_ALIVE_TABS_PER_PANE);
+    kept = reconcileKeepAliveTabIds(kept, st.panes[0].tabs, "coworkers:m2", MAX_KEEP_ALIVE_TABS_PER_PANE);
+    expect(kept).toEqual(["coworkers:m1", "coworkers:m2"]);
+
+    // Switching to lightweight inbox:m2 keeps both coworkers tabs warm, and switching back drops inbox:m2
+    kept = reconcileKeepAliveTabIds(kept, st.panes[0].tabs, "inbox:m2", MAX_KEEP_ALIVE_TABS_PER_PANE);
+    expect(kept).toEqual(["coworkers:m1", "coworkers:m2", "inbox:m2"]);
+    kept = reconcileKeepAliveTabIds(kept, st.panes[0].tabs, "coworkers:m1", MAX_KEEP_ALIVE_TABS_PER_PANE);
+    expect(kept).toEqual(["coworkers:m2", "coworkers:m1"]);
+
+    // Removing m1 closes inbox:m1, coworkers:m1, tasks:m1 and immediately evicts coworkers:m1 from keep-alive
+    const afterRemove = closeWorkbenchTabsForRemovedMachines(st, new Set(["m1"]), {
+      machineId: "m2",
+      machineName: "Node-B",
+    });
+    expect(afterRemove.panes[0].tabs.map((t) => t.id)).toEqual(["coworkers:m2", "inbox:m2"]);
+    kept = reconcileKeepAliveTabIds(
+      kept,
+      afterRemove.panes[0].tabs,
+      afterRemove.panes[0].activeTabId,
+      MAX_KEEP_ALIVE_TABS_PER_PANE
+    );
+    expect(kept).toEqual(["coworkers:m2", "inbox:m2"]);
+    expect(kept).not.toContain("coworkers:m1");
+  });
 });

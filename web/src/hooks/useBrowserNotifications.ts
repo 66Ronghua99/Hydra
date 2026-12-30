@@ -159,8 +159,8 @@ export interface NotificationNavigationContext {
   closeProject: () => void;
   setSection: (section: MainSection) => void;
   openTasksForMachine: (machineId: string) => void;
-  bumpExternalOpenTasksSeq: () => void;
-  bumpExternalOpenCoworkersSeq: () => void;
+  bumpExternalOpenTasksSeq: (machineId?: string) => void;
+  bumpExternalOpenCoworkersSeq: (machineId?: string) => void;
   setCreatedSessionForDesktop: (session: SessionSummary) => void;
   rememberWorkroom: (machineId: string, roomId: string) => void;
   requestOpenWorkroom: (machineId: string, roomId: string) => void;
@@ -185,7 +185,7 @@ export function navigateBrowserNotificationTarget(
   if (target.kind === "tasks") {
     if (ctx.isDesktop) {
       ctx.selectMachine(target.machineId);
-      ctx.bumpExternalOpenTasksSeq();
+      ctx.bumpExternalOpenTasksSeq(target.machineId);
     } else {
       ctx.openTasksForMachine(target.machineId);
     }
@@ -199,7 +199,7 @@ export function navigateBrowserNotificationTarget(
       ctx.requestOpenWorkroom(target.machineId, target.roomId);
     }
     if (ctx.isDesktop) {
-      ctx.bumpExternalOpenCoworkersSeq();
+      ctx.bumpExternalOpenCoworkersSeq(target.machineId);
     } else {
       ctx.backFromSession();
       ctx.closeProject();

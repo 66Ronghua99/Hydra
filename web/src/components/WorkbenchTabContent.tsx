@@ -1,4 +1,4 @@
-import React, { useCallback, useRef } from "react";
+import React, { useCallback, useMemo, useRef } from "react";
 import {
   FileCode2,
   FileText,
@@ -107,14 +107,14 @@ export interface WorkbenchTabContentProps {
   onSessionRenamed: (renamedKey: string, nextTitle: string, summary?: SessionSummary) => void;
   onOpenNewSession: (opts?: { machineId?: string; projectPath?: string; agent?: string }) => void;
   onOpenSettings?: (section?: SettingsSection) => void;
-  onTasksNeedsYouCountChange: (count: number) => void;
+  onTasksNeedsYouCountChange: (machineId: string, count: number) => void;
   onCoworkersNeedsBossCountChange?: (
     machineId: string,
     count: number,
     rooms?: ReadonlyArray<WorkroomSummary>
   ) => void;
-  sharedWorkrooms?: WorkroomSummary[];
-  sharedWorkroomsSyncGeneration?: number;
+  workroomsByMachine?: Record<string, WorkroomSummary[]>;
+  workroomsSyncGenByMachine?: Record<string, number>;
   fetchWorkroomsShared?: (machineId: string) => Promise<WorkroomSummary[] | null>;
   onBrowseWorkspace: (
     paneId: PaneId,
@@ -125,7 +125,7 @@ export interface WorkbenchTabContentProps {
       effectivePath: string;
     }
   ) => void;
-  onActiveWorkspaceChange: (ctx: CoworkersContextSnapshot | null) => void;
+  onActiveWorkspaceChange: (tabId: string, ctx: CoworkersContextSnapshot | null) => void;
   onOpenFileInWorkbench: (
     proj: ActiveProjectContext,
     relPath: string,
@@ -183,8 +183,8 @@ function WorkbenchTabContentInner({
   onOpenSettings,
   onTasksNeedsYouCountChange,
   onCoworkersNeedsBossCountChange,
-  sharedWorkrooms,
-  sharedWorkroomsSyncGeneration,
+  workroomsByMachine,
+  workroomsSyncGenByMachine,
   fetchWorkroomsShared,
   onBrowseWorkspace,
   onActiveWorkspaceChange,
@@ -204,13 +204,16 @@ function WorkbenchTabContentInner({
   const latestRef = useRef({
     paneId,
     tab,
+    activeMachineId,
     sessions,
     projectFilters,
     onOpenSession,
     onCloseTab,
     onOpenNewSession,
     onOpenSettings,
+    onTasksNeedsYouCountChange,
     onBrowseWorkspace,
+    onActiveWorkspaceChange,
     onOpenFileInWorkbench,
     onOpenDiffInWorkbench,
     onToggleFilesPanel,
@@ -220,19 +223,43 @@ function WorkbenchTabContentInner({
   latestRef.current = {
     paneId,
     tab,
+    activeMachineId,
     sessions,
     projectFilters,
     onOpenSession,
     onCloseTab,
     onOpenNewSession,
     onOpenSettings,
+    onTasksNeedsYouCountChange,
     onBrowseWorkspace,
+    onActiveWorkspaceChange,
     onOpenFileInWorkbench,
     onOpenDiffInWorkbench,
     onToggleFilesPanel,
     onChangeProjectFilter,
     onAttachFileToVisibleSession,
   };
+
+  const handleTabTasksNeedsYouCountChange = useCallback((count: number) => {
+    const curTab = latestRef.current.tab;
+    const targetMachineId =
+      curTab.kind === "tasks" ? (curTab.machineId ?? latestRef.current.activeMachineId) : null;
+    if (targetMachineId) {
+      latestRef.current.onTasksNeedsYouCountChange(targetMachineId, count);
+    }
+  }, []);
+
+  const handleTabActiveWorkspaceChange = useCallback((ctx: CoworkersContextSnapshot | null) => {
+    latestRef.current.onActiveWorkspaceChange(latestRef.current.tab.id, ctx);
+  }, []);
+
+  const inboxMachineId =
+    tab.kind === "inbox" ? (tab.machineId ?? activeMachineId) : null;
+  const scopedInboxSessions = useMemo(() => {
+    if (tab.kind !== "inbox") return machineSessions;
+    if (!inboxMachineId) return [];
+    return sessions.filter((s) => s.machine_id === inboxMachineId);
+  }, [tab.kind, inboxMachineId, sessions, machineSessions]);
 
   const handleOpenSessionInPane = useCallback((s: SessionSummary) => {
     latestRef.current.onOpenSession(s, latestRef.current.paneId);
@@ -420,10 +447,14 @@ function WorkbenchTabContentInner({
   switch (tab.kind) {
     case "inbox":
       return (
-        <div className="h-full overflow-y-auto">
+        <div
+          className="h-full overflow-y-auto"
+          data-testid="workbench-inbox-pane"
+          data-machine-id={inboxMachineId ?? undefined}
+        >
           <InboxView
             machines={machines}
-            sessions={machineSessions}
+            sessions={scopedInboxSessions}
             activeSessionKey={activeSessionKey}
             onSelectSession={handleOpenSessionInPane}
             onTogglePin={onTogglePin}
@@ -432,7 +463,8 @@ function WorkbenchTabContentInner({
         </div>
       );
 
-    case "tasks":
+    case "tasks": {
+      const tasksMachineId = tab.machineId ?? activeMachineId;
       return (
         <React.Suspense
           fallback={
@@ -442,22 +474,24 @@ function WorkbenchTabContentInner({
           }
         >
           <LazyTasksView
-            key={activeMachineId ?? "none"}
+            key={tasksMachineId ?? "none"}
             client={client}
             vault={vault}
             machines={machines}
-            selectedMachineId={activeMachineId}
+            selectedMachineId={tasksMachineId}
             syncGeneration={syncGeneration}
             onRequestUnlock={onRequestUnlock}
-            onNeedsYouCountChange={onTasksNeedsYouCountChange}
+            onNeedsYouCountChange={handleTabTasksNeedsYouCountChange}
             onOpenMachineSettings={onOpenSettings ? handleOpenMachineSkillsSettings : undefined}
             skillsNeedsUpdate={skillsNeedsUpdate}
             onOpenBotSession={handleOpenBotSession}
           />
         </React.Suspense>
       );
+    }
 
-    case "coworkers":
+    case "coworkers": {
+      const coworkersMachineId = tab.machineId ?? activeMachineId;
       return (
         <React.Suspense
           fallback={
@@ -467,25 +501,30 @@ function WorkbenchTabContentInner({
           }
         >
           <LazyCoworkersView
-            key={activeMachineId ?? "none"}
+            key={coworkersMachineId ?? "none"}
             client={client}
             vault={vault}
             machines={machines}
-            selectedMachineId={activeMachineId}
+            selectedMachineId={coworkersMachineId}
             onRequestUnlock={onRequestUnlock}
             onNeedsBossCountChange={onCoworkersNeedsBossCountChange}
             syncGeneration={syncGeneration}
-            sharedWorkrooms={sharedWorkrooms}
-            sharedWorkroomsSyncGeneration={sharedWorkroomsSyncGeneration}
+            sharedWorkrooms={
+              coworkersMachineId ? workroomsByMachine?.[coworkersMachineId] : undefined
+            }
+            sharedWorkroomsSyncGeneration={
+              coworkersMachineId ? workroomsSyncGenByMachine?.[coworkersMachineId] : undefined
+            }
             fetchWorkroomsShared={fetchWorkroomsShared}
             onBrowseWorkspace={handleCoworkersBrowseWorkspace}
-            onActiveWorkspaceChange={onActiveWorkspaceChange}
+            onActiveWorkspaceChange={handleTabActiveWorkspaceChange}
             activeWorkspaceMountId={activeWorkspaceMountId}
             onOpenWorkspaceDiff={handleCoworkersOpenWorkspaceDiff}
             onOpenFileLink={handleCoworkersOpenFileLink}
           />
         </React.Suspense>
       );
+    }
 
     case "project": {
       const filterKey = projectExpandKey(tab.machineId, tab.projectId);

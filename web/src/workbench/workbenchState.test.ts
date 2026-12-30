@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { SessionSummary, WorkroomWorkspaceMount } from "@hydra/protocol";
 import type { CoworkersContextSnapshot } from "./types.js";
 import {
+  bindUnscopedSectionTabsToMachine,
   clampSplitRatio,
   closeWorkbenchTab,
+  closeWorkbenchTabsForRemovedMachines,
   computeWorkbenchFocusContextKey,
   coworkersTab,
   createInitialWorkbenchState,
@@ -11,6 +13,7 @@ import {
   fileTab,
   focusWorkbenchPane,
   getActiveTab,
+  inboxTab,
   moveTabToOtherPane,
   openWorkbenchTab,
   projectContextFromWorkroomMount,
@@ -19,6 +22,7 @@ import {
   renameWorkbenchSessionTab,
   reorderOrMoveWorkbenchTab,
   resolveActiveProjectContext,
+  resolveCoworkersContextForWorkbench,
   resolveFocusedTabProjectContext,
   resolveRightFileTreeState,
   selectWorkbenchTab,
@@ -695,5 +699,129 @@ describe("Desktop Workbench state machine", () => {
     expect(renamed.panes[0].tabs[1].title).toBe("Updated Title");
     // Unchanged sibling pane preserves exact object reference
     expect(renamed.panes[1]).toBe(st.panes[1]);
+  });
+
+  it("opens independent per-machine tabs for inbox, tasks, and coworkers while reusing same-machine tabs", () => {
+    const m1 = { machineId: "m1", machineName: "MacBook-Pro" };
+    const m2 = { machineId: "m2", machineName: "Linux-GPU" };
+
+    let st = createInitialWorkbenchState(m1);
+    expect(st.panes[0].tabs.map((t) => t.id)).toEqual(["inbox:m1"]);
+
+    // Open coworkers for m1 and m2 -> 2 independent tabs coexist
+    st = openWorkbenchTab(st, coworkersTab(m1), "active");
+    st = openWorkbenchTab(st, coworkersTab(m2), "active");
+    expect(st.panes[0].tabs.map((t) => t.id)).toEqual(["inbox:m1", "coworkers:m1", "coworkers:m2"]);
+    expect(getActiveTab(st)?.id).toBe("coworkers:m2");
+
+    // Re-opening coworkers for m1 reuses & focuses existing tab without creating a 3rd tab
+    st = openWorkbenchTab(st, coworkersTab(m1), "active");
+    expect(st.panes[0].tabs.map((t) => t.id)).toEqual(["inbox:m1", "coworkers:m1", "coworkers:m2"]);
+    expect(getActiveTab(st)?.id).toBe("coworkers:m1");
+
+    // Same for inbox and tasks across two machines
+    st = openWorkbenchTab(st, inboxTab(m2), "active");
+    st = openWorkbenchTab(st, inboxTab(m1), "active");
+    st = openWorkbenchTab(st, tasksTab(m1), "active");
+    st = openWorkbenchTab(st, tasksTab(m2), "active");
+    st = openWorkbenchTab(st, tasksTab(m1), "active");
+    expect(st.panes[0].tabs.map((t) => t.id)).toEqual([
+      "inbox:m1",
+      "coworkers:m1",
+      "coworkers:m2",
+      "inbox:m2",
+      "tasks:m1",
+      "tasks:m2",
+    ]);
+    expect(getActiveTab(st)?.id).toBe("tasks:m1");
+
+    // Two per-machine coworkers tabs can be moved side-by-side into split panes
+    st = moveTabToOtherPane(st, "primary", "coworkers:m2");
+    expect(st.panes).toHaveLength(2);
+    expect(st.panes[0].tabs.some((t) => t.id === "coworkers:m1")).toBe(true);
+    expect(st.panes[1].tabs.some((t) => t.id === "coworkers:m2")).toBe(true);
+  });
+
+  it("migrates legacy unscoped section tabs cleanly without duplicates and closes per-machine tabs on machine removal", () => {
+    // Legacy cold-start state with unscoped "inbox" and "coworkers"
+    let st = createInitialWorkbenchState();
+    st = openWorkbenchTab(st, coworkersTab(), "active");
+    expect(st.panes[0].tabs.map((t) => t.id)).toEqual(["inbox", "coworkers"]);
+
+    // Binding unscoped tabs to m1 upgrades both in place and preserves active tab
+    st = bindUnscopedSectionTabsToMachine(st, "m1", "Local-Mac");
+    expect(st.panes[0].tabs.map((t) => t.id)).toEqual(["inbox:m1", "coworkers:m1"]);
+    expect(st.panes[0].activeTabId).toBe("coworkers:m1");
+
+    // Opening scoped tab directly when legacy unscoped exists upgrades in place instead of duplicating
+    let legacy = createInitialWorkbenchState();
+    legacy = openWorkbenchTab(legacy, inboxTab({ machineId: "m1", machineName: "Local-Mac" }));
+    expect(legacy.panes[0].tabs.map((t) => t.id)).toEqual(["inbox:m1"]);
+
+    // Add m2 tabs alongside m1 tabs, then revoke m1 -> all m1 tabs close, m2 tabs remain intact
+    st = openWorkbenchTab(st, tasksTab({ machineId: "m1", machineName: "Local-Mac" }));
+    st = openWorkbenchTab(st, coworkersTab({ machineId: "m2", machineName: "Remote-Linux" }));
+    st = closeWorkbenchTabsForRemovedMachines(st, new Set(["m1"]), {
+      machineId: "m2",
+      machineName: "Remote-Linux",
+    });
+    expect(st.panes[0].tabs.map((t) => t.id)).toEqual(["coworkers:m2"]);
+
+    // Removing the only remaining machine falls back cleanly to an unscoped inbox tab
+    st = closeWorkbenchTabsForRemovedMachines(st, new Set(["m2"]));
+    expect(st.panes[0].tabs.map((t) => t.id)).toEqual(["inbox"]);
+  });
+
+  it("isolates RightFileTree CoworkersContextSnapshot per coworkers tab across split panes", () => {
+    const mountA: WorkroomWorkspaceMount = {
+      id: "ws-a",
+      path: "/repo-a",
+      label: "Repo A",
+      access: "rw",
+      is_primary: true,
+    };
+    const mountB: WorkroomWorkspaceMount = {
+      id: "ws-b",
+      path: "/repo-b",
+      label: "Repo B",
+      access: "rw",
+      is_primary: true,
+    };
+    const ctxMap: Record<string, CoworkersContextSnapshot> = {
+      "coworkers:m1": {
+        machineId: "m1",
+        subView: "workrooms",
+        roomId: "rm-a",
+        roomTitle: "Room A",
+        mounts: [mountA],
+        primaryMountId: "ws-a",
+      },
+      "coworkers:m2": {
+        machineId: "m2",
+        subView: "workrooms",
+        roomId: "rm-b",
+        roomTitle: "Room B",
+        mounts: [mountB],
+        primaryMountId: "ws-b",
+      },
+    };
+
+    let st = createInitialWorkbenchState({ machineId: "m1", machineName: "Node-A" });
+    st = openWorkbenchTab(st, coworkersTab({ machineId: "m1", machineName: "Node-A" }), "active");
+    st = openWorkbenchTab(st, coworkersTab({ machineId: "m2", machineName: "Node-B" }), "side");
+
+    // Secondary pane (coworkers:m2) is focused -> resolves Room B on m2
+    expect(resolveCoworkersContextForWorkbench(st, ctxMap)?.roomId).toBe("rm-b");
+    expect(resolveCoworkersContextForWorkbench(st, ctxMap)?.machineId).toBe("m2");
+
+    // Focus primary pane (coworkers:m1) -> immediately resolves Room A on m1
+    st = focusWorkbenchPane(st, "primary");
+    expect(resolveCoworkersContextForWorkbench(st, ctxMap)?.roomId).toBe("rm-a");
+    expect(resolveCoworkersContextForWorkbench(st, ctxMap)?.machineId).toBe("m1");
+
+    // Unmounting m1's tab removes only coworkers:m1 from map without affecting coworkers:m2
+    const withoutM1 = { "coworkers:m2": ctxMap["coworkers:m2"] };
+    st = focusWorkbenchPane(st, "secondary");
+    expect(resolveCoworkersContextForWorkbench(st, withoutM1)?.roomId).toBe("rm-b");
   });
 });

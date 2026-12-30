@@ -9,6 +9,7 @@ import type {
   WorkbenchState,
 } from "./types.js";
 import {
+  bindUnscopedSectionTabsToMachine,
   closeWorkbenchFileTabsForPath,
   closeWorkbenchTab,
   closeWorkbenchTabsForRemovedMachines,
@@ -30,42 +31,55 @@ import {
   sessionTabFromSummary,
   splitActivePaneTab,
   tasksTab,
+  type SectionTabMachineOptions,
 } from "./workbenchState.js";
 
 export interface UseDesktopWorkbenchTabsOptions {
   machines: MachineInfo[];
+  activeMachine: MachineInfo | null;
   sessions: SessionSummary[];
   reboundEvent: { oldKey: string; next: SessionSummary; seq: number } | null;
   externalOpenSession: SessionSummary | null | undefined;
   onConsumeExternalOpenSession?: () => void;
   externalOpenTasksSeq: number;
+  externalOpenTasksMachineId?: string | null;
   externalOpenCoworkersSeq: number;
+  externalOpenCoworkersMachineId?: string | null;
   workroomsByMachine?: Record<string, WorkroomSummary[]>;
   rightFileTreeResolvedRef: React.MutableRefObject<ResolvedRightFileTreeContext>;
 }
 
+function scopeFromMachine(machine: MachineInfo | null | undefined): SectionTabMachineOptions | undefined {
+  if (!machine) return undefined;
+  return { machineId: machine.machine_id, machineName: machine.name };
+}
+
 export function useDesktopWorkbenchTabs({
   machines,
+  activeMachine,
   sessions,
   reboundEvent,
   externalOpenSession,
   onConsumeExternalOpenSession,
   externalOpenTasksSeq,
+  externalOpenTasksMachineId,
   externalOpenCoworkersSeq,
+  externalOpenCoworkersMachineId,
   workroomsByMachine,
   rightFileTreeResolvedRef,
 }: UseDesktopWorkbenchTabsOptions) {
   const [wb, setWb] = useState<WorkbenchState>(() => {
-    const base = createInitialWorkbenchState();
+    const initialScope = scopeFromMachine(activeMachine);
+    const base = createInitialWorkbenchState(initialScope);
     if (typeof window !== "undefined") {
       if (window.location.hash === "#tasks" || window.location.hash.includes("s=tasks")) {
-        return openWorkbenchTab(base, tasksTab(), "active");
+        return openWorkbenchTab(base, tasksTab(initialScope), "active");
       }
       if (
         window.location.hash === "#coworkers" ||
         window.location.hash.includes("s=coworkers")
       ) {
-        return openWorkbenchTab(base, coworkersTab(), "active");
+        return openWorkbenchTab(base, coworkersTab(initialScope), "active");
       }
     }
     return base;
@@ -84,6 +98,10 @@ export function useDesktopWorkbenchTabs({
 
   const wbRef = useRef(wb);
   wbRef.current = wb;
+  const machinesRef = useRef(machines);
+  machinesRef.current = machines;
+  const activeMachineRef = useRef(activeMachine);
+  activeMachineRef.current = activeMachine;
   const dirtyTabIdsRef = useRef(dirtyTabIds);
   dirtyTabIdsRef.current = dirtyTabIds;
   const sessionsRef = useRef(sessions);
@@ -95,6 +113,14 @@ export function useDesktopWorkbenchTabs({
   const extFileSeqRef = useRef(0);
   const prevExternalOpenTasksSeqRef = useRef(externalOpenTasksSeq);
   const prevExternalOpenCoworkersSeqRef = useRef(externalOpenCoworkersSeq);
+
+  // Smoothly bind any cold-start/legacy unscoped section tabs once an active machine resolves.
+  const activeMachineId = activeMachine?.machine_id ?? null;
+  const activeMachineName = activeMachine?.name ?? null;
+  useEffect(() => {
+    if (!activeMachineId) return;
+    setWb((prev) => bindUnscopedSectionTabsToMachine(prev, activeMachineId, activeMachineName));
+  }, [activeMachineId, activeMachineName]);
 
   const keepAliveByPaneRef = useRef<Record<PaneId, string[]>>({
     primary: [],
@@ -122,7 +148,10 @@ export function useDesktopWorkbenchTabs({
     }
     seenMachineIdsRef.current = currentIds;
     if (removed.size > 0) {
-      setWb((prev) => closeWorkbenchTabsForRemovedMachines(prev, removed));
+      const surviving = machines.find((m) => m.online) ?? machines[0] ?? null;
+      setWb((prev) =>
+        closeWorkbenchTabsForRemovedMachines(prev, removed, scopeFromMachine(surviving))
+      );
       setFallbackSessions((prev) => {
         let changed = false;
         const next: Record<string, SessionSummary> = {};
@@ -143,12 +172,25 @@ export function useDesktopWorkbenchTabs({
     onConsumeExternalOpenSession?.();
   }, [externalOpenSession, onConsumeExternalOpenSession]);
 
+  const resolveScopeForMachineId = useCallback(
+    (machineId?: string | null): SectionTabMachineOptions | undefined => {
+      const trimmed = machineId?.trim();
+      if (trimmed) {
+        const matched = machinesRef.current.find((m) => m.machine_id === trimmed);
+        return { machineId: trimmed, machineName: matched?.name };
+      }
+      return scopeFromMachine(activeMachineRef.current);
+    },
+    []
+  );
+
   useEffect(() => {
     if (externalOpenTasksSeq > 0 && externalOpenTasksSeq !== prevExternalOpenTasksSeqRef.current) {
       prevExternalOpenTasksSeqRef.current = externalOpenTasksSeq;
-      setWb((prev) => openWorkbenchTab(prev, tasksTab(), "active"));
+      const scope = resolveScopeForMachineId(externalOpenTasksMachineId);
+      setWb((prev) => openWorkbenchTab(prev, tasksTab(scope), "active"));
     }
-  }, [externalOpenTasksSeq]);
+  }, [externalOpenTasksSeq, externalOpenTasksMachineId, resolveScopeForMachineId]);
 
   useEffect(() => {
     if (
@@ -156,9 +198,10 @@ export function useDesktopWorkbenchTabs({
       externalOpenCoworkersSeq !== prevExternalOpenCoworkersSeqRef.current
     ) {
       prevExternalOpenCoworkersSeqRef.current = externalOpenCoworkersSeq;
-      setWb((prev) => openWorkbenchTab(prev, coworkersTab(), "active"));
+      const scope = resolveScopeForMachineId(externalOpenCoworkersMachineId);
+      setWb((prev) => openWorkbenchTab(prev, coworkersTab(scope), "active"));
     }
-  }, [externalOpenCoworkersSeq]);
+  }, [externalOpenCoworkersSeq, externalOpenCoworkersMachineId, resolveScopeForMachineId]);
 
   useEffect(() => {
     if (!reboundEvent) return;
@@ -331,7 +374,9 @@ export function useDesktopWorkbenchTabs({
       });
       return;
     }
-    setWb((prev) => closeWorkbenchTab(prev, paneId, tabId));
+    setWb((prev) =>
+      closeWorkbenchTab(prev, paneId, tabId, scopeFromMachine(activeMachineRef.current))
+    );
   }, []);
 
   const confirmDiscardDirtyTab = useCallback(() => {
@@ -344,7 +389,14 @@ export function useDesktopWorkbenchTabs({
       next.delete(target.tabId);
       return next;
     });
-    setWb((prev) => closeWorkbenchTab(prev, target.paneId, target.tabId));
+    setWb((prev) =>
+      closeWorkbenchTab(
+        prev,
+        target.paneId,
+        target.tabId,
+        scopeFromMachine(activeMachineRef.current)
+      )
+    );
   }, [pendingCloseDirtyTab]);
 
   const handleSessionRenamed = useCallback(
@@ -373,15 +425,21 @@ export function useDesktopWorkbenchTabs({
   }, []);
 
   const handleOpenInbox = useCallback(() => {
-    setWb((prev) => openWorkbenchTab(prev, inboxTab(), "active"));
+    setWb((prev) =>
+      openWorkbenchTab(prev, inboxTab(scopeFromMachine(activeMachineRef.current)), "active")
+    );
   }, []);
 
   const handleOpenTasks = useCallback(() => {
-    setWb((prev) => openWorkbenchTab(prev, tasksTab(), "active"));
+    setWb((prev) =>
+      openWorkbenchTab(prev, tasksTab(scopeFromMachine(activeMachineRef.current)), "active")
+    );
   }, []);
 
   const handleOpenCoworkers = useCallback(() => {
-    setWb((prev) => openWorkbenchTab(prev, coworkersTab(), "active"));
+    setWb((prev) =>
+      openWorkbenchTab(prev, coworkersTab(scopeFromMachine(activeMachineRef.current)), "active")
+    );
   }, []);
 
   const handleDropTab = useCallback(
