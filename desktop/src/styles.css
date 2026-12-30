@@ -163,6 +163,44 @@ body {
   color: var(--text);
 }
 
+.btn-danger {
+  background: var(--danger-text);
+  color: #ffffff;
+  border-color: var(--danger-text);
+  font-weight: 600;
+}
+
+.uninstall-section {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--surface-subtle);
+  margin-top: 10px;
+}
+
+.uninstall-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.uninstall-check-row input[type="checkbox"] {
+  margin-top: 2px;
+}
+
+.uninstall-confirm-box {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  margin-top: 10px;
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .alert {
   padding: 10px 12px;
   border-radius: 8px;

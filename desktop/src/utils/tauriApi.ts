@@ -264,3 +264,70 @@ export function listenCodingCliInstallProgress(
     handler
   );
 }
+
+// ---- Local Runtime Safe Cleanup / Uninstall IPC ----
+
+export interface UninstallServiceTarget {
+  name: string;
+  manager: string;
+  path: string;
+  exists: boolean;
+  running: boolean;
+}
+
+export interface UninstallBinaryTarget {
+  name: string;
+  path: string;
+  source: string;
+  is_symlink: boolean;
+}
+
+export interface UninstallDataDirSummary {
+  path: string;
+  exists: boolean;
+  item_count: number;
+  preserved_by_default: boolean;
+  notable_entries: string[];
+}
+
+export interface LocalUninstallInspection {
+  platform: string;
+  sandboxed: boolean;
+  services: UninstallServiceTarget[];
+  cli_binaries: UninstallBinaryTarget[];
+  data_dir: UninstallDataDirSummary;
+  next_steps: string[];
+}
+
+export interface LocalUninstallOptions {
+  remove_services: boolean;
+  remove_cli_binaries: boolean;
+  remove_data_dir: boolean;
+  confirm_phrase?: string;
+}
+
+export interface UninstallOutcomeEntry {
+  kind: string;
+  target: string;
+  detail: string;
+}
+
+export interface LocalUninstallResult {
+  platform: string;
+  sandboxed: boolean;
+  removed: UninstallOutcomeEntry[];
+  skipped: UninstallOutcomeEntry[];
+  preserved: UninstallOutcomeEntry[];
+  errors: UninstallOutcomeEntry[];
+  next_steps: string[];
+}
+
+export function inspectLocalUninstallTargets(): Promise<LocalUninstallInspection> {
+  return invoke<LocalUninstallInspection>("inspect_local_uninstall_targets");
+}
+
+export function runLocalUninstall(
+  options: LocalUninstallOptions
+): Promise<LocalUninstallResult> {
+  return invoke<LocalUninstallResult>("run_local_uninstall", { options });
+}

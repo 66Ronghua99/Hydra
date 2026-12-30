@@ -1,0 +1,181 @@
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import { en } from "../i18n/en";
+import { zhCN } from "../i18n/zh-CN";
+import type {
+  LocalUninstallInspection,
+  LocalUninstallResult,
+} from "../utils/tauriApi";
+import {
+  LocalRuntimeUninstallCard,
+  UNINSTALL_CONFIRM_PHRASE,
+  buildLocalUninstallPayload,
+  canExecuteLocalUninstall,
+} from "./LocalRuntimeUninstallCard";
+
+const sampleInspection: LocalUninstallInspection = {
+  platform: "macos",
+  sandboxed: false,
+  services: [
+    {
+      name: "com.hydra.agent",
+      manager: "launchd",
+      path: "/Users/alice/Library/LaunchAgents/com.hydra.agent.plist",
+      exists: true,
+      running: true,
+    },
+  ],
+  cli_binaries: [
+    {
+      name: "hydra",
+      path: "/Users/alice/.hydra/bin/hydra",
+      source: "hydra_bin",
+      is_symlink: false,
+    },
+  ],
+  data_dir: {
+    path: "/Users/alice/.hydra",
+    exists: true,
+    item_count: 5,
+    preserved_by_default: true,
+    notable_entries: ["config.yaml", "coworkers", "machine.key"],
+  },
+  next_steps: [
+    "Quit Hydra from the menu bar icon.",
+    "Drag /Applications/Hydra.app to Trash to remove the desktop app bundle.",
+  ],
+};
+
+const sampleResult: LocalUninstallResult = {
+  platform: "macos",
+  sandboxed: false,
+  removed: [
+    {
+      kind: "service",
+      target: "com.hydra.agent",
+      detail: "Unloaded macOS LaunchAgent 'com.hydra.agent'",
+    },
+  ],
+  preserved: [
+    {
+      kind: "data_dir",
+      target: "/Users/alice/.hydra",
+      detail: "Preserved by default (config, keys, Coworker SOUL/MEMORY)",
+    },
+  ],
+  skipped: [],
+  errors: [],
+  next_steps: sampleInspection.next_steps,
+};
+
+describe("LocalRuntimeUninstallCard helpers", () => {
+  it("requires at least one target and exact UNINSTALL phrase when removing ~/.hydra", () => {
+    expect(
+      canExecuteLocalUninstall({
+        removeServices: false,
+        removeCliBinaries: false,
+        removeDataDir: false,
+        confirmPhrase: "",
+      })
+    ).toBe(false);
+
+    expect(
+      canExecuteLocalUninstall({
+        removeServices: true,
+        removeCliBinaries: false,
+        removeDataDir: false,
+        confirmPhrase: "",
+      })
+    ).toBe(true);
+
+    // Deleting ~/.hydra MUST stay locked until exact UNINSTALL phrase is entered.
+    for (const bad of ["", "uninstall", "DELETE", "UNINSTALL!"]) {
+      expect(
+        canExecuteLocalUninstall({
+          removeServices: true,
+          removeCliBinaries: true,
+          removeDataDir: true,
+          confirmPhrase: bad,
+        })
+      ).toBe(false);
+    }
+
+    expect(
+      canExecuteLocalUninstall({
+        removeServices: false,
+        removeCliBinaries: false,
+        removeDataDir: true,
+        confirmPhrase: `  ${UNINSTALL_CONFIRM_PHRASE}  `,
+      })
+    ).toBe(true);
+  });
+
+  it("omits confirm_phrase unless removeDataDir is enabled", () => {
+    expect(
+      buildLocalUninstallPayload({
+        removeServices: true,
+        removeCliBinaries: true,
+        removeDataDir: false,
+        confirmPhrase: "UNINSTALL",
+      })
+    ).toEqual({
+      remove_services: true,
+      remove_cli_binaries: true,
+      remove_data_dir: false,
+      confirm_phrase: undefined,
+    });
+
+    expect(
+      buildLocalUninstallPayload({
+        removeServices: false,
+        removeCliBinaries: false,
+        removeDataDir: true,
+        confirmPhrase: " UNINSTALL ",
+      })
+    ).toEqual({
+      remove_services: false,
+      remove_cli_binaries: false,
+      remove_data_dir: true,
+      confirm_phrase: "UNINSTALL",
+    });
+  });
+});
+
+describe("LocalRuntimeUninstallCard rendering (EN & zh-CN)", () => {
+  it("renders managed services, binaries, default-preserved ~/.hydra badge, and next steps", () => {
+    const htmlEn = renderToStaticMarkup(
+      <LocalRuntimeUninstallCard
+        t={en}
+        onBanner={vi.fn()}
+        initialInspection={sampleInspection}
+        skipAutoLoad
+      />
+    );
+    expect(htmlEn).toContain('data-testid="local-uninstall-card"');
+    expect(htmlEn).toContain("com.hydra.agent");
+    expect(htmlEn).toContain("/Users/alice/.hydra/bin/hydra");
+    expect(htmlEn).toContain(en.uninstall.preservedByDefaultBadge);
+    expect(htmlEn).toContain("coworkers");
+    expect(htmlEn).toContain("Hydra.app");
+
+    const htmlZhDanger = renderToStaticMarkup(
+      <LocalRuntimeUninstallCard
+        t={zhCN}
+        onBanner={vi.fn()}
+        initialInspection={sampleInspection}
+        initialConfirming
+        initialRemoveDataDir
+        initialResult={sampleResult}
+        skipAutoLoad
+      />
+    );
+    expect(htmlZhDanger).toContain(zhCN.uninstall.title);
+    expect(htmlZhDanger).toContain('data-testid="uninstall-danger-warning"');
+    expect(htmlZhDanger).toContain('data-testid="uninstall-confirm-phrase-input"');
+    expect(htmlZhDanger).toContain('data-testid="uninstall-result-removed"');
+    expect(htmlZhDanger).toContain('data-testid="uninstall-result-preserved"');
+    // Execute button must be disabled when confirmPhrase is empty and removeDataDir is true
+    expect(htmlZhDanger).toContain('disabled="" data-testid="uninstall-execute-btn"');
+  });
+});

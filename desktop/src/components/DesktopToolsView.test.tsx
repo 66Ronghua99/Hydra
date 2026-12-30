@@ -104,6 +104,7 @@ describe("DesktopToolsView rendering (EN & zh-CN)", () => {
     expect(htmlEn).toContain('data-testid="companion-update-card"');
     expect(htmlEn).toContain('data-testid="coding-clis-card"');
     expect(htmlEn).toContain('data-testid="tools-diagnostics-card"');
+    expect(htmlEn).toContain('data-testid="local-uninstall-card"');
     expect(htmlEn).toContain("v0.2.0 · macos");
     expect(htmlEn).toContain("http://127.0.0.1:18443");
     expect(htmlEn).toContain(en.tools.openLogsBtn);

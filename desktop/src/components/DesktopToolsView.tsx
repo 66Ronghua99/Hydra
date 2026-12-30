@@ -12,8 +12,10 @@ import {
   type CompanionPreferencesPatch,
   type CompanionUpdateChannel,
   type DesktopRuntimeState,
+  type LocalUninstallInspection,
 } from "../utils/tauriApi";
 import { CodingClisCard } from "./CodingClisCard";
+import { LocalRuntimeUninstallCard } from "./LocalRuntimeUninstallCard";
 import { UpdateCard } from "./UpdateCard";
 import { redactProxyUrlForDisplay } from "./codingClisHelpers";
 
@@ -84,6 +86,7 @@ export interface DesktopToolsViewProps {
   initialRuntime?: DesktopRuntimeState | null;
   initialPrefs?: CompanionPreferences | null;
   initialCliUpdates?: CodingCliUpdatesSnapshot | null;
+  initialUninstallInspection?: LocalUninstallInspection | null;
   skipAutoLoad?: boolean;
 }
 
@@ -99,6 +102,7 @@ export function DesktopToolsView({
   initialRuntime = null,
   initialPrefs = null,
   initialCliUpdates = null,
+  initialUninstallInspection = null,
   skipAutoLoad = false,
 }: DesktopToolsViewProps): React.ReactElement {
   const [locale, setLocale] = useState<Locale>(() => {
@@ -455,6 +459,14 @@ export function DesktopToolsView({
               </button>
             </div>
           </section>
+
+          {/* 4. Local Runtime Safe Cleanup / Uninstall */}
+          <LocalRuntimeUninstallCard
+            t={t}
+            onBanner={showBanner}
+            initialInspection={initialUninstallInspection}
+            skipAutoLoad={skipAutoLoad}
+          />
         </>
       )}
     </div>
