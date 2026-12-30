@@ -17,6 +17,7 @@ import { EN_MESSAGES } from "../../i18n/locales/en/index.js";
 import { ZH_CN_MESSAGES } from "../../i18n/locales/zh-CN/index.js";
 import {
   computeRemainingSeconds,
+  createAbortableLatestGate,
   formatCountdownSeconds,
   formatPairingCodeDisplay,
   formatPeerOSLabel,
@@ -114,6 +115,7 @@ describe("desktopPeers utilities & localized error mapping", () => {
       "ERR_INVALID_ADDRESS",
       "ERR_NOT_DISCOVERABLE",
       "ERR_CANNOT_REMOVE_LOCAL",
+      "ERR_CANNOT_REVOKE_LOCAL",
     ] as const;
 
     for (const code of codes) {
@@ -125,6 +127,58 @@ describe("desktopPeers utilities & localized error mapping", () => {
       expect(enMsg.length).toBeGreaterThan(10);
       expect(zhMsg.length).toBeGreaterThan(6);
     }
+  });
+
+  it("createAbortableLatestGate aborts superseded refresh & cancelled manual probe on tab switch", async () => {
+    // 1. Overlapping discover refreshes: slow req #1 is aborted when req #2 starts,
+    //    and even if #1 resolves out-of-order after #2, only #2 commits state.
+    const discoverGate = createAbortableLatestGate();
+    const committed: string[] = [];
+
+    let resolveFirst!: (v: string) => void;
+    let resolveSecond!: (v: string) => void;
+    const req1 = discoverGate.begin();
+    const p1 = new Promise<string>((r) => {
+      resolveFirst = r;
+    }).then((v) => {
+      if (discoverGate.isCurrent(req1.seq, req1.signal)) committed.push(v);
+    });
+
+    const req2 = discoverGate.begin();
+    expect(req1.signal.aborted).toBe(true);
+    expect(req2.signal.aborted).toBe(false);
+    const p2 = new Promise<string>((r) => {
+      resolveSecond = r;
+    }).then((v) => {
+      if (discoverGate.isCurrent(req2.seq, req2.signal)) committed.push(v);
+    });
+
+    resolveSecond("fresh-discover");
+    await p2;
+    resolveFirst("stale-discover");
+    await p1;
+    expect(committed).toEqual(["fresh-discover"]);
+
+    // 2. Slow manual probe aborted when user switches back to Discover tab or picks another peer.
+    const probeGate = createAbortableLatestGate();
+    const probeReq = probeGate.begin();
+    let hijackedPeer: string | null = null;
+    let resolveSlowProbe!: (name: string) => void;
+    const slowProbe = new Promise<string>((r) => {
+      resolveSlowProbe = r;
+    }).then((name) => {
+      if (probeGate.isCurrent(probeReq.seq, probeReq.signal)) {
+        hijackedPeer = name;
+      }
+    });
+
+    // User switches away from manual tab / selects discovered peer -> cancels probe.
+    probeGate.cancel();
+    expect(probeReq.signal.aborted).toBe(true);
+
+    resolveSlowProbe("late-manual-peer");
+    await slowProbe;
+    expect(hijackedPeer).toBeNull();
   });
 });
 

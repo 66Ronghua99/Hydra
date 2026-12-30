@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowLeft,
@@ -22,6 +22,7 @@ import type {
 } from "@hydra/protocol";
 import { useTranslation } from "../../i18n/index.js";
 import {
+  createAbortableLatestGate,
   formatPairingCodeDisplay,
   formatPeerOSLabel,
   mapPeerErrorToMessage,
@@ -57,6 +58,12 @@ export function AddDeviceModal({
   initialSelectedPeer = null,
 }: AddDeviceModalProps) {
   const { t } = useTranslation();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const mountedRef = useRef(true);
+  const discoverGateRef = useRef(createAbortableLatestGate());
+  const probeGateRef = useRef(createAbortableLatestGate());
+
   const [tab, setTab] = useState<"discover" | "manual">(initialTab);
   const [discoverData, setDiscoverData] = useState<DiscoverPeersResponse | null>(
     initialDiscoverData
@@ -78,31 +85,47 @@ export function AddDeviceModal({
   const [pairing, setPairing] = useState(false);
   const [pairErr, setPairErr] = useState("");
 
+  const cancelActiveProbe = useCallback(() => {
+    probeGateRef.current.cancel();
+    setProbing(false);
+  }, []);
+
   const runDiscover = useCallback(
-    async (refresh: boolean, signal?: AbortSignal) => {
+    async (refresh: boolean) => {
+      const gate = discoverGateRef.current;
+      const { seq, signal } = gate.begin();
       setDiscoverLoading(true);
       setDiscoverErr("");
       try {
         const res = await client.discoverPeers({ refresh, signal });
-        if (signal?.aborted) return;
+        if (!mountedRef.current || !gate.isCurrent(seq, signal)) return;
         setDiscoverData(res);
       } catch (err) {
-        if (signal?.aborted) return;
-        setDiscoverErr(mapPeerErrorToMessage(err, t));
+        if (!mountedRef.current || !gate.isCurrent(seq, signal)) return;
+        setDiscoverErr(mapPeerErrorToMessage(err, tRef.current));
       } finally {
-        if (!signal?.aborted) {
+        if (mountedRef.current && gate.isCurrent(seq, signal)) {
           setDiscoverLoading(false);
         }
       }
     },
-    [client, t]
+    [client]
   );
 
   useEffect(() => {
+    mountedRef.current = true;
+    const discoverGate = discoverGateRef.current;
+    const probeGate = probeGateRef.current;
+    return () => {
+      mountedRef.current = false;
+      discoverGate.cancel();
+      probeGate.cancel();
+    };
+  }, []);
+
+  useEffect(() => {
     if (initialDiscoverData !== null) return;
-    const ctrl = new AbortController();
-    void runDiscover(false, ctrl.signal);
-    return () => ctrl.abort();
+    void runDiscover(false);
   }, [initialDiscoverData, runDiscover]);
 
   useEffect(() => {
@@ -116,7 +139,15 @@ export function AddDeviceModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose, pairing]);
 
+  const handleSelectTab = (nextTab: "discover" | "manual") => {
+    if (nextTab !== "manual") {
+      cancelActiveProbe();
+    }
+    setTab(nextTab);
+  };
+
   const beginPairPeer = (peer: DiscoveredPeer, preferredAddress?: string) => {
+    cancelActiveProbe();
     setSelectedPeer(peer);
     setSelectedAddress(preferredAddress?.trim() || peer.addresses[0] || "");
     setCodeDigits("");
@@ -127,15 +158,21 @@ export function AddDeviceModal({
     e.preventDefault();
     const addr = manualAddress.trim();
     if (!addr || probing) return;
+    const gate = probeGateRef.current;
+    const { seq, signal } = gate.begin();
     setProbing(true);
     setManualErr("");
     try {
-      const res = await client.probePeer(addr);
+      const res = await client.probePeer(addr, signal);
+      if (!mountedRef.current || !gate.isCurrent(seq, signal)) return;
       beginPairPeer(res.peer, res.peer.addresses[0] || addr);
     } catch (err) {
-      setManualErr(mapPeerErrorToMessage(err, t));
+      if (!mountedRef.current || !gate.isCurrent(seq, signal)) return;
+      setManualErr(mapPeerErrorToMessage(err, tRef.current));
     } finally {
-      setProbing(false);
+      if (mountedRef.current && gate.isCurrent(seq, signal)) {
+        setProbing(false);
+      }
     }
   };
 
@@ -144,7 +181,7 @@ export function AddDeviceModal({
     if (!selectedPeer || codeDigits.length !== 6 || pairing) return;
     const primaryAddr = selectedAddress || selectedPeer.addresses[0] || manualAddress.trim();
     if (!primaryAddr) {
-      setPairErr(t("desktopDevices.errInvalidAddress"));
+      setPairErr(tRef.current("desktopDevices.errInvalidAddress"));
       return;
     }
     setPairing(true);
@@ -157,11 +194,17 @@ export function AddDeviceModal({
         code: codeDigits,
       });
       await onPaired(res.peer);
-      onClose();
+      if (mountedRef.current) {
+        onClose();
+      }
     } catch (err) {
-      setPairErr(mapPeerErrorToMessage(err, t));
+      if (mountedRef.current) {
+        setPairErr(mapPeerErrorToMessage(err, tRef.current));
+      }
     } finally {
-      setPairing(false);
+      if (mountedRef.current) {
+        setPairing(false);
+      }
     }
   };
 
@@ -244,7 +287,7 @@ export function AddDeviceModal({
                 role="tab"
                 data-testid="add-device-tab-discover"
                 aria-selected={tab === "discover"}
-                onClick={() => setTab("discover")}
+                onClick={() => handleSelectTab("discover")}
                 className={`h-7 rounded-md px-3 text-xs font-medium transition ${
                   tab === "discover"
                     ? "bg-surface text-fg shadow-xs"
@@ -258,7 +301,7 @@ export function AddDeviceModal({
                 role="tab"
                 data-testid="add-device-tab-manual"
                 aria-selected={tab === "manual"}
-                onClick={() => setTab("manual")}
+                onClick={() => handleSelectTab("manual")}
                 className={`h-7 rounded-md px-3 text-xs font-medium transition ${
                   tab === "manual"
                     ? "bg-surface text-fg shadow-xs"
@@ -427,7 +470,7 @@ export function AddDeviceModal({
                   <div className="pt-1">
                     <button
                       type="button"
-                      onClick={() => setTab("manual")}
+                      onClick={() => handleSelectTab("manual")}
                       className="h-7 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-3 text-xs font-medium text-fg-secondary hover:text-fg transition"
                     >
                       <Plus className="h-3.5 w-3.5" />

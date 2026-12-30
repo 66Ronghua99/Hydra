@@ -109,6 +109,28 @@ async function installFrozenP2PRouteStubs(page: Page, state: MockP2PState): Prom
 
   await page.route("**/api/peers/probe", async (route) => {
     const body = route.request().postDataJSON() as { address?: string };
+    if (body.address === "slow-box:7331") {
+      await new Promise((r) => setTimeout(r, 400));
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          peer: {
+            machine_id: "m_slow_hijack",
+            name: "Late-Hijack-Box",
+            os: "linux",
+            arch: "amd64",
+            version: "v0.1.0",
+            machine_pubkey: "pk-late",
+            addresses: ["slow-box:7331"],
+            sources: ["manual"],
+            pairable: true,
+            already_paired: false,
+            is_self: false,
+          },
+        }),
+      });
+    }
     if (body.address === "bad-host") {
       return route.fulfill({
         status: 400,
@@ -368,10 +390,18 @@ test.describe("Phase 3: Desktop P2P Device Management UI E2E", () => {
       await expect(page.getByTestId("discovered-peer-m_local")).toHaveCount(0);
       await expect(page.getByTestId("peer-added-badge-m_office_mac")).toContainText("Added");
 
+      // 2b. Slow manual probe aborted on switching back to Discover tab must NOT hijack selected peer or typed code.
+      await page.getByTestId("add-device-tab-manual").click();
+      await page.getByTestId("manual-address-input").fill("slow-box:7331");
+      await page.getByTestId("manual-probe-btn").click();
+      await page.getByTestId("add-device-tab-discover").click();
+
       // 3. Connect -> test ERR_INVALID_CODE, ERR_CODE_EXPIRED, ERR_PAIRING_LOCKED, then valid pasted "482 917".
       await page.getByTestId("peer-connect-btn-m_remote_gpu").click();
       const codeInput = page.getByTestId("pairing-code-input");
       await expect(codeInput).toBeVisible();
+      await expect(page.getByTestId("selected-peer-summary")).toContainText("Linux-GPU-Box");
+      await expect(page.getByTestId("selected-peer-summary")).not.toContainText("Late-Hijack-Box");
 
       await codeInput.fill("111111");
       await page.getByTestId("pair-submit-btn").click();

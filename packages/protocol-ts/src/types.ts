@@ -88,7 +88,8 @@ export type PeerAPIErrorCode =
   | "ERR_CODE_EXPIRED"
   | "ERR_PAIRING_LOCKED"
   | "ERR_RATE_LIMITED"
-  | "ERR_CANNOT_REMOVE_LOCAL";
+  | "ERR_CANNOT_REMOVE_LOCAL"
+  | "ERR_CANNOT_REVOKE_LOCAL";
 
 export interface DiscoveredPeer {
   machine_id: string;

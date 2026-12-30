@@ -24,7 +24,6 @@ export const ZH_CN_DESKTOP_DEVICES: Record<keyof typeof EN_DESKTOP_DEVICES, stri
   "desktopDevices.manualAddressHint": "省略端口时默认使用 7331。适用于无界面 Linux 服务器（`hydra pair`）或跨网段主机。",
   "desktopDevices.probeButton": "探测设备",
   "desktopDevices.probing": "正在探测设备...",
-  "desktopDevices.probeSuccess": "设备可达",
   "desktopDevices.enterCodeTitle": "输入 6 位配对码",
   "desktopDevices.enterCodeDesc": "请输入 {{name}} 上显示的 6 位临时配对码（或 `hydra pair` 输出的配对码）。",
   "desktopDevices.codeInputLabel": "6 位配对码",
@@ -58,7 +57,6 @@ export const ZH_CN_DESKTOP_DEVICES: Record<keyof typeof EN_DESKTOP_DEVICES, stri
   "desktopDevices.authorizedControllers": "已授权控制端",
   "desktopDevices.controllersCount": "{{count}} 台设备",
   "desktopDevices.noControllers": "暂无已授权的控制端。",
-  "desktopDevices.localProtected": "本机受保护控制端",
   "desktopDevices.revokeController": "撤销",
   "desktopDevices.revokeControllerTitle": "确认撤销该控制端授权？",
   "desktopDevices.revokeControllerDesc": "撤销「{{name}}」后将立即断开其活跃连接，后续需重新使用 6 位配对码才能连接本机。",
@@ -82,5 +80,6 @@ export const ZH_CN_DESKTOP_DEVICES: Record<keyof typeof EN_DESKTOP_DEVICES, stri
   "desktopDevices.errInvalidAddress": "地址格式无效，请输入 IP:端口 或 主机名:端口（如 100.64.0.12:7331）。",
   "desktopDevices.errNotDiscoverable": "目标设备未开启「允许被发现」，请先在对方设备上开启或生成配对码。",
   "desktopDevices.errCannotRemoveLocal": "本机设备受保护，无法移除。",
+  "desktopDevices.errCannotRevokeLocal": "本机控制端受保护，无法撤销。",
   "desktopDevices.errGeneric": "操作失败，请稍后重试。",
 };

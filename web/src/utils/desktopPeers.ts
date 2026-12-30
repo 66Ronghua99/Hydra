@@ -15,6 +15,7 @@ const PEER_ERROR_KEY_MAP: Record<PeerAPIErrorCode, MessageKey> = {
   ERR_INVALID_ADDRESS: "desktopDevices.errInvalidAddress",
   ERR_NOT_DISCOVERABLE: "desktopDevices.errNotDiscoverable",
   ERR_CANNOT_REMOVE_LOCAL: "desktopDevices.errCannotRemoveLocal",
+  ERR_CANNOT_REVOKE_LOCAL: "desktopDevices.errCannotRevokeLocal",
 };
 
 const PEER_ERROR_CODE_RE = /\b(ERR_[A-Z0-9_]+)\b/;
@@ -123,4 +124,35 @@ export function formatPeerOSLabel(osName?: string, arch?: string): string {
   const cleanArch = (arch ?? "").trim();
   if (osLabel && cleanArch) return `${osLabel} · ${cleanArch}`;
   return osLabel || cleanArch;
+}
+
+export interface AbortableLatestGate {
+  begin(): { seq: number; signal: AbortSignal };
+  isCurrent(candidateSeq: number, signal: AbortSignal): boolean;
+  cancel(): void;
+}
+
+/**
+ * Coordinates abortable async requests so only the latest non-aborted request
+ * may commit state updates, preventing stale responses from hijacking UI state.
+ */
+export function createAbortableLatestGate(): AbortableLatestGate {
+  let seq = 0;
+  let controller: AbortController | null = null;
+  return {
+    begin() {
+      controller?.abort();
+      seq += 1;
+      controller = new AbortController();
+      return { seq, signal: controller.signal };
+    },
+    isCurrent(candidateSeq: number, signal: AbortSignal) {
+      return candidateSeq === seq && !signal.aborted;
+    },
+    cancel() {
+      seq += 1;
+      controller?.abort();
+      controller = null;
+    },
+  };
 }

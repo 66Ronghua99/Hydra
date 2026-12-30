@@ -227,6 +227,7 @@ describe("HydraClient P2P peer & local pairing APIs", () => {
       ["ERR_INVALID_ADDRESS", 400],
       ["ERR_NOT_DISCOVERABLE", 403],
       ["ERR_CANNOT_REMOVE_LOCAL", 400],
+      ["ERR_CANNOT_REVOKE_LOCAL", 400],
     ] as const;
 
     const client = new HydraClient("http://127.0.0.1:18443");

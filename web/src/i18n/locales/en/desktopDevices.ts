@@ -22,7 +22,6 @@ export const EN_DESKTOP_DEVICES = {
   "desktopDevices.manualAddressHint": "Default peer port is 7331 if omitted. Ideal for headless Linux servers (`hydra pair`) or cross-subnet hosts.",
   "desktopDevices.probeButton": "Find Device",
   "desktopDevices.probing": "Checking device...",
-  "desktopDevices.probeSuccess": "Device reachable",
   "desktopDevices.enterCodeTitle": "Enter 6-Digit Pairing Code",
   "desktopDevices.enterCodeDesc": "Enter the temporary 6-digit code shown on {{name}} (or printed by `hydra pair`).",
   "desktopDevices.codeInputLabel": "6-Digit Pairing Code",
@@ -56,7 +55,6 @@ export const EN_DESKTOP_DEVICES = {
   "desktopDevices.authorizedControllers": "Authorized Controllers",
   "desktopDevices.controllersCount": "{{count}} device(s)",
   "desktopDevices.noControllers": "No authorized controllers yet.",
-  "desktopDevices.localProtected": "Protected local controller",
   "desktopDevices.revokeController": "Revoke",
   "desktopDevices.revokeControllerTitle": "Revoke Authorized Controller?",
   "desktopDevices.revokeControllerDesc": "Revoking \"{{name}}\" will immediately disconnect its active sessions and require a new 6-digit pairing code to reconnect.",
@@ -80,5 +78,6 @@ export const EN_DESKTOP_DEVICES = {
   "desktopDevices.errInvalidAddress": "Invalid address format. Use IP:port or hostname:port (e.g. 100.64.0.12:7331).",
   "desktopDevices.errNotDiscoverable": "Target device has discovery disabled. Enable \"Allow Discovery\" or generate a pairing code on that device.",
   "desktopDevices.errCannotRemoveLocal": "This local device cannot be removed.",
+  "desktopDevices.errCannotRevokeLocal": "This local controller cannot be revoked.",
   "desktopDevices.errGeneric": "Operation failed. Please try again.",
 } as const;

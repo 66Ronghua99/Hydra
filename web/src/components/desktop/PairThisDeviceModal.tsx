@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
@@ -20,6 +20,7 @@ import { ConfirmActionModal } from "../ConfirmActionModal.js";
 import { useTranslation } from "../../i18n/index.js";
 import {
   computeRemainingSeconds,
+  createAbortableLatestGate,
   formatCountdownSeconds,
   formatPairingCodeDisplay,
   mapPeerErrorToMessage,
@@ -37,6 +38,12 @@ export function PairThisDeviceModal({
   initialStatus = null,
 }: PairThisDeviceModalProps) {
   const { t } = useTranslation();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const mountedRef = useRef(true);
+  const statusGateRef = useRef(createAbortableLatestGate());
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [status, setStatus] = useState<LocalPeerStatusResponse | null>(initialStatus);
   const [loading, setLoading] = useState<boolean>(initialStatus === null);
   const [errMsg, setErrMsg] = useState("");
@@ -53,35 +60,45 @@ export function PairThisDeviceModal({
   const [confirmRevoke, setConfirmRevoke] = useState<TrustedControllerRecord | null>(null);
   const [revoking, setRevoking] = useState(false);
 
-  const loadStatus = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoading(true);
-      setErrMsg("");
-      try {
-        const res = await client.getLocalPeerStatus(signal);
-        if (signal?.aborted) return;
-        setStatus(res);
-        setRemainingSeconds(computeRemainingSeconds(res.pairing));
-        if (res.pairing?.active) {
-          setHadGeneratedCode(true);
-        }
-      } catch (err) {
-        if (signal?.aborted) return;
-        setErrMsg(mapPeerErrorToMessage(err, t));
-      } finally {
-        if (!signal?.aborted) {
-          setLoading(false);
-        }
+  const loadStatus = useCallback(async () => {
+    const gate = statusGateRef.current;
+    const { seq, signal } = gate.begin();
+    setLoading(true);
+    setErrMsg("");
+    try {
+      const res = await client.getLocalPeerStatus(signal);
+      if (!mountedRef.current || !gate.isCurrent(seq, signal)) return;
+      setStatus(res);
+      setRemainingSeconds(computeRemainingSeconds(res.pairing));
+      if (res.pairing?.active) {
+        setHadGeneratedCode(true);
       }
-    },
-    [client, t]
-  );
+    } catch (err) {
+      if (!mountedRef.current || !gate.isCurrent(seq, signal)) return;
+      setErrMsg(mapPeerErrorToMessage(err, tRef.current));
+    } finally {
+      if (mountedRef.current && gate.isCurrent(seq, signal)) {
+        setLoading(false);
+      }
+    }
+  }, [client]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const statusGate = statusGateRef.current;
+    return () => {
+      mountedRef.current = false;
+      statusGate.cancel();
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (initialStatus !== null) return;
-    const ctrl = new AbortController();
-    void loadStatus(ctrl.signal);
-    return () => ctrl.abort();
+    void loadStatus();
   }, [initialStatus, loadStatus]);
 
   useEffect(() => {
@@ -90,12 +107,18 @@ export function PairThisDeviceModal({
       setRemainingSeconds(0);
       return;
     }
-    const tick = () => {
+    const initial = computeRemainingSeconds(pairing);
+    setRemainingSeconds(initial);
+    if (initial <= 0) {
+      return;
+    }
+    const timer = setInterval(() => {
       const next = computeRemainingSeconds(pairing);
       setRemainingSeconds(next);
-    };
-    tick();
-    const timer = setInterval(tick, 1000);
+      if (next <= 0) {
+        clearInterval(timer);
+      }
+    }, 1000);
     return () => clearInterval(timer);
   }, [status?.pairing]);
 
@@ -117,11 +140,17 @@ export function PairThisDeviceModal({
     setErrMsg("");
     try {
       const res = await client.setLocalDiscoverable(nextVal);
-      setStatus((prev) => (prev ? { ...prev, discoverable: res.discoverable } : prev));
+      if (mountedRef.current) {
+        setStatus((prev) => (prev ? { ...prev, discoverable: res.discoverable } : prev));
+      }
     } catch (err) {
-      setErrMsg(mapPeerErrorToMessage(err, t));
+      if (mountedRef.current) {
+        setErrMsg(mapPeerErrorToMessage(err, tRef.current));
+      }
     } finally {
-      setTogglingDiscoverable(false);
+      if (mountedRef.current) {
+        setTogglingDiscoverable(false);
+      }
     }
   };
 
@@ -131,13 +160,19 @@ export function PairThisDeviceModal({
     setErrMsg("");
     try {
       const pairing = await client.generateLocalPairingCode();
-      setHadGeneratedCode(true);
-      setStatus((prev) => (prev ? { ...prev, pairing } : prev));
-      setRemainingSeconds(computeRemainingSeconds(pairing));
+      if (mountedRef.current) {
+        setHadGeneratedCode(true);
+        setStatus((prev) => (prev ? { ...prev, pairing } : prev));
+        setRemainingSeconds(computeRemainingSeconds(pairing));
+      }
     } catch (err) {
-      setErrMsg(mapPeerErrorToMessage(err, t));
+      if (mountedRef.current) {
+        setErrMsg(mapPeerErrorToMessage(err, tRef.current));
+      }
     } finally {
-      setGeneratingCode(false);
+      if (mountedRef.current) {
+        setGeneratingCode(false);
+      }
     }
   };
 
@@ -147,22 +182,35 @@ export function PairThisDeviceModal({
     setErrMsg("");
     try {
       const pairing = await client.cancelLocalPairingCode();
-      setHadGeneratedCode(false);
-      setStatus((prev) => (prev ? { ...prev, pairing } : prev));
-      setRemainingSeconds(0);
+      if (mountedRef.current) {
+        setHadGeneratedCode(false);
+        setStatus((prev) => (prev ? { ...prev, pairing } : prev));
+        setRemainingSeconds(0);
+      }
     } catch (err) {
-      setErrMsg(mapPeerErrorToMessage(err, t));
+      if (mountedRef.current) {
+        setErrMsg(mapPeerErrorToMessage(err, tRef.current));
+      }
     } finally {
-      setCancellingCode(false);
+      if (mountedRef.current) {
+        setCancellingCode(false);
+      }
     }
   };
 
   const handleCopyAddress = async (addr: string) => {
     try {
       await navigator.clipboard.writeText(addr);
+      if (!mountedRef.current) return;
       setCopiedAddr(addr);
-      setTimeout(() => {
-        setCopiedAddr((cur) => (cur === addr ? null : cur));
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) {
+          setCopiedAddr((cur) => (cur === addr ? null : cur));
+        }
       }, 1800);
     } catch {
       // Clipboard unavailable in restricted context.
@@ -170,11 +218,12 @@ export function PairThisDeviceModal({
   };
 
   const handleConfirmRevoke = async () => {
-    if (!confirmRevoke || revoking) return;
+    if (!confirmRevoke || confirmRevoke.is_local || revoking) return;
     setRevoking(true);
     setErrMsg("");
     try {
       await client.revokeLocalController(confirmRevoke.controller_id);
+      if (!mountedRef.current) return;
       const targetId = confirmRevoke.controller_id;
       setStatus((prev) =>
         prev
@@ -186,10 +235,14 @@ export function PairThisDeviceModal({
       );
       setConfirmRevoke(null);
     } catch (err) {
-      setErrMsg(mapPeerErrorToMessage(err, t));
-      setConfirmRevoke(null);
+      if (mountedRef.current) {
+        setErrMsg(mapPeerErrorToMessage(err, tRef.current));
+        setConfirmRevoke(null);
+      }
     } finally {
-      setRevoking(false);
+      if (mountedRef.current) {
+        setRevoking(false);
+      }
     }
   };
 
@@ -230,9 +283,10 @@ export function PairThisDeviceModal({
             </div>
             <button
               type="button"
+              disabled={revoking}
               onClick={onClose}
               aria-label={t("desktopDevices.closeAria")}
-              className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition shrink-0"
+              className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition shrink-0"
             >
               <X className="h-3.5 w-3.5" />
             </button>
