@@ -1,4 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
+import dgram from "node:dgram";
 import fs from "node:fs";
 import https from "node:https";
 import os from "node:os";
@@ -6,6 +8,18 @@ import path from "node:path";
 import YAML from "yaml";
 import { findFreeLoopbackPort } from "./desktop-hub.js";
 import { buildSanitizedQAEnv, killProcessGroup, REPO_ROOT } from "./qa-env.js";
+
+/** Allocates a free ephemeral UDP port on 127.0.0.1 for isolated sandbox mDNS tests. */
+export async function findFreeLoopbackUDPPort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const sock = dgram.createSocket("udp4");
+    sock.on("error", reject);
+    sock.bind(0, "127.0.0.1", () => {
+      const port = sock.address().port;
+      sock.close(() => resolve(port));
+    });
+  });
+}
 
 // Valid 1x1 blue PNG for real HYB1 binary image preview over TLS /ws/peer.
 const SAMPLE_PNG_BASE64 =
@@ -78,6 +92,12 @@ export interface StandalonePeerNodeOptions {
   machineName: string;
   projectName: string;
   seedSampleImage?: boolean;
+  extraEnv?: Record<string, string>;
+  /**
+   * When set, seeds a legacy pre-P2P config.yaml containing `hub_url` + `owner_pubkey`
+   * and omitting `peer_enabled`, verifying that `--peer-enabled` upgrades legacy nodes cleanly.
+   */
+  legacyHubUrl?: string;
 }
 
 export interface StandalonePeerNodeHandle {
@@ -139,11 +159,10 @@ export async function startStandalonePeerNode(
   const fakeAcpBin = binPath(binDir, "fake-acp");
   const agentServerBin = binPath(binDir, "agent-server");
 
-  const cfgDoc = {
+  const cfgDoc: Record<string, unknown> = {
     machine_id: opts.machineId,
     machine_name: opts.machineName,
     mode: "control",
-    peer_enabled: true,
     peer_listen: peerAddr,
     peer_discoverable: true,
     allowed_roots: [workspaceRoot],
@@ -160,6 +179,17 @@ export async function startStandalonePeerNode(
       },
     },
   };
+  if (opts.legacyHubUrl) {
+    cfgDoc.hub_url = opts.legacyHubUrl;
+    cfgDoc.owner_pubkey = crypto.randomBytes(32).toString("base64");
+    // Pre-existing legacy config.yaml also has a 32-byte Ed25519 seed machine.key on disk.
+    const seed = crypto.randomBytes(32);
+    fs.writeFileSync(path.join(configDir, "machine.key"), `${seed.toString("base64")}\n`, {
+      mode: 0o600,
+    });
+  } else {
+    cfgDoc.peer_enabled = true;
+  }
   fs.writeFileSync(path.join(configDir, "config.yaml"), YAML.stringify(cfgDoc), {
     mode: 0o600,
   });
@@ -170,6 +200,7 @@ export async function startStandalonePeerNode(
   );
 
   const env = buildSanitizedQAEnv({
+    ...(opts.extraEnv ?? {}),
     HOME: homeDir,
     TMUX_TMPDIR: tmuxDir,
     HYDRA_AGY_BRAIN_DIR: agyBrainDir,

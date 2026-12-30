@@ -6,7 +6,8 @@
     "arch:knip": "knip",
     "arch:deps": "depcruise --config .dependency-cruiser.cjs packages/protocol-ts/src web/src",
     "arch:dup": "jscpd --config .jscpd.json",
-    "arch:check": "bash scripts/arch-check.sh"
+    "arch:check": "bash scripts/arch-check.sh",
+    "qa:desktop": "bash scripts/qa-desktop-app.sh"
   },
   "devDependencies": {
     "dependency-cruiser": "^18.9.1",

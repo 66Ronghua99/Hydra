@@ -8,8 +8,8 @@
 //! Dashboard navigation.
 
 use std::fs::{self, File};
-use std::io::Read;
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread;
@@ -29,7 +29,7 @@ use crate::security::{
     is_sandboxed_service_env, ZeroizeSecretGuard,
 };
 #[cfg(not(windows))]
-use crate::service_install::install_agent_service_at;
+use crate::security::sanitized_command;
 use crate::system::query_user_service_status;
 
 pub const DESKTOP_GATEWAY_PORT_START: u16 = 18443;
@@ -38,6 +38,10 @@ pub const DESKTOP_HEALTH_POLL_INTERVAL_MS: u64 = 100;
 pub const DESKTOP_HEALTH_TIMEOUT_SECS: u64 = 15;
 pub const MAX_GATEWAY_BIND_ATTEMPTS: usize = 3;
 pub const PEER_ADMIN_SOCKET_NAME: &str = "peer-admin.sock";
+pub const PEER_ADMIN_TOKEN_FILE_NAME: &str = "peer-admin.json";
+const MAX_PEER_ADMIN_TOKEN_FILE_BYTES: u64 = 4096;
+const PEER_ADMIN_READY_TIMEOUT_SECS: u64 = 3;
+const PEER_ADMIN_READY_POLL_MS: u64 = 100;
 
 /// Test/debug-only binary directory override; compiled out in `--release` builds to
 /// uphold `[W-SIDECAR-1]` / `[LM-BUNDLE-2]` sidecar supply-chain boundaries.
@@ -533,18 +537,41 @@ where
         {
             if !is_sandboxed_service_env() {
                 if let Some(home_dir) = std::env::var_os("HOME").map(PathBuf::from) {
-                    let target_os = if cfg!(target_os = "macos") {
-                        "macos"
+                    if config_yaml_enables_peer(hydra_dir) {
+                        // Peer mode is already enabled in config.yaml; wait briefly for
+                        // peer-admin.sock to come up rather than mutating/restarting OS service.
+                        wait_for_local_peer_admin_socket_only(
+                            hydra_dir,
+                            Duration::from_secs(PEER_ADMIN_READY_TIMEOUT_SECS),
+                            Duration::from_millis(PEER_ADMIN_READY_POLL_MS),
+                        );
                     } else {
-                        "linux"
-                    };
-                    if legacy_agent_service_needs_peer_upgrade(&home_dir, target_os) {
-                        install_agent_service_at(&home_dir, hydra_dir, agent_bin, target_os)
+                        let target_os = if cfg!(target_os = "macos") {
+                            "macos"
+                        } else {
+                            "linux"
+                        };
+                        if legacy_agent_service_needs_peer_upgrade_for_dir(
+                            &home_dir,
+                            hydra_dir,
+                            target_os,
+                        ) {
+                            surgically_upgrade_legacy_agent_service(
+                                &home_dir,
+                                hydra_dir,
+                                target_os,
+                            )
                             .map_err(|e| {
                                 format!(
-                                    "Existing Hydra Agent OS service lacks --peer-enabled and auto-upgrade failed: {e}"
+                                    "Existing Hydra Agent OS service lacks --peer-enabled and surgical upgrade failed: {e}"
                                 )
                             })?;
+                            wait_for_local_peer_admin_socket_only(
+                                hydra_dir,
+                                Duration::from_secs(PEER_ADMIN_READY_TIMEOUT_SECS),
+                                Duration::from_millis(PEER_ADMIN_READY_POLL_MS),
+                            );
+                        }
                     }
                 }
             }
@@ -562,19 +589,46 @@ where
         hydra_dir.to_path_buf(),
         None,
     )?;
+    // Briefly wait for peer-admin.sock / peer-admin.json so DesktopGateway connects
+    // on attempt #1 (< 100ms) instead of hitting 1s->2s->4s reconnect backoff.
+    // Non-fatal on timeout so startup degrades gracefully.
+    wait_for_local_peer_admin_ready(
+        hydra_dir,
+        pm,
+        Duration::from_secs(PEER_ADMIN_READY_TIMEOUT_SECS),
+        Duration::from_millis(PEER_ADMIN_READY_POLL_MS),
+    );
     Ok((true, false))
 }
 
-/// Checks whether `<hydra_dir>/peer-admin.sock` is live and serves `/admin/status`
-/// over Unix domain socket (never kills or mutates external processes).
-///
-/// Platform note: Windows v1 disables `peer-admin.sock` UDS in `agent-server`, so this
-/// function intentionally returns `false` on non-Unix targets and callers fall through to
-/// in-app managed agent detection.
+fn wait_for_local_peer_admin_ready(
+    hydra_dir: &Path,
+    pm: &ProcessManager,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if is_local_peer_admin_socket_healthy(hydra_dir) {
+            return true;
+        }
+        if pm.status(ManagedRole::DesktopAgent).state != "running" {
+            return false;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(poll_interval);
+    }
+}
+
+/// Checks whether the local P2P agent-server admin endpoint is live and serves
+/// `200 OK` on `GET /admin/status` without killing or mutating external processes:
+/// - Unix: `<hydra_dir>/peer-admin.sock` (0600 UDS)
+/// - Windows: `<hydra_dir>/peer-admin.json` (loopback TCP + 64-hex Bearer token)
 pub fn is_local_peer_admin_socket_healthy(hydra_dir: &Path) -> bool {
     #[cfg(unix)]
     {
-        use std::io::Write;
         use std::os::unix::net::UnixStream;
 
         let sock_path = hydra_dir.join(PEER_ADMIN_SOCKET_NAME);
@@ -605,18 +659,244 @@ pub fn is_local_peer_admin_socket_healthy(hydra_dir: &Path) -> bool {
             _ => false,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        is_local_peer_admin_token_file_healthy(hydra_dir)
+    }
+    #[cfg(all(not(unix), not(windows)))]
     {
         let _ = hydra_dir;
         false
     }
 }
 
-/// Returns `true` when an existing user-level Agent service definition on macOS/Linux
-/// lacks `--peer-enabled` (e.g. upgraded from a pre-P2P install) so desktop bootstrap can
-/// refresh the unit file and restart the service instead of hanging on a missing `peer-admin.sock`.
+#[derive(Deserialize)]
+struct PeerAdminTokenFile {
+    addr: String,
+    token: String,
+}
+
+/// Probes `<hydra_dir>/peer-admin.json` (Windows local admin parity) by validating
+/// regular non-symlink file <= 4 KiB, strict loopback SocketAddr (SSRF-proof), and
+/// 64-char hex bearer token, then issuing `GET /admin/status` with `Host` and
+/// `Authorization: Bearer <token>`.
+pub fn is_local_peer_admin_token_file_healthy(hydra_dir: &Path) -> bool {
+    let token_path = hydra_dir.join(PEER_ADMIN_TOKEN_FILE_NAME);
+    let Ok(meta) = fs::symlink_metadata(&token_path) else {
+        return false;
+    };
+    if is_reparse_or_symlink(&meta)
+        || !meta.is_file()
+        || meta.len() == 0
+        || meta.len() > MAX_PEER_ADMIN_TOKEN_FILE_BYTES
+    {
+        return false;
+    }
+    let Ok(f) = File::open(&token_path) else {
+        return false;
+    };
+    let mut raw = Vec::new();
+    let mut limited = f.take(MAX_PEER_ADMIN_TOKEN_FILE_BYTES + 1);
+    if limited.read_to_end(&mut raw).is_err()
+        || raw.is_empty()
+        || raw.len() as u64 > MAX_PEER_ADMIN_TOKEN_FILE_BYTES
+    {
+        return false;
+    }
+    let parsed: Result<PeerAdminTokenFile, _> = serde_json::from_slice(&raw);
+    raw.fill(0);
+    let Ok(rec) = parsed else {
+        return false;
+    };
+    let addr_trimmed = rec.addr.trim();
+    let Ok(sock_addr) = addr_trimmed.parse::<SocketAddr>() else {
+        return false;
+    };
+    if !sock_addr.ip().is_loopback() || sock_addr.port() == 0 {
+        return false;
+    }
+    let tok = rec.token.trim();
+    if tok.len() != 64 || !tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+
+    let timeout = Duration::from_millis(500);
+    let Ok(mut stream) = TcpStream::connect_timeout(&sock_addr, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!(
+        "GET /admin/status HTTP/1.1\r\nHost: {addr_trimmed}\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 0 => {
+            let header = String::from_utf8_lossy(&buf[..n]);
+            header.starts_with("HTTP/1.1 200") || header.starts_with("HTTP/1.0 200")
+        }
+        _ => false,
+    }
+}
+
 #[cfg(not(windows))]
-pub(crate) fn legacy_agent_service_needs_peer_upgrade(home_dir: &Path, target_os: &str) -> bool {
+fn wait_for_local_peer_admin_socket_only(
+    hydra_dir: &Path,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if is_local_peer_admin_socket_healthy(hydra_dir) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(poll_interval);
+    }
+}
+
+/// Checks whether `<hydra_dir>/config.yaml` explicitly enables `peer_enabled: true`.
+#[cfg(not(windows))]
+pub(crate) fn config_yaml_enables_peer(hydra_dir: &Path) -> bool {
+    let cfg_path = hydra_dir.join("config.yaml");
+    let Ok(meta) = fs::symlink_metadata(&cfg_path) else {
+        return false;
+    };
+    if is_reparse_or_symlink(&meta) || !meta.is_file() || meta.len() > 256 * 1024 {
+        return false;
+    }
+    let Ok(contents) = fs::read_to_string(&cfg_path) else {
+        return false;
+    };
+    for raw_line in contents.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = line.strip_prefix("peer_enabled:") {
+            let val = rest.trim().trim_matches('"').trim_matches('\'');
+            if val.eq_ignore_ascii_case("true") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn is_default_user_hydra_dir(home_dir: &Path, hydra_dir: &Path) -> bool {
+    let default_dir = home_dir.join(".hydra");
+    if hydra_dir == default_dir {
+        return true;
+    }
+    match (fs::canonicalize(&default_dir), fs::canonicalize(hydra_dir)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn xml_escape_basic(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(not(windows))]
+fn unit_targets_hydra_dir(contents: &str, target_os: &str, hydra_dir: &Path) -> bool {
+    let dir_str = hydra_dir.to_string_lossy();
+    match target_os {
+        "macos" => {
+            let Some(prog_block) = extract_plist_program_args_block(contents) else {
+                return false;
+            };
+            let escaped = xml_escape_basic(&dir_str);
+            let args: Vec<&str> = prog_block
+                .split("<string>")
+                .skip(1)
+                .filter_map(|part| part.split("</string>").next())
+                .map(str::trim)
+                .collect();
+            for pair in args.windows(2) {
+                if pair[0] == "--config-dir" && (pair[1] == dir_str || pair[1] == escaped) {
+                    return true;
+                }
+            }
+            for arg in &args {
+                if let Some(val) = arg.strip_prefix("--config-dir=") {
+                    if val == dir_str || val == escaped {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        "linux" => {
+            let Some(exec_line) = find_systemd_exec_start_line(contents) else {
+                return false;
+            };
+            let quoted = format!("\"{dir_str}\"");
+            let eq_plain = format!("--config-dir={dir_str}");
+            let eq_quoted = format!("--config-dir=\"{dir_str}\"");
+            let spaced_plain = format!("--config-dir {dir_str}");
+            let spaced_quoted = format!("--config-dir {quoted}");
+            exec_line.contains(&spaced_quoted)
+                || exec_line.contains(&spaced_plain)
+                || exec_line.contains(&eq_quoted)
+                || exec_line.contains(&eq_plain)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn extract_plist_program_args_block(xml: &str) -> Option<&str> {
+    let key_idx = xml.find("<key>ProgramArguments</key>")?;
+    let after_key = &xml[key_idx + "<key>ProgramArguments</key>".len()..];
+    let arr_open = after_key.find("<array>")? + "<array>".len();
+    let rest = &after_key[arr_open..];
+    let arr_close = rest.find("</array>")?;
+    Some(&rest[..arr_close])
+}
+
+#[cfg(not(windows))]
+fn find_systemd_exec_start_line(unit: &str) -> Option<&str> {
+    let mut in_service = false;
+    for line in unit.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_service = trimmed.eq_ignore_ascii_case("[Service]");
+            continue;
+        }
+        if in_service && trimmed.starts_with("ExecStart=") {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
+/// Returns `true` ONLY when all strict pre-checks hold:
+/// 1. `hydra_dir` is the user's default `<home_dir>/.hydra` directory;
+/// 2. `<hydra_dir>/config.yaml` does NOT already enable `peer_enabled: true`;
+/// 3. The user-level Agent service file exists as a regular non-symlink file <= 256 KiB;
+/// 4. The service file explicitly targets `hydra_dir` via `--config-dir`;
+/// 5. Its `ProgramArguments` / `ExecStart` lacks `--peer-enabled`.
+#[cfg(not(windows))]
+pub(crate) fn legacy_agent_service_needs_peer_upgrade_for_dir(
+    home_dir: &Path,
+    hydra_dir: &Path,
+    target_os: &str,
+) -> bool {
+    if !is_default_user_hydra_dir(home_dir, hydra_dir) {
+        return false;
+    }
+    if config_yaml_enables_peer(hydra_dir) {
+        return false;
+    }
     let unit_path = match target_os {
         "macos" => home_dir.join("Library/LaunchAgents/com.hydra.agent.plist"),
         "linux" => home_dir.join(".config/systemd/user/hydra-agent.service"),
@@ -631,7 +911,267 @@ pub(crate) fn legacy_agent_service_needs_peer_upgrade(home_dir: &Path, target_os
     let Ok(contents) = fs::read_to_string(&unit_path) else {
         return false;
     };
-    !contents.contains("--peer-enabled")
+    if !unit_targets_hydra_dir(&contents, target_os, hydra_dir) {
+        return false;
+    }
+    match target_os {
+        "macos" => extract_plist_program_args_block(&contents)
+            .map(|blk| !blk.contains("<string>--peer-enabled</string>") && !blk.contains("--peer-enabled="))
+            .unwrap_or(false),
+        "linux" => find_systemd_exec_start_line(&contents)
+            .map(|line| !line.contains("--peer-enabled"))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Surgically inserts `<string>--peer-enabled</string>` into `<key>ProgramArguments</key>`
+/// `<array>...</array>`, preserving custom binary path, custom flags, `EnvironmentVariables`,
+/// and user `PATH` 100% verbatim.
+#[cfg(not(windows))]
+pub(crate) fn patch_macos_launchd_plist_add_peer_enabled(xml: &str) -> Result<String, String> {
+    let key_tag = "<key>ProgramArguments</key>";
+    let key_idx = xml
+        .find(key_tag)
+        .ok_or_else(|| "LaunchAgent plist missing <key>ProgramArguments</key>".to_string())?;
+    let after_key_offset = key_idx + key_tag.len();
+    let arr_open_rel = xml[after_key_offset..]
+        .find("<array>")
+        .ok_or_else(|| "LaunchAgent plist missing ProgramArguments <array>".to_string())?;
+    let body_start = after_key_offset + arr_open_rel + "<array>".len();
+    let arr_close_rel = xml[body_start..]
+        .find("</array>")
+        .ok_or_else(|| "LaunchAgent plist missing ProgramArguments </array>".to_string())?;
+    let body_end = body_start + arr_close_rel;
+    let body = &xml[body_start..body_end];
+    if body.contains("<string>--peer-enabled</string>") || body.contains("--peer-enabled=") {
+        return Ok(xml.to_string());
+    }
+
+    // Match indentation of the last `<string>` line inside ProgramArguments if present.
+    let item_indent = body
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("<string>") {
+                Some(&line[..line.len() - trimmed.len()])
+            } else {
+                None
+            }
+        })
+        .unwrap_or("    ");
+
+    // Insert cleanly right before the closing `</array>` line indentation.
+    let insert_pos = if let Some(last_nl) = xml[body_start..body_end].rfind('\n') {
+        body_start + last_nl + 1
+    } else {
+        body_end
+    };
+
+    let mut out = String::with_capacity(xml.len() + 48);
+    out.push_str(&xml[..insert_pos]);
+    out.push_str(item_indent);
+    out.push_str("<string>--peer-enabled</string>\n");
+    out.push_str(&xml[insert_pos..]);
+    Ok(out)
+}
+
+/// Surgically appends `--peer-enabled` to `ExecStart=` inside `[Service]`, preserving
+/// custom binary path, custom flags, `Environment=`, and all other directives verbatim.
+#[cfg(not(windows))]
+pub(crate) fn patch_linux_systemd_unit_add_peer_enabled(unit: &str) -> Result<String, String> {
+    let mut in_service = false;
+    let mut patched = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    let had_trailing_newline = unit.ends_with('\n');
+
+    for line in unit.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_service = trimmed.eq_ignore_ascii_case("[Service]");
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if in_service && !patched && trimmed.starts_with("ExecStart=") {
+            if trimmed.contains("--peer-enabled") {
+                return Ok(unit.to_string());
+            }
+            out_lines.push(format!("{} --peer-enabled", line.trim_end()));
+            patched = true;
+            continue;
+        }
+        out_lines.push(line.to_string());
+    }
+
+    if !patched {
+        return Err("systemd unit missing ExecStart= in [Service]".to_string());
+    }
+    let mut result = out_lines.join("\n");
+    if had_trailing_newline {
+        result.push('\n');
+    }
+    Ok(result)
+}
+
+#[cfg(not(windows))]
+fn atomic_write_patched_service_file(
+    unit_path: &Path,
+    content: &[u8],
+    validate_plist: bool,
+) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if let Ok(meta) = fs::symlink_metadata(unit_path) {
+        if is_reparse_or_symlink(&meta) || !meta.is_file() {
+            return Err(format!(
+                "Refusing to patch non-regular or symlinked service file '{}'",
+                unit_path.display()
+            ));
+        }
+    }
+    let parent = unit_path
+        .parent()
+        .ok_or_else(|| format!("Invalid service file path '{}'", unit_path.display()))?;
+    let file_name = unit_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("Invalid service file name '{}'", unit_path.display()))?;
+    let tmp_path = parent.join(format!(".{file_name}.patch.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_path);
+
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .map_err(|e| format!("Create temp service file '{}': {e}", tmp_path.display()))?;
+    if let Err(e) = f.write_all(content).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Write temp service file '{}': {e}", tmp_path.display()));
+    }
+    drop(f);
+
+    if validate_plist {
+        #[cfg(target_os = "macos")]
+        {
+            let lint = sanitized_command(Path::new("/usr/bin/plutil"))
+                .args(["-lint", &tmp_path.to_string_lossy()])
+                .output();
+            match lint {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!("plutil -lint rejected patched plist: {msg}"));
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(format!("Invoke /usr/bin/plutil -lint: {e}"));
+                }
+            }
+        }
+    }
+
+    fs::rename(&tmp_path, unit_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!(
+            "Atomically replace service file '{}': {e}",
+            unit_path.display()
+        )
+    })
+}
+
+/// Surgically patches an existing user-level Agent service file in-place to add
+/// `--peer-enabled` without overwriting user binary paths, custom flags, or env vars,
+/// then safely reloads the service when outside sandbox mode.
+#[cfg(not(windows))]
+pub(crate) fn surgically_upgrade_legacy_agent_service(
+    home_dir: &Path,
+    hydra_dir: &Path,
+    target_os: &str,
+) -> Result<bool, String> {
+    if !legacy_agent_service_needs_peer_upgrade_for_dir(home_dir, hydra_dir, target_os) {
+        return Ok(false);
+    }
+    let unit_path = match target_os {
+        "macos" => home_dir.join("Library/LaunchAgents/com.hydra.agent.plist"),
+        "linux" => home_dir.join(".config/systemd/user/hydra-agent.service"),
+        other => {
+            return Err(format!(
+                "Surgical service upgrade unsupported on target OS '{other}'"
+            ));
+        }
+    };
+    let original = fs::read_to_string(&unit_path)
+        .map_err(|e| format!("Read legacy service file '{}': {e}", unit_path.display()))?;
+    let patched = match target_os {
+        "macos" => patch_macos_launchd_plist_add_peer_enabled(&original)?,
+        "linux" => patch_linux_systemd_unit_add_peer_enabled(&original)?,
+        _ => unreachable!(),
+    };
+    if patched == original {
+        return Ok(false);
+    }
+    atomic_write_patched_service_file(&unit_path, patched.as_bytes(), target_os == "macos")?;
+
+    if is_sandboxed_service_env() {
+        return Ok(true);
+    }
+
+    match target_os {
+        "macos" => {
+            #[cfg(target_os = "macos")]
+            {
+                let uid = sanitized_command(Path::new("/usr/bin/id"))
+                    .arg("-u")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+                    .unwrap_or_else(|| "501".to_string());
+                let domain = format!("gui/{uid}");
+                let target = format!("gui/{uid}/com.hydra.agent");
+                let _ = sanitized_command(Path::new("/bin/launchctl"))
+                    .args(["bootout", &target])
+                    .output();
+                let out = sanitized_command(Path::new("/bin/launchctl"))
+                    .args(["bootstrap", &domain, &unit_path.to_string_lossy()])
+                    .output()
+                    .map_err(|e| format!("Invoke /bin/launchctl bootstrap: {e}"))?;
+                if !out.status.success() {
+                    let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    return Err(format!("launchctl bootstrap failed: {msg}"));
+                }
+            }
+        }
+        "linux" => {
+            #[cfg(target_os = "linux")]
+            {
+                let reload = sanitized_command(Path::new("systemctl"))
+                    .args(["--user", "daemon-reload"])
+                    .output()
+                    .map_err(|e| format!("Invoke systemctl --user daemon-reload: {e}"))?;
+                if !reload.status.success() {
+                    let msg = String::from_utf8_lossy(&reload.stderr).trim().to_string();
+                    return Err(format!("systemctl --user daemon-reload failed: {msg}"));
+                }
+                let restart = sanitized_command(Path::new("systemctl"))
+                    .args(["--user", "restart", "hydra-agent.service"])
+                    .output()
+                    .map_err(|e| format!("Invoke systemctl --user restart: {e}"))?;
+                if !restart.status.success() {
+                    let msg = String::from_utf8_lossy(&restart.stderr).trim().to_string();
+                    return Err(format!("systemctl --user restart failed: {msg}"));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    Ok(true)
 }
 
 fn probe_ephemeral_loopback_port() -> Result<u16, String> {
@@ -1414,47 +1954,181 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as srv:
 
     #[cfg(not(windows))]
     #[test]
-    fn test_legacy_agent_service_needs_peer_upgrade_detection() {
+    fn test_legacy_agent_service_surgical_upgrade_prechecks_and_patch() {
         let tmp = unique_temp_dir("hydra-dt-legacy-svc");
+        let hydra_dir = tmp.join(".hydra");
+        let custom_dir = tmp.join(".hydra-custom");
         let plist_dir = tmp.join("Library/LaunchAgents");
         let unit_dir = tmp.join(".config/systemd/user");
+        fs::create_dir_all(&hydra_dir).unwrap();
+        fs::create_dir_all(&custom_dir).unwrap();
         fs::create_dir_all(&plist_dir).unwrap();
         fs::create_dir_all(&unit_dir).unwrap();
 
         // Missing service files do not trigger upgrade.
-        assert!(!legacy_agent_service_needs_peer_upgrade(&tmp, "macos"));
-        assert!(!legacy_agent_service_needs_peer_upgrade(&tmp, "linux"));
+        assert!(!legacy_agent_service_needs_peer_upgrade_for_dir(&tmp, &hydra_dir, "macos"));
+        assert!(!legacy_agent_service_needs_peer_upgrade_for_dir(&tmp, &hydra_dir, "linux"));
 
-        // Legacy macOS plist without --peer-enabled triggers upgrade.
+        // Realistic legacy macOS plist with custom binary, custom flags, custom EnvironmentVariables & PATH.
         let plist_path = plist_dir.join("com.hydra.agent.plist");
-        fs::write(
-            &plist_path,
-            "<plist><array><string>agent-server</string><string>serve</string></array></plist>",
-        )
-        .unwrap();
-        assert!(legacy_agent_service_needs_peer_upgrade(&tmp, "macos"));
+        let legacy_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.hydra.agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/custom/bin/agent-server</string>
+    <string>serve</string>
+    <string>--config-dir</string>
+    <string>{}</string>
+    <string>--update-mode</string>
+    <string>manual</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HTTP_PROXY</key>
+    <string>http://127.0.0.1:7890</string>
+    <key>PATH</key>
+    <string>/opt/custom/tools:/opt/homebrew/bin:/usr/bin</string>
+  </dict>
+</dict>
+</plist>
+"#,
+            hydra_dir.display()
+        );
+        fs::write(&plist_path, &legacy_plist).unwrap();
 
-        // Upgraded macOS plist with --peer-enabled does not trigger upgrade.
-        fs::write(
-            &plist_path,
-            "<plist><array><string>agent-server</string><string>serve</string><string>--peer-enabled</string></array></plist>",
-        )
-        .unwrap();
-        assert!(!legacy_agent_service_needs_peer_upgrade(&tmp, "macos"));
+        // Non-default hydra_dir must NOT trigger OS service upgrade.
+        assert!(!legacy_agent_service_needs_peer_upgrade_for_dir(&tmp, &custom_dir, "macos"));
+        // Default hydra_dir matching --config-dir triggers upgrade.
+        assert!(legacy_agent_service_needs_peer_upgrade_for_dir(&tmp, &hydra_dir, "macos"));
 
-        // Legacy Linux systemd unit without --peer-enabled triggers upgrade, upgraded does not.
+        // If config.yaml already enables peer_enabled: true, do NOT mutate OS service.
+        fs::write(hydra_dir.join("config.yaml"), "peer_enabled: true\n").unwrap();
+        assert!(!legacy_agent_service_needs_peer_upgrade_for_dir(&tmp, &hydra_dir, "macos"));
+        let _ = fs::remove_file(hydra_dir.join("config.yaml"));
+
+        // Surgical macOS upgrade (in sandbox mode skips launchctl, writes & plutil-lints plist!).
+        let patched = surgically_upgrade_legacy_agent_service(&tmp, &hydra_dir, "macos")
+            .expect("macOS surgical upgrade should succeed");
+        assert!(patched);
+        let updated_plist = fs::read_to_string(&plist_path).unwrap();
+        assert!(updated_plist.contains("<string>--peer-enabled</string>"));
+        assert!(updated_plist.contains("<string>/opt/custom/bin/agent-server</string>"));
+        assert!(updated_plist.contains("<string>--update-mode</string>"));
+        assert!(updated_plist.contains("<key>HTTP_PROXY</key>"));
+        assert!(updated_plist.contains("<string>/opt/custom/tools:/opt/homebrew/bin:/usr/bin</string>"));
+        // Idempotent: second check returns false.
+        assert!(!legacy_agent_service_needs_peer_upgrade_for_dir(&tmp, &hydra_dir, "macos"));
+
+        // Legacy Linux systemd unit targeting a DIFFERENT --config-dir must NOT trigger upgrade.
         let unit_path = unit_dir.join("hydra-agent.service");
-        fs::write(&unit_path, "[Service]\nExecStart=\"/usr/bin/agent-server\" serve --config-dir \"/home/u/.hydra\"\n").unwrap();
-        assert!(legacy_agent_service_needs_peer_upgrade(&tmp, "linux"));
-        fs::write(&unit_path, "[Service]\nExecStart=\"/usr/bin/agent-server\" serve --config-dir \"/home/u/.hydra\" --peer-enabled\n").unwrap();
-        assert!(!legacy_agent_service_needs_peer_upgrade(&tmp, "linux"));
+        fs::write(
+            &unit_path,
+            format!(
+                "[Unit]\nDescription=Hydra\n[Service]\nEnvironment=\"HTTP_PROXY=http://127.0.0.1:7890\"\nExecStart=\"/opt/custom/agent-server\" serve --config-dir \"{}\" --custom-flag\n",
+                custom_dir.display()
+            ),
+        )
+        .unwrap();
+        assert!(!legacy_agent_service_needs_peer_upgrade_for_dir(&tmp, &hydra_dir, "linux"));
+
+        // Legacy Linux systemd unit targeting hydra_dir gets surgically patched in-place.
+        fs::write(
+            &unit_path,
+            format!(
+                "[Unit]\nDescription=Hydra\n[Service]\nEnvironment=\"HTTP_PROXY=http://127.0.0.1:7890\"\nExecStart=\"/opt/custom/agent-server\" serve --config-dir \"{}\" --custom-flag\n",
+                hydra_dir.display()
+            ),
+        )
+        .unwrap();
+        assert!(legacy_agent_service_needs_peer_upgrade_for_dir(&tmp, &hydra_dir, "linux"));
+        let patched_linux = surgically_upgrade_legacy_agent_service(&tmp, &hydra_dir, "linux")
+            .expect("Linux surgical upgrade should succeed");
+        assert!(patched_linux);
+        let updated_unit = fs::read_to_string(&unit_path).unwrap();
+        assert!(updated_unit.contains("Environment=\"HTTP_PROXY=http://127.0.0.1:7890\""));
+        assert!(updated_unit.contains("\"/opt/custom/agent-server\" serve --config-dir"));
+        assert!(updated_unit.contains("--custom-flag --peer-enabled"));
+        assert!(!legacy_agent_service_needs_peer_upgrade_for_dir(&tmp, &hydra_dir, "linux"));
 
         // Symlinked service files must fail closed (return false).
         let _ = fs::remove_file(&unit_path);
         let outside = tmp.join("outside.service");
-        fs::write(&outside, "[Service]\nExecStart=/bin/true\n").unwrap();
+        fs::write(
+            &outside,
+            format!(
+                "[Service]\nExecStart=\"/usr/bin/agent-server\" serve --config-dir \"{}\"\n",
+                hydra_dir.display()
+            ),
+        )
+        .unwrap();
         std::os::unix::fs::symlink(&outside, &unit_path).unwrap();
-        assert!(!legacy_agent_service_needs_peer_upgrade(&tmp, "linux"));
+        assert!(!legacy_agent_service_needs_peer_upgrade_for_dir(&tmp, &hydra_dir, "linux"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_is_local_peer_admin_token_file_healthy_auth_ssrf_and_symlink_guards() {
+        let tmp = unique_temp_dir("hydra-dt-win-token-health");
+        assert!(!is_local_peer_admin_token_file_healthy(&tmp));
+
+        let token = "a".repeat(64);
+        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let expected_auth = format!("Authorization: Bearer {token}");
+        let expected_host = format!("Host: {addr}");
+
+        // 1. Valid peer-admin.json + matching Host & Bearer token -> 200 healthy.
+        fs::write(
+            tmp.join(PEER_ADMIN_TOKEN_FILE_NAME),
+            format!(r#"{{"addr":"{addr}","token":"{token}"}}"#),
+        )
+        .unwrap();
+        let h1 = thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let n = conn.read(&mut req).unwrap_or(0);
+                let text = String::from_utf8_lossy(&req[..n]);
+                if text.contains(&expected_auth) && text.contains(&expected_host) {
+                    let _ = conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+                } else {
+                    let _ = conn.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        });
+        assert!(is_local_peer_admin_token_file_healthy(&tmp));
+        let _ = h1.join();
+
+        // 2. Non-loopback IP rejected before dialing (SSRF protection).
+        fs::write(
+            tmp.join(PEER_ADMIN_TOKEN_FILE_NAME),
+            format!(r#"{{"addr":"8.8.8.8:7331","token":"{token}"}}"#),
+        )
+        .unwrap();
+        assert!(!is_local_peer_admin_token_file_healthy(&tmp));
+
+        // 3. Invalid token length rejected.
+        fs::write(
+            tmp.join(PEER_ADMIN_TOKEN_FILE_NAME),
+            format!(r#"{{"addr":"{addr}","token":"short"}}"#),
+        )
+        .unwrap();
+        assert!(!is_local_peer_admin_token_file_healthy(&tmp));
+
+        // 4. Symlink peer-admin.json rejected.
+        #[cfg(unix)]
+        {
+            let target = tmp.join("real-token.json");
+            fs::write(&target, format!(r#"{{"addr":"{addr}","token":"{token}"}}"#)).unwrap();
+            let _ = fs::remove_file(tmp.join(PEER_ADMIN_TOKEN_FILE_NAME));
+            std::os::unix::fs::symlink(&target, tmp.join(PEER_ADMIN_TOKEN_FILE_NAME)).unwrap();
+            assert!(!is_local_peer_admin_token_file_healthy(&tmp));
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

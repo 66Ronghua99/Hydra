@@ -42,7 +42,11 @@ func loadServeConfigAndKey(configDir string, pf servePeerFlags) (*config.Config,
 		err  error
 	)
 	if _, statErr := os.Stat(cfgPath); errors.Is(statErr, os.ErrNotExist) && pf.enabled {
-		cfg, _, priv, err = config.EnsureStandalonePeerConfig(configDir, pf.listen, discPtr)
+		initListen := pf.listen
+		if !pf.listenSet && strings.TrimSpace(os.Getenv("HYDRA_NO_SERVICE_CTL")) == "1" {
+			initListen = "127.0.0.1:0"
+		}
+		cfg, _, priv, err = config.EnsureStandalonePeerConfig(configDir, initListen, discPtr)
 		if err != nil {
 			return nil, nil, fmt.Errorf("initialize standalone peer config: %w", err)
 		}
@@ -132,11 +136,19 @@ func startPeerRuntime(
 	g.SetTrustedControllers(st.PublicKeysMap())
 
 	pairing := peer.NewPairingManager()
+	listenAddr := cfg.EffectivePeerListen()
+	if strings.TrimSpace(cfg.PeerListen) == "" && strings.TrimSpace(os.Getenv("HYDRA_NO_SERVICE_CTL")) == "1" {
+		// In sandboxed QA/test runs (HYDRA_NO_SERVICE_CTL=1) without an explicit
+		// peer_listen override, bind an ephemeral loopback port so sandboxed
+		// instances never collide with a live host agent-server on :7331 or
+		// expose test daemons on the LAN.
+		listenAddr = "127.0.0.1:0"
+	}
 	srv, err := peer.NewServer(peer.ServerOptions{
 		MachineID:     cfg.MachineID,
 		MachineNameFn: tc.MachineName,
 		ModeFn:        g.Mode,
-		ListenAddr:    cfg.EffectivePeerListen(),
+		ListenAddr:    listenAddr,
 		PrivKey:       priv,
 		Store:         st,
 		Pairing:       pairing,
@@ -179,11 +191,22 @@ func startPeerRuntime(
 	}
 	pr.adminUDS = adminUDS
 
-	if os.Getenv("HYDRA_NO_SERVICE_CTL") != "1" {
+	sandboxMDNS := os.Getenv("HYDRA_NO_SERVICE_CTL") == "1" && os.Getenv("HYDRA_ENABLE_MDNS_IN_SANDBOX") == "1"
+	if os.Getenv("HYDRA_NO_SERVICE_CTL") != "1" || sandboxMDNS {
 		ver := version.Current()
 		port := discovery.ExtractPeerPort(srv.Addr())
 		if port == 0 {
 			port = discovery.DefaultPeerPort
+		}
+		var advOpts discovery.MDNSAdvertiserOptions
+		if sandboxMDNS {
+			if os.Getenv("HYDRA_MDNS_ALLOW_LOOPBACK") == "1" {
+				advOpts.AllowLoopback = true
+			}
+			if testAddr, ok := discovery.ValidateSandboxMDNSTestAddr(os.Getenv("HYDRA_MDNS_TEST_ADDR")); ok {
+				advOpts.ListenAddr = testAddr
+				advOpts.AllowLoopback = true
+			}
 		}
 		mdnsAdv := discovery.NewMDNSAdvertiser(discovery.MDNSAdvertiserInfo{
 			MachineID: cfg.MachineID,
@@ -192,7 +215,7 @@ func startPeerRuntime(
 			Arch:      ver.Arch,
 			Version:   ver.Version,
 			Port:      port,
-		})
+		}, advOpts)
 		mdnsAdv.BindContext(ctx)
 		pr.mdnsAdv = mdnsAdv
 		st.SetOnDiscoverableChange(func(_ bool) {

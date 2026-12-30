@@ -1,10 +1,14 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::sync::OnceLock;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -28,6 +32,20 @@ use crate::service_install::{hub_service_unit_has_tailscale_serve, query_hub_ser
 use crate::tailscale::{query_tailscale_status, TailscaleStatus};
 
 const MAX_SERVICE_FILE_BYTES: u64 = 128 * 1024;
+#[cfg(unix)]
+const LOGIN_SHELL_PROBE_TIMEOUT_MS: u64 = 1500;
+#[cfg(unix)]
+const MAX_LOGIN_SHELL_ENV_BYTES: usize = 128 * 1024;
+const LOGIN_SHELL_ENV_WHITELIST: &[&str] = &[
+    "PATH",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
+    "LANG",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BinaryCheck {
@@ -107,16 +125,171 @@ pub struct CommandOutputSummary {
     pub message: String,
 }
 
-/// Collects a deduplicated, safe list of binary search directories without ever invoking
-/// a shell (`sh -c`) or sourcing user shell rc files.
+/// Returns a bounded, cached-once snapshot of strictly whitelisted environment
+/// variables from the user's non-interactive login shell on Unix (`PATH`,
+/// `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`,
+/// `NODE_EXTRA_CA_CERTS`, `LANG`).
 ///
-/// Sources (in priority order):
-/// 1. Current process `PATH`
-/// 2. Sibling directory of the current executable
-/// 3. Read-only, symlink-rejected parse of Hydra's own LaunchAgent plists & systemd user units
-///    (`com.hydra.agent.plist`, `com.hydra.hub.plist`, `hydra-agent.service`, `hydra-hub.service`)
-/// 4. Common static system & user bin directories (Homebrew, `~/.local/bin`, `~/.hydra/bin`,
-///    pnpm, npm-global, bun, cargo, newest `~/.nvm/versions/node/*/bin`)
+/// Honors `HYDRA_NO_LOGIN_SHELL_PROBE=1` (returning an empty map deterministically
+/// for tests) and falls back cleanly on timeout (`<= 1.5s`) or error.
+pub fn safe_login_shell_env() -> BTreeMap<String, String> {
+    if env::var("HYDRA_NO_LOGIN_SHELL_PROBE").ok().as_deref() == Some("1") {
+        return BTreeMap::new();
+    }
+    #[cfg(unix)]
+    {
+        static CACHE: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+        CACHE.get_or_init(capture_login_shell_env_unix).clone()
+    }
+    #[cfg(not(unix))]
+    {
+        BTreeMap::new()
+    }
+}
+
+/// Parses NUL-delimited `KEY=VALUE` output from `env -0`, keeping ONLY the strict
+/// 8-key whitelist and rejecting any entry containing ASCII control characters.
+pub(crate) fn parse_whitelisted_login_shell_env(raw: &[u8]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for chunk in raw.split(|&b| b == 0) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let Ok(entry) = std::str::from_utf8(chunk) else {
+            continue;
+        };
+        let Some((key, val)) = entry.split_once('=') else {
+            continue;
+        };
+        if !LOGIN_SHELL_ENV_WHITELIST.contains(&key) {
+            continue;
+        }
+        let trimmed = val.trim();
+        if trimmed.is_empty() || has_control_chars(trimmed) {
+            continue;
+        }
+        out.insert(key.to_string(), trimmed.to_string());
+    }
+    out
+}
+
+#[cfg(unix)]
+fn resolve_trusted_login_shell() -> Option<PathBuf> {
+    const TRUSTED_SHELLS: &[&str] = &[
+        "/bin/zsh",
+        "/bin/bash",
+        "/bin/sh",
+        "/usr/bin/zsh",
+        "/usr/bin/bash",
+        "/opt/homebrew/bin/zsh",
+        "/opt/homebrew/bin/bash",
+        "/usr/local/bin/zsh",
+        "/usr/local/bin/bash",
+    ];
+    if let Ok(raw) = env::var("SHELL") {
+        let trimmed = raw.trim();
+        if TRUSTED_SHELLS.contains(&trimmed) {
+            let p = PathBuf::from(trimmed);
+            if is_executable(&p) {
+                return Some(p);
+            }
+        }
+    }
+    let fallbacks: &[&str] = if cfg!(target_os = "macos") {
+        &["/bin/zsh", "/bin/bash", "/bin/sh"]
+    } else {
+        &["/bin/bash", "/bin/sh"]
+    };
+    for cand in fallbacks {
+        let p = PathBuf::from(cand);
+        if is_executable(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn capture_login_shell_env_unix() -> BTreeMap<String, String> {
+    let Some(shell_bin) = resolve_trusted_login_shell() else {
+        return BTreeMap::new();
+    };
+    capture_login_shell_env_with_shell(
+        &shell_bin,
+        Duration::from_millis(LOGIN_SHELL_PROBE_TIMEOUT_MS),
+    )
+}
+
+#[cfg(unix)]
+fn capture_login_shell_env_with_shell(
+    shell_bin: &Path,
+    timeout: Duration,
+) -> BTreeMap<String, String> {
+    use std::io::Read;
+
+    let mut cmd = Command::new(shell_bin);
+    cmd.args(["-lc", "env -0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("TERM", "dumb");
+    for key in ["HOME", "USER", "LOGNAME", "TMPDIR"] {
+        if let Ok(val) = env::var(key) {
+            if !val.is_empty() && !has_control_chars(&val) {
+                cmd.env(key, val);
+            }
+        }
+    }
+
+    let Ok(mut child) = cmd.spawn() else {
+        return BTreeMap::new();
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return BTreeMap::new();
+    };
+
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take(MAX_LOGIN_SHELL_ENV_BYTES as u64);
+        let _ = limited.read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+
+    let raw = reader_handle.join().unwrap_or_default();
+    if !exited_ok || raw.is_empty() {
+        return BTreeMap::new();
+    }
+    parse_whitelisted_login_shell_env(&raw)
+}
+
+/// Collects a deduplicated, safe list of binary search directories, placing user,
+/// Homebrew, login-shell, and toolchain directories strictly ahead of standard
+/// Unix system paths (`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`) so Finder-launched
+/// macOS `.app` bundles never get stuck behind minimal system `PATH`.
 pub fn augmented_search_dirs() -> Vec<PathBuf> {
     let base_path = env::var_os("PATH");
     let home = if cfg!(windows) {
@@ -125,11 +298,16 @@ pub fn augmented_search_dirs() -> Vec<PathBuf> {
         env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"))
     }
     .map(PathBuf::from);
-    let exe_dir = env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let login_path = safe_login_shell_env().remove("PATH");
+    // Do NOT pass exe_dir (.app/Contents/MacOS) into general child PATH; bundled sidecars
+    // are resolved explicitly via resolve_bundled_sidecar().
     #[allow(unused_mut)]
-    let mut dirs = collect_augmented_search_dirs(base_path.as_deref(), home.as_deref(), exe_dir.as_deref());
+    let mut dirs = collect_augmented_search_dirs_with_login_path(
+        base_path.as_deref(),
+        login_path.as_deref().map(OsStr::new),
+        home.as_deref(),
+        None,
+    );
 
     #[cfg(windows)]
     {
@@ -177,13 +355,30 @@ pub fn augmented_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn is_standard_unix_system_dir(p: &Path) -> bool {
+    matches!(
+        p.to_str(),
+        Some("/usr/bin" | "/bin" | "/usr/sbin" | "/sbin")
+    )
+}
+
 pub fn collect_augmented_search_dirs(
     base_path: Option<&OsStr>,
     home: Option<&Path>,
     exe_dir: Option<&Path>,
 ) -> Vec<PathBuf> {
+    collect_augmented_search_dirs_with_login_path(base_path, None, home, exe_dir)
+}
+
+fn collect_augmented_search_dirs_with_login_path(
+    base_path: Option<&OsStr>,
+    login_path: Option<&OsStr>,
+    home: Option<&Path>,
+    _exe_dir: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
+    let mut deferred_sys = Vec::new();
 
     let mut push_dir = |candidate: PathBuf| {
         if !candidate.is_absolute() {
@@ -191,6 +386,12 @@ pub fn collect_augmented_search_dirs(
         }
         let s = candidate.to_string_lossy();
         if s.is_empty() || has_control_chars(&s) || s.starts_with("\\\\") || s.starts_with("//") {
+            return;
+        }
+        if is_standard_unix_system_dir(&candidate) {
+            if !deferred_sys.contains(&candidate) {
+                deferred_sys.push(candidate);
+            }
             return;
         }
         if seen.insert(candidate.clone()) {
@@ -202,10 +403,6 @@ pub fn collect_augmented_search_dirs(
         for p in env::split_paths(path_os) {
             push_dir(p);
         }
-    }
-
-    if let Some(dir) = exe_dir {
-        push_dir(dir.to_path_buf());
     }
 
     if let Some(home_dir) = home {
@@ -231,6 +428,12 @@ pub fn collect_augmented_search_dirs(
                     push_dir(p);
                 }
             }
+        }
+    }
+
+    if let Some(login_os) = login_path {
+        for p in env::split_paths(login_os) {
+            push_dir(p);
         }
     }
 
@@ -273,6 +476,13 @@ pub fn collect_augmented_search_dirs(
 
         if let Some(nvm_bin) = newest_nvm_node_bin_dir(home_dir) {
             push_dir(nvm_bin);
+        }
+    }
+
+    // Standard Unix system paths come AFTER Homebrew, login-shell, and user toolchains.
+    for sys_dir in deferred_sys {
+        if seen.insert(sys_dir.clone()) {
+            dirs.push(sys_dir);
         }
     }
 
@@ -519,9 +729,22 @@ pub fn sanitized_command_with_augmented_path(program: &Path) -> Command {
     }
     #[cfg(unix)]
     {
+        let login_env = safe_login_shell_env();
+        for (k, v) in &login_env {
+            if k == "PATH" {
+                continue;
+            }
+            let already_set = env::var(k)
+                .map(|cur| !cur.trim().is_empty())
+                .unwrap_or(false);
+            if !already_set {
+                cmd.env(k, v);
+            }
+        }
         let lang_missing = env::var("LANG")
             .map(|v| v.trim().is_empty())
-            .unwrap_or(true);
+            .unwrap_or(true)
+            && !login_env.contains_key("LANG");
         if lang_missing {
             cmd.env("LANG", "en_US.UTF-8");
         }
@@ -1825,6 +2048,71 @@ Restart=always
             "expected ~/.opencode/bin in collect_augmented_search_dirs"
         );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_finder_minimal_path_defers_usr_bin_after_homebrew_and_local_bin() {
+        let fake_home = PathBuf::from("/Users/testuser");
+        let app_macos_dir = PathBuf::from("/Applications/Hydra Companion.app/Contents/MacOS");
+        let dirs = collect_augmented_search_dirs_with_login_path(
+            Some(OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")),
+            Some(OsStr::new("/custom/login/bin:/usr/bin")),
+            Some(&fake_home),
+            Some(&app_macos_dir),
+        );
+        let pos = |p: &str| {
+            dirs.iter()
+                .position(|d| d == Path::new(p))
+                .unwrap_or_else(|| panic!("missing expected path {p} in {:?}", dirs))
+        };
+        let login_idx = pos("/custom/login/bin");
+        let hydra_idx = pos("/Users/testuser/.hydra/bin");
+        let brew_idx = pos("/opt/homebrew/bin");
+        let local_idx = pos("/Users/testuser/.local/bin");
+        let usr_bin_idx = pos("/usr/bin");
+        assert!(
+            login_idx < usr_bin_idx
+                && hydra_idx < usr_bin_idx
+                && brew_idx < usr_bin_idx
+                && local_idx < usr_bin_idx,
+            "login ({login_idx}), ~/.hydra/bin ({hydra_idx}), homebrew ({brew_idx}), and ~/.local/bin ({local_idx}) must all precede /usr/bin ({usr_bin_idx})"
+        );
+        assert!(
+            !dirs.contains(&app_macos_dir),
+            "app bundle MacOS dir must NEVER be injected into general child PATH: {:?}",
+            dirs
+        );
+    }
+
+    #[test]
+    fn test_parse_whitelisted_login_shell_env_filters_secrets_and_control_chars() {
+        let raw = b"PATH=/opt/homebrew/bin:/usr/bin\0HTTP_PROXY=http://127.0.0.1:7890\0HTTPS_PROXY=http://127.0.0.1:7890\0LANG=en_US.UTF-8\0AWS_SECRET_ACCESS_KEY=nope\0HYDRA_PASSWORD=nope\0NO_PROXY=bad\nline\0";
+        let parsed = parse_whitelisted_login_shell_env(raw);
+        assert_eq!(parsed.get("PATH").map(String::as_str), Some("/opt/homebrew/bin:/usr/bin"));
+        assert_eq!(parsed.get("HTTP_PROXY").map(String::as_str), Some("http://127.0.0.1:7890"));
+        assert_eq!(parsed.get("HTTPS_PROXY").map(String::as_str), Some("http://127.0.0.1:7890"));
+        assert_eq!(parsed.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
+        assert!(!parsed.contains_key("AWS_SECRET_ACCESS_KEY"));
+        assert!(!parsed.contains_key("HYDRA_PASSWORD"));
+        assert!(!parsed.contains_key("NO_PROXY"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_capture_login_shell_env_timeout_falls_back_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = env::temp_dir().join(format!("hydra-shell-timeout-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let slow_shell = tmp.join("slow-shell.sh");
+        fs::write(&slow_shell, b"#!/bin/sh\nsleep 5\n").unwrap();
+        fs::set_permissions(&slow_shell, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let start = Instant::now();
+        let res = capture_login_shell_env_with_shell(&slow_shell, Duration::from_millis(120));
+        assert!(res.is_empty(), "timed-out login shell must degrade to empty map");
+        assert!(start.elapsed() < Duration::from_secs(2), "timeout did not bound slow login shell");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

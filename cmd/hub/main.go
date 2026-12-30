@@ -320,8 +320,19 @@ func buildServeRuntime(opts *serveOptions, st *store.Store, getenv func(string) 
 
 		var discOpts discovery.EngineOptions
 		if getenv != nil && getenv("HYDRA_NO_SERVICE_CTL") == "1" {
-			discOpts.LANBrowseFn = func(_ context.Context, _ time.Duration) ([]discovery.MDNSEntry, bool, error) {
-				return nil, false, nil
+			if getenv("HYDRA_ENABLE_MDNS_IN_SANDBOX") == "1" {
+				browser := &discovery.MDNSBrowser{
+					AllowLoopback: getenv("HYDRA_MDNS_ALLOW_LOOPBACK") == "1",
+				}
+				if testAddr, ok := discovery.ValidateSandboxMDNSTestAddr(getenv("HYDRA_MDNS_TEST_ADDR")); ok {
+					browser.TargetAddr = testAddr
+					browser.AllowLoopback = true
+				}
+				discOpts.LANBrowseFn = browser.Browse
+			} else {
+				discOpts.LANBrowseFn = func(_ context.Context, _ time.Duration) ([]discovery.MDNSEntry, bool, error) {
+					return nil, false, nil
+				}
 			}
 		}
 		discEngine := discovery.NewEngine(discOpts)

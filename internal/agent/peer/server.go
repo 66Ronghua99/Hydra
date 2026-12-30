@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"strings"
@@ -187,6 +188,7 @@ func (s *Server) Start(ctx context.Context) error {
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		ErrorLog:          newFilteredPeerErrorLogger(nil),
 	}
 
 	s.mu.Lock()
@@ -640,4 +642,44 @@ func extractRemoteIP(remoteAddr string) string {
 		return host
 	}
 	return strings.TrimSpace(remoteAddr)
+}
+
+// peerErrorFilterWriter suppresses benign LAN/Tailnet port-scanner and non-Ed25519
+// TLS handshake probe noise from http.Server.ErrorLog while preserving real errors.
+type peerErrorFilterWriter struct {
+	dst io.Writer
+}
+
+func newFilteredPeerErrorLogger(dst io.Writer) *log.Logger {
+	if dst == nil {
+		dst = log.Writer()
+	}
+	return log.New(&peerErrorFilterWriter{dst: dst}, "", log.LstdFlags)
+}
+
+func (w *peerErrorFilterWriter) Write(p []byte) (int, error) {
+	if isBenignPeerTLSNoise(string(p)) {
+		return len(p), nil
+	}
+	return w.dst.Write(p)
+}
+
+func isBenignPeerTLSNoise(msg string) bool {
+	if !strings.Contains(msg, "http: TLS handshake error from ") {
+		return false
+	}
+	for _, needle := range []string{
+		"EOF",
+		"connection reset by peer",
+		"broken pipe",
+		"i/o timeout",
+		"tls: first record does not look like a TLS handshake",
+		"tls: peer doesn't support any of the certificate's signature algorithms",
+		"remote error: tls:",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }
