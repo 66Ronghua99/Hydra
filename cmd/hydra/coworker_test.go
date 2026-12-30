@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/coworker"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
@@ -908,5 +910,114 @@ func TestCoworkerCLIRosterReadOnly(t *testing.T) {
 	}
 	if !foundDev {
 		t.Fatalf("dev not found in roster --json members")
+	}
+}
+
+func TestCoworkerCLIRosterLoadTelemetryFormatting(t *testing.T) {
+	sockPath, roomID, _, leadTokenFile, _, mgr := setupCoworkerUDSFixture(t)
+	st := mgr.Store()
+
+	// Seed lead: idle, 184K/1.0M (18.4%), 0 unread.
+	if _, err := st.RecordMemberSession(roomID, "lead", "codex", "s-lead-cli", ""); err != nil {
+		t.Fatalf("RecordMemberSession(lead): %v", err)
+	}
+	nowUnix := time.Now().Unix()
+	if err := st.RecordSessionRuntimeTelemetry(roomID, "lead", "s-lead-cli", false, 184000, 1000000, nowUnix); err != nil {
+		t.Fatalf("RecordSessionRuntimeTelemetry(lead): %v", err)
+	}
+
+	// Seed dev: running for ~2m15s, no session telemetry (context_window_tokens == 0 -> ctx=n/a), 1 unread.
+	runningStatus := coworker.MemberStatusRunning
+	devActive := nowUnix - 135
+	if _, err := st.UpdateWorkroomMember(roomID, "dev", coworker.MemberPatch{
+		Status:       &runningStatus,
+		LastActiveAt: &devActive,
+	}); err != nil {
+		t.Fatalf("UpdateWorkroomMember(dev): %v", err)
+	}
+	if _, err := st.AppendMessage(protocol.WorkroomMessage{
+		RoomID:     roomID,
+		SenderType: coworker.SenderTypeCoworker,
+		SenderID:   "lead",
+		Recipients: []string{"@dev"},
+		Kind:       coworker.MessageKindMessage,
+		BodyMD:     "Please review PR",
+	}); err != nil {
+		t.Fatalf("AppendMessage(dev): %v", err)
+	}
+
+	runAsLead := func(args ...string) string {
+		t.Helper()
+		var out bytes.Buffer
+		full := append([]string{"--sock", sockPath, "--room", roomID, "--coworker", "lead", "--token-file", leadTokenFile}, args...)
+		if err := runCoworkerCmd(full, coworkerGlobalOverrides{
+			stdout: &out,
+			stdin:  strings.NewReader(""),
+		}); err != nil {
+			t.Fatalf("runCoworkerCmd(%v): %v", args, err)
+		}
+		return out.String()
+	}
+
+	// 1. Human-readable output includes load & context summary and never prints NaN/Inf.
+	textOut := runAsLead("roster")
+	for _, want := range []string{
+		"[idle] unread=0 ctx=18.4% (184K/1.0M)",
+		"[running 2m",
+		"unread=1 ctx=n/a",
+	} {
+		if !strings.Contains(textOut, want) {
+			t.Fatalf("roster text output missing %q:\n%s", want, textOut)
+		}
+	}
+	if strings.Contains(textOut, "NaN") || strings.Contains(textOut, "Inf") {
+		t.Fatalf("roster text output must never contain NaN/Inf:\n%s", textOut)
+	}
+
+	// 2. JSON output exposes all structured scheduling fields.
+	jsonOut := runAsLead("roster", "--json")
+	var parsed struct {
+		OK      bool                        `json:"ok"`
+		Members []coworker.RosterMemberView `json:"members"`
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &parsed); err != nil || !parsed.OK {
+		t.Fatalf("unmarshal roster --json: err=%v raw=%q", err, jsonOut)
+	}
+	byID := make(map[string]coworker.RosterMemberView, len(parsed.Members))
+	for _, m := range parsed.Members {
+		byID[m.CoworkerID] = m
+	}
+	lead := byID["lead"]
+	if lead.UnreadCount != 0 || lead.LastInputTokens != 184000 || lead.ContextWindowTokens != 1000000 ||
+		lead.ContextPercent != 18.4 || lead.CompactionCount != 0 || lead.BusySeconds != 0 {
+		t.Fatalf("unexpected lead JSON telemetry: %+v", lead)
+	}
+	dev := byID["dev"]
+	if dev.UnreadCount != 1 || dev.ContextWindowTokens != 0 || dev.ContextPercent != 0 ||
+		dev.BusySeconds < 134 || dev.BusySeconds > 145 {
+		t.Fatalf("unexpected dev JSON telemetry: %+v", dev)
+	}
+
+	// 3. Direct unit checks for formatting edge cases.
+	if got := formatRosterStatus("running", 135); got != "running 2m15s" {
+		t.Fatalf("formatRosterStatus(running, 135) = %q, want %q", got, "running 2m15s")
+	}
+	if got := formatRosterStatus("running", 0); got != "running" {
+		t.Fatalf("formatRosterStatus(running, 0) = %q, want %q", got, "running")
+	}
+	if got := formatRosterStatus("idle", 135); got != "idle" {
+		t.Fatalf("formatRosterStatus(idle, 135) = %q, want %q", got, "idle")
+	}
+	if got := formatRosterDuration(3900); got != "1h5m" {
+		t.Fatalf("formatRosterDuration(3900) = %q, want %q", got, "1h5m")
+	}
+	if got := formatRosterContext(412000, 1000000, 41.2, 0); got != "ctx=41.2% (412K/1.0M)" {
+		t.Fatalf("formatRosterContext(412K/1M) = %q", got)
+	}
+	if got := formatRosterContext(0, 0, math.NaN(), 0); got != "ctx=n/a" {
+		t.Fatalf("formatRosterContext(0/0, NaN) = %q, want ctx=n/a", got)
+	}
+	if got := formatRosterContext(184000, 1000000, 18.4, 2); got != "ctx=18.4% (184K/1.0M) compactions=2" {
+		t.Fatalf("formatRosterContext(compactions=2) = %q", got)
 	}
 }
