@@ -16,6 +16,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/tailscale"
 )
 
 func (m *Manager) resolveRawHydraBinPath() string {
@@ -56,7 +57,10 @@ func verifyAndResolveScriptFile(bot BotSpec) (string, error) {
 	if strings.TrimSpace(bot.DirPath) == "" {
 		return "", fmt.Errorf("bot %q missing directory path for script.file", bot.ID)
 	}
-	scriptRel := strings.TrimSpace(bot.Script.File)
+	scriptRel, err := validateScriptRelativePath(bot.Script.File)
+	if err != nil {
+		return "", err
+	}
 	liveBytes, err := readFileNoSymlink(bot.DirPath, scriptRel, maxScriptFileBytes)
 	if err != nil {
 		return "", fmt.Errorf("verify script.file %q: %w", scriptRel, err)
@@ -70,24 +74,30 @@ func verifyAndResolveScriptFile(bot BotSpec) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve bot directory: %w", err)
 	}
-	return filepath.Join(filepath.Clean(resolvedBase), filepath.Clean(scriptRel)), nil
+	return filepath.Join(filepath.Clean(resolvedBase), scriptRel), nil
 }
 
 func buildScriptCommand(bot BotSpec, scriptAbs string) (*exec.Cmd, error) {
+	return buildScriptCommandForOS(goruntime.GOOS, bot, scriptAbs)
+}
+
+func buildScriptCommandForOS(goos string, bot BotSpec, scriptAbs string) (*exec.Cmd, error) {
 	if bot.Script == nil {
 		return nil, fmt.Errorf("bot %q missing script config", bot.ID)
 	}
 	if cmdStr := strings.TrimSpace(bot.Script.Cmd); cmdStr != "" {
-		if goruntime.GOOS == "windows" {
-			return exec.Command("cmd", "/C", cmdStr), nil
+		if goos == "windows" {
+			cmd := exec.Command("cmd", "/D", "/C", cmdStr)
+			procutil.ConfigureNoWindow(cmd)
+			return cmd, nil
 		}
 		return exec.Command("/bin/sh", "-c", cmdStr), nil
 	}
 	if scriptAbs == "" {
 		return nil, fmt.Errorf("bot %q missing both script.cmd and script.file", bot.ID)
 	}
-	if goruntime.GOOS == "windows" {
-		return exec.Command("cmd", "/C", scriptAbs), nil
+	if goos == "windows" {
+		return procutil.PrepareCommand(scriptAbs, nil, procutil.LaunchOptions{AllowCmdFallback: true})
 	}
 	info, err := os.Stat(scriptAbs)
 	if err != nil {
@@ -99,7 +109,27 @@ func buildScriptCommand(bot BotSpec, scriptAbs string) (*exec.Cmd, error) {
 	return exec.Command("/bin/sh", scriptAbs), nil
 }
 
+var scriptRunContextEnvKeys = []string{
+	// Run-scoped variables replaced per script execution.
+	"HYDRA_RUN_TOKEN",
+	"HYDRA_RUN_TOKEN_FILE",
+	"HYDRA_TOKEN_FILE",
+	"HYDRA_RUN_SOCK",
+	"HYDRA_SOCK",
+	"HYDRA_TASK_ID",
+	"HYDRA_TASK_TYPE",
+	"HYDRA_TASK_TITLE",
+	"HYDRA_TASK_JSON",
+	"HYDRA_FIELDS_JSON",
+	"HYDRA_WORKSPACE_DIR",
+	"HYDRA_BIN",
+}
+
 func (m *Manager) buildScriptEnv(task Task, workDir, tokenFile string) ([]string, error) {
+	return m.buildScriptEnvFrom(os.Environ(), task, workDir, tokenFile)
+}
+
+func (m *Manager) buildScriptEnvFrom(baseEnv []string, task Task, workDir, tokenFile string) ([]string, error) {
 	fields := task.Fields
 	if fields == nil {
 		fields = map[string]any{}
@@ -130,42 +160,23 @@ func (m *Manager) buildScriptEnv(task Task, workDir, tokenFile string) ([]string
 	}
 	hydraBin := m.resolveRawHydraBinPath()
 
-	blocked := map[string]bool{
-		"HYDRA_RUN_TOKEN":      true,
-		"HYDRA_RUN_TOKEN_FILE": true,
-		"HYDRA_TOKEN_FILE":     true,
-		"HYDRA_RUN_SOCK":       true,
-		"HYDRA_SOCK":           true,
-		"HYDRA_TASK_ID":        true,
-		"HYDRA_TASK_TYPE":      true,
-		"HYDRA_TASK_TITLE":     true,
-		"HYDRA_TASK_JSON":      true,
-		"HYDRA_FIELDS_JSON":    true,
-		"HYDRA_WORKSPACE_DIR":  true,
-		"HYDRA_BIN":            true,
+	// Strip host secrets (canonical case-insensitive sanitizer) and stale run context
+	// case-insensitively on all OSes, then merge per-run HYDRA_* overrides cleanly via procutil.
+	stripped := procutil.StripEnvKeysWithCase(tailscale.SanitizedSubprocessEnv(baseEnv), true, scriptRunContextEnvKeys...)
+	overrides := []string{
+		"HYDRA_TASK_ID=" + task.ID,
+		"HYDRA_TASK_TYPE=" + task.Type,
+		"HYDRA_TASK_TITLE=" + task.Title,
+		"HYDRA_TASK_JSON=" + string(taskBytes),
+		"HYDRA_FIELDS_JSON=" + string(fieldsBytes),
+		"HYDRA_WORKSPACE_DIR=" + workDir,
+		"HYDRA_RUN_SOCK=" + runSock,
+		"HYDRA_SOCK=" + runSock,
+		"HYDRA_TOKEN_FILE=" + tokenFile,
+		"HYDRA_RUN_TOKEN_FILE=" + tokenFile,
+		"HYDRA_BIN=" + hydraBin,
 	}
-	baseEnv := os.Environ()
-	env := make([]string, 0, len(baseEnv)+12)
-	for _, kv := range baseEnv {
-		if eq := strings.IndexByte(kv, '='); eq > 0 && blocked[kv[:eq]] {
-			continue
-		}
-		env = append(env, kv)
-	}
-	env = append(env,
-		"HYDRA_TASK_ID="+task.ID,
-		"HYDRA_TASK_TYPE="+task.Type,
-		"HYDRA_TASK_TITLE="+task.Title,
-		"HYDRA_TASK_JSON="+string(taskBytes),
-		"HYDRA_FIELDS_JSON="+string(fieldsBytes),
-		"HYDRA_WORKSPACE_DIR="+workDir,
-		"HYDRA_RUN_SOCK="+runSock,
-		"HYDRA_SOCK="+runSock,
-		"HYDRA_TOKEN_FILE="+tokenFile,
-		"HYDRA_RUN_TOKEN_FILE="+tokenFile,
-		"HYDRA_BIN="+hydraBin,
-	)
-	return env, nil
+	return procutil.MergeEnv(stripped, overrides), nil
 }
 
 func (m *Manager) launchScriptRun(
@@ -281,6 +292,9 @@ func (m *Manager) launchScriptRun(
 	}
 
 	if cancelled {
+		m.revokeRun(run.ID, false)
+		m.releaseBranchWorktreeIfClean(persistCtx, task.ID, run.ID)
+		_ = m.store.FinishRun(persistCtx, run.ID, RunStatusCancelled, "script cancelled")
 		return
 	}
 	if timedOut {
@@ -296,8 +310,12 @@ func (m *Manager) launchScriptRun(
 		return
 	}
 
-	// If the script explicitly escalated to Needs You via `hydra task ask`, leave it awaiting Owner input.
+	// If the script explicitly escalated to Needs You via `hydra task ask`, release the
+	// script run's token file, clean worktree, and concurrency slot while leaving the task in Needs You.
 	if curTask, tErr := m.store.GetTask(persistCtx, task.ID); tErr == nil && curTask != nil && curTask.Status == TaskStatusNeedsYou {
+		m.revokeRun(run.ID, false)
+		m.releaseBranchWorktreeIfClean(persistCtx, task.ID, run.ID)
+		_ = m.store.FinishRun(persistCtx, run.ID, RunStatusInterrupted, "script paused on task ask")
 		return
 	}
 
@@ -465,7 +483,18 @@ func (m *Manager) resolveHumanFormAskLocked(
 		}
 	}
 
-	// Determine and strictly whitelist target emit_type.
+	// Fail-closed trust re-verification: if bot.yaml was modified or untrusted after the ask opened,
+	// refuse submission until the Owner re-trusts the bot.
+	trustStatus, _ := m.trustStateForBot(ctx, *bot)
+	if trustStatus != TrustStatusTrusted {
+		return nil, &protocol.RPCError{
+			Code:    protocol.ErrUnauthorized,
+			Message: fmt.Sprintf("human bot %q is %s (re-trust required before submitting form)", bot.ID, trustStatus),
+		}
+	}
+
+	// Determine and strictly whitelist target emit_type against live bot.Emits AND any
+	// snapshot allowlist recorded in existingAsk.Context["allowed_emits"].
 	emitType := strings.TrimSpace(req.EmitType)
 	if emitType == "" {
 		if len(bot.Emits) == 1 {
@@ -485,6 +514,39 @@ func (m *Manager) resolveHumanFormAskLocked(
 		return nil, &protocol.RPCError{
 			Code:    protocol.ErrBadRequest,
 			Message: fmt.Sprintf("emit_type %q is not in bot %q allowed emits (%s)", emitType, bot.ID, strings.Join(bot.Emits, ", ")),
+		}
+	}
+	if askAllowedRaw, hasAskAllowed := existingAsk.Context["allowed_emits"]; hasAskAllowed && askAllowedRaw != nil {
+		askAllowed := extractContextStringList(askAllowedRaw)
+		matched := false
+		for _, ae := range askAllowed {
+			if ae == emitType {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, &protocol.RPCError{
+				Code:    protocol.ErrBadRequest,
+				Message: fmt.Sprintf("emit_type %q is not in ask allowed_emits (%s)", emitType, strings.Join(askAllowed, ", ")),
+			}
+		}
+	}
+
+	// Strictly reject undeclared form fields (preventing callers from overwriting upstream task
+	// fields such as branch/repo/target) and enforce JSON-safe values before schema validation.
+	for k, v := range req.Fields {
+		if _, declared := bot.Form.Fields[k]; !declared {
+			return nil, &protocol.RPCError{
+				Code:    protocol.ErrBadRequest,
+				Message: fmt.Sprintf("field %q is not declared in human form for bot %q", k, bot.ID),
+			}
+		}
+		if err := validateJSONSafeValue(v); err != nil {
+			return nil, &protocol.RPCError{
+				Code:    protocol.ErrBadRequest,
+				Message: fmt.Sprintf("field %q: %v", k, err),
+			}
 		}
 	}
 
@@ -599,4 +661,29 @@ func (m *Manager) resolveHumanFormAskLocked(
 		return nil, mapStoreErr(err)
 	}
 	return updated, nil
+}
+
+func extractContextStringList(raw any) []string {
+	switch v := raw.(type) {
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, s := range v {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }

@@ -155,9 +155,9 @@ func ValidateRegistry(reg *ScopeRegistry, cfg *config.Config) ValidationReport {
 					addBotErr(id, fmt.Sprintf("script.timeout_sec must be between 0 and %d (got %d)", maxScriptTimeoutSec, bot.Script.TimeoutSec))
 				}
 				if hasFile {
-					rel := filepath.Clean(strings.TrimSpace(bot.Script.File))
-					if filepath.IsAbs(rel) || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-						addBotErr(id, fmt.Sprintf("script.file %q must be a relative path inside the bot directory", bot.Script.File))
+					rel, pathErr := validateScriptRelativePath(bot.Script.File)
+					if pathErr != nil {
+						addBotErr(id, pathErr.Error())
 					} else if bot.ScriptLoadErr != "" {
 						addBotErr(id, bot.ScriptLoadErr)
 					} else if bot.DirPath != "" {
@@ -587,4 +587,30 @@ func validateFieldValue(name string, fspec TaskFieldSpec, val any) (any, error) 
 	default:
 		return val, nil
 	}
+}
+
+// validateScriptRelativePath ensures script.file is a clean relative path inside
+// the bot directory with no traversal or dot-prefixed hidden path segments.
+func validateScriptRelativePath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("script.file must be non-empty")
+	}
+	if strings.ContainsRune(trimmed, '\x00') {
+		return "", fmt.Errorf("script.file %q contains NUL byte", raw)
+	}
+	normalized := strings.ReplaceAll(trimmed, "\\", "/")
+	if strings.HasPrefix(normalized, "/") || filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("script.file %q must be a relative path inside the bot directory", raw)
+	}
+	cleanSlash := filepath.ToSlash(filepath.Clean(normalized))
+	if cleanSlash == "." || cleanSlash == ".." || strings.HasPrefix(cleanSlash, "../") {
+		return "", fmt.Errorf("script.file %q must be a relative path inside the bot directory", raw)
+	}
+	for _, seg := range strings.Split(cleanSlash, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".") {
+			return "", fmt.Errorf("script.file %q must not contain hidden dot-prefixed path segment %q", raw, seg)
+		}
+	}
+	return filepath.FromSlash(cleanSlash), nil
 }

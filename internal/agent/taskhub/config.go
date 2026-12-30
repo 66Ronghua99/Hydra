@@ -488,15 +488,20 @@ func loadBotsInto(baseDir, botsRelDir, scopeRoot string, reg *ScopeRegistry) err
 
 		if spec.EffectiveKind() == BotKindScript && spec.Script != nil {
 			if scriptRel := strings.TrimSpace(spec.Script.File); scriptRel != "" {
-				scriptBytes, scriptErr := readFileNoSymlink(entryPath, scriptRel, maxScriptFileBytes)
-				if scriptErr != nil {
-					if os.IsNotExist(scriptErr) {
-						spec.ScriptLoadErr = fmt.Sprintf("script.file %q not found in bot directory", scriptRel)
-					} else {
-						return fmt.Errorf("read script.file %q for bot %q: %w", scriptRel, spec.ID, scriptErr)
-					}
+				cleanRel, pathErr := validateScriptRelativePath(scriptRel)
+				if pathErr != nil {
+					spec.ScriptLoadErr = pathErr.Error()
 				} else {
-					spec.ScriptContent = string(scriptBytes)
+					scriptBytes, scriptErr := readFileNoSymlink(entryPath, cleanRel, maxScriptFileBytes)
+					if scriptErr != nil {
+						if os.IsNotExist(scriptErr) {
+							spec.ScriptLoadErr = fmt.Sprintf("script.file %q not found in bot directory", scriptRel)
+						} else {
+							return fmt.Errorf("read script.file %q for bot %q: %w", scriptRel, spec.ID, scriptErr)
+						}
+					} else {
+						spec.ScriptContent = string(scriptBytes)
+					}
 				}
 			}
 		}

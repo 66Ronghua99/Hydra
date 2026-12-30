@@ -474,21 +474,25 @@ script:
 	if err != nil {
 		t.Fatalf("CreateTask(emit): %v", err)
 	}
-	waitForCondition(t, 10*time.Second, "emitter-script task completed", func() bool {
-		cur, err := st.GetTask(ctx, tEmit.ID)
-		return err == nil && cur.Status == TaskStatusCompleted
-	})
-	children, err := st.ListTasksByRoot(ctx, tEmit.RootID)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var child *Task
-	for i := range children {
-		if children[i].ParentID == tEmit.ID {
-			child = &children[i]
-			break
+	waitForCondition(t, 10*time.Second, "emitter-script task completed and child promoted ready", func() bool {
+		cur, err := st.GetTask(ctx, tEmit.ID)
+		if err != nil || cur.Status != TaskStatusCompleted {
+			return false
 		}
-	}
+		children, err := st.ListTasksByRoot(ctx, tEmit.RootID)
+		if err != nil {
+			return false
+		}
+		for i := range children {
+			if children[i].ParentID == tEmit.ID && children[i].Status == TaskStatusReady {
+				c := children[i]
+				child = &c
+				return true
+			}
+		}
+		return false
+	})
 	if child == nil || child.Status != TaskStatusReady || child.Type != "downstream.job" || child.Title != "Emitted:alpha42" || child.Fields["payload"] != "from-alpha42" {
 		t.Fatalf("unexpected emitted downstream child: %+v", child)
 	}
@@ -1086,5 +1090,541 @@ script:
 	}
 	if deployedFields["pr_number"] != "77" || deployedFields["analysis_note"] != "Clean diff" || deployedFields["release_tag"] != "v1.2.3" {
 		t.Fatalf("unexpected fields propagated to final script stage: %+v", deployedFields)
+	}
+}
+
+func TestHumanFormAuditGuards_TrustReverifyAndUndeclaredFieldRejection(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	projDir := filepath.Join(root, "proj")
+	hydraDir := filepath.Join(projDir, ".hydra")
+	botDir := filepath.Join(hydraDir, "bots", "gate-human")
+	if err := os.MkdirAll(botDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	taskTypesYAML := `version: 1
+types:
+  release.check:
+    description: Release check
+    fields:
+      branch:
+        type: string
+        required: true
+  release.ship:
+    description: Ship release
+    fields:
+      branch:
+        type: string
+        required: true
+      approved_by:
+        type: string
+        required: true
+`
+	if err := os.WriteFile(filepath.Join(hydraDir, "task-types.yaml"), []byte(taskTypesYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	botYAMLPath := filepath.Join(botDir, "bot.yaml")
+	botYAML := `id: gate-human
+kind: human
+name: Release Gate
+accepts: [release.check]
+emits: [release.ship, finish]
+form:
+  prompt: Confirm approver
+  fields:
+    approved_by:
+      type: string
+      required: true
+`
+	if err := os.WriteFile(botYAMLPath, []byte(botYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, g := newTestGuard(t, []string{root})
+	st, err := OpenStore(filepath.Join(root, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{GlobalDir: filepath.Join(root, "global")})
+	mgr.RegisterProject(projDir)
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: projDir, BotID: "gate-human"}, "owner"); err != nil {
+		t.Fatalf("TrustBot: %v", err)
+	}
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	tk, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "release.check",
+		Title:       "Ship main",
+		ProjectRoot: projDir,
+		Fields:      map[string]any{"branch": "main"},
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var openAsk TaskAsk
+	waitForCondition(t, 5*time.Second, "human_form ask opened", func() bool {
+		asks, err := st.ListAsksByTask(ctx, tk.ID)
+		if err != nil || len(asks) == 0 {
+			return false
+		}
+		if asks[0].Kind == AskKindHumanForm && asks[0].Status == AskStatusOpen {
+			openAsk = asks[0]
+			return true
+		}
+		return false
+	})
+
+	// 1. Undeclared field attempting to overwrite upstream `branch` MUST be rejected with ErrBadRequest.
+	_, err = mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+		AskID:    openAsk.ID,
+		Decision: "submit",
+		EmitType: "release.ship",
+		Fields: map[string]any{
+			"approved_by": "alice",
+			"branch":      "evil-branch",
+		},
+	}, "owner")
+	var rpcErr *protocol.RPCError
+	if err == nil || !strings.Contains(err.Error(), "not declared") {
+		t.Fatalf("expected undeclared field rejection, got err=%v", err)
+	}
+	if !strings.Contains(err.Error(), "branch") {
+		t.Fatalf("expected error mentioning branch, got: %v", err)
+	}
+	if err != nil {
+		if e, ok := err.(*protocol.RPCError); ok {
+			rpcErr = e
+		}
+	}
+	if rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ErrBadRequest for undeclared field, got %#v", err)
+	}
+
+	// 2. Tamper bot.yaml on disk after ask opened -> ResolveAsk MUST fail-closed with ErrUnauthorized.
+	tamperedYAML := strings.Replace(botYAML, "Confirm approver", "TAMPERED PROMPT", 1)
+	if err := os.WriteFile(botYAMLPath, []byte(tamperedYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+		AskID:    openAsk.ID,
+		Decision: "submit",
+		EmitType: "release.ship",
+		Fields:   map[string]any{"approved_by": "alice"},
+	}, "owner")
+	if err == nil {
+		t.Fatalf("expected ErrUnauthorized after tampering bot.yaml on disk")
+	}
+	if e, ok := err.(*protocol.RPCError); !ok || e.Code != protocol.ErrUnauthorized {
+		t.Fatalf("expected ErrUnauthorized after bot.yaml tamper, got %#v", err)
+	}
+	// Ask must remain open after failed trust re-check.
+	if afterAsk, aErr := st.GetAsk(ctx, openAsk.ID); aErr != nil || afterAsk.Status != AskStatusOpen {
+		t.Fatalf("expected ask to stay open after ErrUnauthorized, got %+v err=%v", afterAsk, aErr)
+	}
+
+	// 3. Re-trust bot and submit cleanly -> upstream `branch: "main"` is preserved intact.
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: projDir, BotID: "gate-human"}, "owner"); err != nil {
+		t.Fatalf("re-TrustBot: %v", err)
+	}
+	if _, err := mgr.ResolveAsk(ctx, protocol.ResolveTaskAskRequest{
+		AskID:    openAsk.ID,
+		Decision: "submit",
+		EmitType: "release.ship",
+		Fields:   map[string]any{"approved_by": "alice"},
+	}, "owner"); err != nil {
+		t.Fatalf("ResolveAsk after re-trust: %v", err)
+	}
+	chain, err := st.ListTasksByRoot(ctx, tk.RootID)
+	if err != nil || len(chain) != 2 {
+		t.Fatalf("expected 2 tasks in chain, got len=%d err=%v", len(chain), err)
+	}
+	for _, ch := range chain {
+		if ch.Type == "release.ship" {
+			if ch.Fields["branch"] != "main" || ch.Fields["approved_by"] != "alice" {
+				t.Fatalf("unexpected downstream fields: %+v", ch.Fields)
+			}
+		}
+	}
+}
+
+func TestScriptEnvStripsHostSecretsCaseInsensitive(t *testing.T) {
+	root := t.TempDir()
+	cfg, g := newTestGuard(t, []string{root})
+	st, err := OpenStore(filepath.Join(root, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+		GlobalDir:   filepath.Join(root, "global"),
+		RunSockPath: filepath.Join(root, "run.sock"),
+	})
+
+	baseEnv := []string{
+		"PATH=/usr/bin:/bin",
+		"KEEP_ME=hello",
+		"HYDRA_PASSWORD=secret-1",
+		"hydra_password=secret-2",
+		"HYDRA_VAULT_PASSPHRASE=secret-3",
+		"Hydra_Enroll_Token=secret-4",
+		"HYDRA_ROOM_TOKEN=secret-5",
+		"ACTRLS_PASSWORD=secret-6",
+		"actrls_vault_passphrase=secret-7",
+		"ACTRLS_ENROLL_TOKEN=secret-8",
+		"ACTRLS_RUN_TOKEN=secret-9",
+		"HYDRA_RUN_TOKEN=stale-token",
+		"hydra_task_id=stale-task",
+	}
+	env, err := mgr.buildScriptEnvFrom(baseEnv, Task{
+		ID:     "tsk-1",
+		RootID: "tsk-1",
+		Type:   "poll.event",
+		Title:  "Check",
+	}, root, filepath.Join(root, "tok"))
+	if err != nil {
+		t.Fatalf("buildScriptEnvFrom: %v", err)
+	}
+
+	seen := map[string]string{}
+	for _, kv := range env {
+		idx := strings.IndexByte(kv, '=')
+		if idx <= 0 {
+			continue
+		}
+		seen[strings.ToUpper(kv[:idx])] = kv[idx+1:]
+	}
+	for _, forbidden := range []string{
+		"HYDRA_PASSWORD",
+		"HYDRA_VAULT_PASSPHRASE",
+		"HYDRA_ENROLL_TOKEN",
+		"HYDRA_ROOM_TOKEN",
+		"ACTRLS_PASSWORD",
+		"ACTRLS_VAULT_PASSPHRASE",
+		"ACTRLS_ENROLL_TOKEN",
+		"ACTRLS_RUN_TOKEN",
+		"HYDRA_RUN_TOKEN",
+	} {
+		if v, exists := seen[forbidden]; exists {
+			t.Fatalf("host secret %s leaked into script env (value=%q)", forbidden, v)
+		}
+	}
+	if seen["KEEP_ME"] != "hello" {
+		t.Fatalf("expected benign env KEEP_ME=hello preserved, got %q", seen["KEEP_ME"])
+	}
+	if seen["HYDRA_TASK_ID"] != "tsk-1" {
+		t.Fatalf("expected HYDRA_TASK_ID=tsk-1, got %q", seen["HYDRA_TASK_ID"])
+	}
+}
+
+func TestScriptTaskAskReleasesRunTokenAndSlot(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+	ctx := context.Background()
+	root := t.TempDir()
+	projDir := filepath.Join(root, "proj")
+	hydraDir := filepath.Join(projDir, ".hydra")
+	botDir := filepath.Join(hydraDir, "bots", "ask-script")
+	if err := os.MkdirAll(botDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	hydraBin := buildTestHydraCLI(t)
+	tokenPathMarker := filepath.Join(root, "token-path.txt")
+	secretLeakMarker := filepath.Join(root, "secret-leak.txt")
+	t.Setenv("HYDRA_PASSWORD", "do-not-leak-to-script")
+
+	taskTypesYAML := `version: 1
+types:
+  ask.demo:
+    description: Script that asks owner
+    fields: {}
+`
+	if err := os.WriteFile(filepath.Join(hydraDir, "task-types.yaml"), []byte(taskTypesYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scriptContent := `#!/bin/sh
+set -eu
+printf '%s' "$HYDRA_TOKEN_FILE" > ` + tokenPathMarker + `
+printf '%s' "${HYDRA_PASSWORD:-}" > ` + secretLeakMarker + `
+"$HYDRA_BIN" task ask --prompt "Approve risky step?"
+`
+	if err := os.WriteFile(filepath.Join(botDir, "ask.sh"), []byte(scriptContent), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	botYAML := `id: ask-script
+kind: script
+name: Ask Script
+accepts: [ask.demo]
+emits: [finish]
+workspace:
+  mode: readonly
+script:
+  file: ask.sh
+  timeout_sec: 30
+`
+	if err := os.WriteFile(filepath.Join(botDir, "bot.yaml"), []byte(botYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, g := newTestGuard(t, []string{root})
+	st, err := OpenStore(filepath.Join(root, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sockDir, err := os.MkdirTemp("/tmp", "th-ask-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	runSock := filepath.Join(sockDir, "run.sock")
+	mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+		GlobalDir:   filepath.Join(root, "global"),
+		RunSockPath: runSock,
+		TokenDir:    filepath.Join(root, "tokens"),
+		SchedTick:   50 * time.Millisecond,
+		CronTick:    time.Hour,
+		JanitorTick: time.Hour,
+		LookPath: func(file string) (string, error) {
+			if file == "hydra" {
+				return hydraBin, nil
+			}
+			return exec.LookPath(file)
+		},
+	})
+	srv := NewRunUDSServer(runSock, mgr)
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Start RunUDSServer: %v", err)
+	}
+	defer srv.Close()
+
+	mgr.RegisterProject(projDir)
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: projDir, BotID: "ask-script"}, "owner"); err != nil {
+		t.Fatalf("TrustBot: %v", err)
+	}
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	tk, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "ask.demo",
+		Title:       "Pause for owner",
+		ProjectRoot: projDir,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	waitForCondition(t, 10*time.Second, "task paused on ask and run cleaned up", func() bool {
+		cur, err := st.GetTask(ctx, tk.ID)
+		if err != nil || cur.Status != TaskStatusNeedsYou {
+			return false
+		}
+		mgr.mu.Lock()
+		active := len(mgr.runsByID)
+		mgr.mu.Unlock()
+		return active == 0
+	})
+
+	tokPathBytes, err := os.ReadFile(tokenPathMarker)
+	if err != nil {
+		t.Fatalf("read tokenPathMarker: %v", err)
+	}
+	tokPath := strings.TrimSpace(string(tokPathBytes))
+	if tokPath == "" {
+		t.Fatalf("expected non-empty HYDRA_TOKEN_FILE")
+	}
+	if _, statErr := os.Stat(tokPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected run token file %q to be deleted after script ask exit, statErr=%v", tokPath, statErr)
+	}
+	secretLeak, err := os.ReadFile(secretLeakMarker)
+	if err != nil {
+		t.Fatalf("read secretLeakMarker: %v", err)
+	}
+	if string(secretLeak) != "" {
+		t.Fatalf("HYDRA_PASSWORD leaked to real script subprocess: %q", string(secretLeak))
+	}
+	runs, err := st.ListRuns(ctx, tk.ID)
+	if err != nil || len(runs) != 1 || runs[0].Status != RunStatusInterrupted {
+		t.Fatalf("expected single interrupted run row after script ask pause, got %+v err=%v", runs, err)
+	}
+}
+
+func TestBuildScriptCommandWindowsSafety(t *testing.T) {
+	cmd, err := buildScriptCommandForOS("windows", BotSpec{
+		ID:     "win-cmd",
+		Kind:   BotKindScript,
+		Script: &BotScriptSpec{Cmd: "echo hello"},
+	}, "")
+	if err != nil {
+		t.Fatalf("buildScriptCommandForOS(windows, cmd): %v", err)
+	}
+	if len(cmd.Args) != 4 || cmd.Args[1] != "/D" || cmd.Args[2] != "/C" || cmd.Args[3] != "echo hello" {
+		t.Fatalf("expected Windows script.cmd to use cmd /D /C, got args=%q", cmd.Args)
+	}
+
+	fileCmd, err := buildScriptCommandForOS("windows", BotSpec{
+		ID:     "win-file",
+		Kind:   BotKindScript,
+		Script: &BotScriptSpec{File: "run.bat"},
+	}, `C:\Users\Alice Smith\run.bat`)
+	if err != nil {
+		t.Fatalf("buildScriptCommandForOS(windows, file): %v", err)
+	}
+	if fileCmd == nil {
+		t.Fatalf("expected non-nil *exec.Cmd for Windows script.file")
+	}
+}
+
+func TestScriptFileRejectsDotPrefixedHiddenSegments(t *testing.T) {
+	root := t.TempDir()
+	for _, bad := range []string{".check.sh", ".sub/run.sh", "sub/.hidden.sh", "../escape.sh", "/abs/run.sh"} {
+		if _, err := validateScriptRelativePath(bad); err == nil {
+			t.Fatalf("expected validateScriptRelativePath(%q) to fail", bad)
+		}
+	}
+	for _, good := range []string{"check.sh", "./check.sh", "sub/run.sh"} {
+		if _, err := validateScriptRelativePath(good); err != nil {
+			t.Fatalf("expected validateScriptRelativePath(%q) to succeed, got %v", good, err)
+		}
+	}
+
+	// Verify ValidateRegistry rejects dot-prefixed script.file on disk-loaded registry too.
+	botDir := filepath.Join(root, "bots", "dot-bot")
+	if err := os.MkdirAll(filepath.Join(botDir, ".sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "task-types.yaml"), []byte("version: 1\ntypes:\n  p.ev:\n    description: ev\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(botDir, ".sub", "run.sh"), []byte("#!/bin/sh\necho hi\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(botDir, "bot.yaml"), []byte("id: dot-bot\nkind: script\nname: Dot\naccepts: [p.ev]\nscript:\n  file: .sub/run.sh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := LoadScopeRegistry(root, "")
+	if err != nil {
+		t.Fatalf("LoadScopeRegistry: %v", err)
+	}
+	rep := ValidateRegistry(reg, &config.Config{EnabledCLIs: []string{"codex"}})
+	if rep.Valid || rep.BotErrs["dot-bot"] == "" {
+		t.Fatalf("expected ValidateRegistry to reject hidden dot-prefixed script.file, got rep=%+v", rep)
+	}
+}
+
+func TestScriptExplicitCompleteHonorsSilentIfNoEmit(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("POSIX shell script test")
+	}
+	ctx := context.Background()
+	root := t.TempDir()
+	projDir := filepath.Join(root, "proj")
+	hydraDir := filepath.Join(projDir, ".hydra")
+	botDir := filepath.Join(hydraDir, "bots", "silent-cli-script")
+	if err := os.MkdirAll(botDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hydraBin := buildTestHydraCLI(t)
+	if err := os.WriteFile(filepath.Join(hydraDir, "task-types.yaml"), []byte("version: 1\ntypes:\n  poll.quiet:\n    description: Quiet poll\n    fields: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	botYAML := `id: silent-cli-script
+kind: script
+name: Silent CLI Script
+accepts: [poll.quiet]
+emits: [finish]
+workspace:
+  mode: readonly
+script:
+  cmd: '"$HYDRA_BIN" task complete --summary "nothing new"'
+  timeout_sec: 30
+  silent_if_no_emit: true
+`
+	if err := os.WriteFile(filepath.Join(botDir, "bot.yaml"), []byte(botYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, g := newTestGuard(t, []string{root})
+	st, err := OpenStore(filepath.Join(root, "tasks.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	var mu sync.Mutex
+	var chainEvents []protocol.TaskChainCompletedEvent
+	sockDir, err := os.MkdirTemp("/tmp", "th-silent-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	runSock := filepath.Join(sockDir, "run.sock")
+	mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+		GlobalDir:   filepath.Join(root, "global"),
+		RunSockPath: runSock,
+		TokenDir:    filepath.Join(root, "tokens"),
+		SchedTick:   50 * time.Millisecond,
+		CronTick:    time.Hour,
+		JanitorTick: time.Hour,
+		OnEvent: func(action string, payload any) {
+			if action == protocol.EventTaskChainCompleted {
+				if ev, ok := payload.(protocol.TaskChainCompletedEvent); ok {
+					mu.Lock()
+					chainEvents = append(chainEvents, ev)
+					mu.Unlock()
+				}
+			}
+		},
+		LookPath: func(file string) (string, error) {
+			if file == "hydra" {
+				return hydraBin, nil
+			}
+			return exec.LookPath(file)
+		},
+	})
+	srv := NewRunUDSServer(runSock, mgr)
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Start RunUDSServer: %v", err)
+	}
+	defer srv.Close()
+
+	mgr.RegisterProject(projDir)
+	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: projDir, BotID: "silent-cli-script"}, "owner"); err != nil {
+		t.Fatalf("TrustBot: %v", err)
+	}
+	mgr.Start(ctx)
+	defer mgr.Shutdown()
+
+	tk, err := mgr.CreateTask(ctx, protocol.CreateTaskRequest{
+		Type:        "poll.quiet",
+		Title:       "Poll once",
+		ProjectRoot: projDir,
+	}, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 10*time.Second, "silent explicit-complete task done and chain event emitted", func() bool {
+		cur, err := st.GetTask(ctx, tk.ID)
+		if err != nil || cur.Status != TaskStatusCompleted {
+			return false
+		}
+		mu.Lock()
+		n := len(chainEvents)
+		mu.Unlock()
+		return n > 0
+	})
+
+	mu.Lock()
+	gotEvents := append([]protocol.TaskChainCompletedEvent(nil), chainEvents...)
+	mu.Unlock()
+	if len(gotEvents) != 1 || gotEvents[0].Notify {
+		t.Fatalf("expected silent chain completion event (Notify=false) when silent_if_no_emit script calls hydra task complete with 0 emits, got %+v", gotEvents)
 	}
 }
