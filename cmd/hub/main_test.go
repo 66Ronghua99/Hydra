@@ -251,6 +251,11 @@ func TestParseServeOptionsDesktopLocalFailClosed(t *testing.T) {
 			args:    []string{"--desktop-token-file", filepath.Join(dir, "launch.token")},
 			wantSub: "require --desktop-local",
 		},
+		{
+			name:    "rejects --desktop-control-file without --desktop-local",
+			args:    []string{"--desktop-control-file", filepath.Join(dir, "desktop-control.json")},
+			wantSub: "require --desktop-local",
+		},
 	}
 
 	// Default zero-flag desktop-local cold start succeeds (auto-defaults secure-cookies=false).
@@ -331,6 +336,8 @@ func TestRemoteWebIsolatesDesktopRoutesAndPreservesPasswordTOTP(t *testing.T) {
 		{http.MethodGet, "/api/desktop/bootstrap?token=abc", ""},
 		{http.MethodPost, "/api/desktop/bootstrap", `{"token":"abc"}`},
 		{http.MethodPost, "/api/desktop/sign", `{"machine_id":"m1","action":"send_prompt","payload":{}}`},
+		{http.MethodGet, "/api/desktop/app-update?channel=release", ""},
+		{http.MethodPost, "/api/desktop/app-update/apply", `{"channel":"release"}`},
 	} {
 		req := httptest.NewRequest(tc.method, "http://127.0.0.1:18444"+tc.path, strings.NewReader(tc.body))
 		req.RemoteAddr = "127.0.0.1:50100"

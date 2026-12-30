@@ -118,14 +118,15 @@ func (m *BootstrapManager) Consume(candidate string) error {
 // Handler serves /api/desktop/*, /api/peers/*, and /api/local/* endpoints
 // strictly when --desktop-local is active.
 type Handler struct {
-	identity   *Identity
-	bootstrap  *BootstrapManager
-	auth       SessionAuth
-	publicURL  string
-	now        func() time.Time
-	peerMgr    *peerclient.Manager
-	discovery  *discovery.Engine
-	localAdmin *peerclient.LocalAdminClient
+	identity      *Identity
+	bootstrap     *BootstrapManager
+	auth          SessionAuth
+	publicURL     string
+	now           func() time.Time
+	peerMgr       *peerclient.Manager
+	discovery     *discovery.Engine
+	localAdmin    *peerclient.LocalAdminClient
+	controlClient *ControlClient
 }
 
 // NewHandler creates a desktop-local HTTP handler.
@@ -158,6 +159,8 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/desktop/bootstrap", h.handleBootstrapGet)
 	mux.HandleFunc("POST /api/desktop/bootstrap", h.handleBootstrapPost)
 	mux.Handle("POST /api/desktop/sign", h.auth.RequireAuth(http.HandlerFunc(h.handleSign)))
+	mux.Handle("GET /api/desktop/app-update", h.auth.RequireAuth(http.HandlerFunc(h.handleDesktopAppUpdateStatus)))
+	mux.Handle("POST /api/desktop/app-update/apply", h.auth.RequireAuth(http.HandlerFunc(h.handleDesktopAppUpdateApply)))
 	h.registerPeerRoutes(mux)
 }
 

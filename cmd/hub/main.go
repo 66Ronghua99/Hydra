@@ -67,6 +67,7 @@ type serveOptions struct {
 	DesktopLocal          bool
 	DesktopDataDir        string
 	DesktopTokenFile      string
+	DesktopControlFile    string
 	DesktopAgentConfigDir string
 	DesktopLocalPeerUDS   string
 	DesktopLocalPeerAddr  string
@@ -94,6 +95,7 @@ func parseServeOptions(args []string) (*serveOptions, error) {
 	desktopLocal := fs.Bool("desktop-local", false, "Run isolated loopback desktop local gateway (no login/TOTP; strictly 127.0.0.1/[::1])")
 	desktopDataDir := fs.String("desktop-data-dir", "", "Desktop local mode data directory for controller.key and local db (requires --desktop-local)")
 	desktopTokenFile := fs.String("desktop-token-file", "", "Desktop local mode one-time launch bootstrap token file path (requires --desktop-local)")
+	desktopControlFile := fs.String("desktop-control-file", "", "Optional local desktop control bridge file path for in-app updates (requires --desktop-local)")
 	desktopAgentConfigDir := fs.String("desktop-agent-config-dir", "", "Local agent-server config directory for peer-admin.sock (default ~/.hydra; requires --desktop-local)")
 	desktopLocalPeerUDS := fs.String("desktop-local-peer-uds", "", "Explicit local peer-admin.sock UDS path (requires --desktop-local)")
 	desktopLocalPeerAddr := fs.String("desktop-local-peer-addr", "", "Optional override for local peer TLS address (requires --desktop-local)")
@@ -121,6 +123,7 @@ func parseServeOptions(args []string) (*serveOptions, error) {
 	}
 	if !*desktopLocal && (strings.TrimSpace(*desktopDataDir) != "" ||
 		strings.TrimSpace(*desktopTokenFile) != "" ||
+		strings.TrimSpace(*desktopControlFile) != "" ||
 		strings.TrimSpace(*desktopAgentConfigDir) != "" ||
 		strings.TrimSpace(*desktopLocalPeerUDS) != "" ||
 		strings.TrimSpace(*desktopLocalPeerAddr) != "") {
@@ -133,6 +136,7 @@ func parseServeOptions(args []string) (*serveOptions, error) {
 	effSecureCookies := *secureCookies
 	effDesktopDataDir := strings.TrimSpace(*desktopDataDir)
 	effDesktopTokenFile := strings.TrimSpace(*desktopTokenFile)
+	effDesktopControlFile := strings.TrimSpace(*desktopControlFile)
 	effDesktopAgentConfigDir := strings.TrimSpace(*desktopAgentConfigDir)
 	effDesktopLocalPeerUDS := strings.TrimSpace(*desktopLocalPeerUDS)
 	effDesktopLocalPeerAddr := strings.TrimSpace(*desktopLocalPeerAddr)
@@ -202,6 +206,7 @@ func parseServeOptions(args []string) (*serveOptions, error) {
 		DesktopLocal:          *desktopLocal,
 		DesktopDataDir:        effDesktopDataDir,
 		DesktopTokenFile:      effDesktopTokenFile,
+		DesktopControlFile:    effDesktopControlFile,
 		DesktopAgentConfigDir: effDesktopAgentConfigDir,
 		DesktopLocalPeerUDS:   effDesktopLocalPeerUDS,
 		DesktopLocalPeerAddr:  effDesktopLocalPeerAddr,
@@ -298,6 +303,9 @@ func buildServeRuntime(opts *serveOptions, st *store.Store, getenv func(string) 
 		desktopHandler, err = desktop.NewHandler(desktopIdentity, bootstrapMgr, authSvc, opts.PublicURL)
 		if err != nil {
 			return nil, fmt.Errorf("init desktop handler: %w", err)
+		}
+		if opts.DesktopControlFile != "" {
+			desktopHandler.SetDesktopControlClient(desktop.NewControlClient(opts.DesktopControlFile))
 		}
 
 		localAdmin := peerclient.NewLocalAdminClientForEndpoint(opts.DesktopLocalPeerUDS)

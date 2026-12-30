@@ -399,6 +399,7 @@ export function SettingsModal({
         initialHubNetworkConfig={initialHubNetworkConfig}
         initialMachineNetworkConfigs={initialMachineNetworkConfigs}
         compactMobileHeader={compactMobileHeader}
+        isDesktopLocal={isDesktopLocal}
       />
     );
   };

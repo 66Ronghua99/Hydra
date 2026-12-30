@@ -9,6 +9,10 @@ import type {
   UpdateNodeStatus,
   VaultKeyManager,
 } from "@hydra/protocol";
+import {
+  DesktopAppUpdateCard,
+  isSafeDesktopReleaseUrl,
+} from "./DesktopAppUpdateCard.js";
 import { FleetRolloutProgressCard } from "./FleetRolloutProgressCard.js";
 import { FleetTargetsChecklist } from "./FleetTargetsChecklist.js";
 import { UpdateAccelerationPanel } from "./UpdateAccelerationPanel.js";
@@ -312,6 +316,155 @@ describe("FleetTargetsChecklist", () => {
     expect(html).toContain("Update available");
     expect(html).toContain("Up to date");
     expect(html).toContain("No matching agent artifact");
+    expect(html).toContain('data-testid="node-ineligible-reason"');
+    expect(html).toContain('data-testid="fleet-target-hub-row"');
+  });
+
+  it("hides legacy Hub row in desktop-local mode and renders wrapped ineligible reasons cleanly", () => {
+    const hubWithLongPlistError: UpdateNodeStatus = {
+      ...hubNode,
+      eligible: false,
+      ineligible_reason:
+        "macOS LaunchAgent plist not found at ~/Library/LaunchAgents/com.hydra.hub.plist — run scripts/install-hub-service.sh first",
+    };
+    const desktopManagedMac: UpdateNodeStatus = {
+      role: "agent",
+      machine_id: "m-local",
+      name: "CoryMacBook",
+      online: true,
+      mode: "control",
+      version: "v0.1.0",
+      channel: "release",
+      os: "darwin",
+      arch: "arm64",
+      update_available: true,
+      eligible: false,
+      ineligible_reason:
+        "self-update on macOS is managed by Hydra Desktop (LaunchAgent plist not installed)",
+    };
+
+    const html = renderToStaticMarkup(
+      <FleetTargetsChecklist
+        manifestVersion="v0.2.0"
+        hub={hubWithLongPlistError}
+        machines={[desktopManagedMac]}
+        selection={{ selectHub: false, selectedMachineIds: [] }}
+        activeSessionCount={0}
+        rolloutRunning={false}
+        continueOnAgentError
+        isDesktopLocal
+        onToggleHub={() => {}}
+        onToggleMachine={() => {}}
+        onContinueOnAgentErrorChange={() => {}}
+      />
+    );
+
+    expect(html).toContain("Remote Nodes");
+    expect(html).not.toContain('data-testid="fleet-target-hub-row"');
+    expect(html).not.toContain("com.hydra.hub.plist");
+    expect(html).toContain("CoryMacBook");
+    expect(html).toContain("Managed by Desktop");
+    expect(html).toContain('data-testid="node-ineligible-reason"');
+    expect(html).toContain("Continue updating remaining nodes if one node fails");
+  });
+});
+
+describe("DesktopAppUpdateCard", () => {
+  it("renders macOS broker_detached continuity and Update & Restart CTA", () => {
+    expect(isSafeDesktopReleaseUrl("https://github.com/66Ronghua99/Hydra/releases/tag/v0.2.0")).toBe(true);
+    expect(isSafeDesktopReleaseUrl("javascript:alert(1)")).toBe(false);
+    expect(isSafeDesktopReleaseUrl("https://evil.example/releases")).toBe(false);
+
+    const html = renderToStaticMarkup(
+      <DesktopAppUpdateCard
+        activeTab="release"
+        initialStatus={{
+          available: true,
+          platform: "darwin",
+          arch: "arm64",
+          channel: "release",
+          current_version: "0.1.0",
+          current_commit: "111122223333",
+          latest_version: "v0.2.0",
+          release_tag: "v0.2.0",
+          update_available: true,
+          strategy: "macos_self_replace",
+          can_auto_restart: true,
+          session_survival_mode: "broker_detached",
+          asset_name: "hydra-darwin-arm64.app.tar.gz",
+          expected_sha256: "a".repeat(64),
+          release_url: "https://github.com/66Ronghua99/Hydra/releases/tag/v0.2.0",
+          app_bundle_writable: true,
+        }}
+      />
+    );
+    expect(html).toContain('data-testid="desktop-app-update-card"');
+    expect(html).toContain("Hydra Desktop App (This Device)");
+    expect(html).toContain("darwin/arm64");
+    expect(html).toContain("v0.2.0");
+    expect(html).toContain("Update &amp; Restart Hydra");
+    expect(html).toContain("runtime-broker");
+  });
+
+  it("renders honest Windows local_restart warning and hides cleanly when available=false", () => {
+    const winHtml = renderToStaticMarkup(
+      <DesktopAppUpdateCard
+        activeTab="release"
+        initialStatus={{
+          available: true,
+          platform: "windows",
+          arch: "amd64",
+          channel: "release",
+          current_version: "0.1.0",
+          current_commit: "1111222",
+          latest_version: "v0.2.0",
+          release_tag: "v0.2.0",
+          update_available: true,
+          strategy: "windows_nsis_installer",
+          can_auto_restart: true,
+          session_survival_mode: "local_restart",
+        }}
+      />
+    );
+    expect(winHtml).toContain("windows/amd64");
+    expect(winHtml).toContain("briefly interrupt active turns on this device");
+
+    const hiddenHtml = renderToStaticMarkup(
+      <DesktopAppUpdateCard
+        activeTab="release"
+        initialStatus={{ available: false }}
+      />
+    );
+    expect(hiddenHtml).toBe("");
+
+    const restartingHtml = renderToStaticMarkup(
+      <DesktopAppUpdateCard
+        activeTab="release"
+        initialStatus={{
+          available: true,
+          platform: "darwin",
+          arch: "arm64",
+          channel: "release",
+          current_version: "0.1.0",
+          latest_version: "v0.2.0",
+          update_available: true,
+          strategy: "macos_self_replace",
+          can_auto_restart: true,
+          session_survival_mode: "broker_detached",
+        }}
+        initialApplyResult={{
+          strategy: "macos_self_replace",
+          release_tag: "v0.2.0",
+          asset_name: "hydra-darwin-arm64.app.tar.gz",
+          sha256: "b".repeat(64),
+          target_path: "/Applications/Hydra.app",
+          restarted: true,
+          message: "Updated Hydra. Launching new version...",
+        }}
+      />
+    );
+    expect(restartingHtml).toContain('data-testid="desktop-app-restarting-banner"');
+    expect(restartingHtml).toContain("Restarting Hydra...");
   });
 });
 

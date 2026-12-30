@@ -515,8 +515,29 @@ export const EN_SETTINGS = {
   "updates.rollout.timeout": "Timed out waiting for Hub to reconnect after restart.",
   "updates.rollout.retryConnection": "Retry Connection",
 
+  // DesktopAppUpdateCard (Desktop local in-app updater)
+  "updates.desktopApp.title": "Hydra Desktop App (This Device)",
+  "updates.desktopApp.checking": "Checking Hydra Desktop updates...",
+  "updates.desktopApp.currentLabel": "Installed:",
+  "updates.desktopApp.updateAndRestart": "Update & Restart Hydra",
+  "updates.desktopApp.downloadUpdate": "Download Update",
+  "updates.desktopApp.applying": "Updating...",
+  "updates.desktopApp.confirmRestartDesc":
+    "Download, verify SHA-256, and restart Hydra into {{version}}?",
+  "updates.desktopApp.confirmRestartBtn": "Confirm & Restart",
+  "updates.desktopApp.restartingTitle": "Restarting Hydra...",
+  "updates.desktopApp.restartingDesc":
+    "The new version is starting. This window will reconnect automatically.",
+  "updates.desktopApp.sessionBrokerDetached":
+    "Running local sessions are kept alive by runtime-broker during the restart and will not be interrupted.",
+  "updates.desktopApp.sessionLocalRestart":
+    "Launching the Windows installer will briefly interrupt active turns on this device (remote machines are unaffected).",
+  "updates.desktopApp.errCheckFailed": "Failed to check Hydra Desktop updates",
+  "updates.desktopApp.errApplyFailed": "Failed to apply Hydra Desktop update",
+
   // FleetTargetsChecklist
   "updates.targets.heading": "Fleet Targets (Agents First → Hub Last)",
+  "updates.targets.headingDesktop": "Remote Nodes",
   "updates.targets.targetLabel": "Target: ",
   "updates.targets.activeSessionsOne":
     "1 active session currently running or waiting for input. Updating will briefly restart selected nodes.",
@@ -528,10 +549,15 @@ export const EN_SETTINGS = {
   "updates.targets.noAgentArtifact": "No matching agent artifact",
   "updates.targets.updateAvailable": "Update available",
   "updates.targets.upToDate": "Up to date",
+  "updates.targets.unavailable": "Unavailable",
+  "updates.targets.managedByDesktop": "Managed by Desktop",
+  "updates.targets.noRemoteNodes": "No remote nodes paired yet.",
   "updates.targets.unknownVersion": "unknown",
   "updates.targets.offlineInspect": "Offline — reconnect agent to inspect version",
   "updates.targets.continueOnAgentError":
     "Continue updating remaining nodes & Hub if an agent fails",
+  "updates.targets.continueOnAgentErrorDesktop":
+    "Continue updating remaining nodes if one node fails",
 
   // UpdateAccelerationPanel
   "updates.accel.heading": "Update Acceleration — Hub & Machines",

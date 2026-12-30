@@ -183,9 +183,28 @@ impl DesktopRuntime {
     where
         F: FnMut(&DesktopRuntimeState),
     {
+        self.bootstrap_with_control(pm, restart_managed_agent, None, &mut on_phase)
+    }
+
+    pub fn bootstrap_with_control<F>(
+        &self,
+        pm: &ProcessManager,
+        restart_managed_agent: bool,
+        desktop_control_file: Option<&Path>,
+        mut on_phase: F,
+    ) -> Result<DesktopBootstrapLaunch, String>
+    where
+        F: FnMut(&DesktopRuntimeState),
+    {
         let _serial = self.bootstrap_lock.lock().unwrap_or_else(|e| e.into_inner());
         let hydra_dir = hydra_home_dir()?;
-        self.bootstrap_at(&hydra_dir, pm, restart_managed_agent, &mut on_phase)
+        self.bootstrap_at_with_control(
+            &hydra_dir,
+            pm,
+            restart_managed_agent,
+            desktop_control_file,
+            &mut on_phase,
+        )
     }
 
     pub fn bootstrap_at<F>(
@@ -193,6 +212,20 @@ impl DesktopRuntime {
         hydra_dir: &Path,
         pm: &ProcessManager,
         restart_managed_agent: bool,
+        on_phase: &mut F,
+    ) -> Result<DesktopBootstrapLaunch, String>
+    where
+        F: FnMut(&DesktopRuntimeState),
+    {
+        self.bootstrap_at_with_control(hydra_dir, pm, restart_managed_agent, None, on_phase)
+    }
+
+    pub fn bootstrap_at_with_control<F>(
+        &self,
+        hydra_dir: &Path,
+        pm: &ProcessManager,
+        restart_managed_agent: bool,
+        desktop_control_file: Option<&Path>,
         on_phase: &mut F,
     ) -> Result<DesktopBootstrapLaunch, String>
     where
@@ -260,6 +293,7 @@ impl DesktopRuntime {
             &desktop_data_dir,
             &token_file,
             hydra_dir,
+            desktop_control_file,
             &gateway_log_path,
             pm,
             DESKTOP_GATEWAY_PORT_START,
@@ -320,6 +354,7 @@ fn start_gateway_with_port_retry(
     desktop_data_dir: &Path,
     token_file: &Path,
     hydra_dir: &Path,
+    desktop_control_file: Option<&Path>,
     gateway_log_path: &Path,
     pm: &ProcessManager,
     port_start: u16,
@@ -345,8 +380,13 @@ fn start_gateway_with_port_retry(
         };
         next_port_start = port.saturating_add(1);
 
-        let gateway_args =
-            build_desktop_gateway_args(desktop_data_dir, token_file, hydra_dir, port)?;
+        let gateway_args = build_desktop_gateway_args_with_control(
+            desktop_data_dir,
+            token_file,
+            hydra_dir,
+            desktop_control_file,
+            port,
+        )?;
         pm.start_desktop_managed_role(
             ManagedRole::DesktopGateway,
             hub_bin.to_path_buf(),
@@ -822,6 +862,23 @@ pub fn build_desktop_gateway_args(
     agent_config_dir: &Path,
     port: u16,
 ) -> Result<Vec<String>, String> {
+    build_desktop_gateway_args_with_control(
+        desktop_data_dir,
+        token_file,
+        agent_config_dir,
+        None,
+        port,
+    )
+}
+
+/// Builds CLI args for `hub serve --desktop-local` with optional `--desktop-control-file`.
+pub fn build_desktop_gateway_args_with_control(
+    desktop_data_dir: &Path,
+    token_file: &Path,
+    agent_config_dir: &Path,
+    desktop_control_file: Option<&Path>,
+    port: u16,
+) -> Result<Vec<String>, String> {
     if port < 1024 {
         return Err(format!(
             "Desktop gateway port must be in 1024..=65535 (got {port})"
@@ -844,7 +901,7 @@ pub fn build_desktop_gateway_args(
             }
         }
     }
-    Ok(vec![
+    let mut args = vec![
         "serve".to_string(),
         "--desktop-local".to_string(),
         "--addr".to_string(),
@@ -857,7 +914,23 @@ pub fn build_desktop_gateway_args(
         token_file.to_string_lossy().into_owned(),
         "--desktop-agent-config-dir".to_string(),
         agent_config_dir.to_string_lossy().into_owned(),
-    ])
+    ];
+    if let Some(ctrl_path) = desktop_control_file {
+        if ctrl_path.as_os_str().is_empty() {
+            return Err("Desktop gateway desktop_control_file must not be empty".to_string());
+        }
+        if let Ok(meta) = fs::symlink_metadata(ctrl_path) {
+            if is_reparse_or_symlink(&meta) {
+                return Err(format!(
+                    "Refusing symlink or reparse point for desktop_control_file: '{}'",
+                    ctrl_path.display()
+                ));
+            }
+        }
+        args.push("--desktop-control-file".to_string());
+        args.push(ctrl_path.to_string_lossy().into_owned());
+    }
+    Ok(args)
 }
 
 /// Builds exact CLI args for standalone zero-config local P2P `agent-server`.
@@ -1510,6 +1583,7 @@ with socketserver.TCPServer(("127.0.0.1", port), H) as srv:
                 &desktop_dir,
                 &token_file,
                 &tmp,
+                None,
                 &log_path,
                 &pm,
                 start_port,

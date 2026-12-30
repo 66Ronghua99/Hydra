@@ -297,12 +297,20 @@ func FormatLocalEndpoints(status protocol.PeerStatusResponse) []string {
 }
 
 func readLocalAdminTokenFile(tokenFilePath string) (string, string, error) {
+	return ReadLoopbackBearerTokenFile(tokenFilePath)
+}
+
+// ReadLoopbackBearerTokenFile securely reads a 0600 JSON loopback bearer token
+// file (`{"addr":"127.0.0.1:<port>","token":"<64-hex>"}`), enforcing anti-symlink
+// TOCTOU (`Lstat` + `Open` + `os.SameFile`), bounded size, strict Unix 0600 perms,
+// loopback IP + non-zero port, and 64-char hex token validation, zeroing raw bytes.
+func ReadLoopbackBearerTokenFile(tokenFilePath string) (string, string, error) {
 	linfo, err := os.Lstat(tokenFilePath)
 	if err != nil {
 		return "", "", err
 	}
 	if fssec.IsReparseOrSymlink(linfo) || !linfo.Mode().IsRegular() {
-		return "", "", fmt.Errorf("refusing to read non-regular or symlink admin token file %q", tokenFilePath)
+		return "", "", fmt.Errorf("refusing to read non-regular or symlink token file %q", tokenFilePath)
 	}
 	f, err := os.Open(tokenFilePath)
 	if err != nil {
@@ -315,13 +323,13 @@ func readLocalAdminTokenFile(tokenFilePath string) (string, string, error) {
 		return "", "", err
 	}
 	if !os.SameFile(linfo, finfo) || !finfo.Mode().IsRegular() {
-		return "", "", fmt.Errorf("admin token file changed during open %q", tokenFilePath)
+		return "", "", fmt.Errorf("token file changed during open %q", tokenFilePath)
 	}
 	if runtime.GOOS != "windows" && finfo.Mode().Perm()&0o077 != 0 {
-		return "", "", fmt.Errorf("admin token file %q has insecure permissions %04o", tokenFilePath, finfo.Mode().Perm())
+		return "", "", fmt.Errorf("token file %q has insecure permissions %04o", tokenFilePath, finfo.Mode().Perm())
 	}
 	if finfo.Size() <= 0 || finfo.Size() > maxAdminTokenFileBytes {
-		return "", "", fmt.Errorf("invalid admin token file size: %d", finfo.Size())
+		return "", "", fmt.Errorf("invalid token file size: %d", finfo.Size())
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxAdminTokenFileBytes+1))
 	defer clear(raw)
@@ -329,25 +337,25 @@ func readLocalAdminTokenFile(tokenFilePath string) (string, string, error) {
 		return "", "", err
 	}
 	if len(raw) == 0 || len(raw) > maxAdminTokenFileBytes {
-		return "", "", fmt.Errorf("invalid admin token file byte length: %d", len(raw))
+		return "", "", fmt.Errorf("invalid token file byte length: %d", len(raw))
 	}
 	var rec struct {
 		Addr  string `json:"addr"`
 		Token string `json:"token"`
 	}
 	if err := json.Unmarshal(raw, &rec); err != nil {
-		return "", "", fmt.Errorf("decode admin token file: %w", err)
+		return "", "", fmt.Errorf("decode token file: %w", err)
 	}
 	ap, err := netip.ParseAddrPort(strings.TrimSpace(rec.Addr))
 	if err != nil || !ap.Addr().Unmap().IsLoopback() || ap.Port() == 0 {
-		return "", "", fmt.Errorf("admin token file contains non-loopback or invalid address %q", rec.Addr)
+		return "", "", fmt.Errorf("token file contains non-loopback or invalid address %q", rec.Addr)
 	}
 	tok := strings.TrimSpace(rec.Token)
 	if len(tok) != adminBearerTokenHexLen {
-		return "", "", errors.New("admin token file contains invalid token length")
+		return "", "", errors.New("token file contains invalid token length")
 	}
 	if _, err := hex.DecodeString(tok); err != nil {
-		return "", "", errors.New("admin token file contains non-hex token")
+		return "", "", errors.New("token file contains non-hex token")
 	}
 	return ap.String(), tok, nil
 }
