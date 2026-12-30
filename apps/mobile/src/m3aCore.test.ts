@@ -48,7 +48,10 @@ import {
   buildDisplayChatItems,
   canSendChatPrompt,
   createInitialSessionChatState,
+  createMonotonicRequestTracker,
+  isScrollNearBottom,
   markAbortRequested,
+  selectFallbackOnlineMachine,
 } from "./state/sessionChatState";
 import {
   formatAgentLabel,
@@ -436,6 +439,52 @@ describe("Session streaming chat state machine", () => {
     ]);
     expect(st.optimisticMessages).toEqual([]);
     expect(buildDisplayChatItems(st)).toHaveLength(2);
+  });
+
+  it("tracks near-bottom scroll pinning, guards stale/cross-session responses, and preserves selected modal host across snapshot jitter", () => {
+    // Scroll pinning: near bottom <= 48px stays pinned; reading older messages unpins
+    expect(
+      isScrollNearBottom({
+        contentOffsetY: 960,
+        layoutHeight: 600,
+        contentHeight: 1600,
+      })
+    ).toBe(true);
+    expect(
+      isScrollNearBottom({
+        contentOffsetY: 400,
+        layoutHeight: 600,
+        contentHeight: 1600,
+      })
+    ).toBe(false);
+    // Short list fitting inside viewport is always pinned
+    expect(
+      isScrollNearBottom({
+        contentOffsetY: 0,
+        layoutHeight: 600,
+        contentHeight: 220,
+      })
+    ).toBe(true);
+
+    // Monotonic request tracker rejects out-of-order and cross-session stale responses
+    const tracker = createMonotonicRequestTracker();
+    const reqA = tracker.next("m1:codex:sessA");
+    expect(tracker.isCurrent(reqA, "m1:codex:sessA")).toBe(true);
+    const reqB = tracker.next("m1:codex:sessB");
+    expect(tracker.isCurrent(reqA, "m1:codex:sessB")).toBe(false);
+    expect(tracker.isCurrent(reqA, "m1:codex:sessA")).toBe(false);
+    expect(tracker.isCurrent(reqB, "m1:codex:sessB")).toBe(true);
+    // Scope mismatch rejects even if seq matches
+    expect(tracker.isCurrent(reqB, "m1:codex:sessC")).toBe(false);
+    // Invalidate drops in-flight request on unmount/session switch
+    tracker.invalidate();
+    expect(tracker.isCurrent(reqB, "m1:codex:sessB")).toBe(false);
+
+    // Host fallback keeps selected online host stable and only switches if selected host drops offline
+    expect(selectFallbackOnlineMachine("m2", ["m1", "m2"], "m1")).toBe("m2");
+    expect(selectFallbackOnlineMachine("m2", ["m1", "m3"], "m1")).toBe("m1");
+    expect(selectFallbackOnlineMachine("m2", ["m3"], "m1")).toBe("m3");
+    expect(selectFallbackOnlineMachine("m2", [], "m1")).toBe("");
   });
 });
 

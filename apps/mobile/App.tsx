@@ -18,6 +18,10 @@ import {
   PeerConnectionManager,
   type MobileAppState,
 } from "./src/state/peerConnectionManager";
+import {
+  createMonotonicRequestTracker,
+  type MonotonicRequestTracker,
+} from "./src/state/sessionChatState";
 import { PairedPeerStore } from "./src/storage/peerStore";
 import { theme } from "./src/theme";
 import {
@@ -54,6 +58,14 @@ export default function App() {
   const connMgrRef = useRef<PeerConnectionManager | null>(null);
   const mountedRef = useRef(true);
   const hasLoadedInboxRef = useRef(false);
+  const peersRef = useRef<PairedPeerRecord[]>(peers);
+  peersRef.current = peers;
+  const snapshotsRef = useRef<Record<string, PeerRuntimeSnapshot>>(snapshots);
+  snapshotsRef.current = snapshots;
+  const inboxTrackerRef = useRef<MonotonicRequestTracker | null>(null);
+  if (!inboxTrackerRef.current) {
+    inboxTrackerRef.current = createMonotonicRequestTracker();
+  }
 
   useEffect(() => {
     mountedRef.current = true;
@@ -132,35 +144,37 @@ export default function App() {
     [snapshots]
   );
 
-  const refreshInbox = useCallback(
-    async (manual = false) => {
-      const mgr = connMgrRef.current;
-      if (!mgr) return;
-      if (manual) {
-        setInboxRefreshing(true);
-      } else if (!hasLoadedInboxRef.current) {
-        setInboxLoading(true);
+  const refreshInbox = useCallback(async (manual = false) => {
+    const mgr = connMgrRef.current;
+    if (!mgr) return;
+    const token = inboxTrackerRef.current!.next();
+    if (manual) {
+      setInboxRefreshing(true);
+    } else if (!hasLoadedInboxRef.current) {
+      setInboxLoading(true);
+    }
+    try {
+      const res = await aggregateMobileInbox(
+        mgr,
+        peersRef.current,
+        snapshotsRef.current
+      );
+      if (mountedRef.current && inboxTrackerRef.current!.isCurrent(token)) {
+        hasLoadedInboxRef.current = true;
+        setInboxItems(res.items);
       }
-      try {
-        const res = await aggregateMobileInbox(mgr, peers, snapshots);
-        if (mountedRef.current) {
-          hasLoadedInboxRef.current = true;
-          setInboxItems(res.items);
-        }
-      } finally {
-        if (mountedRef.current) {
-          setInboxLoading(false);
-          setInboxRefreshing(false);
-        }
+    } finally {
+      if (mountedRef.current && inboxTrackerRef.current!.isCurrent(token)) {
+        setInboxLoading(false);
+        setInboxRefreshing(false);
       }
-    },
-    [peers, snapshots]
-  );
+    }
+  }, []);
 
   useEffect(() => {
     if (!identity) return;
     void refreshInbox(false);
-  }, [identity, onlinePeerIdsKey, peers.length]);
+  }, [identity, onlinePeerIdsKey, peers.length, refreshInbox]);
 
   useEffect(() => {
     const mgr = connMgrRef.current;

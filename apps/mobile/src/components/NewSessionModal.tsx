@@ -24,6 +24,11 @@ import {
   type SingleFlightLock,
 } from "../state/inboxAggregator";
 import type { PeerConnectionManager } from "../state/peerConnectionManager";
+import {
+  createMonotonicRequestTracker,
+  selectFallbackOnlineMachine,
+  type MonotonicRequestTracker,
+} from "../state/sessionChatState";
 import { formatAgentLabel } from "../state/sessionsUtils";
 import { theme } from "../theme";
 import type { PairedPeerRecord, PeerRuntimeSnapshot } from "../types/peer";
@@ -69,22 +74,55 @@ export function NewSessionModal({
   if (!flightRef.current) {
     flightRef.current = createSingleFlightLock();
   }
+  const metaTrackerRef = useRef<MonotonicRequestTracker | null>(null);
+  if (!metaTrackerRef.current) {
+    metaTrackerRef.current = createMonotonicRequestTracker();
+  }
+  const wasVisibleRef = useRef(false);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    if (!visible) return;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      metaTrackerRef.current?.invalidate();
+    };
+  }, []);
+
+  const onlineIdsKey = useMemo(
+    () => onlinePeers.map((p) => p.machine_id).sort().join(","),
+    [onlinePeers]
+  );
+
+  // Reset form strictly when transitioning from hidden -> visible, never on background snapshot jitter.
+  useEffect(() => {
+    const justOpened = visible && !wasVisibleRef.current;
+    wasVisibleRef.current = visible;
+    if (!justOpened) return;
     setErrorMsg(null);
     setPrompt("");
-    const preferred =
-      initialMachineId &&
-      onlinePeers.some((p) => p.machine_id === initialMachineId)
-        ? initialMachineId
-        : onlinePeers[0]?.machine_id ?? "";
-    setMachineId(preferred);
+    setProjectPath("");
+    const onlineIds = onlinePeers.map((p) => p.machine_id);
+    setMachineId(
+      selectFallbackOnlineMachine("", onlineIds, initialMachineId)
+    );
   }, [visible, initialMachineId, onlinePeers]);
 
+  // If the selected host drops offline while open, fall back cleanly without clearing the user's prompt.
   useEffect(() => {
-    if (!visible || !machineId) return;
-    let cancelled = false;
+    if (!visible) return;
+    const onlineIds = onlinePeers.map((p) => p.machine_id);
+    setMachineId((prev) =>
+      selectFallbackOnlineMachine(prev, onlineIds, initialMachineId)
+    );
+  }, [visible, onlineIdsKey, initialMachineId, onlinePeers]);
+
+  useEffect(() => {
+    if (!visible || !machineId) {
+      metaTrackerRef.current?.invalidate();
+      return;
+    }
+    const token = metaTrackerRef.current!.next(machineId);
     setLoadingMeta(true);
 
     (async () => {
@@ -96,7 +134,12 @@ export function NewSessionModal({
         ),
         connMgr.rpc<DirListResponse>(machineId, ActionListDirs, {}),
       ]);
-      if (cancelled) return;
+      if (
+        !mountedRef.current ||
+        !metaTrackerRef.current!.isCurrent(token, machineId)
+      ) {
+        return;
+      }
 
       const enabled =
         cfgRes.status === "fulfilled" &&
@@ -129,10 +172,6 @@ export function NewSessionModal({
       );
       setLoadingMeta(false);
     })();
-
-    return () => {
-      cancelled = true;
-    };
   }, [visible, machineId, connMgr]);
 
   const selectedMode = machineId ? snapshots[machineId]?.mode ?? "" : "";
@@ -158,7 +197,7 @@ export function NewSessionModal({
           text: prompt.trim(),
         })
       );
-      if (outcome.ran && outcome.value) {
+      if (mountedRef.current && outcome.ran && outcome.value) {
         const created: SessionSummary = {
           ...outcome.value,
           machine_id: outcome.value.machine_id || machineId,
@@ -167,11 +206,15 @@ export function NewSessionModal({
         onClose();
       }
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : "Failed to create session."
-      );
+      if (mountedRef.current) {
+        setErrorMsg(
+          err instanceof Error ? err.message : "Failed to create session."
+        );
+      }
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 

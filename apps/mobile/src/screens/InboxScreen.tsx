@@ -195,6 +195,7 @@ export function InboxScreen({
     item: Extract<InboxItem, { kind: "session_interaction" }>,
     answer: MobileInteractionAnswer
   ) => {
+    if (item.machineMode === "readonly") return;
     await connMgr.rpc(item.machineId, ActionRespondInteraction, {
       agent: item.session.agent_type,
       session_id: item.session.session_id,
@@ -208,8 +209,10 @@ export function InboxScreen({
 
   const handleResolveTaskAsk = async (
     machineId: string,
+    readonly: boolean,
     payload: ResolveTaskAskRequest
   ) => {
+    if (readonly) return;
     await connMgr.rpc(machineId, ActionResolveTaskAsk, payload);
     onRefresh();
   };
@@ -265,7 +268,7 @@ export function InboxScreen({
               ask={ask}
               readonly={readonly}
               onResolve={(payload) =>
-                handleResolveTaskAsk(item.machineId, payload)
+                handleResolveTaskAsk(item.machineId, readonly, payload)
               }
             />
           ) : ask.kind === AskKindRuntimeInteraction && ask.interaction ? (
@@ -275,6 +278,7 @@ export function InboxScreen({
               onRespond={(answer) =>
                 handleResolveTaskAsk(
                   item.machineId,
+                  readonly,
                   buildMobileRuntimeInteractionResolvePayload(
                     ask.id,
                     ask.interaction!.kind,
@@ -288,7 +292,7 @@ export function InboxScreen({
               ask={ask}
               readonly={readonly}
               onResolve={(payload) =>
-                handleResolveTaskAsk(item.machineId, payload)
+                handleResolveTaskAsk(item.machineId, readonly, payload)
               }
             />
           )}

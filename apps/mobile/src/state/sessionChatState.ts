@@ -298,6 +298,69 @@ export function markAbortRequested(state: SessionChatState): SessionChatState {
   };
 }
 
+export interface ScrollNearBottomMetrics {
+  contentOffsetY: number;
+  layoutHeight: number;
+  contentHeight: number;
+}
+
+/**
+ * Returns true when the chat viewport is within `thresholdPx` of the bottom
+ * (or when content fits entirely within the viewport), preventing auto-scroll
+ * from yanking the user back down while reading older history.
+ */
+export function isScrollNearBottom(
+  metrics: ScrollNearBottomMetrics,
+  thresholdPx: number = 48
+): boolean {
+  const distanceFromBottom =
+    metrics.contentHeight - (metrics.contentOffsetY + metrics.layoutHeight);
+  return distanceFromBottom <= thresholdPx;
+}
+
+export interface MonotonicRequestTracker {
+  next: (scopeKey?: string) => { seq: number; scopeKey: string };
+  isCurrent: (token: { seq: number; scopeKey: string }, activeScopeKey?: string) => boolean;
+  invalidate: () => void;
+}
+
+/**
+ * Guards async RPC responses against out-of-order arrival and cross-session
+ * contamination when the user switches sessions or hosts mid-flight.
+ */
+export function createMonotonicRequestTracker(): MonotonicRequestTracker {
+  let seq = 0;
+  return {
+    next: (scopeKey = "") => {
+      seq += 1;
+      return { seq, scopeKey };
+    },
+    isCurrent: (token, activeScopeKey = "") =>
+      token.seq === seq && token.scopeKey === activeScopeKey,
+    invalidate: () => {
+      seq += 1;
+    },
+  };
+}
+
+/**
+ * Keeps the user's selected host stable across background snapshot jitter and
+ * only falls back to another online host if the currently selected host goes offline.
+ */
+export function selectFallbackOnlineMachine(
+  currentMachineId: string,
+  onlineMachineIds: readonly string[],
+  preferredMachineId?: string | null
+): string {
+  if (currentMachineId && onlineMachineIds.includes(currentMachineId)) {
+    return currentMachineId;
+  }
+  if (preferredMachineId && onlineMachineIds.includes(preferredMachineId)) {
+    return preferredMachineId;
+  }
+  return onlineMachineIds[0] ?? "";
+}
+
 export function buildDisplayChatItems(state: SessionChatState): MobileChatDisplayItem[] {
   const items: MobileChatDisplayItem[] = [];
 

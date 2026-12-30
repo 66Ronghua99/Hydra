@@ -13,6 +13,10 @@ import { ActionListSessions, type SessionSummary } from "@hydra/protocol/p2p";
 import { NewSessionModal } from "../components/NewSessionModal";
 import type { PeerConnectionManager } from "../state/peerConnectionManager";
 import {
+  createMonotonicRequestTracker,
+  type MonotonicRequestTracker,
+} from "../state/sessionChatState";
+import {
   formatAgentLabel,
   formatShortRelativeTime,
   groupSessionsByHostProject,
@@ -53,6 +57,13 @@ export function SessionsScreen({
       peers.filter((p) => snapshots[p.machine_id]?.connectionState === "connected"),
     [peers, snapshots]
   );
+  const onlinePeersRef = useRef<PairedPeerRecord[]>(onlinePeers);
+  onlinePeersRef.current = onlinePeers;
+
+  const sessionsTrackerRef = useRef<MonotonicRequestTracker | null>(null);
+  if (!sessionsTrackerRef.current) {
+    sessionsTrackerRef.current = createMonotonicRequestTracker();
+  }
 
   const onlineKey = useMemo(
     () => onlinePeers.map((p) => p.machine_id).sort().join(","),
@@ -63,6 +74,7 @@ export function SessionsScreen({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      sessionsTrackerRef.current?.invalidate();
     };
   }, []);
 
@@ -77,11 +89,17 @@ export function SessionsScreen({
 
   const fetchAllSessions = useCallback(
     async (isManualRefresh = false) => {
+      const token = sessionsTrackerRef.current!.next();
+      const targetPeers = onlinePeersRef.current;
+
       if (isManualRefresh) {
         setRefreshing(true);
       }
-      if (onlinePeers.length === 0) {
-        if (mountedRef.current) {
+      if (targetPeers.length === 0) {
+        if (
+          mountedRef.current &&
+          sessionsTrackerRef.current!.isCurrent(token)
+        ) {
           setSessions([]);
           setLoading(false);
           setRefreshing(false);
@@ -90,7 +108,7 @@ export function SessionsScreen({
       }
 
       const settled = await Promise.allSettled(
-        onlinePeers.map(async (peer) => {
+        targetPeers.map(async (peer) => {
           const resp = await connMgr.rpc<ListSessionsSummaryResponse>(
             peer.machine_id,
             ActionListSessions,
@@ -103,7 +121,12 @@ export function SessionsScreen({
         })
       );
 
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        !sessionsTrackerRef.current!.isCurrent(token)
+      ) {
+        return;
+      }
       const merged: SessionSummary[] = [];
       for (const r of settled) {
         if (r.status === "fulfilled") {
@@ -114,7 +137,7 @@ export function SessionsScreen({
       setLoading(false);
       setRefreshing(false);
     },
-    [onlinePeers, connMgr]
+    [connMgr]
   );
 
   useEffect(() => {
