@@ -1,0 +1,96 @@
+name: Mobile Android CI
+
+on:
+  pull_request:
+    paths:
+      - "apps/mobile/**"
+      - "packages/protocol-ts/**"
+      - "pnpm-workspace.yaml"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/mobile-android.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/mobile/**"
+      - "packages/protocol-ts/**"
+      - "pnpm-workspace.yaml"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/mobile-android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android-verify-and-apk:
+    name: Mobile TS, Kotlin TLS Pinning & Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node & pnpm workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          setup-go: "false"
+          setup-node: "true"
+          install-deps: "true"
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Run protocol-ts and mobile TypeScript checks & unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: |
+          set -euo pipefail
+          pnpm --dir packages/protocol-ts test
+          pnpm --dir apps/mobile typecheck
+          pnpm --dir apps/mobile test
+
+      - name: Generate native Android project via Expo prebuild
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          CI: "1"
+        run: |
+          set -euo pipefail
+          pnpm --dir apps/mobile run prebuild:android
+
+      - name: Run Kotlin Ed25519 TLS-1.3 SPKI Pinning unit tests
+        working-directory: apps/mobile/android
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :hydra-peer-transport:testDebugUnitTest --no-daemon
+
+      - name: Build Android Debug APK
+        working-directory: apps/mobile/android
+        run: |
+          set -euo pipefail
+          ./gradlew assembleDebug --no-daemon
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          if [[ ! -s "${APK_PATH}" ]]; then
+            echo "ERROR: expected debug APK at ${APK_PATH}" >&2
+            exit 1
+          fi
+          ls -lh "${APK_PATH}"
+
+      - name: Upload Android Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hydra-mobile-android-debug-apk
+          path: apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
