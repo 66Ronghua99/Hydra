@@ -694,4 +694,83 @@ describe("WorkbenchPaneTabBar rich tab hover tooltip builder & card", () => {
     expect(html).toContain("Drag to reorder or move between panes");
     expect(html).not.toMatch(/\b(?:bg|text|border)-(?:slate|gray|zinc|neutral|stone)-\d{2,3}\b/);
   });
+
+  it("renders always-visible machine names directly on per-machine Inbox, Coworkers, and Tasks tabs (without hover) and in All Tabs menu & tooltip", () => {
+    const perMachineTabs: WorkbenchTab[] = [
+      { id: "inbox:m-online", kind: "inbox", machineId: "m-online", machineName: "Fallback-A", title: "Inbox" },
+      { id: "coworkers:m-online", kind: "coworkers", machineId: "m-online", machineName: "Fallback-A", title: "Coworkers" },
+      { id: "coworkers:m-ro", kind: "coworkers", machineId: "m-ro", machineName: "Fallback-B", title: "Coworkers" },
+      { id: "tasks:m-offline", kind: "tasks", machineId: "m-offline", machineName: "Offline-Fallback", title: "Workflow" },
+    ];
+    const pane: WorkbenchPaneState = {
+      id: "primary",
+      tabs: perMachineTabs,
+      activeTabId: "coworkers:m-online",
+    };
+
+    const tabBarHtml = renderToStaticMarkup(
+      React.createElement(WorkbenchPaneTabBar, {
+        pane,
+        currentTab: perMachineTabs[1]!,
+        sessions: [],
+        machines,
+        isSplit: false,
+        isFocused: true,
+        isRightmostPane: true,
+        rightSidebarOpen: false,
+        dragTab: null,
+        dropIndicator: null,
+        isTabDragEvent: () => false,
+        renderTabIcon: () => null,
+        onStartTabDrag: vi.fn(),
+        onUpdateDropIndicator: vi.fn(),
+        onDropTab: vi.fn(),
+        onEndTabDrag: vi.fn(),
+        onSelectTab: vi.fn(),
+        onCloseTab: vi.fn(),
+        onSplitRight: vi.fn(),
+        onMoveTabToOtherPane: vi.fn(),
+        onToggleRightSidebar: vi.fn(),
+      })
+    );
+
+    // Live machine names appear directly on the rendered tabs (no hover required)
+    expect((tabBarHtml.match(/data-testid="tab-machine-name"/g) ?? []).length).toBe(4);
+    expect(tabBarHtml).toContain("mac-studio");
+    expect(tabBarHtml).toContain("prod-bastion");
+    expect(tabBarHtml).toContain("gpu-worker");
+    // Falls back to tab.machineName when machine is not yet in live list
+    const fallbackMenuHtml = renderToStaticMarkup(
+      React.createElement(WorkbenchAllTabsMenu, {
+        paneId: "primary",
+        tabs: [
+          {
+            id: "coworkers:m-pending",
+            kind: "coworkers",
+            machineId: "m-pending",
+            machineName: "Cached-Host",
+            title: "Coworkers",
+          },
+        ],
+        activeTabId: "coworkers:m-pending",
+        sessions: [],
+        machines,
+        renderTabIcon: () => null,
+        onSelectTab: vi.fn(),
+        onCloseTab: vi.fn(),
+      })
+    );
+    expect(fallbackMenuHtml).toContain('data-testid="tab-menu-machine-name"');
+    expect(fallbackMenuHtml).toContain("Cached-Host");
+
+    // Tooltip metadata for per-machine section tab includes live machine name & status
+    const scopedTooltip = buildWorkbenchTabTooltipData(perMachineTabs[2]!, [], machines, "en");
+    expect(scopedTooltip).toMatchObject({
+      kind: "coworkers",
+      title: "Coworkers",
+      machineName: "prod-bastion",
+      machineStatus: "readonly",
+      machineStatusLabel: "Read-Only",
+    });
+  });
 });

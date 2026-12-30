@@ -538,7 +538,7 @@ export function useAppOrchestration(isDesktop: boolean) {
       taskNotifications.dismissApprovalToast(toast.id);
       if (isDesktopRef.current) {
         selectMachine(toast.machineId);
-        useUiModalStore.getState().bumpExternalOpenTasksSeq();
+        useUiModalStore.getState().bumpExternalOpenTasksSeq(toast.machineId);
       } else {
         openTasksForMachine(toast.machineId);
       }

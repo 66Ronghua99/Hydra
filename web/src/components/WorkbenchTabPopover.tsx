@@ -1,10 +1,11 @@
 import React from "react";
 import { Check, Server, X } from "lucide-react";
-import type { SessionSummary } from "@hydra/protocol";
+import type { MachineInfo, SessionSummary } from "@hydra/protocol";
 import type { PaneId, WorkbenchTab } from "../workbench/types.js";
 import { translate, useTranslation, type Locale } from "../i18n/index.js";
 import {
   resolvePaneLabel,
+  resolveSectionTabMachineBadge,
   resolveTabDisplayTitle,
   type WorkbenchTabTooltipData,
 } from "./workbenchTabBarHelpers.js";
@@ -14,6 +15,7 @@ export interface WorkbenchAllTabsMenuProps {
   tabs: WorkbenchTab[];
   activeTabId: string | null;
   sessions: SessionSummary[];
+  machines?: MachineInfo[];
   renderTabIcon: (tab: WorkbenchTab) => React.ReactNode;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
@@ -25,6 +27,7 @@ export function WorkbenchAllTabsMenu({
   tabs,
   activeTabId,
   sessions,
+  machines = [],
   renderTabIcon,
   onSelectTab,
   onCloseTab,
@@ -46,6 +49,8 @@ export function WorkbenchAllTabsMenu({
         {tabs.map((tab) => {
           const isActive = tab.id === activeTabId;
           const displayTitle = resolveTabDisplayTitle(tab, sessions, locale);
+          const machineBadge = resolveSectionTabMachineBadge(tab, machines);
+          const fullTitle = machineBadge ? `${displayTitle} · ${machineBadge}` : displayTitle;
           return (
             <div
               key={tab.id}
@@ -58,19 +63,28 @@ export function WorkbenchAllTabsMenu({
                 role="menuitem"
                 aria-current={isActive ? "true" : undefined}
                 onClick={() => onSelectTab(tab.id)}
-                title={displayTitle}
+                title={fullTitle}
                 className="flex-1 min-w-0 flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs focus:outline-none focus:ring-1 focus:ring-accent-line"
               >
                 {renderTabIcon(tab)}
-                <span className="truncate flex-1 font-medium">{displayTitle}</span>
+                <span className="truncate font-medium">{displayTitle}</span>
+                {machineBadge && (
+                  <span
+                    data-testid="tab-menu-machine-name"
+                    className="truncate rounded border border-line bg-surface-subtle px-1.5 py-0.25 text-[10px] font-medium text-fg-secondary max-w-[100px] shrink-0"
+                  >
+                    {machineBadge}
+                  </span>
+                )}
+                <span className="flex-1" />
                 {isActive && (
                   <Check className="h-3.5 w-3.5 text-accent-text shrink-0" aria-hidden="true" />
                 )}
               </button>
               <button
                 type="button"
-                aria-label={t("workbench.closeTab", { title: displayTitle })}
-                title={t("workbench.closeTab", { title: displayTitle })}
+                aria-label={t("workbench.closeTab", { title: fullTitle })}
+                title={t("workbench.closeTab", { title: fullTitle })}
                 onClick={(ev) => {
                   ev.stopPropagation();
                   onCloseTab(tab.id);

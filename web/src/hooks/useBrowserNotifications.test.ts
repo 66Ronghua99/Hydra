@@ -368,6 +368,32 @@ describe("navigateBrowserNotificationTarget & pendingWorkroomTarget lifecycle", 
     expect(ctxMobile.setSection).toHaveBeenCalledWith("coworkers");
   });
 
+  it("passes target machineId when routing desktop coworkers and tasks notifications so per-machine tabs stay isolated", () => {
+    const ctxDesktop = makeNavCtx({
+      isDesktop: true,
+      hasMachine: vi.fn((id: string) => id === "m1" || id === "m2"),
+    });
+    expect(
+      navigateBrowserNotificationTarget(
+        { kind: "coworkers", machineId: "m2", roomId: "rm-42" },
+        { title: "Node B Room" },
+        ctxDesktop
+      )
+    ).toBe(true);
+    expect(ctxDesktop.selectMachine).toHaveBeenCalledWith("m2");
+    expect(ctxDesktop.bumpExternalOpenCoworkersSeq).toHaveBeenCalledWith("m2");
+
+    expect(
+      navigateBrowserNotificationTarget(
+        { kind: "tasks", machineId: "m1" },
+        { title: "Node A Task" },
+        ctxDesktop
+      )
+    ).toBe(true);
+    expect(ctxDesktop.selectMachine).toHaveBeenCalledWith("m1");
+    expect(ctxDesktop.bumpExternalOpenTasksSeq).toHaveBeenCalledWith("m1");
+  });
+
   it("prunes and clears pendingWorkroomTarget on machine prune, revoke, and machine switch", () => {
     const store = useUiModalStore.getState();
     store.resetModals();

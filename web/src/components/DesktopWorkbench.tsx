@@ -44,7 +44,9 @@ import {
   computeWorkbenchFocusContextKey,
   focusWorkbenchPane,
   getActiveTab,
+  resolveCoworkersContextForWorkbench,
   resolveRightFileTreeState,
+  type SectionTabMachineOptions,
 } from "../workbench/workbenchState.js";
 
 export type { DesktopWorkbenchTourHandle };
@@ -169,7 +171,11 @@ export function DesktopWorkbench({
   const storeBannerErr = useUiModalStore((s) => s.bannerErr);
   const storeCreatedSession = useUiModalStore((s) => s.createdSessionForDesktop);
   const storeExternalOpenTasksSeq = useUiModalStore((s) => s.externalOpenTasksSeq);
+  const storeExternalOpenTasksMachineId = useUiModalStore((s) => s.externalOpenTasksMachineId);
   const storeExternalOpenCoworkersSeq = useUiModalStore((s) => s.externalOpenCoworkersSeq);
+  const storeExternalOpenCoworkersMachineId = useUiModalStore(
+    (s) => s.externalOpenCoworkersMachineId
+  );
 
   const machines = machinesProp ?? storeMachines;
   const unlocked = unlockedProp ?? storeUnlocked;
@@ -193,11 +199,27 @@ export function DesktopWorkbench({
     workroomsSyncGenByMachineProp ?? storeWorkroomsSyncGenByMachine;
 
   const [manualProjectCtx, setManualProjectCtx] = useState<ActiveProjectContext | null>(null);
-  const [coworkersCtx, setCoworkersCtx] = useState<CoworkersContextSnapshot | null>(null);
+  const [coworkersCtxByTabId, setCoworkersCtxByTabId] = useState<
+    Record<string, CoworkersContextSnapshot>
+  >({});
   const [selectedMountByRoomId, setSelectedMountByRoomId] = useState<Record<string, string>>({});
   const [projectFilters, setProjectFilters] = useState<
     Record<string, { agentFilter: string; showAutomated: boolean }>
   >({});
+
+  const activeMachine = useMemo(() => {
+    if (machines.length === 0) return null;
+    if (selectedMachineId) {
+      const found = machines.find((m) => m.machine_id === selectedMachineId);
+      if (found) return found;
+    }
+    return machines.find((m) => m.online) ?? machines[0];
+  }, [machines, selectedMachineId]);
+  const activeMachineId = activeMachine?.machine_id ?? null;
+  const tourMachineRef = useRef<SectionTabMachineOptions | null>(null);
+  tourMachineRef.current = activeMachine
+    ? { machineId: activeMachine.machine_id, machineName: activeMachine.name }
+    : null;
 
   const rightFileTreeResolvedRef = useRef<ResolvedRightFileTreeContext>({
     project: null,
@@ -210,18 +232,23 @@ export function DesktopWorkbench({
 
   const tabs = useDesktopWorkbenchTabs({
     machines,
+    activeMachine,
     sessions,
     reboundEvent,
     externalOpenSession,
     onConsumeExternalOpenSession,
     externalOpenTasksSeq,
+    externalOpenTasksMachineId:
+      externalOpenTasksSeqProp !== undefined ? null : storeExternalOpenTasksMachineId,
     externalOpenCoworkersSeq,
+    externalOpenCoworkersMachineId:
+      externalOpenCoworkersSeqProp !== undefined ? null : storeExternalOpenCoworkersMachineId,
     workroomsByMachine,
     rightFileTreeResolvedRef,
   });
   const { wb, setWb, wbRef } = tabs;
 
-  useDesktopWorkbenchTour(tourHandleRef, wbRef, setWb);
+  useDesktopWorkbenchTour(tourHandleRef, wbRef, setWb, tourMachineRef);
 
   const {
     centerAreaRef,
@@ -239,16 +266,6 @@ export function DesktopWorkbench({
     handleSashDoubleClick,
   } = useDesktopWorkbenchInteractions(setWb);
 
-  const activeMachine = useMemo(() => {
-    if (machines.length === 0) return null;
-    if (selectedMachineId) {
-      const found = machines.find((m) => m.machine_id === selectedMachineId);
-      if (found) return found;
-    }
-    return machines.find((m) => m.online) ?? machines[0];
-  }, [machines, selectedMachineId]);
-  const activeMachineId = activeMachine?.machine_id ?? null;
-
   const machineSessions = useMemo(
     () => (activeMachineId ? sessions.filter((s) => s.machine_id === activeMachineId) : []),
     [sessions, activeMachineId]
@@ -256,10 +273,60 @@ export function DesktopWorkbench({
   const pinnedSessions = useMemo(() => filterPinnedSessions(machineSessions), [machineSessions]);
   const unreadByMachine = useMemo(() => countUnreadByMachine(sessions), [sessions]);
 
+  // Prune stale coworkers workspace snapshots for closed tabs or removed machines.
   useEffect(() => {
-    setManualProjectCtx(null);
-    setCoworkersCtx((prev) => (prev && prev.machineId !== activeMachineId ? null : prev));
-  }, [activeMachineId]);
+    const validTabIds = new Set<string>();
+    for (const pane of wb.panes) {
+      for (const tab of pane.tabs) {
+        if (tab.kind === "coworkers") validTabIds.add(tab.id);
+      }
+    }
+    const validMachineIds = new Set(machines.map((m) => m.machine_id));
+    setCoworkersCtxByTabId((prev) => {
+      let changed = false;
+      const next: Record<string, CoworkersContextSnapshot> = {};
+      for (const [tabId, snap] of Object.entries(prev)) {
+        if (validTabIds.has(tabId) && validMachineIds.has(snap.machineId)) {
+          next[tabId] = snap;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [wb.panes, machines]);
+
+  const handleTabActiveWorkspaceChange = useCallback(
+    (tabId: string, ctx: CoworkersContextSnapshot | null) => {
+      setCoworkersCtxByTabId((prev) => {
+        if (!ctx) {
+          if (!(tabId in prev)) return prev;
+          const next = { ...prev };
+          delete next[tabId];
+          return next;
+        }
+        const existing = prev[tabId];
+        if (
+          existing &&
+          existing.machineId === ctx.machineId &&
+          existing.subView === ctx.subView &&
+          existing.roomId === ctx.roomId &&
+          existing.roomTitle === ctx.roomTitle &&
+          existing.primaryMountId === ctx.primaryMountId &&
+          existing.mounts === ctx.mounts
+        ) {
+          return prev;
+        }
+        return { ...prev, [tabId]: ctx };
+      });
+    },
+    []
+  );
+
+  const coworkersCtx = useMemo(
+    () => resolveCoworkersContextForWorkbench(wb, coworkersCtxByTabId),
+    [wb, coworkersCtxByTabId]
+  );
 
   const isTasksTabVisible = useMemo(
     () =>
@@ -277,16 +344,14 @@ export function DesktopWorkbench({
 
   useEffect(() => () => onTasksVisibleChange?.(false), [onTasksVisibleChange]);
 
-  const handleActiveTasksNeedsYouCountChange = useCallback(
-    (count: number) => {
-      if (activeMachineId) onTasksNeedsYouCountChange(activeMachineId, count);
-    },
-    [activeMachineId, onTasksNeedsYouCountChange]
-  );
+  const activeTab = useMemo(() => getActiveTab(wb), [wb]);
+  const focusedTabMachineId =
+    (activeTab && "machineId" in activeTab && activeTab.machineId) || activeMachineId;
 
   const availableProjects = useMemo<ActiveProjectContext[]>(() => {
-    if (!activeMachineId) return [];
-    const groups = groupProjectsForMachine(machineSessions, activeMachineId, 1);
+    if (!focusedTabMachineId) return [];
+    const scopedSessions = sessions.filter((s) => s.machine_id === focusedTabMachineId);
+    const groups = groupProjectsForMachine(scopedSessions, focusedTabMachineId, 1);
     const { active } = splitProjectsByActivity(groups);
     const source = active.length > 0 ? active : groups;
     return source.map((g) => ({
@@ -295,7 +360,7 @@ export function DesktopWorkbench({
       projectName: g.projectName,
       projectPath: g.projectPath,
     }));
-  }, [machineSessions, activeMachineId]);
+  }, [sessions, focusedTabMachineId]);
 
   const rightFileTreeResolved = useMemo(() => {
     const resolved = resolveRightFileTreeState({
@@ -323,8 +388,8 @@ export function DesktopWorkbench({
   const rightFileTreeProject = rightFileTreeResolved.project;
 
   const focusContextKey = useMemo(
-    () => computeWorkbenchFocusContextKey(wb, activeMachineId, coworkersCtx),
-    [wb, activeMachineId, coworkersCtx]
+    () => computeWorkbenchFocusContextKey(wb, focusedTabMachineId, coworkersCtx),
+    [wb, focusedTabMachineId, coworkersCtx]
   );
   const prevFocusContextKeyRef = useRef(focusContextKey);
   useEffect(() => {
@@ -334,7 +399,6 @@ export function DesktopWorkbench({
     }
   }, [focusContextKey]);
 
-  const activeTab = useMemo(() => getActiveTab(wb), [wb]);
   const activeSessionKey =
     activeTab?.kind === "session"
       ? `${activeTab.machineId}:${activeTab.agentType}:${activeTab.sessionId}`
@@ -449,6 +513,10 @@ export function DesktopWorkbench({
     wb.rightSidebarOpen && rightFileTreeResolved.source === "workroom"
       ? (rightFileTreeResolved.activeWorkroom?.selectedMountId ?? null)
       : null;
+  const activeCoworkersMachineId =
+    wb.rightSidebarOpen && rightFileTreeResolved.source === "workroom"
+      ? (rightFileTreeResolved.activeWorkroom?.machineId ?? null)
+      : null;
 
   const renderTabIcon = useCallback(
     (tab: WorkbenchTab) => renderWorkbenchTabIcon(tab, sessions),
@@ -490,12 +558,17 @@ export function DesktopWorkbench({
           sessions={machineSessions}
           actionableCount={actionableCount}
           section={
-            activeTab?.kind === "inbox"
-              ? "inbox"
-              : activeTab?.kind === "tasks"
-              ? "tasks"
-              : activeTab?.kind === "coworkers"
-              ? "coworkers"
+            activeTab &&
+            (!("machineId" in activeTab) ||
+              !activeTab.machineId ||
+              activeTab.machineId === activeMachineId)
+              ? activeTab.kind === "inbox"
+                ? "inbox"
+                : activeTab.kind === "tasks"
+                  ? "tasks"
+                  : activeTab.kind === "coworkers"
+                    ? "coworkers"
+                    : "workspace"
               : "workspace"
           }
           selectedMachineId={activeMachineId}
@@ -632,12 +705,13 @@ export function DesktopWorkbench({
                       activeMachineId={activeMachineId}
                       activeSessionKey={activeSessionKey}
                       activeCoworkersMountId={activeCoworkersMountId}
+                      activeCoworkersMachineId={activeCoworkersMachineId}
                       projectFilters={projectFilters}
                       pendingChatFile={tabs.pendingChatFile}
                       skillsNeedsUpdate={skillsNeedsUpdate}
                       syncGeneration={syncGeneration}
-                      sharedWorkrooms={activeMachineId ? workroomsByMachine?.[activeMachineId] : undefined}
-                      sharedWorkroomsSyncGeneration={activeMachineId ? workroomsSyncGenByMachine?.[activeMachineId] : undefined}
+                      workroomsByMachine={workroomsByMachine}
+                      workroomsSyncGenByMachine={workroomsSyncGenByMachine}
                       fetchWorkroomsShared={fetchWorkroomsShared}
                       onOpenSession={tabs.openSession}
                       onCloseTab={tabs.handleCloseTab}
@@ -649,10 +723,10 @@ export function DesktopWorkbench({
                       onSessionRenamed={tabs.handleSessionRenamed}
                       onOpenNewSession={onOpenNewSession}
                       onOpenSettings={onOpenSettings}
-                      onTasksNeedsYouCountChange={handleActiveTasksNeedsYouCountChange}
+                      onTasksNeedsYouCountChange={onTasksNeedsYouCountChange}
                       onCoworkersNeedsBossCountChange={onCoworkersNeedsBossCountChange}
                       onBrowseWorkspace={handleBrowseWorkspace}
-                      onActiveWorkspaceChange={setCoworkersCtx}
+                      onActiveWorkspaceChange={handleTabActiveWorkspaceChange}
                       onOpenFileInWorkbench={tabs.openFileInWorkbench}
                       onOpenDiffInWorkbench={tabs.openDiffInWorkbench}
                       onFileTabDirtyChange={tabs.handleFileTabDirtyChange}

@@ -36,7 +36,9 @@ export interface UiModalState {
   guideDismissedInSession: boolean;
   pendingTourHandoff: boolean;
   externalOpenTasksSeq: number;
+  externalOpenTasksMachineId: string | null;
   externalOpenCoworkersSeq: number;
+  externalOpenCoworkersMachineId: string | null;
   pendingWorkroomTarget: PendingWorkroomTarget | null;
 
   setSettingsModal: (section: SettingsSection | null, explicit?: boolean) => void;
@@ -49,8 +51,8 @@ export interface UiModalState {
   setGuideOpen: (open: boolean) => void;
   setGuideDismissedInSession: (dismissed: boolean) => void;
   setPendingTourHandoff: (pending: boolean) => void;
-  bumpExternalOpenTasksSeq: () => void;
-  bumpExternalOpenCoworkersSeq: () => void;
+  bumpExternalOpenTasksSeq: (machineId?: string) => void;
+  bumpExternalOpenCoworkersSeq: (machineId?: string) => void;
   requestOpenWorkroom: (machineId: string, roomId: string) => void;
   consumePendingWorkroomTarget: (seq: number) => void;
   prunePendingWorkroomTarget: (validIds: ReadonlySet<string>) => void;
@@ -72,7 +74,9 @@ export const useUiModalStore = create<UiModalState>((set) => ({
   guideDismissedInSession: false,
   pendingTourHandoff: capturePendingTourHandoffFromLocation(),
   externalOpenTasksSeq: 0,
+  externalOpenTasksMachineId: null,
   externalOpenCoworkersSeq: 0,
+  externalOpenCoworkersMachineId: null,
   pendingWorkroomTarget: null,
 
   setSettingsModal: (settingsModalSection, explicit = false) =>
@@ -91,11 +95,17 @@ export const useUiModalStore = create<UiModalState>((set) => ({
   setGuideDismissedInSession: (guideDismissedInSession) => set({ guideDismissedInSession }),
   setPendingTourHandoff: (pendingTourHandoff) => set({ pendingTourHandoff }),
 
-  bumpExternalOpenTasksSeq: () =>
-    set((state) => ({ externalOpenTasksSeq: state.externalOpenTasksSeq + 1 })),
+  bumpExternalOpenTasksSeq: (machineId?: string) =>
+    set((state) => ({
+      externalOpenTasksSeq: state.externalOpenTasksSeq + 1,
+      externalOpenTasksMachineId: machineId?.trim() || null,
+    })),
 
-  bumpExternalOpenCoworkersSeq: () =>
-    set((state) => ({ externalOpenCoworkersSeq: state.externalOpenCoworkersSeq + 1 })),
+  bumpExternalOpenCoworkersSeq: (machineId?: string) =>
+    set((state) => ({
+      externalOpenCoworkersSeq: state.externalOpenCoworkersSeq + 1,
+      externalOpenCoworkersMachineId: machineId?.trim() || null,
+    })),
 
   requestOpenWorkroom: (machineId, roomId) =>
     set((state) => ({
@@ -143,6 +153,8 @@ export const useUiModalStore = create<UiModalState>((set) => ({
       pairThisDeviceModalOpen: false,
       newSessionDefaults: null,
       createdSessionForDesktop: null,
+      externalOpenTasksMachineId: null,
+      externalOpenCoworkersMachineId: null,
       pendingWorkroomTarget: null,
       guideOpen: false,
       bannerErr: "",

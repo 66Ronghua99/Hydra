@@ -211,6 +211,27 @@ export function attachPopoverDismissListeners(
   };
 }
 
+export function resolveTabMachineName(
+  tab: WorkbenchTab,
+  machines: ReadonlyArray<MachineInfo> = []
+): string | undefined {
+  if (!("machineId" in tab) || !tab.machineId) return undefined;
+  const machine = machines.find((m) => m.machine_id === tab.machineId);
+  if (machine?.name?.trim()) return machine.name.trim();
+  if ("machineName" in tab && tab.machineName?.trim()) return tab.machineName.trim();
+  return tab.machineId;
+}
+
+export function resolveSectionTabMachineBadge(
+  tab: WorkbenchTab,
+  machines: ReadonlyArray<MachineInfo> = []
+): string | undefined {
+  if (tab.kind !== "inbox" && tab.kind !== "tasks" && tab.kind !== "coworkers") {
+    return undefined;
+  }
+  return resolveTabMachineName(tab, machines);
+}
+
 export function resolveTabDisplayTitle(
   tab: WorkbenchTab,
   sessions: SessionSummary[],
@@ -250,43 +271,23 @@ export interface WorkbenchTabTooltipData {
   dragHint: string;
 }
 
-export function buildWorkbenchTabTooltipData(
-  tab: WorkbenchTab,
-  sessions: ReadonlyArray<SessionSummary>,
-  machines: ReadonlyArray<MachineInfo> = [],
-  locale: Locale = "en"
-): WorkbenchTabTooltipData {
-  const title = resolveTabDisplayTitle(tab, sessions as SessionSummary[], locale);
-  const dragHint = translate(locale, "workbench.tooltip.dragHint");
-
-  if (tab.kind === "inbox") {
-    return {
-      kind: tab.kind,
-      title,
-      subtitle: translate(locale, "workbench.tooltip.inboxDesc"),
-      dragHint,
-    };
-  }
-  if (tab.kind === "tasks") {
-    return {
-      kind: tab.kind,
-      title,
-      subtitle: translate(locale, "workbench.tooltip.tasksDesc"),
-      dragHint,
-    };
-  }
-  if (tab.kind === "coworkers") {
-    return {
-      kind: tab.kind,
-      title,
-      subtitle: translate(locale, "workbench.tooltip.coworkersDesc"),
-      dragHint,
-    };
-  }
-
-  const machine = machines.find((m) => m.machine_id === tab.machineId);
+function buildMachineTooltipMeta(
+  machineId: string,
+  fallbackName: string | undefined,
+  machines: ReadonlyArray<MachineInfo>,
+  locale: Locale
+): {
+  machineName: string;
+  machineOs?: string;
+  machineStatus: MachineTooltipStatus;
+  machineStatusLabel: string;
+} {
+  const machine = machines.find((m) => m.machine_id === machineId);
   const machineName =
-    machine?.name || tab.machineId || translate(locale, "workbench.tooltip.unknownMachine");
+    machine?.name?.trim() ||
+    fallbackName?.trim() ||
+    machineId ||
+    translate(locale, "workbench.tooltip.unknownMachine");
   let machineStatus: MachineTooltipStatus = "offline";
   let machineStatusLabel = translate(locale, "workbench.tooltip.statusOffline");
   if (machine?.online) {
@@ -298,13 +299,43 @@ export function buildWorkbenchTabTooltipData(
       machineStatusLabel = translate(locale, "workbench.tooltip.statusOnline");
     }
   }
-
-  const baseMachine = {
+  return {
     machineName,
     machineOs: machine?.os || undefined,
     machineStatus,
     machineStatusLabel,
   };
+}
+
+export function buildWorkbenchTabTooltipData(
+  tab: WorkbenchTab,
+  sessions: ReadonlyArray<SessionSummary>,
+  machines: ReadonlyArray<MachineInfo> = [],
+  locale: Locale = "en"
+): WorkbenchTabTooltipData {
+  const title = resolveTabDisplayTitle(tab, sessions as SessionSummary[], locale);
+  const dragHint = translate(locale, "workbench.tooltip.dragHint");
+
+  if (tab.kind === "inbox" || tab.kind === "tasks" || tab.kind === "coworkers") {
+    const subtitleKey: MessageKey =
+      tab.kind === "inbox"
+        ? "workbench.tooltip.inboxDesc"
+        : tab.kind === "tasks"
+          ? "workbench.tooltip.tasksDesc"
+          : "workbench.tooltip.coworkersDesc";
+    const machineMeta = tab.machineId
+      ? buildMachineTooltipMeta(tab.machineId, tab.machineName, machines, locale)
+      : {};
+    return {
+      kind: tab.kind,
+      title,
+      subtitle: translate(locale, subtitleKey),
+      ...machineMeta,
+      dragHint,
+    };
+  }
+
+  const baseMachine = buildMachineTooltipMeta(tab.machineId, undefined, machines, locale);
 
   if (tab.kind === "session") {
     return {

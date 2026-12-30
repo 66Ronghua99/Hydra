@@ -26,6 +26,7 @@ export interface DesktopWorkbenchPaneBodyProps
   setWb: React.Dispatch<React.SetStateAction<WorkbenchState>>;
   activeSessionKey: string | null;
   activeCoworkersMountId: string | null;
+  activeCoworkersMachineId: string | null;
   paneDropSplitLabel: string;
 }
 
@@ -42,6 +43,7 @@ export function DesktopWorkbenchPaneBody({
   setWb,
   activeSessionKey,
   activeCoworkersMountId,
+  activeCoworkersMachineId,
   pendingChatFile,
   paneDropSplitLabel,
   ...contentProps
@@ -103,7 +105,12 @@ export function DesktopWorkbenchPaneBody({
                   paneTab.kind === "inbox" || paneTab.kind === "project" ? activeSessionKey : null
                 }
                 activeWorkspaceMountId={
-                  paneTab.kind === "coworkers" ? activeCoworkersMountId : null
+                  paneTab.kind === "coworkers" &&
+                  (!paneTab.machineId ||
+                    !activeCoworkersMachineId ||
+                    paneTab.machineId === activeCoworkersMachineId)
+                    ? activeCoworkersMountId
+                    : null
                 }
                 pendingChatFile={
                   tabSessionKey && pendingChatFile?.sessionKey === tabSessionKey
