@@ -40,6 +40,8 @@ pub const BACKOFF_SCHEDULE_SECS: &[u64] = &[1, 2, 5, 10, 10];
 pub enum ManagedRole {
     Hub,
     Agent,
+    DesktopGateway,
+    DesktopAgent,
 }
 
 impl ManagedRole {
@@ -47,15 +49,17 @@ impl ManagedRole {
         match self {
             ManagedRole::Hub => "hub",
             ManagedRole::Agent => "agent",
+            ManagedRole::DesktopGateway => "desktop_gateway",
+            ManagedRole::DesktopAgent => "desktop_agent",
         }
     }
 
     pub fn sidecar_filename(&self, is_windows: bool) -> &'static str {
         match (self, is_windows) {
-            (ManagedRole::Hub, true) => "hydra-hub.exe",
-            (ManagedRole::Hub, false) => "hydra-hub",
-            (ManagedRole::Agent, true) => "hydra-agent-server.exe",
-            (ManagedRole::Agent, false) => "hydra-agent-server",
+            (ManagedRole::Hub | ManagedRole::DesktopGateway, true) => "hydra-hub.exe",
+            (ManagedRole::Hub | ManagedRole::DesktopGateway, false) => "hydra-hub",
+            (ManagedRole::Agent | ManagedRole::DesktopAgent, true) => "hydra-agent-server.exe",
+            (ManagedRole::Agent | ManagedRole::DesktopAgent, false) => "hydra-agent-server",
         }
     }
 
@@ -63,7 +67,16 @@ impl ManagedRole {
         match self {
             ManagedRole::Hub => "hub.log",
             ManagedRole::Agent => "agent-server.log",
+            ManagedRole::DesktopGateway => "desktop-gateway.log",
+            ManagedRole::DesktopAgent => "desktop-agent.log",
         }
+    }
+
+    /// `DesktopGateway` generates a fresh in-memory session secret and one-time launch token
+    /// on each start, so silently auto-restarting it would leave the active WebView stuck on
+    /// 401 and leak an unconsumed `launch.token`. Only long-lived services auto-restart.
+    pub fn auto_restart(&self) -> bool {
+        !matches!(self, ManagedRole::DesktopGateway)
     }
 }
 
@@ -405,6 +418,7 @@ struct SpawnSpec {
     args: Vec<String>,
     log_path: PathBuf,
     work_dir: PathBuf,
+    cleanup_path: Option<PathBuf>,
 }
 
 struct ManagedSlot {
@@ -415,6 +429,7 @@ struct ManagedSlot {
     last_error: String,
     generation: u64,
     desired_running: bool,
+    auto_restart: bool,
     spec: Option<SpawnSpec>,
     child: Option<Child>,
     backoff: BackoffTracker,
@@ -430,6 +445,7 @@ impl ManagedSlot {
             last_error: String::new(),
             generation: 0,
             desired_running: false,
+            auto_restart: role.auto_restart(),
             spec: None,
             child: None,
             backoff: BackoffTracker::default(),
@@ -486,6 +502,8 @@ impl ManagedSlot {
 struct ProcessManagerInner {
     hub: ManagedSlot,
     agent: ManagedSlot,
+    desktop_gateway: ManagedSlot,
+    desktop_agent: ManagedSlot,
     shutting_down: bool,
     #[cfg(windows)]
     job: Option<crate::win_api::WinJobObject>,
@@ -496,6 +514,8 @@ impl ProcessManagerInner {
         match role {
             ManagedRole::Hub => &mut self.hub,
             ManagedRole::Agent => &mut self.agent,
+            ManagedRole::DesktopGateway => &mut self.desktop_gateway,
+            ManagedRole::DesktopAgent => &mut self.desktop_agent,
         }
     }
 
@@ -503,8 +523,30 @@ impl ProcessManagerInner {
         match role {
             ManagedRole::Hub => &self.hub,
             ManagedRole::Agent => &self.agent,
+            ManagedRole::DesktopGateway => &self.desktop_gateway,
+            ManagedRole::DesktopAgent => &self.desktop_agent,
         }
     }
+}
+
+fn cleanup_slot_ephemeral_file(spec: Option<&SpawnSpec>) {
+    let Some(path) = spec.and_then(|s| s.cleanup_path.as_deref()) else {
+        return;
+    };
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !is_reparse_or_symlink(&meta) && meta.is_file() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn stop_slot_locked(slot: &mut ManagedSlot) {
+    slot.generation = slot.generation.wrapping_add(1);
+    slot.desired_running = false;
+    terminate_slot_child(slot);
+    cleanup_slot_ephemeral_file(slot.spec.as_ref());
+    slot.state = "stopped".to_string();
+    slot.pid = None;
 }
 
 /// Thread-safe supervisor for embedded `hydra-hub` & `hydra-agent-server` sidecars.
@@ -526,6 +568,8 @@ impl ProcessManager {
             inner: Arc::new(Mutex::new(ProcessManagerInner {
                 hub: ManagedSlot::new(ManagedRole::Hub),
                 agent: ManagedSlot::new(ManagedRole::Agent),
+                desktop_gateway: ManagedSlot::new(ManagedRole::DesktopGateway),
+                desktop_agent: ManagedSlot::new(ManagedRole::DesktopAgent),
                 shutting_down: false,
                 #[cfg(windows)]
                 job,
@@ -632,6 +676,7 @@ impl ProcessManager {
                 args,
                 log_path,
                 work_dir: hydra_dir,
+                cleanup_path: None,
             },
         )
     }
@@ -670,6 +715,7 @@ impl ProcessManager {
                 args,
                 log_path,
                 work_dir: hydra_dir,
+                cleanup_path: None,
             },
         )
     }
@@ -692,6 +738,9 @@ impl ProcessManager {
                     let _ = self.stop_role(role);
                 }
                 match role {
+                    ManagedRole::DesktopGateway | ManagedRole::DesktopAgent => {
+                        Err("Desktop runtime roles are managed via desktop_runtime".to_string())
+                    }
                     ManagedRole::Agent => self.start_embedded_agent(),
                     ManagedRole::Hub => {
                         let hydra_dir = hydra_home_dir()?;
@@ -763,6 +812,35 @@ impl ProcessManager {
         }
     }
 
+    /// Starts an app-managed desktop runtime process (`DesktopGateway` or `DesktopAgent`)
+    /// with cross-platform supervision and deterministic exit cleanup.
+    pub(crate) fn start_desktop_managed_role(
+        &self,
+        role: ManagedRole,
+        binary: PathBuf,
+        args: Vec<String>,
+        log_path: PathBuf,
+        work_dir: PathBuf,
+        cleanup_path: Option<PathBuf>,
+    ) -> Result<ManagedProcessStatus, String> {
+        if !matches!(role, ManagedRole::DesktopGateway | ManagedRole::DesktopAgent) {
+            return Err(format!(
+                "start_desktop_managed_role only accepts desktop roles (got '{}')",
+                role.as_str()
+            ));
+        }
+        self.start_role_with_spec(
+            role,
+            SpawnSpec {
+                binary,
+                args,
+                log_path,
+                work_dir,
+                cleanup_path,
+            },
+        )
+    }
+
     fn start_role_with_spec(
         &self,
         role: ManagedRole,
@@ -775,11 +853,13 @@ impl ProcessManager {
 
         // Terminate any existing process in this slot cleanly.
         terminate_slot_child(guard.slot_mut(role));
+        cleanup_slot_ephemeral_file(guard.slot(role).spec.as_ref());
 
         let gen = {
             let slot = guard.slot_mut(role);
             slot.generation = slot.generation.wrapping_add(1);
             slot.desired_running = true;
+            slot.auto_restart = role.auto_restart();
             slot.backoff.reset();
             slot.restart_count = 0;
             slot.last_error.clear();
@@ -802,6 +882,7 @@ impl ProcessManager {
             }
             Err(e) => {
                 let slot = guard.slot_mut(role);
+                cleanup_slot_ephemeral_file(slot.spec.as_ref());
                 slot.desired_running = false;
                 slot.state = "crashed".to_string();
                 slot.last_error = e.clone();
@@ -815,7 +896,7 @@ impl ProcessManager {
         let _ = thread::Builder::new()
             .name(format!("hydra-supervisor-{}", role.as_str()))
             .spawn(move || loop {
-                thread::sleep(Duration::from_millis(500));
+                thread::sleep(Duration::from_millis(200));
 
                 let restart_delay: Option<Duration> = {
                     let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -841,6 +922,7 @@ impl ProcessManager {
 
                     slot.child = None;
                     slot.pid = None;
+                    cleanup_slot_ephemeral_file(slot.spec.as_ref());
                     let tail = slot
                         .spec
                         .as_ref()
@@ -852,6 +934,12 @@ impl ProcessManager {
                         Err(e) => format!("wait failed: {e}"),
                     };
                     slot.last_error = reason;
+
+                    if !slot.auto_restart {
+                        slot.state = "crashed".to_string();
+                        slot.desired_running = false;
+                        return;
+                    }
 
                     match slot.backoff.record_failure(Instant::now()) {
                         Some(delay) => {
@@ -907,11 +995,7 @@ impl ProcessManager {
     pub fn stop_role(&self, role: ManagedRole) -> ManagedProcessStatus {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let slot = guard.slot_mut(role);
-        slot.generation = slot.generation.wrapping_add(1);
-        slot.desired_running = false;
-        terminate_slot_child(slot);
-        slot.state = "stopped".to_string();
-        slot.pid = None;
+        stop_slot_locked(slot);
         slot.snapshot()
     }
 
@@ -920,34 +1004,20 @@ impl ProcessManager {
     /// leaves the process manager recoverable (`[W-UPD-1]`).
     pub fn stop_all_temporarily(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.hub.generation = guard.hub.generation.wrapping_add(1);
-        guard.hub.desired_running = false;
-        terminate_slot_child(&mut guard.hub);
-        guard.hub.state = "stopped".to_string();
-        guard.hub.pid = None;
-
-        guard.agent.generation = guard.agent.generation.wrapping_add(1);
-        guard.agent.desired_running = false;
-        terminate_slot_child(&mut guard.agent);
-        guard.agent.state = "stopped".to_string();
-        guard.agent.pid = None;
+        stop_slot_locked(&mut guard.hub);
+        stop_slot_locked(&mut guard.agent);
+        stop_slot_locked(&mut guard.desktop_gateway);
+        stop_slot_locked(&mut guard.desktop_agent);
     }
 
     /// Gracefully stops all embedded sidecar processes and closes the Win32 Job Object.
     pub fn shutdown_all(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.shutting_down = true;
-        guard.hub.generation = guard.hub.generation.wrapping_add(1);
-        guard.hub.desired_running = false;
-        terminate_slot_child(&mut guard.hub);
-        guard.hub.state = "stopped".to_string();
-        guard.hub.pid = None;
-
-        guard.agent.generation = guard.agent.generation.wrapping_add(1);
-        guard.agent.desired_running = false;
-        terminate_slot_child(&mut guard.agent);
-        guard.agent.state = "stopped".to_string();
-        guard.agent.pid = None;
+        stop_slot_locked(&mut guard.hub);
+        stop_slot_locked(&mut guard.agent);
+        stop_slot_locked(&mut guard.desktop_gateway);
+        stop_slot_locked(&mut guard.desktop_agent);
 
         #[cfg(windows)]
         {

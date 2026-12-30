@@ -684,3 +684,97 @@ export function listenCodingCliInstallProgress(
     handler
   );
 }
+
+// ---- Phase 4: Unified Desktop App Zero-Config Runtime IPC ----
+
+export const EventDesktopPhase = "hydra://desktop-phase" as const;
+
+export type DesktopRuntimePhase =
+  | "idle"
+  | "preparing_binaries"
+  | "starting_agent"
+  | "starting_gateway"
+  | "ready"
+  | "error";
+
+export interface DesktopRuntimeState {
+  phase: DesktopRuntimePhase | string;
+  ready: boolean;
+  gateway_port: number | null;
+  gateway_url: string;
+  managed_agent: boolean;
+  external_agent_reused: boolean;
+  managed_gateway: boolean;
+  last_error: string;
+  logs_dir: string;
+}
+
+export interface DesktopBootstrapResult {
+  bootstrap_url: string;
+  gateway_url: string;
+  gateway_port: number;
+  managed_agent: boolean;
+  external_agent_reused: boolean;
+  state: DesktopRuntimeState;
+}
+
+const DESKTOP_BOOTSTRAP_TOKEN_RE = /^[A-Za-z0-9_-]{1,256}$/;
+
+export function isValidDesktopBootstrapUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:") {
+    return false;
+  }
+  if (parsed.username || parsed.password) {
+    return false;
+  }
+  if (parsed.hostname !== "127.0.0.1") {
+    return false;
+  }
+  const port = Number(parsed.port);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    return false;
+  }
+  if (parsed.pathname !== "/api/desktop/bootstrap") {
+    return false;
+  }
+  if (parsed.hash) {
+    return false;
+  }
+  const entries = Array.from(parsed.searchParams.entries());
+  if (entries.length !== 1 || entries[0][0] !== "token") {
+    return false;
+  }
+  return DESKTOP_BOOTSTRAP_TOKEN_RE.test(entries[0][1]);
+}
+
+export function bootstrapDesktopWorkbench(): Promise<DesktopBootstrapResult> {
+  return invoke<DesktopBootstrapResult>("bootstrap_desktop_workbench");
+}
+
+export function retryDesktopWorkbench(): Promise<DesktopBootstrapResult> {
+  return invoke<DesktopBootstrapResult>("retry_desktop_workbench");
+}
+
+export function getDesktopRuntimeState(): Promise<DesktopRuntimeState> {
+  return invoke<DesktopRuntimeState>("get_desktop_runtime_state");
+}
+
+export function openCompanionToolsWindow(): Promise<void> {
+  return invoke<void>("open_companion_tools_window");
+}
+
+export function listenDesktopPhase(
+  handler: (payload: DesktopRuntimeState) => void
+): Promise<UnlistenFn> {
+  return listenCompanionEvent<DesktopRuntimeState>(EventDesktopPhase, handler);
+}

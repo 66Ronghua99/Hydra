@@ -398,8 +398,8 @@ pub fn resolve_verified_hydra_binary_in(
         ));
     }
     let bin_name = match role {
-        ManagedRole::Hub => "hub",
-        ManagedRole::Agent => "agent-server",
+        ManagedRole::Hub | ManagedRole::DesktopGateway => "hub",
+        ManagedRole::Agent | ManagedRole::DesktopAgent => "agent-server",
     };
     let candidate = bin_dir.join(bin_name);
     let meta = assert_not_reparse_or_symlink(&candidate).map_err(|_| {
