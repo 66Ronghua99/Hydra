@@ -2,7 +2,6 @@ package kimi
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,7 +12,6 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
-	"github.com/66Ronghua99/Hydra/internal/agent/procutil"
 )
 
 const runningStaleWindow = 5 * time.Minute
@@ -126,69 +124,18 @@ func (a *Adapter) permArgs(opts adapters.PromptOptions) []string {
 	return nil
 }
 
-func validateSessionID(id string) error {
-	if id == "" || strings.TrimSpace(id) != id {
-		return fmt.Errorf("kimi-code: invalid session id")
-	}
-	if strings.HasPrefix(id, "-") || id == "." || id == ".." {
-		return fmt.Errorf("kimi-code: invalid session id %q", id)
-	}
-	for _, r := range id {
-		if r == 0 || r == '\n' || r == '\r' || r == '/' || r == '\\' || r < 0x20 || r == 0x7f {
-			return fmt.Errorf("kimi-code: invalid session id %q", id)
-		}
-	}
-	return nil
-}
-
 func (a *Adapter) RunFollowUp(ctx context.Context, rec adapters.SessionRecord, prompt string, opts adapters.PromptOptions) (*exec.Cmd, error) {
-	if err := validateSessionID(rec.SessionID); err != nil {
+	if err := adapters.ValidateSessionID(a.Name(), rec.SessionID, false); err != nil {
 		return nil, err
-	}
-	if strings.TrimSpace(rec.ProjectPath) == "" {
-		return nil, fmt.Errorf("kimi-code: project path is required")
-	}
-	if strings.ContainsRune(prompt, 0) {
-		return nil, fmt.Errorf("kimi-code: prompt must not contain NUL byte")
-	}
-	bin := a.binary
-	if opts.Policy.BinaryPath != "" {
-		bin = opts.Policy.BinaryPath
 	}
 	args := []string{"-S", rec.SessionID}
 	args = append(args, a.permArgs(opts)...)
 	args = append(args, "--output-format", "stream-json", "-p="+prompt)
-	cmd, err := procutil.PrepareCommandContext(ctx, bin, args, procutil.LaunchOptions{
-		AgentType:        a.Name(),
-		AllowCmdFallback: false,
-	})
-	if err != nil {
-		return nil, err
-	}
-	cmd.Dir = rec.ProjectPath
-	return cmd, nil
+	return adapters.PrepareCLICommand(ctx, a.Name(), a.binary, rec.ProjectPath, prompt, false, args, opts)
 }
 
 func (a *Adapter) RunNewSession(ctx context.Context, projectPath, prompt string, opts adapters.PromptOptions) (*exec.Cmd, error) {
-	if strings.TrimSpace(projectPath) == "" {
-		return nil, fmt.Errorf("kimi-code: project path is required")
-	}
-	if strings.ContainsRune(prompt, 0) {
-		return nil, fmt.Errorf("kimi-code: prompt must not contain NUL byte")
-	}
-	bin := a.binary
-	if opts.Policy.BinaryPath != "" {
-		bin = opts.Policy.BinaryPath
-	}
 	args := a.permArgs(opts)
 	args = append(args, "--output-format", "stream-json", "-p="+prompt)
-	cmd, err := procutil.PrepareCommandContext(ctx, bin, args, procutil.LaunchOptions{
-		AgentType:        a.Name(),
-		AllowCmdFallback: false,
-	})
-	if err != nil {
-		return nil, err
-	}
-	cmd.Dir = projectPath
-	return cmd, nil
+	return adapters.PrepareCLICommand(ctx, a.Name(), a.binary, projectPath, prompt, false, args, opts)
 }
