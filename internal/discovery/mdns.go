@@ -48,14 +48,18 @@ type MDNSAdvertiserOptions struct {
 	ListenAddr string
 	// LocalIPsFn overrides LAN IPv4 discovery for deterministic tests.
 	LocalIPsFn func() []net.IP
+	// AllowLoopback allows loopback (127.0.0.1) advertisement for isolated sandbox/E2E tests.
+	// Never enabled in production.
+	AllowLoopback bool
 }
 
 // MDNSAdvertiser responds to LAN mDNS queries for _hydra-peer._tcp.local. and
 // supports dynamic SetEnabled toggling with zero goroutine leaks on Close.
 type MDNSAdvertiser struct {
-	info       MDNSAdvertiserInfo
-	listenAddr string
-	localIPsFn func() []net.IP
+	info          MDNSAdvertiserInfo
+	listenAddr    string
+	localIPsFn    func() []net.IP
+	allowLoopback bool
 
 	// opMu serializes socket start/stop/close lifecycle transitions so concurrent
 	// SetEnabled/Start/Close calls always converge to the latest desired state
@@ -79,15 +83,20 @@ func NewMDNSAdvertiser(info MDNSAdvertiserInfo, opts ...MDNSAdvertiserOptions) *
 	}
 	ipFn := o.LocalIPsFn
 	if ipFn == nil {
-		ipFn = collectLANIPv4s
+		if o.AllowLoopback {
+			ipFn = collectLANOrLoopbackIPv4s
+		} else {
+			ipFn = collectLANIPv4s
+		}
 	}
 	if info.Port <= 0 {
 		info.Port = DefaultPeerPort
 	}
 	return &MDNSAdvertiser{
-		info:       info,
-		listenAddr: strings.TrimSpace(o.ListenAddr),
-		localIPsFn: ipFn,
+		info:          info,
+		listenAddr:    strings.TrimSpace(o.ListenAddr),
+		localIPsFn:    ipFn,
+		allowLoopback: o.AllowLoopback,
 	}
 }
 
@@ -258,11 +267,20 @@ func (a *MDNSAdvertiser) openSockets() ([]net.PacketConn, *net.UDPAddr, error) {
 	}
 
 	lanIfaces := collectLANMulticastInterfaces()
+	if a.allowLoopback {
+		if lo, ok := findLoopbackMulticastInterface(); ok {
+			lanIfaces = append(lanIfaces, lo)
+		}
+	}
 	conns := make([]net.PacketConn, 0, len(lanIfaces))
 	for i := range lanIfaces {
 		ifi := lanIfaces[i].Iface
 		conn, lerr := net.ListenMulticastUDP("udp4", &ifi, mcastAddr)
 		if lerr != nil {
+			continue
+		}
+		if berr := bindMulticastSendInterface(conn, ifi, lanIfaces[i].IPv4); berr != nil {
+			_ = conn.Close()
 			continue
 		}
 		conns = append(conns, conn)
@@ -328,6 +346,8 @@ func (a *MDNSAdvertiser) serveLoop(conn net.PacketConn) {
 type MDNSBrowser struct {
 	// TargetAddr overrides 224.0.0.251:5353 for isolated loopback tests.
 	TargetAddr string
+	// AllowLoopback includes the loopback interface when browsing in isolated sandbox tests.
+	AllowLoopback bool
 }
 
 // Browse sends an mDNS PTR query for _hydra-peer._tcp.local. across all active
@@ -348,7 +368,7 @@ func (b *MDNSBrowser) Browse(ctx context.Context, timeout time.Duration) ([]MDNS
 	}
 
 	query := encodeMDNSQuery(MDNSServiceName)
-	conns, err := openBrowseSockets(dst, query, customTarget == "")
+	conns, err := openBrowseSockets(dst, query, customTarget == "", b.AllowLoopback)
 	if err != nil {
 		return nil, false, err
 	}
@@ -431,9 +451,14 @@ func (b *MDNSBrowser) Browse(ctx context.Context, timeout time.Duration) ([]MDNS
 	return out, true, nil
 }
 
-func openBrowseSockets(dst *net.UDPAddr, query []byte, multicastMode bool) ([]*net.UDPConn, error) {
+func openBrowseSockets(dst *net.UDPAddr, query []byte, multicastMode, allowLoopback bool) ([]*net.UDPConn, error) {
 	if multicastMode && dst != nil && dst.IP != nil && dst.IP.IsMulticast() {
 		lanIfaces := collectLANMulticastInterfaces()
+		if allowLoopback {
+			if lo, ok := findLoopbackMulticastInterface(); ok {
+				lanIfaces = append(lanIfaces, lo)
+			}
+		}
 		conns := make([]*net.UDPConn, 0, len(lanIfaces))
 		var lastErr error
 		for _, item := range lanIfaces {
@@ -607,6 +632,8 @@ func bindMulticastSendInterface(conn *net.UDPConn, ifi net.Interface, ip4 net.IP
 	return sockErr
 }
 
+var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
 func isUsableLANIPv4(ip net.IP) (net.IP, bool) {
 	if ip == nil {
 		return nil, false
@@ -616,8 +643,7 @@ func isUsableLANIPv4(ip net.IP) (net.IP, bool) {
 		return nil, false
 	}
 	parsed = parsed.Unmap()
-	cgnat := netip.MustParsePrefix("100.64.0.0/10")
-	if !parsed.Is4() || parsed.IsLoopback() || parsed.IsLinkLocalUnicast() || parsed.IsMulticast() || parsed.IsUnspecified() || cgnat.Contains(parsed) {
+	if !parsed.Is4() || parsed.IsLoopback() || parsed.IsLinkLocalUnicast() || parsed.IsMulticast() || parsed.IsUnspecified() || cgnatPrefix.Contains(parsed) {
 		return nil, false
 	}
 	return net.ParseIP(parsed.String()).To4(), true
@@ -681,4 +707,36 @@ func collectLANIPv4s() []net.IP {
 		out = append(out, v4)
 	}
 	return out
+}
+
+func collectLANOrLoopbackIPv4s() []net.IP {
+	// In explicit sandbox loopback testing, advertise 127.0.0.1 directly alongside any
+	// usable LAN IPv4 so single-host loopback peer listeners remain reachable.
+	out := []net.IP{net.IPv4(127, 0, 0, 1)}
+	out = append(out, collectLANIPv4s()...)
+	return out
+}
+
+func findLoopbackMulticastInterface() (lanMulticastInterface, bool) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return lanMulticastInterface{}, false
+	}
+	for _, ifi := range ifaces {
+		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback == 0 {
+			continue
+		}
+		return lanMulticastInterface{Iface: ifi, IPv4: net.IPv4(127, 0, 0, 1)}, true
+	}
+	return lanMulticastInterface{}, false
+}
+
+// ValidateSandboxMDNSTestAddr validates an explicit sandbox-only mDNS loopback
+// override (`127.0.0.1:<port>` with port != 0). Rejects any non-loopback address.
+func ValidateSandboxMDNSTestAddr(raw string) (string, bool) {
+	ap, err := netip.ParseAddrPort(strings.TrimSpace(raw))
+	if err != nil || !ap.Addr().Is4() || !ap.Addr().IsLoopback() || ap.Port() == 0 {
+		return "", false
+	}
+	return ap.String(), true
 }

@@ -304,3 +304,33 @@ func TestStartPeerRuntimeExplicitDiscoverableFlagOverridesPersisted(t *testing.T
 		t.Fatalf("expected overridden discoverable=false to persist to disk")
 	}
 }
+
+func TestLoadServeConfigSandboxDefaultsToLoopbackPeerListen(t *testing.T) {
+	t.Setenv("HYDRA_NO_SERVICE_CTL", "1")
+	cfgDir := t.TempDir()
+	cfg, _, err := loadServeConfigAndKey(cfgDir, servePeerFlags{
+		enabled:    true,
+		enabledSet: true,
+	})
+	if err != nil {
+		t.Fatalf("loadServeConfigAndKey (sandbox default): %v", err)
+	}
+	if cfg.PeerListen != "127.0.0.1:0" {
+		t.Fatalf("expected sandbox default peer_listen=127.0.0.1:0, got %q", cfg.PeerListen)
+	}
+
+	// Explicit --peer-listen overrides sandbox default.
+	cfgDir2 := t.TempDir()
+	cfg2, _, err := loadServeConfigAndKey(cfgDir2, servePeerFlags{
+		enabled:    true,
+		enabledSet: true,
+		listen:     "127.0.0.1:17331",
+		listenSet:  true,
+	})
+	if err != nil {
+		t.Fatalf("loadServeConfigAndKey (explicit listen): %v", err)
+	}
+	if cfg2.PeerListen != "127.0.0.1:17331" {
+		t.Fatalf("expected explicit peer_listen=127.0.0.1:17331, got %q", cfg2.PeerListen)
+	}
+}

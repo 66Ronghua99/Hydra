@@ -669,7 +669,9 @@ func runServe(args []string) {
 		}
 	}
 
-	// 7. Start optional P2P Peer listener + admin UDS, watcher, and optional Hub tunnel.
+	// 7. Start watcher, optional P2P Peer listener, and optional Hub tunnel ONLY
+	//    AFTER Steps 1..6 rehydration completes so incoming peer RPCs never race
+	//    broker attach, Coworker listener wiring, or TaskHub interrupted-run recovery.
 	peerRT, err := startPeerRuntime(ctx, *dir, cfg, priv, g, tc, visited["peer-discoverable"])
 	if err != nil {
 		log.Fatalf("start peer runtime: %v", err)

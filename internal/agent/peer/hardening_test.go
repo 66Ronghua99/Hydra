@@ -699,3 +699,26 @@ func TestPeerServerConcurrentCancelCloseAndIncomingWS(t *testing.T) {
 		_ = os.RemoveAll(shortDir)
 	}
 }
+
+func TestPeerServerErrorLoggerFiltersBenignTLSNoiseAndPreservesRealErrors(t *testing.T) {
+	var buf bytes.Buffer
+	logger := newFilteredPeerErrorLogger(&buf)
+
+	for _, benign := range []string{
+		"http: TLS handshake error from 100.64.0.9:51234: EOF",
+		"http: TLS handshake error from 192.168.1.5:51234: tls: first record does not look like a TLS handshake",
+		"http: TLS handshake error from 192.168.1.5:51234: tls: peer doesn't support any of the certificate's signature algorithms",
+		"http: TLS handshake error from 192.168.1.5:51234: remote error: tls: bad certificate",
+		"http: TLS handshake error from 192.168.1.5:51234: read tcp: connection reset by peer",
+	} {
+		logger.Print(benign)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("expected benign TLS scan noise to be suppressed, got %q", buf.String())
+	}
+
+	logger.Print("http: panic serving 127.0.0.1:12345: unexpected nil dereference")
+	if !strings.Contains(buf.String(), "unexpected nil dereference") {
+		t.Fatalf("expected real server error to be preserved, got %q", buf.String())
+	}
+}

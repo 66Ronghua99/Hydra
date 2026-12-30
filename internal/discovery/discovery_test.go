@@ -13,9 +13,12 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"os"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -659,6 +662,17 @@ func TestEngineTailscaleStatusTimeoutIndependentOfProbeTimeout(t *testing.T) {
 	}
 }
 
+func TestValidateSandboxMDNSTestAddr(t *testing.T) {
+	if got, ok := ValidateSandboxMDNSTestAddr("127.0.0.1:15353"); !ok || got != "127.0.0.1:15353" {
+		t.Fatalf("expected valid loopback mDNS test addr, got (%q, %v)", got, ok)
+	}
+	for _, bad := range []string{"", "127.0.0.1:0", "192.168.1.10:5353", "224.0.0.251:5353", "8.8.8.8:5353", "localhost:5353"} {
+		if got, ok := ValidateSandboxMDNSTestAddr(bad); ok {
+			t.Fatalf("expected unsafe mDNS test addr %q rejected, got %q", bad, got)
+		}
+	}
+}
+
 func TestUsableLANIPv4FilteringAndProbeTimeoutHeadroom(t *testing.T) {
 	if defaultProbeTimeout < 3*time.Second {
 		t.Fatalf("defaultProbeTimeout=%s is too short for Tailscale DERP / waking peer probes (want >= 3s)", defaultProbeTimeout)
@@ -678,7 +692,35 @@ func TestUsableLANIPv4FilteringAndProbeTimeoutHeadroom(t *testing.T) {
 	}
 }
 
+func TestBindMulticastSendInterfaceLoopback(t *testing.T) {
+	lo, ok := findLoopbackMulticastInterface()
+	if !ok {
+		t.Skip("no loopback interface available")
+	}
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Reject nil / non-IPv4 addresses cleanly without invoking syscalls.
+	if err := bindMulticastSendInterface(conn, lo.Iface, nil); err == nil {
+		t.Fatal("expected error for nil IPv4 address")
+	}
+	if err := bindMulticastSendInterface(conn, lo.Iface, net.IPv6loopback); err == nil {
+		t.Fatal("expected error for IPv6-only address")
+	}
+
+	// Valid loopback IPv4 exercises the OS-specific sockopt path safely without touching host LAN.
+	if err := bindMulticastSendInterface(conn, lo.Iface, lo.IPv4); err != nil {
+		t.Fatalf("bindMulticastSendInterface(loopback): %v", err)
+	}
+}
+
 func TestMDNSBrowserMulticastDoesNotFailOnActiveLAN(t *testing.T) {
+	if strings.TrimSpace(os.Getenv("HYDRA_NO_SERVICE_CTL")) == "1" && strings.TrimSpace(os.Getenv("HYDRA_ENABLE_MDNS_IN_SANDBOX")) != "1" {
+		t.Skip("skipping host LAN multicast probe under HYDRA_NO_SERVICE_CTL=1 sandbox guard")
+	}
 	ifaces := collectLANMulticastInterfaces()
 	if len(ifaces) == 0 {
 		t.Skip("no active LAN multicast interfaces in test environment")
@@ -686,7 +728,13 @@ func TestMDNSBrowserMulticastDoesNotFailOnActiveLAN(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_, avail, err := (&MDNSBrowser{}).Browse(ctx, 300*time.Millisecond)
-	if err != nil || !avail {
+	if err != nil {
+		if errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+			t.Skipf("host OS denied local network multicast for unentitled test binary: %v", err)
+		}
 		t.Fatalf("expected interface-bound mDNS Browse to succeed on active LAN (%d ifaces), got avail=%v err=%v", len(ifaces), avail, err)
+	}
+	if !avail {
+		t.Fatalf("expected interface-bound mDNS Browse avail=true on active LAN (%d ifaces)", len(ifaces))
 	}
 }

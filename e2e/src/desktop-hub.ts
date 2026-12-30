@@ -56,6 +56,7 @@ export interface StartDesktopLocalHubOptions {
   localPeerUds?: string;
   localPeerAddr?: string;
   homeDir?: string;
+  extraEnv?: Record<string, string>;
 }
 
 export async function startDesktopLocalHub(
@@ -93,10 +94,14 @@ export async function startDesktopLocalHub(
     args.push("--desktop-local-peer-addr", opts.localPeerAddr);
   }
 
+  const envOverrides: Record<string, string> = {
+    ...(opts.extraEnv ?? {}),
+    ...(opts.homeDir ? { HOME: opts.homeDir } : {}),
+  };
   const fd = fs.openSync(logPath, "a");
   const proc = spawn(hubBin, args, {
     cwd: REPO_ROOT,
-    env: buildSanitizedQAEnv(opts.homeDir ? { HOME: opts.homeDir } : {}),
+    env: buildSanitizedQAEnv(envOverrides),
     detached: true,
     stdio: ["ignore", fd, fd],
   });
