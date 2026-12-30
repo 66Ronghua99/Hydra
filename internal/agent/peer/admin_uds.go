@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
@@ -18,6 +16,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/orch"
 	"github.com/66Ronghua99/Hydra/internal/agent/udsauth"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
+	"github.com/66Ronghua99/Hydra/internal/discovery"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/66Ronghua99/Hydra/internal/tailscale"
 )
@@ -415,33 +414,12 @@ func DiscoverLocalAddresses(ctx context.Context) LocalNetworkAddresses {
 		}
 	}
 
-	cgnatPrefix := netip.MustParsePrefix("100.64.0.0/10")
-	if ifAddrs, err := net.InterfaceAddrs(); err == nil {
-		seen := make(map[string]struct{})
-		for _, addr := range ifAddrs {
-			ipNet, ok := addr.(*net.IPNet)
-			if !ok || ipNet.IP == nil {
-				continue
-			}
-			parsed, ok := netip.AddrFromSlice(ipNet.IP)
-			if !ok {
-				continue
-			}
-			parsed = parsed.Unmap()
-			if !parsed.Is4() || parsed.IsLoopback() || parsed.IsLinkLocalUnicast() || parsed.IsMulticast() || parsed.IsUnspecified() {
-				continue
-			}
-			ipStr := parsed.String()
-			if _, isTS := tsSet[ipStr]; isTS || cgnatPrefix.Contains(parsed) {
-				continue
-			}
-			if _, dup := seen[ipStr]; dup {
-				continue
-			}
-			seen[ipStr] = struct{}{}
-			out.LANAddresses = append(out.LANAddresses, ipStr)
+	for _, ipStr := range discovery.CollectLANIPv4Strings() {
+		if _, isTS := tsSet[ipStr]; isTS {
+			continue
 		}
-		sort.Strings(out.LANAddresses)
+		out.LANAddresses = append(out.LANAddresses, ipStr)
 	}
+	sort.Strings(out.LANAddresses)
 	return out
 }

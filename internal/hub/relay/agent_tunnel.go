@@ -166,26 +166,16 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 	if mode != "control" && mode != "readonly" {
 		mode = ""
 	}
-	mc := &machineConn{
-		id:           rec.ID,
-		name:         rec.Name,
-		osName:       truncateString(strings.TrimSpace(ar.OS), maxMachineMetaLen),
-		arch:         truncateString(strings.TrimSpace(ar.Arch), maxMachineMetaLen),
-		mode:         mode,
-		version:      truncateString(strings.TrimSpace(ar.Version), maxMachineMetaLen),
-		channel:      truncateString(strings.TrimSpace(ar.Channel), maxMachineMetaLen),
-		commit:       truncateString(strings.TrimSpace(ar.Commit), maxMachineMetaLen),
-		capabilities: compileAgentCapabilities(ar.Capabilities),
-		conn:         conn,
-		connCtx:      connCtx,
-		writeTimeout: rt.effectiveAgentWriteTimeout(),
-		highPri:      make(chan outboundAgentFrame, agentHighPriWriteBuffer),
-		bulk:         make(chan outboundAgentFrame, agentBulkWriteBuffer),
-		writerDone:   make(chan struct{}),
-		pending:      make(map[string]chan protocol.WireFrame),
-		pendingRaw:   make(map[string]*rawFileWaiter),
-		closed:       make(chan struct{}),
-	}
+	mc := rt.newMachineConn(MachineRuntimeMeta{
+		MachineID: rec.ID,
+		Name:      rec.Name,
+		OS:        ar.OS,
+		Arch:      ar.Arch,
+		Mode:      mode,
+		Version:   ar.Version,
+		Channel:   ar.Channel,
+		Commit:    ar.Commit,
+	}, ar.Capabilities, conn, connCtx)
 
 	// Register mc and verify non-revoked status BEFORE sending FrameTypeAuthOK synchronously,
 	// and start writeLoop ONLY AFTER auth_ok is written so auth_ok is strictly the first frame
@@ -230,6 +220,118 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rt.runMachineConn(connCtx, connCancel, mc, prev, true)
+}
+
+func (rt *Router) newMachineConn(
+	meta MachineRuntimeMeta,
+	caps *protocol.AgentCapabilities,
+	conn *websocket.Conn,
+	connCtx context.Context,
+) *machineConn {
+	mode := strings.TrimSpace(meta.Mode)
+	if mode != "control" && mode != "readonly" {
+		mode = ""
+	}
+	name := strings.TrimSpace(meta.Name)
+	if name == "" {
+		name = meta.MachineID
+	}
+	return &machineConn{
+		id:           meta.MachineID,
+		name:         truncateString(name, maxMachineMetaLen),
+		osName:       truncateString(strings.TrimSpace(meta.OS), maxMachineMetaLen),
+		arch:         truncateString(strings.TrimSpace(meta.Arch), maxMachineMetaLen),
+		mode:         mode,
+		version:      truncateString(strings.TrimSpace(meta.Version), maxMachineMetaLen),
+		channel:      truncateString(strings.TrimSpace(meta.Channel), maxMachineMetaLen),
+		commit:       truncateString(strings.TrimSpace(meta.Commit), maxMachineMetaLen),
+		capabilities: compileAgentCapabilities(caps),
+		conn:         conn,
+		connCtx:      connCtx,
+		writeTimeout: rt.effectiveAgentWriteTimeout(),
+		highPri:      make(chan outboundAgentFrame, agentHighPriWriteBuffer),
+		bulk:         make(chan outboundAgentFrame, agentBulkWriteBuffer),
+		writerDone:   make(chan struct{}),
+		pending:      make(map[string]chan protocol.WireFrame),
+		pendingRaw:   make(map[string]*rawFileWaiter),
+		closed:       make(chan struct{}),
+	}
+}
+
+// AttachOutboundMachineConn mounts an already-authenticated outbound P2P /ws/peer
+// connection onto the Router so all Dashboard RPC, HYB1 raw file, HYM1 streaming
+// media, and live event paths work identically to inbound Hub agent tunnels.
+// Blocks until the connection closes or ctx is cancelled.
+func (rt *Router) AttachOutboundMachineConn(
+	ctx context.Context,
+	meta MachineRuntimeMeta,
+	caps *protocol.AgentCapabilities,
+	conn *websocket.Conn,
+) error {
+	meta.MachineID = strings.TrimSpace(meta.MachineID)
+	if meta.MachineID == "" {
+		return errors.New("outbound machine_id must not be empty")
+	}
+	if conn == nil {
+		return errors.New("outbound websocket conn must not be nil")
+	}
+	conn.SetReadLimit(agentReadLimit)
+
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
+
+	mc := rt.newMachineConn(meta, caps, conn, connCtx)
+	var prev *machineConn
+	rt.mu.Lock()
+	if existing, exists := rt.machines[mc.id]; exists {
+		prev = existing
+	}
+	rt.machines[mc.id] = mc
+	rt.mu.Unlock()
+
+	rt.runMachineConn(connCtx, connCancel, mc, prev, false)
+	if reason := mc.getDisconnectReason(); reason != "" {
+		return errors.New(reason)
+	}
+	return nil
+}
+
+// DisconnectMachine immediately closes and unregisters any active machineConn
+// for machineID and broadcasts an offline machine.status event.
+func (rt *Router) DisconnectMachine(machineID, reason string) {
+	id := strings.TrimSpace(machineID)
+	if id == "" {
+		return
+	}
+	var prev *machineConn
+	rt.mu.Lock()
+	if mc, ok := rt.machines[id]; ok {
+		prev = mc
+		delete(rt.machines, id)
+	}
+	rt.mu.Unlock()
+	if prev != nil {
+		if reason == "" {
+			reason = "disconnected"
+		}
+		prev.setDisconnectReason(reason)
+		prev.markClosed()
+		_ = prev.conn.CloseNow()
+		rt.broadcastMachineStatus(id, false)
+	}
+}
+
+func (rt *Router) runMachineConn(
+	connCtx context.Context,
+	connCancel context.CancelFunc,
+	mc *machineConn,
+	prev *machineConn,
+	persistStore bool,
+) {
+	conn := mc.conn
+	machineID := mc.id
+
 	go mc.writeLoop()
 	if prev != nil {
 		prev.setDisconnectReason("replaced")
@@ -239,7 +341,7 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		}(prev.conn)
 	}
 	log.Printf("hub relay: agent connected machine_id=%s name=%q", mc.id, sanitizeLogText(mc.name, maxMachineMetaLen))
-	rt.broadcastMachineStatus(rec.ID, true)
+	rt.broadcastMachineStatus(machineID, true)
 	rt.mu.RLock()
 	onConn := rt.onMachineConnected
 	rt.mu.RUnlock()
@@ -268,8 +370,8 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		<-mc.writerDone
 		removed := false
 		rt.mu.Lock()
-		if cur, ok := rt.machines[rec.ID]; ok && cur == mc {
-			delete(rt.machines, rec.ID)
+		if cur, ok := rt.machines[machineID]; ok && cur == mc {
+			delete(rt.machines, machineID)
 			removed = true
 		}
 		rt.mu.Unlock()
@@ -279,8 +381,10 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Printf("hub relay: agent disconnected machine_id=%s name=%q reason=%s", mc.id, sanitizeLogText(mc.name, maxMachineMetaLen), reason)
 		if removed {
-			_ = rt.store.TouchMachine(rec.ID, time.Now().Unix())
-			rt.broadcastMachineStatus(rec.ID, false)
+			if persistStore && rt.store != nil {
+				_ = rt.store.TouchMachine(machineID, time.Now().Unix())
+			}
+			rt.broadcastMachineStatus(machineID, false)
 		}
 	}()
 
@@ -380,22 +484,22 @@ func (rt *Router) handleAgentWS(w http.ResponseWriter, r *http.Request) {
 		}
 		if hdr, ok := parseAgentEventFrameFast(raw); ok {
 			// Authenticated machine_id enforcement [S3-2]: only reuse raw verbatim
-			// when it contains a single exact machine_id matching rec.ID; otherwise
-			// construct canonical immutable bytes with rec.ID.
+			// when it contains a single exact machine_id matching machineID; otherwise
+			// construct canonical immutable bytes with machineID.
 			var outBytes []byte
-			if hdr.machineIDCount == 1 && hdr.machineID == rec.ID {
+			if hdr.machineIDCount == 1 && hdr.machineID == machineID {
 				outBytes = raw
 			} else {
-				outBytes = buildEventWireBytes(hdr.action, rec.ID, hdr.payload)
+				outBytes = buildEventWireBytes(hdr.action, machineID, hdr.payload)
 			}
-			rt.handleAgentEventBytes(rec.ID, hdr.action, hdr.payload, nil, outBytes)
+			rt.handleAgentEventBytes(machineID, hdr.action, hdr.payload, nil, outBytes)
 			continue
 		}
 		var frame protocol.WireFrame
 		if err := json.Unmarshal(raw, &frame); err != nil {
 			continue
 		}
-		frame.MachineID = rec.ID
+		frame.MachineID = machineID
 		switch frame.Type {
 		case protocol.FrameTypeRPCResponse:
 			mc.pendMu.Lock()
