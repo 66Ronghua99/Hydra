@@ -161,19 +161,47 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	h.registerPeerRoutes(mux)
 }
 
+func isAllowedBootstrapGetFetchMetadata(h http.Header) (bool, string) {
+	rawSecSite, siteOK := security.SingleHeaderValue(h, "Sec-Fetch-Site")
+	if !siteOK {
+		return false, "duplicate Sec-Fetch-Site header"
+	}
+	rawSecMode, modeOK := security.SingleHeaderValue(h, "Sec-Fetch-Mode")
+	if !modeOK {
+		return false, "duplicate Sec-Fetch-Mode header"
+	}
+	rawSecDest, destOK := security.SingleHeaderValue(h, "Sec-Fetch-Dest")
+	if !destOK {
+		return false, "duplicate Sec-Fetch-Dest header"
+	}
+
+	site := strings.ToLower(strings.TrimSpace(rawSecSite))
+	mode := strings.ToLower(strings.TrimSpace(rawSecMode))
+	dest := strings.ToLower(strings.TrimSpace(rawSecDest))
+
+	switch site {
+	case "", "none", "same-origin":
+		return true, ""
+	case "cross-site", "same-site":
+		// Permit top-level document navigations (e.g. Tauri bundled WKWebView/WebView2
+		// navigating from tauri://localhost or http://tauri.localhost to the local loopback
+		// bootstrap endpoint) while still enforcing the 256-bit one-time launch token (or
+		// existing session cookie) and blocking all subresource/iframe/fetch probes.
+		if mode == "navigate" && dest == "document" {
+			return true, ""
+		}
+		return false, "cross-site bootstrap request blocked"
+	default:
+		return false, "cross-site bootstrap request blocked"
+	}
+}
+
 func (h *Handler) handleBootstrapGet(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 
-	rawSecSite, siteOK := security.SingleHeaderValue(r.Header, "Sec-Fetch-Site")
-	if !siteOK {
-		writeDesktopError(w, http.StatusForbidden, "duplicate Sec-Fetch-Site header")
-		return
-	}
-	switch strings.ToLower(rawSecSite) {
-	case "", "none", "same-origin":
-	default:
-		writeDesktopError(w, http.StatusForbidden, "cross-site bootstrap request blocked")
+	if ok, reason := isAllowedBootstrapGetFetchMetadata(r.Header); !ok {
+		writeDesktopError(w, http.StatusForbidden, reason)
 		return
 	}
 

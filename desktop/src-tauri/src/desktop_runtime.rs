@@ -75,14 +75,24 @@ impl Default for DesktopRuntimeState {
     }
 }
 
+/// Public IPC response returned to the desktop launcher UI after Rust performs
+/// native top-level navigation. Intentionally omits the one-time launch token /
+/// bootstrap URL so secrets never cross the Rust -> JS IPC boundary.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DesktopBootstrapResult {
-    pub bootstrap_url: String,
+    pub navigated: bool,
     pub gateway_url: String,
     pub gateway_port: u16,
     pub managed_agent: bool,
     pub external_agent_reused: bool,
     pub state: DesktopRuntimeState,
+}
+
+/// Internal Rust-only bootstrap launch output holding the validated loopback
+/// bootstrap URL in a zeroizing guard (never serialized to JS IPC).
+pub struct DesktopBootstrapLaunch {
+    pub bootstrap_url: ZeroizeSecretGuard,
+    pub response: DesktopBootstrapResult,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,7 +164,7 @@ impl DesktopRuntime {
         pm: &ProcessManager,
         restart_managed_agent: bool,
         mut on_phase: F,
-    ) -> Result<DesktopBootstrapResult, String>
+    ) -> Result<DesktopBootstrapLaunch, String>
     where
         F: FnMut(&DesktopRuntimeState),
     {
@@ -169,7 +179,7 @@ impl DesktopRuntime {
         pm: &ProcessManager,
         restart_managed_agent: bool,
         on_phase: &mut F,
-    ) -> Result<DesktopBootstrapResult, String>
+    ) -> Result<DesktopBootstrapLaunch, String>
     where
         F: FnMut(&DesktopRuntimeState),
     {
@@ -260,13 +270,16 @@ impl DesktopRuntime {
         });
         on_phase(&ready_state);
 
-        Ok(DesktopBootstrapResult {
-            bootstrap_url,
-            gateway_url,
-            gateway_port: port,
-            managed_agent,
-            external_agent_reused,
-            state: ready_state,
+        Ok(DesktopBootstrapLaunch {
+            bootstrap_url: ZeroizeSecretGuard(bootstrap_url),
+            response: DesktopBootstrapResult {
+                navigated: false,
+                gateway_url,
+                gateway_port: port,
+                managed_agent,
+                external_agent_reused,
+                state: ready_state,
+            },
         })
     }
 

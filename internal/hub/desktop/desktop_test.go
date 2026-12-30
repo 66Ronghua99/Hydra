@@ -240,29 +240,94 @@ func TestDesktopBootstrapGetSingleUseAndCookieRefresh(t *testing.T) {
 		t.Fatalf("wrong token expected 401, got %d", badRec.Code)
 	}
 
-	// 1b. Cross-site / same-site / duplicate Sec-Fetch-Site rejected with 403 before consuming token.
+	// 1b. Cross-site / same-site non-document probes & duplicate Fetch Metadata headers
+	// MUST be rejected with 403 without consuming the one-time token.
 	for _, tc := range []struct {
 		name string
-		vals []string
+		site []string
+		mode []string
+		dest []string
 	}{
-		{name: "cross-site", vals: []string{"cross-site"}},
-		{name: "same-site", vals: []string{"same-site"}},
-		{name: "duplicate", vals: []string{"none", "same-origin"}},
+		{name: "cross-site-no-mode-dest", site: []string{"cross-site"}},
+		{name: "same-site-no-mode-dest", site: []string{"same-site"}},
+		{name: "cross-site-iframe", site: []string{"cross-site"}, mode: []string{"navigate"}, dest: []string{"iframe"}},
+		{name: "cross-site-image-no-cors", site: []string{"cross-site"}, mode: []string{"no-cors"}, dest: []string{"image"}},
+		{name: "cross-site-cors-empty", site: []string{"cross-site"}, mode: []string{"cors"}, dest: []string{"empty"}},
+		{name: "cross-site-script", site: []string{"cross-site"}, mode: []string{"no-cors"}, dest: []string{"script"}},
+		{name: "same-site-iframe", site: []string{"same-site"}, mode: []string{"navigate"}, dest: []string{"iframe"}},
+		{name: "unknown-site", site: []string{"untrusted"}, mode: []string{"navigate"}, dest: []string{"document"}},
+		{name: "duplicate-site", site: []string{"none", "same-origin"}},
+		{name: "duplicate-mode", site: []string{"cross-site"}, mode: []string{"navigate", "cors"}, dest: []string{"document"}},
+		{name: "duplicate-dest", site: []string{"cross-site"}, mode: []string{"navigate"}, dest: []string{"document", "iframe"}},
 	} {
 		req := httptest.NewRequest(http.MethodGet, h.publicURL+"/api/desktop/bootstrap?token="+h.token, nil)
-		for _, v := range tc.vals {
+		for _, v := range tc.site {
 			req.Header.Add("Sec-Fetch-Site", v)
+		}
+		for _, v := range tc.mode {
+			req.Header.Add("Sec-Fetch-Mode", v)
+		}
+		for _, v := range tc.dest {
+			req.Header.Add("Sec-Fetch-Dest", v)
 		}
 		rec := httptest.NewRecorder()
 		h.mux.ServeHTTP(rec, req)
 		if rec.Code != http.StatusForbidden {
-			t.Fatalf("GET bootstrap Sec-Fetch-Site %s expected 403, got %d", tc.name, rec.Code)
+			t.Fatalf("GET bootstrap Fetch Metadata case %s expected 403, got %d (%s)", tc.name, rec.Code, rec.Body.String())
 		}
 	}
 
 	// 1c. NewHandler rejects empty publicURL fail-closed.
 	if _, err := NewHandler(h.identity, &BootstrapManager{}, auth.NewService(nil, false, nil), "   "); err == nil {
 		t.Fatalf("expected NewHandler to reject empty publicURL")
+	}
+
+	// 1d. Tauri WKWebView / WebView2 top-level document navigation sends
+	// Sec-Fetch-Site: cross-site + Sec-Fetch-Mode: navigate + Sec-Fetch-Dest: document
+	// and MUST still reject a wrong token with 401 before succeeding with a valid token.
+	{
+		hCross := newDesktopTestHarness(t)
+		badCross := httptest.NewRequest(http.MethodGet, hCross.publicURL+"/api/desktop/bootstrap?token=wrong", nil)
+		badCross.Header.Set("Sec-Fetch-Site", "cross-site")
+		badCross.Header.Set("Sec-Fetch-Mode", "navigate")
+		badCross.Header.Set("Sec-Fetch-Dest", "document")
+		badCrossRec := httptest.NewRecorder()
+		hCross.mux.ServeHTTP(badCrossRec, badCross)
+		if badCrossRec.Code != http.StatusUnauthorized {
+			t.Fatalf("cross-site top-level navigate with wrong token expected 401, got %d", badCrossRec.Code)
+		}
+
+		okCross := httptest.NewRequest(http.MethodGet, hCross.publicURL+"/api/desktop/bootstrap?token="+hCross.token, nil)
+		okCross.Header.Set("Sec-Fetch-Site", "cross-site")
+		okCross.Header.Set("Sec-Fetch-Mode", "navigate")
+		okCross.Header.Set("Sec-Fetch-Dest", "document")
+		okCrossRec := httptest.NewRecorder()
+		hCross.mux.ServeHTTP(okCrossRec, okCross)
+		if okCrossRec.Code != http.StatusFound || okCrossRec.Header().Get("Location") != "/" {
+			t.Fatalf("WKWebView cross-site top-level navigate expected 302 -> /, got %d loc=%q body=%s",
+				okCrossRec.Code, okCrossRec.Header().Get("Location"), okCrossRec.Body.String())
+		}
+		var crossCookie *http.Cookie
+		for _, c := range okCrossRec.Result().Cookies() {
+			if c.Name == auth.DesktopSessionCookieName {
+				crossCookie = c
+			}
+		}
+		if crossCookie == nil || !crossCookie.HttpOnly || crossCookie.SameSite != http.SameSiteLaxMode {
+			t.Fatalf("expected HttpOnly SameSite=Lax cookie on cross-site navigate, got %+v", crossCookie)
+		}
+
+		// Same-site top-level document navigation with valid token also succeeds.
+		hSame := newDesktopTestHarness(t)
+		okSame := httptest.NewRequest(http.MethodGet, hSame.publicURL+"/api/desktop/bootstrap?token="+hSame.token, nil)
+		okSame.Header.Set("Sec-Fetch-Site", "same-site")
+		okSame.Header.Set("Sec-Fetch-Mode", "navigate")
+		okSame.Header.Set("Sec-Fetch-Dest", "document")
+		okSameRec := httptest.NewRecorder()
+		hSame.mux.ServeHTTP(okSameRec, okSame)
+		if okSameRec.Code != http.StatusFound || okSameRec.Header().Get("Location") != "/" {
+			t.Fatalf("same-site top-level navigate expected 302 -> /, got %d loc=%q", okSameRec.Code, okSameRec.Header().Get("Location"))
+		}
 	}
 
 	// 2. Valid token with Sec-Fetch-Site: none sets HttpOnly SameSite=Lax Path=/ cookie and redirects 302 -> /.

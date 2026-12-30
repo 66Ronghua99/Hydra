@@ -710,51 +710,12 @@ export interface DesktopRuntimeState {
 }
 
 export interface DesktopBootstrapResult {
-  bootstrap_url: string;
+  navigated: boolean;
   gateway_url: string;
   gateway_port: number;
   managed_agent: boolean;
   external_agent_reused: boolean;
   state: DesktopRuntimeState;
-}
-
-const DESKTOP_BOOTSTRAP_TOKEN_RE = /^[A-Za-z0-9_-]{1,256}$/;
-
-export function isValidDesktopBootstrapUrl(rawUrl: string): boolean {
-  const trimmed = rawUrl.trim();
-  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) {
-    return false;
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== "http:") {
-    return false;
-  }
-  if (parsed.username || parsed.password) {
-    return false;
-  }
-  if (parsed.hostname !== "127.0.0.1") {
-    return false;
-  }
-  const port = Number(parsed.port);
-  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-    return false;
-  }
-  if (parsed.pathname !== "/api/desktop/bootstrap") {
-    return false;
-  }
-  if (parsed.hash) {
-    return false;
-  }
-  const entries = Array.from(parsed.searchParams.entries());
-  if (entries.length !== 1 || entries[0][0] !== "token") {
-    return false;
-  }
-  return DESKTOP_BOOTSTRAP_TOKEN_RE.test(entries[0][1]);
 }
 
 export function bootstrapDesktopWorkbench(): Promise<DesktopBootstrapResult> {

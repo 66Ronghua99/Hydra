@@ -537,8 +537,8 @@ export const en = {
     errorTitle: "Hydra could not finish starting",
     errorHint:
       "Retry launching the local engine, open the logs folder to inspect details, or open Advanced System Tools.",
-    invalidBootstrapUrlError:
-      "Blocked an invalid local gateway redirect URL. Check Hydra logs and retry.",
+    navigationFailedError:
+      "Local desktop gateway started, but opening the Dashboard failed. Click Retry or check Hydra logs.",
     retryBtn: "Retry",
     retryingBtn: "Retrying...",
     openLogsBtn: "Open Logs Folder",
