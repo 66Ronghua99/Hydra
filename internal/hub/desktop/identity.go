@@ -229,23 +229,19 @@ func normalizeControllerName(raw string) string {
 }
 
 func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
 	if len(s) <= maxBytes {
 		return s
 	}
 	cut := 0
-	for i := range s {
-		if i > maxBytes {
+	for i, r := range s {
+		next := i + utf8.RuneLen(r)
+		if next > maxBytes {
 			break
 		}
-		cut = i
-	}
-	if cut == 0 {
-		for _, r := range s {
-			if utf8.RuneLen(r) <= maxBytes {
-				cut = utf8.RuneLen(r)
-			}
-			break
-		}
+		cut = next
 	}
 	return s[:cut]
 }
