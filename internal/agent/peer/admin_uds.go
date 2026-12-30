@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -37,9 +38,12 @@ type LocalNetworkAddresses struct {
 	LANAddresses []string
 }
 
-// AdminUDSOptions configures the local-only UDS management server.
+// AdminUDSOptions configures the local-only P2P management server.
+// Exactly one of SockPath (Unix UDS) or TokenFilePath (loopback + bearer token)
+// must be provided.
 type AdminUDSOptions struct {
 	SockPath         string
+	TokenFilePath    string
 	Server           *Server
 	Store            *Store
 	Pairing          *PairingManager
@@ -49,10 +53,12 @@ type AdminUDSOptions struct {
 	LocalAddressesFn func(ctx context.Context) LocalNetworkAddresses
 }
 
-// AdminUDSServer serves local-only P2P management endpoints over a 0600 Unix
-// domain socket verified by udsauth peer credentials.
+// AdminUDSServer serves local-only P2P management endpoints over either a 0600
+// Unix domain socket verified by udsauth peer credentials or a loopback TCP
+// listener authenticated by an atomic 0600 bearer-token file (Windows parity).
 type AdminUDSServer struct {
 	sockPath         string
+	tokenFilePath    string
 	peerSrv          *Server
 	store            *Store
 	pairing          *PairingManager
@@ -61,18 +67,23 @@ type AdminUDSServer struct {
 	peerVerifier     udsauth.PeerVerifier
 	localAddressesFn func(ctx context.Context) LocalNetworkAddresses
 
-	mu        sync.Mutex
-	srv       *orch.UDSServer
-	closedCh  chan struct{}
-	closeOnce sync.Once
-	closeErr  error
+	mu           sync.Mutex
+	srv          *orch.UDSServer
+	loopbackSrv  *http.Server
+	loopbackLn   net.Listener
+	loopbackAddr string
+	closedCh     chan struct{}
+	closeOnce    sync.Once
+	closeErr     error
 }
 
-// NewAdminUDSServer constructs an AdminUDSServer bound to opts.SockPath.
+// NewAdminUDSServer constructs an AdminUDSServer bound to opts.SockPath (Unix UDS)
+// or opts.TokenFilePath (loopback + bearer token).
 func NewAdminUDSServer(opts AdminUDSOptions) (*AdminUDSServer, error) {
 	sp := strings.TrimSpace(opts.SockPath)
-	if sp == "" {
-		return nil, errors.New("peer admin uds socket path must not be empty")
+	tf := strings.TrimSpace(opts.TokenFilePath)
+	if (sp == "") == (tf == "") {
+		return nil, errors.New("peer admin server requires exactly one of sock_path or token_file_path")
 	}
 	if opts.Server == nil || opts.Store == nil || opts.Pairing == nil || opts.Guard == nil || opts.Transport == nil {
 		return nil, errors.New("peer admin uds server requires server, store, pairing, guard, and transport")
@@ -83,6 +94,7 @@ func NewAdminUDSServer(opts AdminUDSOptions) (*AdminUDSServer, error) {
 	}
 	return &AdminUDSServer{
 		sockPath:         sp,
+		tokenFilePath:    tf,
 		peerSrv:          opts.Server,
 		store:            opts.Store,
 		pairing:          opts.Pairing,
@@ -99,6 +111,18 @@ func (a *AdminUDSServer) SockPath() string {
 	return a.sockPath
 }
 
+// TokenFilePath returns the configured loopback bearer-token file path (empty in UDS mode).
+func (a *AdminUDSServer) TokenFilePath() string {
+	return a.tokenFilePath
+}
+
+// LoopbackAddr returns the bound 127.0.0.1:<port> address when running in loopback token mode.
+func (a *AdminUDSServer) LoopbackAddr() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.loopbackAddr
+}
+
 // Handler returns the HTTP handler for the local admin socket.
 func (a *AdminUDSServer) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -113,8 +137,12 @@ func (a *AdminUDSServer) Handler() http.Handler {
 	return mux
 }
 
-// Start creates the 0700 directory and 0600 UDS socket and begins serving.
+// Start initializes the configured transport (0600 UDS socket or 127.0.0.1 loopback +
+// 0600 token file) and begins serving local admin requests.
 func (a *AdminUDSServer) Start(ctx context.Context) error {
+	if a.tokenFilePath != "" {
+		return a.startLoopback(ctx)
+	}
 	srv := orch.NewUDSServer(a.sockPath, a.Handler(), a.peerVerifier)
 	if err := srv.Start(ctx); err != nil {
 		return err
@@ -132,8 +160,8 @@ func (a *AdminUDSServer) Start(ctx context.Context) error {
 	return nil
 }
 
-// Close wakes all long-polling waiters, shuts down the UDS server, and removes its socket file.
-// Concurrent Close calls all block until the single shutdown sequence finishes.
+// Close wakes all long-polling waiters, shuts down the admin server, and removes
+// its socket or token file. Concurrent Close calls all block until shutdown finishes.
 func (a *AdminUDSServer) Close() error {
 	if a == nil {
 		return nil
@@ -143,9 +171,19 @@ func (a *AdminUDSServer) Close() error {
 		a.mu.Lock()
 		srv := a.srv
 		a.srv = nil
+		lbSrv := a.loopbackSrv
+		lbLn := a.loopbackLn
+		a.loopbackSrv = nil
+		a.loopbackLn = nil
+		a.loopbackAddr = ""
 		a.mu.Unlock()
 		if srv != nil {
 			a.closeErr = srv.Close()
+		}
+		if lbSrv != nil || lbLn != nil {
+			if err := a.closeLoopbackLocked(lbSrv, lbLn); err != nil && a.closeErr == nil {
+				a.closeErr = err
+			}
 		}
 	})
 	return a.closeErr

@@ -595,3 +595,23 @@ func TestMDNSWireAndFloodCaps(t *testing.T) {
 		t.Fatalf("expected LAN probes capped at <= %d, got %d", maxMDNSEntries*maxAddrsPerEntry, probed.Load())
 	}
 }
+
+func TestMergeProbeOutcomesCaseInsensitiveTieBreak(t *testing.T) {
+	pub1, _, _ := crypto.GenerateEd25519Keypair()
+	pub2, _, _ := crypto.GenerateEd25519Keypair()
+	out := mergeProbeOutcomes([]probeOutcome{
+		{
+			info:   protocol.PeerInfoResponse{MachineID: "m_z", Name: "alpha", MachinePubKey: crypto.EncodePublicKey(pub1)},
+			addr:   "100.64.0.2:7331",
+			source: SourceTailscale,
+		},
+		{
+			info:   protocol.PeerInfoResponse{MachineID: "m_a", Name: "Alpha", MachinePubKey: crypto.EncodePublicKey(pub2)},
+			addr:   "100.64.0.1:7331",
+			source: SourceTailscale,
+		},
+	})
+	if len(out) != 2 || out[0].MachineID != "m_a" || out[1].MachineID != "m_z" {
+		t.Fatalf("expected case-only name collision to tie-break by MachineID (m_a before m_z), got %+v", out)
+	}
+}

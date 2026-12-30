@@ -1063,4 +1063,31 @@ describe("useSessionLiveSync", () => {
       rewoundMsgs
     );
   });
+
+  it("skips read_messages and live state RPCs while machineOnline is false and resumes on reconnect", async () => {
+    const { client, rpc } = makeMockClient();
+    const session = makeSession({ session_id: "sess-offline-guard" });
+
+    // Initial render while machine is offline / removed: zero RPCs fired.
+    const offlineParams = makeParams(client, {
+      session,
+      machineOnline: false,
+      syncGeneration: 1,
+    });
+    renderHook(offlineParams);
+    await flushMicrotasks();
+    expect(rpc).not.toHaveBeenCalled();
+
+    // Sync generation bumps while still offline: still zero doomed 503 RPCs.
+    renderHook({ ...offlineParams, syncGeneration: 2 });
+    await flushMicrotasks();
+    expect(rpc).not.toHaveBeenCalled();
+
+    // Machine returns online: immediately loads live state + messages.
+    renderHook({ ...offlineParams, machineOnline: true, syncGeneration: 3 });
+    await flushMicrotasks();
+    const actions = rpc.mock.calls.map((c) => c[1]);
+    expect(actions).toContain("read_messages");
+    expect(actions).toContain("get_session_live_state");
+  });
 });

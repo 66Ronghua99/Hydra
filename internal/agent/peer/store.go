@@ -148,7 +148,7 @@ func (s *Store) SetDiscoverable(enabled bool) error {
 	cb := s.onDiscoverableChange
 	s.mu.Unlock()
 	if cb != nil {
-		cb(enabled)
+		cb(s.Discoverable())
 	}
 	return nil
 }

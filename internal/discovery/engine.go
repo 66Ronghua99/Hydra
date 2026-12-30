@@ -383,8 +383,9 @@ func mergeProbeOutcomes(outcomes []probeOutcome) []DiscoveredPeer {
 		out = append(out, acc.peer)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].Name != out[j].Name {
-			return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+		li, lj := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
+		if li != lj {
+			return li < lj
 		}
 		if out[i].MachineID != out[j].MachineID {
 			return out[i].MachineID < out[j].MachineID

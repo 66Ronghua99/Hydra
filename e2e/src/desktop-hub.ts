@@ -51,39 +51,55 @@ export interface DesktopHubHandle {
   stop: () => Promise<void>;
 }
 
+export interface StartDesktopLocalHubOptions {
+  agentConfigDir?: string;
+  localPeerUds?: string;
+  localPeerAddr?: string;
+  homeDir?: string;
+}
+
 export async function startDesktopLocalHub(
   hubBin: string,
   prefix = "hydra-e2e-desktop-local-",
+  opts: StartDesktopLocalHubOptions = {},
 ): Promise<DesktopHubHandle> {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const tmpBase = process.platform === "win32" ? os.tmpdir() : "/tmp";
+  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(tmpBase, prefix)));
   const dataDir = path.join(tmpDir, "desktop-data");
   const tokenFile = path.join(tmpDir, "launch.token");
   const logPath = path.join(tmpDir, "hub.log");
   const port = await findFreeLoopbackPort();
   const hubUrl = `http://127.0.0.1:${port}`;
 
+  const args = [
+    "serve",
+    "--desktop-local",
+    "--addr",
+    `127.0.0.1:${port}`,
+    "--public-url",
+    hubUrl,
+    "--desktop-data-dir",
+    dataDir,
+    "--desktop-token-file",
+    tokenFile,
+  ];
+  if (opts.agentConfigDir) {
+    args.push("--desktop-agent-config-dir", opts.agentConfigDir);
+  }
+  if (opts.localPeerUds) {
+    args.push("--desktop-local-peer-uds", opts.localPeerUds);
+  }
+  if (opts.localPeerAddr) {
+    args.push("--desktop-local-peer-addr", opts.localPeerAddr);
+  }
+
   const fd = fs.openSync(logPath, "a");
-  const proc = spawn(
-    hubBin,
-    [
-      "serve",
-      "--desktop-local",
-      "--addr",
-      `127.0.0.1:${port}`,
-      "--public-url",
-      hubUrl,
-      "--desktop-data-dir",
-      dataDir,
-      "--desktop-token-file",
-      tokenFile,
-    ],
-    {
-      cwd: REPO_ROOT,
-      env: buildSanitizedQAEnv(),
-      detached: true,
-      stdio: ["ignore", fd, fd],
-    },
-  );
+  const proc = spawn(hubBin, args, {
+    cwd: REPO_ROOT,
+    env: buildSanitizedQAEnv(opts.homeDir ? { HOME: opts.homeDir } : {}),
+    detached: true,
+    stdio: ["ignore", fd, fd],
+  });
   fs.closeSync(fd);
 
   try {
@@ -116,16 +132,22 @@ export async function startDesktopLocalHub(
   }
 }
 
-export function ensureDesktopHubBinary(): string {
+export function ensureQABinariesDir(): string {
   const prebuiltDir = process.env.HYDRA_QA_BIN_DIR?.trim() ?? "";
-  const binName = process.platform === "win32" ? "hub.exe" : "hub";
   if (prebuiltDir && hasPrebuiltBinaries(prebuiltDir)) {
-    return path.join(prebuiltDir, binName);
+    return prebuiltDir;
   }
   const sharedDir = path.join(os.tmpdir(), "hydra-e2e-desktop-local-bins");
-  const hubBin = path.join(sharedDir, binName);
-  if (!fs.existsSync(hubBin) || process.env.HYDRA_QA_SKIP_BUILD !== "1") {
+  if (!hasPrebuiltBinaries(sharedDir) || process.env.HYDRA_QA_SKIP_BUILD !== "1") {
     buildQABinaries(sharedDir, { skipWebBuild: process.env.HYDRA_QA_SKIP_BUILD === "1" });
   }
-  return hubBin;
+  return sharedDir;
 }
+
+export function ensureDesktopHubBinary(): string {
+  const binDir = ensureQABinariesDir();
+  const binName = process.platform === "win32" ? "hub.exe" : "hub";
+  return path.join(binDir, binName);
+}
+
+export { findFreeLoopbackPort };

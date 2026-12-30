@@ -79,6 +79,7 @@ export interface UseSessionLiveSyncParams {
   client: HydraClient;
   session: SessionSummary;
   sessionKey: string;
+  machineOnline?: boolean;
   syncGeneration: number;
   abortStateRef: React.RefObject<AbortState>;
   activeSessionKeyRef: React.RefObject<string>;
@@ -139,6 +140,7 @@ export function useSessionLiveSync({
   client,
   session,
   sessionKey,
+  machineOnline = true,
   syncGeneration,
   abortStateRef,
   activeSessionKeyRef,
@@ -491,8 +493,9 @@ export function useSessionLiveSync({
   }, [clearRetryTimer, sessionKey]);
 
   useEffect(() => {
+    if (!machineOnline) return;
     void loadLiveState();
-  }, [loadLiveState, syncGeneration, session.control_mode]);
+  }, [loadLiveState, machineOnline, syncGeneration, session.control_mode]);
 
   useEffect(() => {
     const prev = prevPropStatusRef.current;
@@ -562,6 +565,7 @@ export function useSessionLiveSync({
   );
 
   useEffect(() => {
+    if (!machineOnline) return;
     const loadTriggerSig = [
       sessionKey,
       session.last_content_seq,
@@ -591,6 +595,7 @@ export function useSessionLiveSync({
     void loadMessages();
   }, [
     loadMessages,
+    machineOnline,
     sessionKey,
     session.last_content_seq,
     session.last_user_seq,

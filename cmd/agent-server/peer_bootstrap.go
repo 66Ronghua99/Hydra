@@ -156,27 +156,28 @@ func startPeerRuntime(
 		server:  srv,
 	}
 
-	if goruntime.GOOS == "windows" {
-		log.Printf("Windows mode: local peer-admin UDS server disabled in v1")
-	} else {
-		adminUDS, err := peer.NewAdminUDSServer(peer.AdminUDSOptions{
-			SockPath:  filepath.Join(configDir, peer.DefaultAdminSocketName),
-			Server:    srv,
-			Store:     st,
-			Pairing:   pairing,
-			Guard:     g,
-			Transport: tc,
-		})
-		if err != nil {
-			pr.Close()
-			return nil, fmt.Errorf("init peer admin UDS: %w", err)
-		}
-		if err := adminUDS.Start(ctx); err != nil {
-			pr.Close()
-			return nil, fmt.Errorf("start peer admin UDS: %w", err)
-		}
-		pr.adminUDS = adminUDS
+	adminOpts := peer.AdminUDSOptions{
+		Server:    srv,
+		Store:     st,
+		Pairing:   pairing,
+		Guard:     g,
+		Transport: tc,
 	}
+	if goruntime.GOOS == "windows" {
+		adminOpts.TokenFilePath = filepath.Join(configDir, peer.DefaultAdminTokenFileName)
+	} else {
+		adminOpts.SockPath = filepath.Join(configDir, peer.DefaultAdminSocketName)
+	}
+	adminUDS, err := peer.NewAdminUDSServer(adminOpts)
+	if err != nil {
+		pr.Close()
+		return nil, fmt.Errorf("init peer admin server: %w", err)
+	}
+	if err := adminUDS.Start(ctx); err != nil {
+		pr.Close()
+		return nil, fmt.Errorf("start peer admin server: %w", err)
+	}
+	pr.adminUDS = adminUDS
 
 	if os.Getenv("HYDRA_NO_SERVICE_CTL") != "1" {
 		ver := version.Current()
@@ -194,9 +195,10 @@ func startPeerRuntime(
 		})
 		mdnsAdv.BindContext(ctx)
 		pr.mdnsAdv = mdnsAdv
-		st.SetOnDiscoverableChange(func(enabled bool) {
-			if err := mdnsAdv.SetEnabled(enabled); err != nil {
-				log.Printf("warning: mDNS advertiser toggle(%v): %v", enabled, err)
+		st.SetOnDiscoverableChange(func(_ bool) {
+			latest := st.Discoverable()
+			if err := mdnsAdv.SetEnabled(latest); err != nil {
+				log.Printf("warning: mDNS advertiser toggle(%v): %v", latest, err)
 			}
 		})
 		if st.Discoverable() {

@@ -216,6 +216,7 @@ function SessionChatViewInner({
     client,
     session,
     sessionKey,
+    machineOnline: machine === undefined ? true : Boolean(machine?.online),
     syncGeneration,
     abortStateRef,
     activeSessionKeyRef,
