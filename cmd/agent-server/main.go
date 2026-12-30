@@ -273,14 +273,27 @@ func runServe(args []string) {
 	updateProxy := fs.String("update-proxy", "", "Proxy URL for updates (http|https|socks5|socks5h; env HYDRA_UPDATE_PROXY)")
 	updateMirror := fs.String("update-mirror", "", "HTTPS mirror base URL for GitHub releases (env HYDRA_UPDATE_MIRROR)")
 	noProxy := fs.String("no-proxy", "", "Comma-separated NO_PROXY hosts (env HYDRA_NO_PROXY)")
+	peerEnabled := fs.Bool("peer-enabled", false, "Enable encrypted P2P Peer listener (supports zero-Hub standalone startup)")
+	peerListen := fs.String("peer-listen", "", "P2P Peer TLS listen address (default :7331)")
+	peerDiscoverable := fs.Bool("peer-discoverable", true, "Expose basic node metadata on GET /peer/info")
 	if err := fs.Parse(args); err != nil {
 		log.Fatalf("parse flags: %v", err)
 	}
 
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+
 	cfgPath := filepath.Join(*dir, "config.yaml")
-	cfg, err := config.Load(cfgPath)
+	cfg, priv, err := loadServeConfigAndKey(*dir, servePeerFlags{
+		enabled:         *peerEnabled,
+		enabledSet:      visited["peer-enabled"],
+		listen:          *peerListen,
+		listenSet:       visited["peer-listen"],
+		discoverable:    *peerDiscoverable,
+		discoverableSet: visited["peer-discoverable"],
+	})
 	if err != nil {
-		log.Fatalf("load config: %v", err)
+		log.Fatalf("%v", err)
 	}
 	if cfg.HasUnrestrictedRoot() {
 		log.Printf("WARNING: machine %s (%s) is running with an unrestricted filesystem root in allowed_roots (%v); update %s to explicit workspace roots", cfg.MachineID, cfg.MachineName, cfg.AllowedRoots, cfgPath)
@@ -312,10 +325,6 @@ func runServe(args []string) {
 	effectiveNetCfg, netSource := cfg.EffectiveNetworkConfig(cliNetOverride)
 	if err := updater.ValidateNetworkConfig(effectiveNetCfg, false); err != nil {
 		log.Fatalf("invalid network config (%s): %v", netSource, err)
-	}
-	_, priv, err := config.LoadMachineKey(filepath.Join(*dir, "machine.key"))
-	if err != nil {
-		log.Fatalf("load machine key: %v", err)
 	}
 	g, err := guard.New(cfg, filepath.Join(*dir, "audit.jsonl"))
 	if err != nil {
@@ -660,7 +669,12 @@ func runServe(args []string) {
 		}
 	}
 
-	// 7. Start watcher & Hub tunnel client.
+	// 7. Start optional P2P Peer listener + admin UDS, watcher, and optional Hub tunnel.
+	peerRT, err := startPeerRuntime(ctx, *dir, cfg, priv, g, tc)
+	if err != nil {
+		log.Fatalf("start peer runtime: %v", err)
+	}
+
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -670,9 +684,16 @@ func runServe(args []string) {
 		}
 	}()
 
-	log.Printf("agent-server %s (%s) connecting to %s", cfg.MachineID, cfg.MachineName, cfg.HubURL)
-	runErr := tc.Run(ctx)
+	var runErr error
+	if strings.TrimSpace(cfg.HubURL) != "" {
+		log.Printf("agent-server %s (%s) connecting to %s", cfg.MachineID, cfg.MachineName, cfg.HubURL)
+		runErr = tc.Run(ctx)
+	} else {
+		log.Printf("agent-server %s (%s) running in standalone P2P mode", cfg.MachineID, cfg.MachineName)
+		<-ctx.Done()
+	}
 	cancel()
+	peerRT.Close()
 	cliInstMgr.Shutdown()
 	accMgr.Stop()
 	_ = cwUdsSrv.Close()

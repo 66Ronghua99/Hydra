@@ -2094,6 +2094,133 @@ export interface MachineConfigUpdatedEvent {
 }
 
 //////////
+// source: peer_types.go
+
+/**
+ * PeerInfoResponse is returned by GET /peer/info when discoverable is enabled.
+ * It intentionally exposes only basic node identity and pairing readiness—never
+ * session lists, project paths, workspaces, or secrets.
+ */
+export interface PeerInfoResponse {
+  machine_id: string;
+  name: string;
+  os: string;
+  arch?: string;
+  version?: string;
+  channel?: string;
+  commit?: string;
+  mode?: 'control' | 'readonly';
+  discoverable: boolean;
+  pairable: boolean;
+  machine_pubkey: string;
+}
+/**
+ * PeerPairRequest is sent to POST /peer/pair to exchange a 6-digit pairing code
+ * for persistent Ed25519 controller trust.
+ */
+export interface PeerPairRequest {
+  code: string;
+  controller_id: string;
+  controller_name: string;
+  controller_pubkey: string;
+}
+/**
+ * PeerPairResponse is returned on successful pairing (or local auto-authorization).
+ */
+export interface PeerPairResponse {
+  machine_id: string;
+  name: string;
+  machine_pubkey: string;
+  os: string;
+  arch?: string;
+  version?: string;
+  mode?: 'control' | 'readonly';
+}
+/**
+ * PeerAuthChallenge is sent by agent-server as the first frame on /ws/peer.
+ */
+export interface PeerAuthChallenge {
+  machine_id: string;
+  nonce: string;
+  timestamp: number /* int64 */;
+}
+/**
+ * PeerAuthResponse is sent by a trusted controller on /ws/peer signing the challenge.
+ */
+export interface PeerAuthResponse {
+  controller_id: string;
+  nonce: string;
+  timestamp: number /* int64 */;
+  signature: string;
+}
+/**
+ * PeerAuthOK confirms mutual authentication on /ws/peer and advertises capabilities.
+ */
+export interface PeerAuthOK {
+  machine_id: string;
+  name?: string;
+  os?: string;
+  arch?: string;
+  version?: string;
+  channel?: string;
+  commit?: string;
+  mode?: 'control' | 'readonly';
+  capabilities?: AgentCapabilities;
+}
+/**
+ * PairingCodeState describes the current ephemeral 6-digit pairing code window.
+ */
+export interface PairingCodeState {
+  code?: string;
+  expires_at?: number /* int64 */;
+  remaining_seconds: number /* int */;
+  active: boolean;
+}
+/**
+ * TrustedControllerRecord represents a paired controller authorized to connect
+ * over /ws/peer and submit Ed25519-signed control writes.
+ */
+export interface TrustedControllerRecord {
+  controller_id: string;
+  name: string;
+  pubkey: string;
+  paired_at: number /* int64 */;
+  last_seen_at: number /* int64 */;
+  is_local?: boolean;
+}
+/**
+ * PeerAuthorizeLocalRequest registers a local controller on the local-only UDS admin socket.
+ */
+export interface PeerAuthorizeLocalRequest {
+  controller_id: string;
+  controller_name: string;
+  controller_pubkey: string;
+}
+/**
+ * PeerPairingEvent is emitted over GET /admin/pairing-wait when a controller pairs.
+ */
+export interface PeerPairingEvent {
+  controller_id: string;
+  controller_name: string;
+  paired_at: number /* int64 */;
+}
+/**
+ * PeerStatusResponse is returned by GET /admin/status on the local UDS admin socket.
+ */
+export interface PeerStatusResponse {
+  machine_id: string;
+  machine_name: string;
+  machine_pubkey: string;
+  peer_listen: string;
+  discoverable: boolean;
+  pairable: boolean;
+  tailscale_ips?: string[];
+  tailscale_dns?: string;
+  lan_addresses?: string[];
+  controller_count: number /* int */;
+}
+
+//////////
 // source: relay_types.go
 
 /**

@@ -26,12 +26,13 @@ func TestActiveFileStreamCreditClamp(t *testing.T) {
 	defer cancel()
 
 	tc := &TunnelClient{}
-	st := tc.registerActiveStream("s-clamp", cancel, 16)
-	defer tc.unregisterActiveStream("s-clamp")
+	ac := &activeConn{}
+	st := tc.registerActiveStream(ac, "s-clamp", cancel, 16)
+	defer tc.unregisterActiveStream(ac, "s-clamp")
 
 	// Oversized single grant must clamp total credits to maxMediaStreamCredits (64).
 	rawAck, _ := json.Marshal(protocol.FileStreamAckRequest{StreamID: "s-clamp", Grant: 99999})
-	tc.handleFileStreamAck(rawAck)
+	tc.handleFileStreamAck(ac, rawAck)
 	if got := st.credits.Load(); got != maxMediaStreamCredits {
 		t.Fatalf("credits after oversized grant = %d, want %d", got, maxMediaStreamCredits)
 	}

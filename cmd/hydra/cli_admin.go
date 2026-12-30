@@ -23,6 +23,10 @@ func dispatchOfflineSubcommand(args []string, globalJSON bool) bool {
 		err = runTailscaleCmd(args[1:], globalJSON, os.Stdout, os.Stderr)
 	case "cli-admin":
 		err = runCLIAdminCmd(args[1:], globalJSON, os.Stdout, os.Stderr)
+	case "pair":
+		err = runPairCmd(args[1:], globalJSON, os.Stdout, os.Stderr)
+	case "peer":
+		err = runPeerCmd(args[1:], globalJSON, os.Stdout, os.Stderr)
 	default:
 		return false
 	}

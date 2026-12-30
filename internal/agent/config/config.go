@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,6 +46,8 @@ const (
 	DefaultUpdateRepo   = "66Ronghua99/Hydra"
 	DefaultServiceLabel = "com.hydra.agent"
 	DefaultServiceName  = "hydra-agent"
+
+	DefaultPeerListen = ":7331"
 
 	maxEnrollResponseBytes = 1 << 20 // 1 MiB
 )
@@ -107,6 +111,25 @@ type Config struct {
 	ServiceName         string                  `yaml:"service_name,omitempty"`
 	Network             updater.NetworkConfig   `yaml:"network,omitempty"`
 	HubTransport        hubdial.TransportConfig `yaml:"hub_transport,omitempty"`
+	PeerEnabled         bool                    `yaml:"peer_enabled,omitempty"`
+	PeerListen          string                  `yaml:"peer_listen,omitempty"`
+	PeerDiscoverable    *bool                   `yaml:"peer_discoverable,omitempty"`
+}
+
+// EffectivePeerListen returns the configured P2P peer TLS listener address or ":7331".
+func (c *Config) EffectivePeerListen() string {
+	if c == nil || strings.TrimSpace(c.PeerListen) == "" {
+		return DefaultPeerListen
+	}
+	return strings.TrimSpace(c.PeerListen)
+}
+
+// EffectivePeerDiscoverable reports whether GET /peer/info is enabled (default: true).
+func (c *Config) EffectivePeerDiscoverable() bool {
+	if c == nil || c.PeerDiscoverable == nil {
+		return true
+	}
+	return *c.PeerDiscoverable
 }
 
 // EffectiveCheckpoints returns checkpoint settings with safe defaults applied.
@@ -439,6 +462,24 @@ func validateAndApplyDefaults(cfg *Config, strictGlobs bool, sourcePath string) 
 		strings.TrimSpace(cfg.HubTransport.TailscaleBin) != "" ||
 		strings.TrimSpace(cfg.HubTransport.ProxyURL) != "" {
 		cfg.HubTransport = hubdial.Normalize(cfg.HubTransport)
+	}
+	cfg.PeerListen = strings.TrimSpace(cfg.PeerListen)
+	if cfg.PeerListen != "" {
+		if err := validatePeerListenAddr(cfg.PeerListen); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validatePeerListenAddr(addr string) error {
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid peer_listen %q: %w", addr, err)
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 0 || p > 65535 {
+		return fmt.Errorf("invalid peer_listen port %q: must be 0..65535", portStr)
 	}
 	return nil
 }
