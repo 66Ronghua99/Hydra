@@ -37,10 +37,20 @@ export function buildTypedFieldsPayload(
       continue;
     }
     if (schema.type === "string[]") {
-      fieldsPayload[k] = raw
+      const items = raw
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean);
+      if (items.length === 0) {
+        if (enforceRequired && schema.required) {
+          return {
+            ok: false,
+            error: t("tasks.humanForm.requiredField", { field: k }),
+          };
+        }
+        continue;
+      }
+      fieldsPayload[k] = items;
     } else if (schema.type === "boolean") {
       fieldsPayload[k] = raw === "true";
     } else if (schema.type === "number") {

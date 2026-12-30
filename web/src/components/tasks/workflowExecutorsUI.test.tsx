@@ -4,7 +4,11 @@ import { describe, expect, it, vi } from "vitest";
 import type { BotSummary, TaskAskItem, TaskDetailResponse, TaskFieldSchema } from "@hydra/protocol";
 import { translate } from "../../i18n/index.js";
 import { buildTypedFieldsPayload, TypedFieldsForm } from "./TypedFieldsForm.js";
-import { HumanFormAskCard, parseHumanFormContext } from "./HumanFormAskCard.js";
+import {
+  HumanFormAskCard,
+  createSubmitFlightGuard,
+  parseHumanFormContext,
+} from "./HumanFormAskCard.js";
 import { ExecutorKindBadge, resolveExecutorKind } from "./ExecutorKindBadge.js";
 import { BotCardView } from "./BotRegistryPanels.js";
 import { CompactNeedsYouBannerView } from "./NeedsYouBanner.js";
@@ -316,5 +320,169 @@ describe("ExecutorKindBadge, BotCardView, WorkflowNodeCard, and Script Output Pa
     expect(html).toContain("deployed tag=v1.2.3 env=prod");
     expect(html).toContain("exit 0");
     expect(html).toContain("42ms");
+  });
+
+  it("ignores gate events on agent and script tasks and caps oversized output tail", () => {
+    // 1. Agent task with a gate event containing output_tail/exit_code MUST NOT render Script Output panel.
+    const agentWithGate: TaskDetailResponse = {
+      machine_id: "m1",
+      task: {
+        id: "tsk-agent-1",
+        root_id: "tsk-agent-1",
+        hop_count: 0,
+        type: "dev.implement",
+        title: "Agent task",
+        project_root: "/repo",
+        assigned_bot_id: "dev-bot",
+        assigned_cli: "codex",
+        status: "completed",
+        created_by: "owner",
+        created_at: 1700000000,
+        updated_at: 1700000005,
+      },
+      body_md: "",
+      runs: [
+        {
+          id: "run-a1",
+          task_id: "tsk-agent-1",
+          bot_id: "dev-bot",
+          attempt: 1,
+          agent_type: "codex",
+          status: "completed",
+          started_at: 1700000000,
+          finished_at: 1700000005,
+        },
+      ],
+      events: [
+        {
+          id: 1,
+          task_id: "tsk-agent-1",
+          run_id: "run-a1",
+          seq: 1,
+          kind: "gate",
+          summary: "Gate failed",
+          detail: { exit_code: 1, output_tail: "gate lint output" },
+          created_at: 1700000005,
+        },
+      ],
+      asks: [],
+    };
+    const agentHtml = renderToStaticMarkup(<TaskDetailScriptOutputPanel detail={agentWithGate} />);
+    expect(agentHtml).toBe("");
+
+    // 2. Script task with a later gate event must keep displaying its lifecycle script output (and cap >16 KiB).
+    const hugePrefix = "X".repeat(20000);
+    const scriptWithGate: TaskDetailResponse = {
+      machine_id: "m1",
+      task: {
+        id: "tsk-script-gate",
+        root_id: "tsk-script-gate",
+        hop_count: 0,
+        type: "deploy.finalize",
+        title: "Script with gate",
+        project_root: "/repo",
+        assigned_bot_id: "deployer-script",
+        assigned_cli: "script",
+        status: "completed",
+        created_by: "owner",
+        created_at: 1700000000,
+        updated_at: 1700000005,
+      },
+      body_md: "",
+      runs: [
+        {
+          id: "run-s1",
+          task_id: "tsk-script-gate",
+          bot_id: "deployer-script",
+          attempt: 1,
+          agent_type: "script",
+          status: "completed",
+          started_at: 1700000000,
+          finished_at: 1700000005,
+        },
+      ],
+      events: [
+        {
+          id: 1,
+          task_id: "tsk-script-gate",
+          run_id: "run-s1",
+          seq: 1,
+          kind: "lifecycle",
+          summary: "Script exited with code 0 (18ms)",
+          detail: { exit_code: 0, duration_ms: 18, output_tail: hugePrefix + "TAIL_MARKER" },
+          created_at: 1700000002,
+        },
+        {
+          id: 2,
+          task_id: "tsk-script-gate",
+          run_id: "run-s1",
+          seq: 2,
+          kind: "gate",
+          summary: "Gate passed",
+          detail: { exit_code: 0, output_tail: "GATE_SHOULD_NOT_OVERRIDE" },
+          created_at: 1700000003,
+        },
+      ],
+      asks: [],
+    };
+    const scriptHtml = renderToStaticMarkup(<TaskDetailScriptOutputPanel detail={scriptWithGate} />);
+    expect(scriptHtml).toContain("TAIL_MARKER");
+    expect(scriptHtml).not.toContain("GATE_SHOULD_NOT_OVERRIDE");
+    expect(scriptHtml.length).toBeLessThan(20000);
+  });
+
+  it("prevents double-submit across branches, deduplicates allowed_emits, and rejects blank string[]", async () => {
+    // 1. string[] with only commas/spaces fails required validation.
+    const emptyTagsRes = buildTypedFieldsPayload(
+      { tags: { type: "string[]", required: true } },
+      { tags: " , , " },
+      tEn,
+      { enforceRequired: true }
+    );
+    expect(emptyTagsRes.ok).toBe(false);
+
+    // 2. parseHumanFormContext deduplicates allowed_emits and renders each branch once.
+    const parsed = parseHumanFormContext({
+      allowed_emits: ["deploy.prod", "deploy.prod", "finish", " finish "],
+    });
+    expect(parsed.allowedEmits).toEqual(["deploy.prod", "finish"]);
+
+    const ask: TaskAskItem = {
+      id: "ask-dedup",
+      task_id: "tsk-1",
+      kind: "human_form",
+      prompt: "Pick target",
+      status: "open",
+      created_at: 1700000000,
+      context: {
+        allowed_emits: ["deploy.prod", "revise.plan", "deploy.prod"],
+        form_fields: {
+          tag: { type: "string", required: true },
+        },
+      },
+    };
+    const html = renderToStaticMarkup(
+      <HumanFormAskCard ask={ask} busy={false} onSubmitAction={vi.fn()} />
+    );
+    expect(html.match(/human-form-submit-deploy\.prod/g)?.length).toBe(1);
+
+    // 3. Single-flight submit guard blocks rapid double-clicks / second branch click while first is in-flight.
+    const guard = createSubmitFlightGuard();
+    let resolveFirst!: () => void;
+    const onSubmitAction = vi.fn(
+      (_emitType: string) =>
+        new Promise<void>((resolve) => {
+          resolveFirst = resolve;
+        })
+    );
+    const p1 = guard.run(() => onSubmitAction("deploy.prod"));
+    expect(guard.isBusy()).toBe(true);
+    const secondRan = await guard.run(() => onSubmitAction("revise.plan"));
+    expect(secondRan).toBe(false);
+    expect(onSubmitAction).toHaveBeenCalledTimes(1);
+    expect(onSubmitAction).toHaveBeenCalledWith("deploy.prod");
+    resolveFirst();
+    expect(await p1).toBe(true);
+    expect(guard.isBusy()).toBe(false);
   });
 });

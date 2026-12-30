@@ -349,6 +349,8 @@ export function renderTaskDetailOpenAsks(opts: {
   );
 }
 
+const MAX_SCRIPT_OUTPUT_PANEL_CHARS = 16384;
+
 export function TaskDetailScriptOutputPanel({
   detail,
 }: {
@@ -358,14 +360,16 @@ export function TaskDetailScriptOutputPanel({
   const isScriptTask =
     detail.task.assigned_cli === "script" ||
     detail.runs.some((r) => r.agent_type === "script");
+  if (!isScriptTask) return null;
 
   const latestScriptEvent = [...detail.events]
     .reverse()
     .find(
       (ev) =>
+        ev.kind === "lifecycle" &&
         ev.detail &&
         (typeof ev.detail.output_tail === "string" ||
-          (isScriptTask && typeof ev.detail.exit_code === "number"))
+          typeof ev.detail.exit_code === "number")
     );
 
   const eventOutputTail =
@@ -376,9 +380,12 @@ export function TaskDetailScriptOutputPanel({
     typeof detail.task.deliverables?.output_tail === "string"
       ? detail.task.deliverables.output_tail
       : "";
-  const outputTail = (eventOutputTail || deliverableOutputTail).trim();
+  const rawOutputTail = (eventOutputTail || deliverableOutputTail).trim();
+  const outputTail =
+    rawOutputTail.length > MAX_SCRIPT_OUTPUT_PANEL_CHARS
+      ? rawOutputTail.slice(-MAX_SCRIPT_OUTPUT_PANEL_CHARS)
+      : rawOutputTail;
 
-  if (!isScriptTask && !outputTail) return null;
   if (!outputTail && !latestScriptEvent) return null;
 
   const exitCode =

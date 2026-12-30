@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRight, CheckCircle2, User, XCircle } from "lucide-react";
 import type { TaskAskItem, TaskFieldSchema } from "@hydra/protocol";
 import { useTranslation } from "../../i18n/index.js";
@@ -34,14 +34,15 @@ export function parseHumanFormContext(
     }
   }
 
-  const allowedEmits: string[] = [];
+  const allowedEmitSet = new Set<string>();
   if (Array.isArray(ctx?.allowed_emits)) {
     for (const item of ctx.allowed_emits) {
       if (typeof item === "string" && item.trim()) {
-        allowedEmits.push(item.trim());
+        allowedEmitSet.add(item.trim());
       }
     }
   }
+  const allowedEmits = Array.from(allowedEmitSet);
 
   const inputFields: Record<string, unknown> = {};
   if (ctx?.input_fields && typeof ctx.input_fields === "object" && !Array.isArray(ctx.input_fields)) {
@@ -53,6 +54,28 @@ export function parseHumanFormContext(
     : undefined;
 
   return { formFields, allowedEmits, inputFields, botName };
+}
+
+export interface SubmitFlightGuard {
+  isBusy: () => boolean;
+  run: (task: () => void | Promise<void>) => Promise<boolean>;
+}
+
+export function createSubmitFlightGuard(): SubmitFlightGuard {
+  let inFlight = false;
+  return {
+    isBusy: () => inFlight,
+    run: async (task: () => void | Promise<void>): Promise<boolean> => {
+      if (inFlight) return false;
+      inFlight = true;
+      try {
+        await Promise.resolve(task());
+        return true;
+      } finally {
+        inFlight = false;
+      }
+    },
+  };
 }
 
 export interface HumanFormAskCardProps {
@@ -73,11 +96,39 @@ export function HumanFormAskCard({
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
   const [note, setNote] = useState("");
   const [validationErr, setValidationErr] = useState("");
+  const [localSubmitting, setLocalSubmitting] = useState(false);
+  const submitGuardRef = useRef<SubmitFlightGuard | null>(null);
+  if (!submitGuardRef.current) {
+    submitGuardRef.current = createSubmitFlightGuard();
+  }
+  const mountedRef = useRef(true);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const isBusy = busy || localSubmitting;
   const inputChips = useMemo(() => formatContextChips(parsed.inputFields), [parsed.inputFields]);
   const emitTargets = parsed.allowedEmits.length > 0 ? parsed.allowedEmits : ["finish"];
 
+  const runAction = async (payload: Record<string, unknown>) => {
+    const guard = submitGuardRef.current;
+    if (!guard || guard.isBusy() || busy) return;
+    setLocalSubmitting(true);
+    try {
+      await guard.run(() => onSubmitAction("resolve_task_ask", payload));
+    } finally {
+      if (mountedRef.current) {
+        setLocalSubmitting(false);
+      }
+    }
+  };
+
   const handleBranchSubmit = (emitType: string) => {
+    if (submitGuardRef.current?.isBusy() || busy) return;
     const res = buildTypedFieldsPayload(parsed.formFields, fieldValues, t, {
       enforceRequired: true,
     });
@@ -86,7 +137,7 @@ export function HumanFormAskCard({
       return;
     }
     setValidationErr("");
-    void onSubmitAction("resolve_task_ask", {
+    void runAction({
       ask_id: ask.id,
       decision: "submit",
       emit_type: emitType,
@@ -96,8 +147,9 @@ export function HumanFormAskCard({
   };
 
   const handleCancel = () => {
+    if (submitGuardRef.current?.isBusy() || busy) return;
     setValidationErr("");
-    void onSubmitAction("resolve_task_ask", {
+    void runAction({
       ask_id: ask.id,
       decision: "cancel",
       note: note.trim() || undefined,
@@ -143,7 +195,7 @@ export function HumanFormAskCard({
       <TypedFieldsForm
         fields={parsed.formFields}
         values={fieldValues}
-        disabled={busy}
+        disabled={isBusy}
         testIdPrefix={`human-form-field-${ask.id}`}
         heading={t("tasks.humanForm.fieldsHeading")}
         onChange={(fname, next) => {
@@ -155,7 +207,7 @@ export function HumanFormAskCard({
       <input
         type="text"
         data-testid={`human-form-note-${ask.id}`}
-        disabled={busy}
+        disabled={isBusy}
         placeholder={t("tasks.detail.feedbackPlaceholder")}
         value={note}
         onChange={(e) => setNote(e.target.value)}
@@ -176,7 +228,7 @@ export function HumanFormAskCard({
               key={emitType}
               type="button"
               data-testid={`human-form-submit-${emitType}`}
-              disabled={busy}
+              disabled={isBusy}
               onClick={() => handleBranchSubmit(emitType)}
               className={`h-7 inline-flex items-center gap-1 rounded-md px-2.5 text-xs font-medium disabled:opacity-50 transition ${btnClass}`}
             >
@@ -197,7 +249,7 @@ export function HumanFormAskCard({
         <button
           type="button"
           data-testid={`human-form-cancel-${ask.id}`}
-          disabled={busy}
+          disabled={isBusy}
           onClick={handleCancel}
           className="h-7 inline-flex items-center gap-1 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-2.5 text-xs font-medium text-danger disabled:opacity-50 transition"
         >
