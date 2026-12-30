@@ -59,6 +59,25 @@ func TestFindWindowsTailscaleBinaryPrecedenceAndGuards(t *testing.T) {
 		t.Fatalf("got %q, want quoted PATH tailscale.exe", gotQuoted)
 	}
 
+	// 2c. ProgramW6432 and LOCALAPPDATA fallback paths resolve cleanly.
+	extraWinEnv := map[string]string{
+		"ProgramFiles": `C:\Program Files (x86)`,
+		"ProgramW6432": `C:\Program Files`,
+		"LOCALAPPDATA": `C:\Users\Alice\AppData\Local`,
+	}
+	gotW64, err := findWindowsTailscaleBinary("", func(k string) string { return extraWinEnv[k] }, func(p string) bool {
+		return strings.EqualFold(p, `C:\Program Files\Tailscale\tailscale.exe`)
+	})
+	if err != nil || gotW64 != `C:\Program Files\Tailscale\tailscale.exe` {
+		t.Fatalf("ProgramW6432 lookup got (%q, %v)", gotW64, err)
+	}
+	gotLocal, err := findWindowsTailscaleBinary("", func(k string) string { return extraWinEnv[k] }, func(p string) bool {
+		return strings.EqualFold(p, `C:\Users\Alice\AppData\Local\Tailscale\tailscale.exe`)
+	})
+	if err != nil || gotLocal != `C:\Users\Alice\AppData\Local\Tailscale\tailscale.exe` {
+		t.Fatalf("LOCALAPPDATA lookup got (%q, %v)", gotLocal, err)
+	}
+
 	// 3. Explicit binary rejects .cmd, .bat, relative paths, UNC, and ADS BEFORE isExec.
 	for _, bad := range []string{
 		`C:\Program Files\Tailscale\tailscale.cmd`,

@@ -515,7 +515,7 @@ pub fn find_tailscale_binary() -> Option<PathBuf> {
     {
         use crate::win_api::validate_windows_local_abs_path;
         let mut trusted = Vec::new();
-        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        for env_key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA"] {
             if let Ok(raw) = env::var(env_key) {
                 if let Ok(clean) = validate_windows_local_abs_path(&raw) {
                     trusted.push(PathBuf::from(clean).join("Tailscale").join("tailscale.exe"));
@@ -549,9 +549,11 @@ pub fn find_tailscale_binary() -> Option<PathBuf> {
         if let Some(p) = find_in_dirs(&dirs, "tailscale") {
             return Some(p);
         }
-        let mut candidates = vec![PathBuf::from(
-            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-        )];
+        let mut candidates = vec![
+            PathBuf::from("/opt/homebrew/bin/tailscale"),
+            PathBuf::from("/usr/local/bin/tailscale"),
+            PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"),
+        ];
         if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
             candidates.push(home.join(".hydra/ts/bin/tailscale"));
         }

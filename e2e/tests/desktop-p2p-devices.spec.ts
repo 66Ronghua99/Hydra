@@ -82,7 +82,7 @@ async function installFrozenP2PRouteStubs(page: Page, state: MockP2PState): Prom
             machine_pubkey: "pk-gpu",
             addresses: ["100.64.0.22:7331", "192.168.1.50:7331"],
             sources: ["tailscale", "lan"],
-            pairable: true,
+            pairable: false,
             already_paired: pairedIds.has("m_remote_gpu"),
             is_self: false,
           },
@@ -396,10 +396,11 @@ test.describe("Phase 3: Desktop P2P Device Management UI E2E", () => {
       await page.getByTestId("manual-probe-btn").click();
       await page.getByTestId("add-device-tab-discover").click();
 
-      // 3. Connect -> test ERR_INVALID_CODE, ERR_CODE_EXPIRED, ERR_PAIRING_LOCKED, then valid pasted "482 917".
+      // 3. Connect (even when pairable=false!) -> shows guidance banner -> test ERR_INVALID_CODE, ERR_CODE_EXPIRED, ERR_PAIRING_LOCKED, then valid pasted "482 917".
       await page.getByTestId("peer-connect-btn-m_remote_gpu").click();
       const codeInput = page.getByTestId("pairing-code-input");
       await expect(codeInput).toBeVisible();
+      await expect(page.getByTestId("pair-code-guidance")).toContainText("Linux-GPU-Box");
       await expect(page.getByTestId("selected-peer-summary")).toContainText("Linux-GPU-Box");
       await expect(page.getByTestId("selected-peer-summary")).not.toContainText("Late-Hijack-Box");
 

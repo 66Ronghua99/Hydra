@@ -362,6 +362,15 @@ export function AddDeviceModal({
                 </div>
               </div>
 
+              {!selectedPeer.pairable && (
+                <div
+                  data-testid="pair-code-guidance"
+                  className="rounded-lg border border-accent-line/40 bg-accent-subtle/60 px-3 py-2 text-[11px] text-fg-secondary leading-relaxed"
+                >
+                  {t("desktopDevices.enterCodeGuideNotPairable", { name: selectedPeer.name })}
+                </div>
+              )}
+
               <div className="space-y-1.5">
                 <label
                   htmlFor="hydra-pairing-code-input"
@@ -496,6 +505,14 @@ export function AddDeviceModal({
                               {peer.name}
                             </span>
                             {peer.sources.map(renderSourceBadge)}
+                            {peer.pairable && !peer.already_paired && (
+                              <span
+                                data-testid={`peer-ready-badge-${peer.machine_id}`}
+                                className="inline-flex items-center rounded-md border border-success-line bg-success-subtle px-1.5 py-0.5 text-[10px] font-medium text-success"
+                              >
+                                {t("desktopDevices.readyToPair")}
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px] text-fg-muted truncate">
                             {[formatPeerOSLabel(peer.os, peer.arch), peer.version]
@@ -518,10 +535,6 @@ export function AddDeviceModal({
                           >
                             <Check className="h-3 w-3" />
                             <span>{t("desktopDevices.alreadyAdded")}</span>
-                          </span>
-                        ) : !peer.pairable ? (
-                          <span className="inline-flex items-center rounded-lg border border-line bg-surface px-2.5 py-1 text-[11px] text-fg-muted">
-                            {t("desktopDevices.notPairable")}
                           </span>
                         ) : (
                           <button

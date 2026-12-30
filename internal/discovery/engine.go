@@ -14,21 +14,23 @@ import (
 )
 
 const (
-	defaultMaxProbeConcurrency = 16
-	defaultDiscoverCacheTTL    = 5 * time.Second
+	defaultMaxProbeConcurrency    = 16
+	defaultDiscoverCacheTTL       = 5 * time.Second
+	defaultTailscaleStatusTimeout = 5 * time.Second
 )
 
 // EngineOptions configures the 3-way peer discovery engine (all fields optional).
 type EngineOptions struct {
-	MaxProbeConcurrency int
-	ProbeTimeout        time.Duration
-	LANBrowseTimeout    time.Duration
-	CacheTTL            time.Duration
-	DefaultPeerPort     int
-	TailscaleStatusFn   func(ctx context.Context) (*tailscale.StatusInfo, error)
-	LANBrowseFn         func(ctx context.Context, timeout time.Duration) ([]MDNSEntry, bool, error)
-	ProbeFn             func(ctx context.Context, addr string, timeout time.Duration) (protocol.PeerInfoResponse, string, error)
-	NowFn               func() time.Time
+	MaxProbeConcurrency    int
+	ProbeTimeout           time.Duration
+	TailscaleStatusTimeout time.Duration
+	LANBrowseTimeout       time.Duration
+	CacheTTL               time.Duration
+	DefaultPeerPort        int
+	TailscaleStatusFn      func(ctx context.Context) (*tailscale.StatusInfo, error)
+	LANBrowseFn            func(ctx context.Context, timeout time.Duration) ([]MDNSEntry, bool, error)
+	ProbeFn                func(ctx context.Context, addr string, timeout time.Duration) (protocol.PeerInfoResponse, string, error)
+	NowFn                  func() time.Time
 }
 
 // DiscoverOptions supplies per-call tagging and cache behavior.
@@ -43,6 +45,7 @@ type DiscoverOptions struct {
 type Engine struct {
 	maxConc         int
 	probeTimeout    time.Duration
+	tsStatusTimeout time.Duration
 	lanTimeout      time.Duration
 	cacheTTL        time.Duration
 	defaultPeerPort int
@@ -70,6 +73,10 @@ func NewEngine(opts ...EngineOptions) *Engine {
 	probeTimeout := o.ProbeTimeout
 	if probeTimeout <= 0 {
 		probeTimeout = defaultProbeTimeout
+	}
+	tsStatusTimeout := o.TailscaleStatusTimeout
+	if tsStatusTimeout <= 0 {
+		tsStatusTimeout = defaultTailscaleStatusTimeout
 	}
 	lanTimeout := o.LANBrowseTimeout
 	if lanTimeout <= 0 {
@@ -106,6 +113,7 @@ func NewEngine(opts ...EngineOptions) *Engine {
 	return &Engine{
 		maxConc:         maxConc,
 		probeTimeout:    probeTimeout,
+		tsStatusTimeout: tsStatusTimeout,
 		lanTimeout:      lanTimeout,
 		cacheTTL:        cacheTTL,
 		defaultPeerPort: defaultPort,
@@ -153,7 +161,7 @@ func (e *Engine) Discover(ctx context.Context, opts DiscoverOptions) DiscoverRes
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		stCtx, cancel := context.WithTimeout(ctx, e.probeTimeout)
+		stCtx, cancel := context.WithTimeout(ctx, e.tsStatusTimeout)
 		defer cancel()
 		st, err := e.tsStatusFn(stCtx)
 		if err != nil || st == nil || !st.Running {

@@ -615,3 +615,46 @@ func TestMergeProbeOutcomesCaseInsensitiveTieBreak(t *testing.T) {
 		t.Fatalf("expected case-only name collision to tie-break by MachineID (m_a before m_z), got %+v", out)
 	}
 }
+
+func TestEngineTailscaleStatusTimeoutIndependentOfProbeTimeout(t *testing.T) {
+	// Default engine gives Tailscale status 5s even when ProbeTimeout is shorter.
+	var observedRemaining time.Duration
+	eng := NewEngine(EngineOptions{
+		ProbeTimeout: 500 * time.Millisecond,
+		TailscaleStatusFn: func(ctx context.Context) (*tailscale.StatusInfo, error) {
+			if dl, ok := ctx.Deadline(); ok {
+				observedRemaining = time.Until(dl)
+			}
+			return &tailscale.StatusInfo{Running: true}, nil
+		},
+		LANBrowseFn: func(_ context.Context, _ time.Duration) ([]MDNSEntry, bool, error) {
+			return nil, false, nil
+		},
+	})
+	res := eng.Discover(context.Background(), DiscoverOptions{Refresh: true})
+	if !res.TailscaleAvailable {
+		t.Fatalf("expected TailscaleAvailable=true")
+	}
+	if observedRemaining < 3*time.Second {
+		t.Fatalf("expected default Tailscale status timeout ~5s (independent of 500ms probe timeout), got %s", observedRemaining)
+	}
+
+	// Explicit TailscaleStatusTimeout override is honored.
+	var overrideRemaining time.Duration
+	engOverride := NewEngine(EngineOptions{
+		TailscaleStatusTimeout: 250 * time.Millisecond,
+		TailscaleStatusFn: func(ctx context.Context) (*tailscale.StatusInfo, error) {
+			if dl, ok := ctx.Deadline(); ok {
+				overrideRemaining = time.Until(dl)
+			}
+			return nil, errors.New("not running")
+		},
+		LANBrowseFn: func(_ context.Context, _ time.Duration) ([]MDNSEntry, bool, error) {
+			return nil, false, nil
+		},
+	})
+	_ = engOverride.Discover(context.Background(), DiscoverOptions{Refresh: true})
+	if overrideRemaining <= 0 || overrideRemaining > 400*time.Millisecond {
+		t.Fatalf("expected TailscaleStatusTimeout override ~250ms, got %s", overrideRemaining)
+	}
+}

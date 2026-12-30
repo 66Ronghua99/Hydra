@@ -363,6 +363,15 @@ func TestSanitizedSubprocessEnvAndTailscaleClientStripsSecrets(t *testing.T) {
 	if !strings.Contains(joined, "\nHYDRA_SAFE_TEST_VAR=keep-me\n") {
 		t.Fatalf("SanitizedSubprocessEnv unexpectedly stripped non-secret env var")
 	}
+
+	tsEnv := tailscaleSubprocessEnv([]string{"HYDRA_PASSWORD=secret", "TAILSCALE_BE_CLI=0", "FOO=bar"})
+	tsJoined := "\n" + strings.Join(tsEnv, "\n") + "\n"
+	if strings.Contains(tsJoined, "HYDRA_PASSWORD=") || strings.Contains(tsJoined, "TAILSCALE_BE_CLI=0") {
+		t.Fatalf("tailscaleSubprocessEnv failed to strip secret or stale TAILSCALE_BE_CLI: %v", tsEnv)
+	}
+	if !strings.Contains(tsJoined, "\nTAILSCALE_BE_CLI=1\n") {
+		t.Fatalf("tailscaleSubprocessEnv missing TAILSCALE_BE_CLI=1: %v", tsEnv)
+	}
 	if runtime.GOOS == "windows" {
 		return
 	}
@@ -376,7 +385,7 @@ func TestSanitizedSubprocessEnvAndTailscaleClientStripsSecrets(t *testing.T) {
 	envAudit := filepath.Join(base, "env.log")
 	stubBin := filepath.Join(base, "tailscale")
 	stub := fmt.Sprintf(`#!/bin/sh
-printf '%%s|PW=%%s|VAULT=%%s|TOK=%%s|LPW=%%s|LVAULT=%%s|LTOK=%%s\n' "$*" "$HYDRA_PASSWORD" "$HYDRA_VAULT_PASSPHRASE" "$HYDRA_ENROLL_TOKEN" "$ACTRLS_PASSWORD" "$ACTRLS_VAULT_PASSPHRASE" "$ACTRLS_ENROLL_TOKEN" >> %q
+printf '%%s|BECLI=%%s|PW=%%s|VAULT=%%s|TOK=%%s|LPW=%%s|LVAULT=%%s|LTOK=%%s\n' "$*" "$TAILSCALE_BE_CLI" "$HYDRA_PASSWORD" "$HYDRA_VAULT_PASSPHRASE" "$HYDRA_ENROLL_TOKEN" "$ACTRLS_PASSWORD" "$ACTRLS_VAULT_PASSPHRASE" "$ACTRLS_ENROLL_TOKEN" >> %q
 case "$1" in
   status)
     printf '%%s\n' '{"BackendState":"Running","Self":{"HostName":"h","DNSName":"h.ts.net.","Online":true}}'
@@ -403,8 +412,8 @@ esac
 		t.Fatalf("ReadFile envAudit: %v", err)
 	}
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-		if !strings.HasSuffix(line, "|PW=|VAULT=|TOK=|LPW=|LVAULT=|LTOK=") {
-			t.Fatalf("tailscale child inherited secret env: %s", line)
+		if !strings.HasSuffix(line, "|BECLI=1|PW=|VAULT=|TOK=|LPW=|LVAULT=|LTOK=") {
+			t.Fatalf("tailscale child missing TAILSCALE_BE_CLI=1 or inherited secret env: %s", line)
 		}
 	}
 }
