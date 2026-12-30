@@ -58,6 +58,56 @@ func cliPermRank(perm string) (int, bool) {
 	}
 }
 
+func applyTaskPermissionGrant(
+	eff *EffectivePolicy,
+	grant *protocol.TaskPermissionGrant,
+	botWSRank, botPermRank int,
+	allowWS, allowPerm, allowEmit bool,
+) error {
+	if grant == nil {
+		return nil
+	}
+	if allowWS && grant.WorkspaceMode != "" {
+		gr, ok := workspaceRank(grant.WorkspaceMode)
+		if !ok {
+			return fmt.Errorf("invalid task workspace_mode %q", grant.WorkspaceMode)
+		}
+		if gr > botWSRank {
+			return fmt.Errorf("task workspace_mode %q exceeds bot ceiling %q", grant.WorkspaceMode, eff.WorkspaceMode)
+		}
+		eff.WorkspaceMode = grant.WorkspaceMode
+	}
+	if allowPerm && grant.CLIPermission != "" {
+		pr, ok := cliPermRank(grant.CLIPermission)
+		if !ok {
+			return fmt.Errorf("invalid task cli_permission %q", grant.CLIPermission)
+		}
+		if pr > botPermRank {
+			return fmt.Errorf("task cli_permission %q exceeds bot ceiling %q", grant.CLIPermission, eff.CLIPermission)
+		}
+		eff.CLIPermission = grant.CLIPermission
+	}
+	if allowEmit && grant.EmitTasks != nil {
+		if *grant.EmitTasks && !eff.EmitTasks {
+			return fmt.Errorf("task grant cannot enable emit_tasks when bot disallows it")
+		}
+		eff.EmitTasks = *grant.EmitTasks
+	}
+	if grant.ApprovalOnStart != nil {
+		if !*grant.ApprovalOnStart && eff.ApprovalOnStart {
+			return fmt.Errorf("task grant cannot disable bot approval.on_start")
+		}
+		eff.ApprovalOnStart = *grant.ApprovalOnStart
+	}
+	if grant.ApprovalOnComplete != nil {
+		if !*grant.ApprovalOnComplete && eff.ApprovalOnComplete {
+			return fmt.Errorf("task grant cannot disable bot approval.on_complete")
+		}
+		eff.ApprovalOnComplete = *grant.ApprovalOnComplete
+	}
+	return nil
+}
+
 // ResolveEffectivePolicy computes Machine ∩ Bot ∩ Task permissions.
 // Any attempt by a Task grant to widen capabilities beyond the Bot ceiling or Machine policy
 // fails explicitly with an error.
@@ -67,6 +117,58 @@ func ResolveEffectivePolicy(
 	grant *protocol.TaskPermissionGrant,
 	override *protocol.TaskRuntimeOverride,
 ) (EffectivePolicy, error) {
+	kind := bot.EffectiveKind()
+	if kind == BotKindHuman {
+		eff := EffectivePolicy{
+			CLI:                BotKindHuman,
+			CLIPermission:      CLIPermReadOnly,
+			WorkspaceMode:      WorkspaceNone,
+			EmitTasks:          true,
+			NotifyOwner:        true,
+			ApprovalOnStart:    bot.Permissions.Approval.OnStart,
+			ApprovalOnComplete: bot.Permissions.Approval.OnComplete,
+			TimeoutSec:         0,
+		}
+		if err := applyTaskPermissionGrant(&eff, grant, 0, 0, false, false, false); err != nil {
+			return EffectivePolicy{}, err
+		}
+		return eff, nil
+	}
+
+	if kind == BotKindScript {
+		timeoutSec := defaultScriptTimeoutSec
+		if bot.Script != nil && bot.Script.TimeoutSec > 0 {
+			timeoutSec = bot.Script.TimeoutSec
+		}
+		if timeoutSec > maxScriptTimeoutSec {
+			timeoutSec = maxScriptTimeoutSec
+		}
+		eff := EffectivePolicy{
+			CLI:                BotKindScript,
+			CLIPermission:      strings.TrimSpace(bot.Permissions.CLIPermission),
+			WorkspaceMode:      strings.TrimSpace(bot.Workspace.Mode),
+			EmitTasks:          bot.Permissions.Actions.EmitTasks || len(bot.Emits) > 0,
+			NotifyOwner:        bot.Permissions.Actions.NotifyOwner,
+			ApprovalOnStart:    bot.Permissions.Approval.OnStart,
+			ApprovalOnComplete: bot.Permissions.Approval.OnComplete,
+			TimeoutSec:         timeoutSec,
+		}
+		if eff.CLIPermission == "" {
+			eff.CLIPermission = CLIPermDefault
+		}
+		if eff.WorkspaceMode == "" {
+			eff.WorkspaceMode = WorkspaceReadOnly
+		}
+		botWSRank, ok := workspaceRank(eff.WorkspaceMode)
+		if !ok {
+			return EffectivePolicy{}, fmt.Errorf("invalid bot workspace mode %q", eff.WorkspaceMode)
+		}
+		if err := applyTaskPermissionGrant(&eff, grant, botWSRank, 0, true, false, true); err != nil {
+			return EffectivePolicy{}, err
+		}
+		return eff, nil
+	}
+
 	cli := strings.TrimSpace(bot.Runtime.CLI)
 	if cli == "" {
 		return EffectivePolicy{}, fmt.Errorf("bot %q has empty runtime.cli", bot.ID)
@@ -116,45 +218,8 @@ func ResolveEffectivePolicy(
 		return EffectivePolicy{}, fmt.Errorf("invalid bot cli_permission %q", eff.CLIPermission)
 	}
 
-	if grant != nil {
-		if grant.WorkspaceMode != "" {
-			gr, ok := workspaceRank(grant.WorkspaceMode)
-			if !ok {
-				return EffectivePolicy{}, fmt.Errorf("invalid task workspace_mode %q", grant.WorkspaceMode)
-			}
-			if gr > botWSRank {
-				return EffectivePolicy{}, fmt.Errorf("task workspace_mode %q exceeds bot ceiling %q", grant.WorkspaceMode, eff.WorkspaceMode)
-			}
-			eff.WorkspaceMode = grant.WorkspaceMode
-		}
-		if grant.CLIPermission != "" {
-			pr, ok := cliPermRank(grant.CLIPermission)
-			if !ok {
-				return EffectivePolicy{}, fmt.Errorf("invalid task cli_permission %q", grant.CLIPermission)
-			}
-			if pr > botPermRank {
-				return EffectivePolicy{}, fmt.Errorf("task cli_permission %q exceeds bot ceiling %q", grant.CLIPermission, eff.CLIPermission)
-			}
-			eff.CLIPermission = grant.CLIPermission
-		}
-		if grant.EmitTasks != nil {
-			if *grant.EmitTasks && !eff.EmitTasks {
-				return EffectivePolicy{}, fmt.Errorf("task grant cannot enable emit_tasks when bot disallows it")
-			}
-			eff.EmitTasks = *grant.EmitTasks
-		}
-		if grant.ApprovalOnStart != nil {
-			if !*grant.ApprovalOnStart && eff.ApprovalOnStart {
-				return EffectivePolicy{}, fmt.Errorf("task grant cannot disable bot approval.on_start")
-			}
-			eff.ApprovalOnStart = *grant.ApprovalOnStart
-		}
-		if grant.ApprovalOnComplete != nil {
-			if !*grant.ApprovalOnComplete && eff.ApprovalOnComplete {
-				return EffectivePolicy{}, fmt.Errorf("task grant cannot disable bot approval.on_complete")
-			}
-			eff.ApprovalOnComplete = *grant.ApprovalOnComplete
-		}
+	if err := applyTaskPermissionGrant(&eff, grant, botWSRank, botPermRank, true, true, true); err != nil {
+		return EffectivePolicy{}, err
 	}
 
 	// WorkspaceNone has no repository workspace and caps permissions at "default"

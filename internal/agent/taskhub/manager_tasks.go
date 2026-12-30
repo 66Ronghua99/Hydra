@@ -134,7 +134,7 @@ func (m *Manager) CreateTask(ctx context.Context, req protocol.CreateTaskRequest
 		// Prevent prompt-injected bots from escalating via unauthenticated control.sock POST /v1/tasks:
 		// local-cli tasks targeting write-capable bots require Owner Ed25519 sign-off before execution.
 		// Even when attached to an already-active or paused Task Group, this check remains enforced.
-		if createdBy == "local-cli" &&
+		if createdBy == "local-cli" && bot.EffectiveKind() != BotKindHuman &&
 			(eff.WorkspaceMode == WorkspaceWorktree || eff.WorkspaceMode == WorkspaceBranchWorktree || eff.WorkspaceMode == WorkspaceDirect || eff.CLIPermission != CLIPermDefault) {
 			initialStatus = TaskStatusPendingApproval
 		}
@@ -435,6 +435,9 @@ func (m *Manager) ResolveAsk(ctx context.Context, req protocol.ResolveTaskAskReq
 	}
 	if existingAsk.Kind == AskKindRuntimeInteraction {
 		return m.resolveRuntimeInteractionAskLocked(ctx, existingAsk, req, resolvedBy)
+	}
+	if existingAsk.Kind == AskKindHumanForm {
+		return m.resolveHumanFormAskLocked(ctx, existingAsk, req, resolvedBy)
 	}
 
 	ask, err := m.store.ResolveAsk(ctx, req.AskID, resolvedBy, map[string]any{

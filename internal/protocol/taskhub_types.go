@@ -56,7 +56,8 @@ type BotCronSummary struct {
 
 type BotSummary struct {
 	ID              string                `json:"id"`
-	ScopeRoot       string                `json:"scope_root"` // "" for global
+	Kind            string                `json:"kind,omitempty"` // agent | script | human
+	ScopeRoot       string                `json:"scope_root"`     // "" for global
 	ProjectName     string                `json:"project_name,omitempty"`
 	Name            string                `json:"name"`
 	Description     string                `json:"description,omitempty"`
@@ -188,13 +189,15 @@ type TaskEventItem struct {
 const (
 	// AskKindRuntimeInteraction marks a TaskAskItem bridged from a live runtime PendingInteraction.
 	AskKindRuntimeInteraction = "runtime_interaction"
+	// AskKindHumanForm marks a TaskAskItem created by a kind=human workflow step awaiting structured Owner input.
+	AskKindHumanForm = "human_form"
 )
 
 type TaskAskItem struct {
 	ID          string              `json:"id"`
 	TaskID      string              `json:"task_id"`
 	RunID       string              `json:"run_id,omitempty"`
-	Kind        string              `json:"kind"` // approval_start | approval_complete | bot_question | gate_exhausted | bot_untrusted | human_finish | runtime_interaction
+	Kind        string              `json:"kind"` // approval_start | approval_complete | bot_question | gate_exhausted | bot_untrusted | human_finish | human_form | runtime_interaction
 	Prompt      string              `json:"prompt"`
 	Options     []string            `json:"options,omitempty"`
 	Context     map[string]any      `json:"context,omitempty"`
@@ -270,11 +273,13 @@ type ResumeTaskRequest struct {
 
 type ResolveTaskAskRequest struct {
 	AskID       string              `json:"ask_id"`
-	Decision    string              `json:"decision"` // approve | reject | cancel | reply
+	Decision    string              `json:"decision"` // approve | reject | cancel | reply | submit
 	Note        string              `json:"note,omitempty"`
 	OptionID    string              `json:"option_id,omitempty"`
 	Answers     map[string][]string `json:"answers,omitempty"`
 	CustomTexts map[string]string   `json:"custom_texts,omitempty"`
+	Fields      map[string]any      `json:"fields,omitempty"`
+	EmitType    string              `json:"emit_type,omitempty"`
 }
 
 type TrustBotRequest struct {
@@ -500,6 +505,7 @@ type BotSchemaEntry struct {
 
 type BotSchemaResponse struct {
 	Version          string           `json:"version"`
+	BotKinds         []BotSchemaEntry `json:"bot_kinds,omitempty"`
 	WorkspaceModes   []BotSchemaEntry `json:"workspace_modes"`
 	CLIPermissions   []BotSchemaEntry `json:"cli_permissions"`
 	LockPlaceholders []BotSchemaEntry `json:"lock_placeholders"`

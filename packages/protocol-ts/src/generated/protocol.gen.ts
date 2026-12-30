@@ -2610,6 +2610,7 @@ export interface BotCronSummary {
 }
 export interface BotSummary {
   id: string;
+  kind?: string; // agent | script | human
   scope_root: string; // "" for global
   project_name?: string;
   name: string;
@@ -2733,11 +2734,15 @@ export interface TaskEventItem {
  * AskKindRuntimeInteraction marks a TaskAskItem bridged from a live runtime PendingInteraction.
  */
 export const AskKindRuntimeInteraction = "runtime_interaction";
+/**
+ * AskKindHumanForm marks a TaskAskItem created by a kind=human workflow step awaiting structured Owner input.
+ */
+export const AskKindHumanForm = "human_form";
 export interface TaskAskItem {
   id: string;
   task_id: string;
   run_id?: string;
-  kind: string; // approval_start | approval_complete | bot_question | gate_exhausted | bot_untrusted | human_finish | runtime_interaction
+  kind: string; // approval_start | approval_complete | bot_question | gate_exhausted | bot_untrusted | human_finish | human_form | runtime_interaction
   prompt: string;
   options?: string[];
   context?: { [key: string]: unknown};
@@ -2804,11 +2809,13 @@ export interface ResumeTaskRequest {
 }
 export interface ResolveTaskAskRequest {
   ask_id: string;
-  decision: string; // approve | reject | cancel | reply
+  decision: string; // approve | reject | cancel | reply | submit
   note?: string;
   option_id?: string;
   answers?: { [key: string]: string[]};
   custom_texts?: { [key: string]: string};
+  fields?: { [key: string]: unknown};
+  emit_type?: string;
 }
 export interface TrustBotRequest {
   scope_root?: string;
@@ -3007,6 +3014,7 @@ export interface BotSchemaEntry {
 }
 export interface BotSchemaResponse {
   version: string;
+  bot_kinds?: BotSchemaEntry[];
   workspace_modes: BotSchemaEntry[];
   cli_permissions: BotSchemaEntry[];
   lock_placeholders: BotSchemaEntry[];

@@ -353,7 +353,7 @@ func (m *Manager) CompleteRun(ctx context.Context, rc *RunTokenContext, summary 
 		}
 	}
 
-	if rc.CanEmit && len(rc.AllowedEmits) > 0 && !rc.AllowedEmits[DefaultTaskTypeFinish] {
+	if rc.CanEmit && len(rc.AllowedEmits) > 0 && !rc.AllowedEmits[DefaultTaskTypeFinish] && !rc.AllowZeroEmit {
 		stagedChildren, countErr := m.store.CountStagedChildrenByParent(m.baseCtx, task.ID)
 		if countErr != nil {
 			if m.isShuttingDown() {

@@ -48,6 +48,12 @@ func ValidateRegistry(reg *ScopeRegistry, cfg *config.Config) ValidationReport {
 
 	for _, id := range botIDs {
 		bot := reg.Bots[id]
+		kind := bot.EffectiveKind()
+		switch kind {
+		case BotKindAgent, BotKindScript, BotKindHuman:
+		default:
+			addBotErr(id, fmt.Sprintf("invalid kind %q (expected agent | script | human)", bot.Kind))
+		}
 		if len(bot.Accepts) == 0 && len(bot.Triggers) == 0 {
 			addBotErr(id, "must declare at least one accepts task type or cron trigger")
 		}
@@ -66,22 +72,30 @@ func ValidateRegistry(reg *ScopeRegistry, cfg *config.Config) ValidationReport {
 				addBotErr(id, fmt.Sprintf("emits unknown task type %q", t))
 			}
 		}
-		switch bot.Workspace.Mode {
-		case WorkspaceNone, WorkspaceReadOnly, WorkspaceInheritWorktree, WorkspaceWorktree, WorkspaceBranchWorktree, WorkspaceDirect:
-		default:
-			addBotErr(id, fmt.Sprintf("invalid workspace.mode %q", bot.Workspace.Mode))
-		}
-		if (bot.Workspace.Mode == WorkspaceWorktree || bot.Workspace.Mode == WorkspaceInheritWorktree || bot.Workspace.Mode == WorkspaceBranchWorktree) && reg.ScopeRoot != "" && !reg.IsGitRepo {
-			addBotErr(id, fmt.Sprintf("workspace.mode=%s requires a Git repository project", bot.Workspace.Mode))
-		}
-		if bot.Workspace.BranchField != "" {
-			if err := ValidateFieldIdentifier(bot.Workspace.BranchField); err != nil {
-				addBotErr(id, fmt.Sprintf("workspace.branch_field: %v", err))
+		if kind != BotKindHuman {
+			switch bot.Workspace.Mode {
+			case WorkspaceNone, WorkspaceReadOnly, WorkspaceInheritWorktree, WorkspaceWorktree, WorkspaceBranchWorktree, WorkspaceDirect:
+			default:
+				addBotErr(id, fmt.Sprintf("invalid workspace.mode %q", bot.Workspace.Mode))
 			}
-		}
-		if bot.Workspace.CreateFromField != "" {
-			if err := ValidateFieldIdentifier(bot.Workspace.CreateFromField); err != nil {
-				addBotErr(id, fmt.Sprintf("workspace.create_from_field: %v", err))
+			if (bot.Workspace.Mode == WorkspaceWorktree || bot.Workspace.Mode == WorkspaceInheritWorktree || bot.Workspace.Mode == WorkspaceBranchWorktree) && reg.ScopeRoot != "" && !reg.IsGitRepo {
+				addBotErr(id, fmt.Sprintf("workspace.mode=%s requires a Git repository project", bot.Workspace.Mode))
+			}
+			if bot.Workspace.BranchField != "" {
+				if err := ValidateFieldIdentifier(bot.Workspace.BranchField); err != nil {
+					addBotErr(id, fmt.Sprintf("workspace.branch_field: %v", err))
+				}
+			}
+			if bot.Workspace.CreateFromField != "" {
+				if err := ValidateFieldIdentifier(bot.Workspace.CreateFromField); err != nil {
+					addBotErr(id, fmt.Sprintf("workspace.create_from_field: %v", err))
+				}
+			}
+		} else if bot.Workspace.Mode != "" {
+			switch bot.Workspace.Mode {
+			case WorkspaceNone, WorkspaceReadOnly:
+			default:
+				addBotErr(id, fmt.Sprintf("kind=human does not support workspace.mode %q (expected none or readonly)", bot.Workspace.Mode))
 			}
 		}
 		switch bot.Permissions.CLIPermission {
@@ -89,30 +103,96 @@ func ValidateRegistry(reg *ScopeRegistry, cfg *config.Config) ValidationReport {
 		default:
 			addBotErr(id, fmt.Sprintf("invalid cli_permission %q", bot.Permissions.CLIPermission))
 		}
-		cli := strings.TrimSpace(bot.Runtime.CLI)
-		if cli == "" {
-			addBotErr(id, "runtime.cli is required")
-		} else if cfg != nil && !enabledCLIs[cli] {
-			addBotErr(id, fmt.Sprintf("runtime.cli %q is not in agent-server enabled_clis", cli))
-		}
-		if cfg != nil && cli != "" {
-			pol := cfg.CLIPolicies[cli]
-			if bot.Permissions.CLIPermission == "full-access" && !pol.AllowFullAccess {
-				addBotErr(id, fmt.Sprintf("cli_permission=full-access disallowed by cli_policies[%q]", cli))
+
+		switch kind {
+		case BotKindAgent:
+			if bot.Script != nil {
+				addBotErr(id, "script config is only valid when kind=script")
 			}
-			if bot.Runtime.AgentMode != "" && clidesc.IsPrivilegedAgentMode(cli, bot.Runtime.AgentMode) && !pol.AllowFullAccess {
-				addBotErr(id, fmt.Sprintf("runtime.agent_mode %q requires allow_full_access in cli_policies[%q]", bot.Runtime.AgentMode, cli))
+			if bot.Form != nil {
+				addBotErr(id, "form config is only valid when kind=human")
 			}
-			if bot.Runtime.Model != "" && len(pol.AllowedModels) > 0 {
-				allowed := false
-				for _, am := range pol.AllowedModels {
-					if am == bot.Runtime.Model {
-						allowed = true
-						break
+			cli := strings.TrimSpace(bot.Runtime.CLI)
+			if cli == "" {
+				addBotErr(id, "runtime.cli is required")
+			} else if cfg != nil && !enabledCLIs[cli] {
+				addBotErr(id, fmt.Sprintf("runtime.cli %q is not in agent-server enabled_clis", cli))
+			}
+			if cfg != nil && cli != "" {
+				pol := cfg.CLIPolicies[cli]
+				if bot.Permissions.CLIPermission == "full-access" && !pol.AllowFullAccess {
+					addBotErr(id, fmt.Sprintf("cli_permission=full-access disallowed by cli_policies[%q]", cli))
+				}
+				if bot.Runtime.AgentMode != "" && clidesc.IsPrivilegedAgentMode(cli, bot.Runtime.AgentMode) && !pol.AllowFullAccess {
+					addBotErr(id, fmt.Sprintf("runtime.agent_mode %q requires allow_full_access in cli_policies[%q]", bot.Runtime.AgentMode, cli))
+				}
+				if bot.Runtime.Model != "" && len(pol.AllowedModels) > 0 {
+					allowed := false
+					for _, am := range pol.AllowedModels {
+						if am == bot.Runtime.Model {
+							allowed = true
+							break
+						}
+					}
+					if !allowed {
+						addBotErr(id, fmt.Sprintf("runtime.model %q is not in cli_policies[%q].allowed_models", bot.Runtime.Model, cli))
 					}
 				}
-				if !allowed {
-					addBotErr(id, fmt.Sprintf("runtime.model %q is not in cli_policies[%q].allowed_models", bot.Runtime.Model, cli))
+			}
+		case BotKindScript:
+			if bot.Form != nil {
+				addBotErr(id, "form config is only valid when kind=human")
+			}
+			if bot.Script == nil {
+				addBotErr(id, "script config is required when kind=script")
+			} else {
+				hasCmd := strings.TrimSpace(bot.Script.Cmd) != ""
+				hasFile := strings.TrimSpace(bot.Script.File) != ""
+				if hasCmd == hasFile {
+					addBotErr(id, "kind=script requires exactly one of script.cmd or script.file")
+				}
+				if bot.Script.TimeoutSec < 0 || bot.Script.TimeoutSec > maxScriptTimeoutSec {
+					addBotErr(id, fmt.Sprintf("script.timeout_sec must be between 0 and %d (got %d)", maxScriptTimeoutSec, bot.Script.TimeoutSec))
+				}
+				if hasFile {
+					rel := filepath.Clean(strings.TrimSpace(bot.Script.File))
+					if filepath.IsAbs(rel) || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+						addBotErr(id, fmt.Sprintf("script.file %q must be a relative path inside the bot directory", bot.Script.File))
+					} else if bot.ScriptLoadErr != "" {
+						addBotErr(id, bot.ScriptLoadErr)
+					} else if bot.DirPath != "" {
+						if _, rErr := readFileNoSymlink(bot.DirPath, rel, maxScriptFileBytes); rErr != nil {
+							addBotErr(id, fmt.Sprintf("script.file %q: %v", bot.Script.File, rErr))
+						}
+					}
+				}
+			}
+		case BotKindHuman:
+			if bot.Script != nil {
+				addBotErr(id, "script config is only valid when kind=script")
+			}
+			if len(bot.Emits) == 0 {
+				addBotErr(id, "kind=human must declare at least one emits task type")
+			}
+			if bot.Form == nil {
+				addBotErr(id, "form config is required when kind=human")
+			} else {
+				if len(bot.Form.Fields) == 0 && strings.TrimSpace(bot.Form.Prompt) == "" {
+					addBotErr(id, "kind=human form must declare at least one field or a non-empty prompt")
+				}
+				for fname, fspec := range bot.Form.Fields {
+					if err := ValidateFieldIdentifier(fname); err != nil {
+						addBotErr(id, fmt.Sprintf("form.fields[%q]: %v", fname, err))
+					}
+					switch fspec.Type {
+					case "", "string", "path", "number", "boolean", "string[]":
+					case "enum":
+						if len(fspec.Values) == 0 {
+							addBotErr(id, fmt.Sprintf("form.fields[%q]: enum field must declare non-empty values", fname))
+						}
+					default:
+						addBotErr(id, fmt.Sprintf("form.fields[%q]: unsupported field type %q", fname, fspec.Type))
+					}
 				}
 			}
 		}

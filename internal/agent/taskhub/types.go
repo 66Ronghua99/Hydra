@@ -29,7 +29,17 @@ const (
 	AskKindGateExhausted      = "gate_exhausted"
 	AskKindBotUntrusted       = "bot_untrusted"
 	AskKindHumanFinish        = "human_finish"
+	AskKindHumanForm          = protocol.AskKindHumanForm
 	AskKindRuntimeInteraction = protocol.AskKindRuntimeInteraction
+
+	BotKindAgent  = "agent"
+	BotKindScript = "script"
+	BotKindHuman  = "human"
+
+	defaultScriptTimeoutSec = 300
+	maxScriptTimeoutSec     = 3600
+	maxScriptFileBytes      = 512 * 1024 // 512 KiB
+	maxScriptOutputBytes    = 16 * 1024  // 16 KiB tail
 
 	AskStatusOpen     = "open"
 	AskStatusResolved = "resolved"
@@ -96,6 +106,18 @@ type BotRuntimeSpec struct {
 	Effort     string `yaml:"effort,omitempty" json:"effort,omitempty"`
 	AgentMode  string `yaml:"agent_mode,omitempty" json:"agent_mode,omitempty"`
 	TimeoutSec int    `yaml:"timeout_sec,omitempty" json:"timeout_sec,omitempty"`
+}
+
+type BotScriptSpec struct {
+	Cmd            string `yaml:"cmd,omitempty" json:"cmd,omitempty"`
+	File           string `yaml:"file,omitempty" json:"file,omitempty"`
+	TimeoutSec     int    `yaml:"timeout_sec,omitempty" json:"timeout_sec,omitempty"`
+	SilentIfNoEmit bool   `yaml:"silent_if_no_emit,omitempty" json:"silent_if_no_emit,omitempty"`
+}
+
+type BotHumanFormSpec struct {
+	Prompt string                   `yaml:"prompt,omitempty" json:"prompt,omitempty"`
+	Fields map[string]TaskFieldSpec `yaml:"fields,omitempty" json:"fields,omitempty"`
 }
 
 type BotWorkspaceSpec struct {
@@ -188,12 +210,15 @@ func (b BotBudgetSpec) EffectiveRetryStrategy() string {
 
 type BotSpec struct {
 	ID          string             `yaml:"id" json:"id"`
+	Kind        string             `yaml:"kind,omitempty" json:"kind,omitempty"`
 	Name        string             `yaml:"name" json:"name"`
 	Description string             `yaml:"description,omitempty" json:"description,omitempty"`
 	Enabled     *bool              `yaml:"enabled,omitempty" json:"enabled,omitempty"`
 	Accepts     []string           `yaml:"accepts" json:"accepts"`
 	Emits       []string           `yaml:"emits,omitempty" json:"emits,omitempty"`
-	Runtime     BotRuntimeSpec     `yaml:"runtime" json:"runtime"`
+	Runtime     BotRuntimeSpec     `yaml:"runtime,omitempty" json:"runtime"`
+	Script      *BotScriptSpec     `yaml:"script,omitempty" json:"script,omitempty"`
+	Form        *BotHumanFormSpec  `yaml:"form,omitempty" json:"form,omitempty"`
 	Workspace   BotWorkspaceSpec   `yaml:"workspace" json:"workspace"`
 	Permissions BotPermissionsSpec `yaml:"permissions" json:"permissions"`
 	Gates       BotGatesSpec       `yaml:"gates,omitempty" json:"gates,omitempty"`
@@ -201,11 +226,21 @@ type BotSpec struct {
 	Budget      BotBudgetSpec      `yaml:"budget,omitempty" json:"budget,omitempty"`
 
 	// Loaded runtime metadata (not parsed from YAML)
-	ScopeRoot  string `yaml:"-" json:"scope_root"`
-	DirPath    string `yaml:"-" json:"-"`
-	SoulMD     string `yaml:"-" json:"-"`
-	MemoryPath string `yaml:"-" json:"-"`
-	ConfigHash string `yaml:"-" json:"config_hash"`
+	ScopeRoot     string `yaml:"-" json:"scope_root"`
+	DirPath       string `yaml:"-" json:"-"`
+	SoulMD        string `yaml:"-" json:"-"`
+	MemoryPath    string `yaml:"-" json:"-"`
+	ScriptContent string `yaml:"-" json:"-"`
+	ScriptLoadErr string `yaml:"-" json:"-"`
+	ConfigHash    string `yaml:"-" json:"config_hash"`
+}
+
+func (b BotSpec) EffectiveKind() string {
+	k := strings.ToLower(strings.TrimSpace(b.Kind))
+	if k == "" {
+		return BotKindAgent
+	}
+	return k
 }
 
 func (b BotSpec) DefaultEnabled() bool {

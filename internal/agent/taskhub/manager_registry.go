@@ -114,18 +114,45 @@ func appendDirRegistryFingerprint(sb *strings.Builder, dir string) bool {
 		botDir := filepath.Join(botsDir, name)
 		sb.WriteString(name)
 		sb.WriteByte('(')
-		for _, fname := range []string{"bot.yaml", "SOUL.md"} {
-			fp := filepath.Join(botDir, fname)
-			if fi, ferr := os.Lstat(fp); ferr == nil {
-				if fi.Mode()&os.ModeSymlink != 0 {
-					return false
-				}
-				fmt.Fprintf(sb, "%s:%d:%d,", fname, fi.ModTime().UnixNano(), fi.Size())
-			} else if !os.IsNotExist(ferr) {
-				return false
-			}
+		if !appendBotDirFilesFingerprint(sb, botDir, 0) {
+			return false
 		}
 		sb.WriteString(");")
+	}
+	return true
+}
+
+func appendBotDirFilesFingerprint(sb *strings.Builder, dir string, depth int) bool {
+	if depth > 4 {
+		return false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		fp := filepath.Join(dir, name)
+		fi, ferr := os.Lstat(fp)
+		if ferr != nil {
+			return false
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+		if fi.IsDir() {
+			sb.WriteString(name)
+			sb.WriteByte('{')
+			if !appendBotDirFilesFingerprint(sb, fp, depth+1) {
+				return false
+			}
+			sb.WriteString("},")
+			continue
+		}
+		fmt.Fprintf(sb, "%s:%d:%d,", name, fi.ModTime().UnixNano(), fi.Size())
 	}
 	return true
 }
@@ -400,6 +427,7 @@ func (m *Manager) buildBotSummary(ctx context.Context, b BotSpec, groupID, valEr
 	}
 	return protocol.BotSummary{
 		ID:          b.ID,
+		Kind:        b.EffectiveKind(),
 		ScopeRoot:   b.ScopeRoot,
 		ProjectName: projName,
 		Name:        b.Name,

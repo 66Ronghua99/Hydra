@@ -7,6 +7,20 @@ import "github.com/66Ronghua99/Hydra/internal/protocol"
 func BotSchema() protocol.BotSchemaResponse {
 	return protocol.BotSchemaResponse{
 		Version: "1",
+		BotKinds: []protocol.BotSchemaEntry{
+			{
+				Name:        BotKindAgent,
+				Description: "Default AI CLI executor (codex, claude, agy, omp, kimi-code, etc.) driven by runtime.cli and SOUL.md.",
+			},
+			{
+				Name:        BotKindScript,
+				Description: "Zero-token deterministic script executor (script.cmd or bot-local script.file) with process-group timeout and HYDRA_* task context env vars.",
+			},
+			{
+				Name:        BotKindHuman,
+				Description: "Structured human-in-the-loop workflow step pausing in Needs You with a typed form (form.prompt + form.fields) and explicit emits routing.",
+			},
+		},
 		WorkspaceModes: []protocol.BotSchemaEntry{
 			{
 				Name:        WorkspaceNone,
