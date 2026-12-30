@@ -4,10 +4,7 @@ import type {
   CodingCliInstallProgressEvent,
   CodingCliUpdateItem,
 } from "../utils/tauriApi";
-import {
-  formatCliVersionBadge,
-  type WindowsCliInstallGuideItem,
-} from "./codingClisHelpers";
+import { formatCliVersionBadge } from "./codingClisHelpers";
 
 export interface CodingCliLogPanelProps {
   progressEvent: CodingCliInstallProgressEvent;
@@ -96,53 +93,6 @@ export function CodingCliLogPanel({
         </div>
       )}
     </div>
-  );
-}
-
-export interface CodingCliWindowsGuidesProps {
-  guides: WindowsCliInstallGuideItem[];
-  copiedKey: string | null;
-  t: DesktopMessages;
-  onCopyText: (key: string, text: string) => void;
-}
-
-export function CodingCliWindowsGuides({
-  guides,
-  copiedKey,
-  t,
-  onCopyText,
-}: CodingCliWindowsGuidesProps) {
-  return (
-    <details
-      className="advanced-details"
-      style={{ marginTop: 10 }}
-      data-testid="windows-cli-install-guides"
-    >
-      <summary>{t.dashboard.windowsCliInstallTitle}</summary>
-      <div className="cli-guide-list">
-        {guides.map((guide) => (
-          <div key={guide.id} className="cmd-box" style={{ margin: 0 }}>
-            <div className="cmd-row">
-              <span>
-                <strong>{guide.id}:</strong> <code>{guide.command}</code>
-              </span>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => onCopyText(`cli-${guide.id}`, guide.command)}
-              >
-                {copiedKey === `cli-${guide.id}` ? t.copied : t.copy}
-              </button>
-            </div>
-            {guide.requiresGitBash && (
-              <p className="muted" style={{ marginTop: 4, marginBottom: 0 }}>
-                {t.dashboard.kimiGitBashHint}
-              </p>
-            )}
-          </div>
-        ))}
-      </div>
-    </details>
   );
 }
 

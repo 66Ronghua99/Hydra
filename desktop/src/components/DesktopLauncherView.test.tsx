@@ -37,20 +37,21 @@ function makeBootstrapResult(
 }
 
 describe("DesktopEntry routing", () => {
-  it("routes default window to launcher and ?view=companion to companion tools", () => {
+  it("routes default window to launcher and ?view=tools to DesktopToolsView", () => {
     expect(resolveDesktopEntryView("")).toBe("launcher");
     expect(resolveDesktopEntryView("?foo=bar")).toBe("launcher");
     expect(resolveDesktopEntryView("?view=other")).toBe("launcher");
-    expect(resolveDesktopEntryView("?view=companion")).toBe("companion");
-    expect(resolveDesktopEntryView("?foo=1&view=companion")).toBe("companion");
+    expect(resolveDesktopEntryView("?view=tools")).toBe("tools");
+    expect(resolveDesktopEntryView("?foo=1&view=tools")).toBe("tools");
 
     const launcherHtml = renderToStaticMarkup(<DesktopEntry search="" />);
     expect(launcherHtml).toContain("desktop-launcher-view");
     expect(launcherHtml).toContain(en.launcher.title);
 
-    const companionHtml = renderToStaticMarkup(<DesktopEntry search="?view=companion" />);
-    expect(companionHtml).not.toContain("desktop-launcher-view");
-    expect(companionHtml).toContain(en.appTitle);
+    const toolsHtml = renderToStaticMarkup(<DesktopEntry search="?view=tools" />);
+    expect(toolsHtml).not.toContain("desktop-launcher-view");
+    expect(toolsHtml).toContain("desktop-tools-view");
+    expect(toolsHtml).toContain("Hydra — Updates &amp; System Tools");
   });
 });
 
@@ -106,7 +107,7 @@ describe("DesktopLauncherView rendering & phases", () => {
     expect(html).toContain("Failed to navigate main window to local desktop gateway");
     expect(html).toContain(en.launcher.retryBtn);
     expect(html).toContain(en.launcher.openLogsBtn);
-    expect(html).toContain(en.launcher.openAdvancedBtn);
+    expect(html).toContain("Updates &amp; System Tools");
   });
 });
 

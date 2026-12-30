@@ -3,8 +3,8 @@ import { detectDefaultLocale, getMessages, type Locale } from "../i18n";
 import {
   bootstrapDesktopWorkbench,
   listenDesktopPhase,
-  openCompanionToolsWindow,
   openLogsFolder,
+  openToolsWindow,
   retryDesktopWorkbench,
   type DesktopBootstrapResult,
   type DesktopRuntimePhase,
@@ -223,10 +223,10 @@ export function DesktopLauncherView({
     }
   }
 
-  async function handleOpenAdvancedTools() {
+  async function handleOpenTools() {
     setActionNotice(null);
     try {
-      await openCompanionToolsWindow();
+      await openToolsWindow();
     } catch (err) {
       if (mountedRef.current) {
         setActionNotice(formatError(err));
@@ -322,9 +322,9 @@ export function DesktopLauncherView({
             <button
               type="button"
               className="btn btn-secondary"
-              onClick={handleOpenAdvancedTools}
+              onClick={handleOpenTools}
             >
-              {msg.launcher.openAdvancedBtn}
+              {msg.launcher.openToolsBtn}
             </button>
           </div>
         )}

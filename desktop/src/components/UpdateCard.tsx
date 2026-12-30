@@ -98,7 +98,7 @@ export function UpdateCard({
         </div>
         <div className="row-actions">
           <select
-            aria-label={t.wizard.channelLabel}
+            aria-label={t.tools.channelLabel}
             value={channel}
             onChange={(e) => onChannelChange(e.target.value as CompanionUpdateChannel)}
           >

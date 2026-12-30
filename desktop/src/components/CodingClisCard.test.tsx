@@ -8,7 +8,6 @@ import type {
   CodingCliInstallResult,
   CodingCliUpdateItem,
   CodingCliUpdatesSnapshot,
-  EnvironmentSnapshot,
 } from "../utils/tauriApi";
 
 const tauriMocks = vi.hoisted(() => ({
@@ -119,17 +118,15 @@ vi.mock("react", async (importOriginal) => {
   };
 });
 
+import { CodingClisCard } from "./CodingClisCard";
 import {
-  CodingClisCard,
-  buildFallbackCodingClisSnapshot,
+  buildEmptyCodingClisSnapshot,
   countCompanionSkippedMajor,
   formatCliVersionBadge,
   formatCompanionRelativeChecked,
+  getCompanionCliOriginLabel,
   sanitizeSafeHttpsUrl,
   selectSafeCompanionUpdateAll,
-} from "./CodingClisCard";
-import {
-  getCompanionCliOriginLabel,
   shouldShowCompanionCLIOriginBadge,
 } from "./codingClisHelpers";
 
@@ -197,59 +194,7 @@ function findElements(
   return out;
 }
 
-const baseEnvSnapshot: EnvironmentSnapshot = {
-  platform: "macos",
-  companion_version: "0.2.0",
-  effective_mode: "local",
-  effective_hub_url: "http://127.0.0.1:8080",
-  pinned_workbench_url: "",
-  tailscale: {
-    installed: false,
-    binary_path: "",
-    backend_state: "",
-    running: false,
-    logged_in: false,
-    magic_dns_enabled: false,
-    magic_dns_suffix: "",
-    https_enabled: false,
-    self_node: null,
-    peers: [],
-    funnel_enabled: false,
-    serve_targets: {},
-    error: null,
-  },
-  hydra_binaries: [
-    { id: "agent-server", installed: true, path: "/Users/alice/.local/bin/agent-server" },
-  ],
-  coding_clis: [
-    { id: "codex", installed: true, path: "/usr/local/bin/codex" },
-    { id: "omp", installed: true, path: "/usr/local/bin/omp" },
-    { id: "claude", installed: true, path: "/usr/local/bin/claude" },
-    { id: "agy", installed: true, path: "/usr/local/bin/agy" },
-    { id: "qwen-code", installed: false, path: "" },
-  ],
-  hub_db: { path: "", initialized: true, is_laptop: false, laptop_detail: "" },
-  config: {
-    config_exists: true,
-    config_path: "/Users/alice/.hydra/config.yaml",
-    hub_url: "http://127.0.0.1:8080",
-    machine_id: "m-1",
-    machine_name: "Mac Studio",
-    owner_pubkey: "ed25519:abc",
-    mode: "control",
-    allowed_roots: ["/Users/alice/codes"],
-    enabled_clis: ["codex", "omp", "claude", "agy"],
-    hub_transport_mode: "direct",
-    has_unrestricted_root: false,
-  },
-  hub_service: { manager: "launchd", installed: true, running: true, detail: "" },
-  service: { manager: "launchd", installed: true, running: true, detail: "" },
-  companion_prefs: {
-    locale: "en",
-    update_channel: "auto",
-    update_proxy_url: "http://user:secret@127.0.0.1:7890",
-  },
-};
+const SAMPLE_PROXY_URL = "http://user:secret@127.0.0.1:7890";
 
 const sampleClis: CodingCliUpdateItem[] = [
   {
@@ -352,11 +297,11 @@ describe("CodingClisCard pure helpers & security guards", () => {
     expect(formatCompanionRelativeChecked(1_699_999_700, en, now)).toBe("5m ago");
     expect(formatCompanionRelativeChecked(1_699_999_700, zhCN, now)).toBe("5分钟前");
 
-    // Legacy fallback redacts proxy credentials and never leaks password
-    const fallback = buildFallbackCodingClisSnapshot(baseEnvSnapshot);
+    // Placeholder snapshot redacts proxy credentials and never leaks password
+    const fallback = buildEmptyCodingClisSnapshot("macos", SAMPLE_PROXY_URL);
     expect(fallback.proxy_active).toBe(true);
     expect(fallback.proxy_summary).not.toContain("secret");
-    expect(fallback.clis.map((c) => c.cli)).toEqual(["codex", "omp", "claude", "agy", "qwen-code"]);
+    expect(fallback.clis).toEqual([]);
   });
 });
 
@@ -364,9 +309,8 @@ describe("CodingClisCard SSR rendering & bilingual symmetry", () => {
   it("renders vCurrent -> vLatest, Major badge, Update All, skipped major hint, sanitized docs URLs, and zh-CN labels", () => {
     const enHtml = renderToStaticMarkup(
       <CodingClisCard
-        snapshot={baseEnvSnapshot}
-        isManaged={false}
-        windowsInstallGuides={[]}
+        platform="macos"
+        proxyUrl={SAMPLE_PROXY_URL}
         t={en}
         onBanner={vi.fn()}
         onRefresh={vi.fn().mockResolvedValue(undefined)}
@@ -391,9 +335,8 @@ describe("CodingClisCard SSR rendering & bilingual symmetry", () => {
 
     const zhHtml = renderToStaticMarkup(
       <CodingClisCard
-        snapshot={baseEnvSnapshot}
-        isManaged={false}
-        windowsInstallGuides={[]}
+        platform="macos"
+        proxyUrl={SAMPLE_PROXY_URL}
         t={zhCN}
         onBanner={vi.fn()}
         onRefresh={vi.fn().mockResolvedValue(undefined)}
@@ -446,9 +389,8 @@ describe("CodingClisCard interactive orchestration — Major Confirm, Serial Upd
     const renderCard = () =>
       renderWithHarness(() =>
         CodingClisCard({
-          snapshot: baseEnvSnapshot,
-          isManaged: false,
-          windowsInstallGuides: [],
+          platform: "macos",
+          proxyUrl: SAMPLE_PROXY_URL,
           t: en,
           onBanner: vi.fn(),
           onRefresh,
@@ -539,9 +481,8 @@ describe("CodingClisCard interactive orchestration — Major Confirm, Serial Upd
     const renderCard = () =>
       renderWithHarness(() =>
         CodingClisCard({
-          snapshot: baseEnvSnapshot,
-          isManaged: false,
-          windowsInstallGuides: [],
+          platform: "macos",
+          proxyUrl: SAMPLE_PROXY_URL,
           t: en,
           onBanner,
           onRefresh: vi.fn().mockResolvedValue(undefined),
@@ -655,9 +596,8 @@ describe("CodingClisCard interactive orchestration — Major Confirm, Serial Upd
 
     const enHtml = renderToStaticMarkup(
       <CodingClisCard
-        snapshot={baseEnvSnapshot}
-        isManaged={false}
-        windowsInstallGuides={[]}
+        platform="macos"
+        proxyUrl={SAMPLE_PROXY_URL}
         t={en}
         onBanner={vi.fn()}
         onRefresh={vi.fn().mockResolvedValue(undefined)}
@@ -677,9 +617,8 @@ describe("CodingClisCard interactive orchestration — Major Confirm, Serial Upd
 
     const zhHtml = renderToStaticMarkup(
       <CodingClisCard
-        snapshot={baseEnvSnapshot}
-        isManaged={false}
-        windowsInstallGuides={[]}
+        platform="macos"
+        proxyUrl={SAMPLE_PROXY_URL}
         t={zhCN}
         onBanner={vi.fn()}
         onRefresh={vi.fn().mockResolvedValue(undefined)}
