@@ -130,37 +130,46 @@ fn acquire_active_install_slot() -> Result<(Arc<ActiveCliInstallHandle>, ActiveI
     Ok((handle, ActiveInstallGuard))
 }
 
+#[cfg(unix)]
+const POSIX_SIGKILL: i32 = 9;
+#[cfg(unix)]
+const POSIX_SIGTERM: i32 = 15;
+
+#[cfg(any(unix, test))]
+fn validate_signal_pgid(pid: u32) -> Option<i32> {
+    i32::try_from(pid).ok().filter(|&pgid| pgid > 1)
+}
+
+#[cfg(unix)]
+fn send_signal_to_process_group(pid: u32, sig: i32) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Some(pgid) = validate_signal_pgid(pid) else {
+        return;
+    };
+    // SAFETY: `cmd.process_group(0)` placed the spawned child in its own process group `pgid`,
+    // and `validate_signal_pgid` guarantees `pgid > 1` so we can never signal pid `0`
+    // (caller's process group) or `-1` (every process). Calling POSIX `kill(2)` directly avoids
+    // `/bin/kill` CLI flag-parsing differences (such as Ubuntu 24.04 procps-ng 4.0.4 rejecting
+    // or misinterpreting `-<pgid>` without `--`).
+    unsafe {
+        kill(-pgid, sig);
+        kill(pgid, sig);
+    }
+}
+
 fn terminate_process_tree_by_pid(pid: u32) {
     #[cfg(unix)]
-    {
-        let neg_pid = format!("-{pid}");
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", &neg_pid])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        let pid_str = pid.to_string();
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", &pid_str])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(windows)]
-    {
-        let _ = pid;
-    }
+    send_signal_to_process_group(pid, POSIX_SIGTERM);
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 fn force_kill_process_tree(child: &mut Child, pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(p) = pid {
-        let neg_pid = format!("-{p}");
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", &neg_pid])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        send_signal_to_process_group(p, POSIX_SIGKILL);
     }
     #[cfg(not(unix))]
     let _ = pid;
@@ -674,12 +683,29 @@ exit 1
             |_| {},
         );
         assert!(dup.unwrap_err().contains("already in progress"));
+        let cancel_started = Instant::now();
         assert!(cancel_coding_cli_install().unwrap_or(false));
 
         let canceled = worker.join().unwrap().expect("canceled result");
+        let cancel_elapsed = cancel_started.elapsed();
+        assert!(
+            cancel_elapsed < Duration::from_secs(5),
+            "canceling sleep-cli took {cancel_elapsed:?}; process group kill failed to terminate grandchild sleep"
+        );
         assert!(!canceled.ok);
         assert_eq!(canceled.status, "canceled");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_validate_signal_pgid_rejects_zero_one_and_overflow() {
+        assert_eq!(validate_signal_pgid(0), None);
+        assert_eq!(validate_signal_pgid(1), None);
+        assert_eq!(validate_signal_pgid(u32::MAX), None);
+        assert_eq!(validate_signal_pgid((i32::MAX as u32) + 1), None);
+        assert_eq!(validate_signal_pgid(2), Some(2));
+        assert_eq!(validate_signal_pgid(4242), Some(4242));
+        assert_eq!(validate_signal_pgid(i32::MAX as u32), Some(i32::MAX));
     }
 }
