@@ -412,4 +412,111 @@ describe("useSessionScrollNavigation", () => {
     state.handleUserScrollInterrupt({ deltaX: 0, deltaY: -80 } as React.WheelEvent<HTMLDivElement>);
     expect(state.isStickyFollowingBottom()).toBe(false);
   });
+
+  it("does not repeatedly call smooth scrollTo or flash Latest on unchanged empty displayTail frames", () => {
+    const msgs = makeMessages(2);
+    let state = renderHook({
+      sessionKey: "m1:agy:think-no-flicker",
+      locale: "en",
+      messageState: { key: "m1:agy:think-no-flicker", list: [] },
+      messages: [],
+      visibleOptimisticUserMsgs: [],
+      displayTail: [],
+    });
+
+    const container = makeScrollContainer({ scrollHeight: 1800, scrollTop: 1300, clientHeight: 500 });
+    state.scrollContainerRef.current = container;
+
+    // Initial load jumps instantly.
+    state = renderHook({
+      sessionKey: "m1:agy:think-no-flicker",
+      locale: "en",
+      messageState: { key: "m1:agy:think-no-flicker", list: msgs },
+      messages: msgs,
+      visibleOptimisticUserMsgs: [],
+      displayTail: [],
+    });
+    container.scrollTop = 1300;
+    container.scrollTo.mockClear();
+
+    // Repeated renders with brand-new empty [] displayTail references must NOT trigger smooth scrollTo.
+    for (let i = 0; i < 10; i += 1) {
+      state = renderHook({
+        sessionKey: "m1:agy:think-no-flicker",
+        locale: "en",
+        messageState: { key: "m1:agy:think-no-flicker", list: msgs },
+        messages: msgs,
+        visibleOptimisticUserMsgs: [],
+        displayTail: [],
+      });
+    }
+    expect(container.scrollTo).not.toHaveBeenCalled();
+    expect(state.showJumpLatest).toBe(false);
+
+    // Direct scrollToBottom("smooth") when already at bottom (distance <= 1) is also a no-op.
+    state.scrollToBottom("smooth");
+    expect(container.scrollTo).not.toHaveBeenCalled();
+  });
+
+  it("keeps sticky-bottom pinned without flashing Latest when scrollContainer shrinks for Thinking banner", () => {
+    const resizeHolder: { cb: ResizeObserverCallback | null } = { cb: null };
+    const disconnect = vi.fn();
+    const observe = vi.fn();
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        resizeHolder.cb = cb;
+      }
+      observe = observe;
+      disconnect = disconnect;
+      unobserve = vi.fn();
+    }
+    vi.stubGlobal("ResizeObserver", MockResizeObserver);
+
+    try {
+      const msgs = makeMessages(3);
+      const container = makeScrollContainer({
+        scrollHeight: 1800,
+        scrollTop: 1300,
+        clientHeight: 500,
+      });
+
+      // Attach container ref on first render by mutating ref before second session switch triggers effect.
+      let state = renderHook({
+        sessionKey: "m1:agy:resize-init",
+        locale: "en",
+        messageState: { key: "m1:agy:resize-init", list: [] },
+        messages: [],
+        visibleOptimisticUserMsgs: [],
+        displayTail: [],
+      });
+      state.scrollContainerRef.current = container;
+
+      state = renderHook({
+        sessionKey: "m1:agy:resize-shrink",
+        locale: "en",
+        messageState: { key: "m1:agy:resize-shrink", list: msgs },
+        messages: msgs,
+        visibleOptimisticUserMsgs: [],
+        displayTail: [],
+      });
+      expect(observe).toHaveBeenCalledWith(container);
+      container.scrollTop = 1300;
+
+      // Simulate Thinking... banner mounting and shrinking scrollContainer.clientHeight by 36px.
+      (container as unknown as { clientHeight: number }).clientHeight = 464;
+      resizeHolder.cb?.([], {} as ResizeObserver);
+
+      expect(container.scrollTop).toBe(1800);
+      expect(state.showJumpLatest).toBe(false);
+
+      // If the user explicitly scrolled up, subsequent viewport shrink must NOT yank them to bottom.
+      container.scrollTop = 400;
+      state.handleUserScrollInterrupt({ deltaX: 0, deltaY: -100 } as React.WheelEvent<HTMLDivElement>);
+      (container as unknown as { clientHeight: number }).clientHeight = 420;
+      resizeHolder.cb?.([], {} as ResizeObserver);
+      expect(container.scrollTop).toBe(400);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

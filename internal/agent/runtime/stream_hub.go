@@ -91,8 +91,9 @@ func (ms *managedSession) suppressLiveUpdates() bool {
 }
 
 func (m *Manager) handleActivity(key SessionKey, act protocol.LiveActivity) {
+	now := m.now()
 	if act.UpdatedAt == 0 {
-		act.UpdatedAt = m.now().Unix()
+		act.UpdatedAt = now.Unix()
 	}
 	var emit bool
 	var promoted bool
@@ -130,12 +131,26 @@ func (m *Manager) handleActivity(key SessionKey, act protocol.LiveActivity) {
 			promoted = true
 		}
 	}
+	now = m.now()
+	prevAct := ms.activity
+	sameActivity := !promoted && prevAct != nil &&
+		prevAct.Phase == act.Phase && prevAct.Label == act.Label
 	cp := act
 	ms.activity = &cp
-	ms.lastActiveAt = m.now()
-	ms.bumpRevision()
-	ev = m.buildLiveUpdateEventLocked(ms, false, nil)
-	emit = true
+	ms.lastActiveAt = now
+	actThrottle := m.activityThrottle
+	if actThrottle <= 0 {
+		actThrottle = defaultActivityThrottle
+	}
+	// Deduplicate/throttle high-frequency identical thinking/reasoning activity tokens so
+	// clients are not flooded with 10-60+ identical session.live_update frames/sec while still
+	// emitting immediately on any (Phase, Label) transition or periodic heartbeat.
+	if !sameActivity || ms.lastActivityEmit.IsZero() || now.Sub(ms.lastActivityEmit) >= actThrottle {
+		ms.lastActivityEmit = now
+		ms.bumpRevision()
+		ev = m.buildLiveUpdateEventLocked(ms, false, nil)
+		emit = true
+	}
 	m.mu.Unlock()
 
 	if emit && m.callbacks.OnLiveUpdate != nil {
