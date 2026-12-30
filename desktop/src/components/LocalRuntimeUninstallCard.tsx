@@ -40,6 +40,34 @@ export function buildLocalUninstallPayload(params: {
   };
 }
 
+export async function runSingleFlightUninstall(params: {
+  inFlightRef: { current: boolean };
+  canExecute: boolean;
+  payload: LocalUninstallOptions;
+  executeFn: (opts: LocalUninstallOptions) => Promise<LocalUninstallResult>;
+  onStart: () => void;
+  onSuccess: (res: LocalUninstallResult) => Promise<void> | void;
+  onError: (err: unknown) => void;
+  onFinally: () => void;
+}): Promise<boolean> {
+  if (!params.canExecute || params.inFlightRef.current) {
+    return false;
+  }
+  params.inFlightRef.current = true;
+  params.onStart();
+  try {
+    const res = await params.executeFn(params.payload);
+    await params.onSuccess(res);
+    return true;
+  } catch (err) {
+    params.onError(err);
+    return false;
+  } finally {
+    params.inFlightRef.current = false;
+    params.onFinally();
+  }
+}
+
 export interface LocalRuntimeUninstallCardProps {
   t: DesktopMessages;
   onBanner: (kind: "ok" | "error", text: string) => void;
@@ -99,6 +127,7 @@ export function LocalRuntimeUninstallCard({
   const [confirmPhrase, setConfirmPhrase] = useState<string>("");
   const [result, setResult] = useState<LocalUninstallResult | null>(initialResult);
   const mountedRef = useRef(true);
+  const runningRef = useRef(false);
 
   const loadInspection = useCallback(async () => {
     setScanning(true);
@@ -142,33 +171,40 @@ export function LocalRuntimeUninstallCard({
   };
 
   const handleExecute = async () => {
-    if (!canExecute) return;
-    setRunning(true);
-    try {
-      const payload = buildLocalUninstallPayload({
-        removeServices,
-        removeCliBinaries,
-        removeDataDir,
-        confirmPhrase,
-      });
-      const res = await runLocalUninstall(payload);
-      if (!mountedRef.current) return;
-      setResult(res);
-      setConfirming(false);
-      setConfirmPhrase("");
-      setRemoveDataDir(false);
-      onBanner(
-        res.errors.length > 0 ? "error" : "ok",
-        res.errors.length > 0 ? t.uninstall.doneWithErrorsNotice : t.uninstall.doneNotice
-      );
-      await loadInspection();
-    } catch (err) {
-      onBanner("error", err instanceof Error ? err.message : String(err));
-    } finally {
-      if (mountedRef.current) {
-        setRunning(false);
-      }
-    }
+    if (!canExecute || running || runningRef.current) return;
+    const payload = buildLocalUninstallPayload({
+      removeServices,
+      removeCliBinaries,
+      removeDataDir,
+      confirmPhrase,
+    });
+    await runSingleFlightUninstall({
+      inFlightRef: runningRef,
+      canExecute,
+      payload,
+      executeFn: runLocalUninstall,
+      onStart: () => setRunning(true),
+      onSuccess: async (res) => {
+        if (!mountedRef.current) return;
+        setResult(res);
+        setConfirming(false);
+        setConfirmPhrase("");
+        setRemoveDataDir(false);
+        onBanner(
+          res.errors.length > 0 ? "error" : "ok",
+          res.errors.length > 0 ? t.uninstall.doneWithErrorsNotice : t.uninstall.doneNotice
+        );
+        await loadInspection();
+      },
+      onError: (err) => {
+        onBanner("error", err instanceof Error ? err.message : String(err));
+      },
+      onFinally: () => {
+        if (mountedRef.current) {
+          setRunning(false);
+        }
+      },
+    });
   };
 
   const nextSteps = result?.next_steps ?? inspection?.next_steps ?? [];

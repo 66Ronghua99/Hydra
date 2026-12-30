@@ -16,13 +16,11 @@ mod fs_guard;
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::security::{is_sandboxed_service_env, is_temp_sandbox_path};
+use crate::security::{is_reparse_or_symlink, is_sandboxed_service_env, is_temp_sandbox_path};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::security::sanitized_command;
 
@@ -308,6 +306,52 @@ pub fn validate_uninstall_options(options: &LocalUninstallOptions) -> Result<(),
     Ok(())
 }
 
+pub fn validate_sandbox_home_dir(home_dir: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(home_dir).map_err(|e| {
+        format!(
+            "Blocked sandboxed uninstall: inspect HOME '{}': {e}",
+            home_dir.display()
+        )
+    })?;
+    if is_reparse_or_symlink(&meta) {
+        return Err(format!(
+            "Blocked sandboxed uninstall: HOME '{}' is a symlink or reparse point",
+            home_dir.display()
+        ));
+    }
+    if !is_temp_sandbox_path(home_dir) {
+        return Err(
+            "Blocked local uninstall while HYDRA_NO_SERVICE_CTL=1 or sandbox mode is active on a non-sandbox HOME directory"
+                .to_string(),
+        );
+    }
+    let canon = fs::canonicalize(home_dir).map_err(|e| {
+        format!(
+            "Blocked sandboxed uninstall: canonicalize HOME '{}': {e}",
+            home_dir.display()
+        )
+    })?;
+    if !is_temp_sandbox_path(&canon) {
+        return Err(format!(
+            "Blocked sandboxed uninstall: canonical HOME '{}' escapes temporary sandbox directory",
+            canon.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn prepare_local_uninstall_host(
+    options: &LocalUninstallOptions,
+) -> Result<(UninstallRoots, bool), String> {
+    validate_uninstall_options(options)?;
+    let roots = UninstallRoots::for_current_host()?;
+    let sandboxed = is_sandboxed_service_env();
+    if sandboxed {
+        validate_sandbox_home_dir(&roots.home_dir)?;
+    }
+    Ok((roots, sandboxed))
+}
+
 pub fn inspect_local_uninstall_targets_host() -> Result<LocalUninstallInspection, String> {
     let roots = UninstallRoots::for_current_host()?;
     let sandboxed = is_sandboxed_service_env();
@@ -318,19 +362,12 @@ pub fn inspect_local_uninstall_targets_host() -> Result<LocalUninstallInspection
     ))
 }
 
-pub fn run_local_uninstall_host(
+pub fn run_local_uninstall_prepared(
+    roots: &UninstallRoots,
     options: &LocalUninstallOptions,
+    sandboxed: bool,
 ) -> Result<LocalUninstallResult, String> {
-    validate_uninstall_options(options)?;
-    let roots = UninstallRoots::for_current_host()?;
-    let sandboxed = is_sandboxed_service_env();
-    if sandboxed && !is_temp_sandbox_path(&roots.home_dir) {
-        return Err(
-            "Blocked local uninstall while HYDRA_NO_SERVICE_CTL=1 or sandbox mode is active on a non-sandbox HOME directory"
-                .to_string(),
-        );
-    }
-    run_local_uninstall_in(&roots, options, &OsServiceController, sandboxed)
+    run_local_uninstall_in(roots, options, &OsServiceController, sandboxed)
 }
 
 pub fn inspect_local_uninstall_targets_in(
@@ -510,7 +547,6 @@ fn cleanup_services(
 mod tests {
     use super::*;
     use std::cell::RefCell;
-    use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -828,6 +864,133 @@ mod tests {
             assert!(outside_file.exists());
             assert!(bin_res.preserved.iter().any(|p| p.kind == "binary"));
         }
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_dangling_dotdot_and_dev_bundle_symlinks_rejected_as_unmanaged() {
+        let sandbox = make_temp_sandbox("dangling-and-dev-bundle");
+        let roots = make_roots(&sandbox, "macos");
+        fs::create_dir_all(roots.hydra_dir.join("bin")).unwrap();
+        fs::create_dir_all(&roots.local_bin_dir).unwrap();
+
+        // 1. Dangling symlink containing `..` escaping ~/.hydra MUST return false.
+        let escape_target = roots
+            .hydra_dir
+            .join("bin/../../../usr/local/my-tool-does-not-exist");
+        let dangling_link = roots.local_bin_dir.join("hydra");
+        std::os::unix::fs::symlink(&escape_target, &dangling_link).unwrap();
+        assert!(
+            !fs_guard::is_managed_hydra_symlink(&dangling_link, &roots.hydra_dir, &roots.home_dir),
+            "dangling .. escape symlink must fail closed"
+        );
+
+        // 2. Dev build artifact under target/release/bundle/macos/Hydra.app/... MUST NOT match.
+        let dev_bundle_bin = sandbox
+            .join("repo/desktop/src-tauri/target/release/bundle/macos/Hydra.app/Contents/MacOS");
+        fs::create_dir_all(&dev_bundle_bin).unwrap();
+        let dev_hydra = dev_bundle_bin.join("hydra");
+        fs::write(&dev_hydra, "dev-bin").unwrap();
+        let dev_link = roots.local_bin_dir.join("agent-server");
+        std::os::unix::fs::symlink(&dev_hydra, &dev_link).unwrap();
+        assert!(
+            !fs_guard::is_managed_hydra_symlink(&dev_link, &roots.hydra_dir, &roots.home_dir),
+            "dev build Hydra.app path outside installed app prefixes must not match"
+        );
+
+        // 3. Exact $HOME/Applications/Hydra.app/Contents/MacOS/hydra IS recognized as managed.
+        let installed_app_bin = roots
+            .home_dir
+            .join("Applications/Hydra.app/Contents/MacOS");
+        fs::create_dir_all(&installed_app_bin).unwrap();
+        let installed_hydra = installed_app_bin.join("hydra");
+        fs::write(&installed_hydra, "app-bin").unwrap();
+        let app_link = roots.local_bin_dir.join("hub");
+        std::os::unix::fs::symlink(&installed_hydra, &app_link).unwrap();
+        assert!(
+            fs_guard::is_managed_hydra_symlink(&app_link, &roots.hydra_dir, &roots.home_dir),
+            "$HOME/Applications/Hydra.app/Contents/MacOS binary should match"
+        );
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_intermediate_symlink_directory_inside_home_rejected_fail_closed() {
+        let sandbox = make_temp_sandbox("intermediate-symlink");
+        let roots = make_roots(&sandbox, "macos");
+        fs::create_dir_all(roots.hydra_dir.join("bin")).unwrap();
+        let hydra_bin = roots.hydra_dir.join("bin/hydra");
+        fs::write(&hydra_bin, "bin").unwrap();
+
+        // ~/.local is a symlink pointing to another directory inside $HOME.
+        let decoy_dir = roots.home_dir.join("decoy-local");
+        fs::create_dir_all(decoy_dir.join("bin")).unwrap();
+        let decoy_link = decoy_dir.join("bin/hydra");
+        std::os::unix::fs::symlink(&hydra_bin, &decoy_link).unwrap();
+        std::os::unix::fs::symlink(&decoy_dir, roots.home_dir.join(".local")).unwrap();
+
+        assert!(
+            fs_guard::ensure_no_symlink_components_under(&roots.home_dir, &roots.local_bin_dir)
+                .is_err(),
+            "intermediate symlink ~/.local must be rejected fail-closed"
+        );
+
+        let ctl = MockServiceController::new(&[]);
+        let res = run_local_uninstall_in(
+            &roots,
+            &LocalUninstallOptions {
+                remove_services: false,
+                remove_cli_binaries: true,
+                remove_data_dir: false,
+                confirm_phrase: None,
+            },
+            &ctl,
+            true,
+        )
+        .unwrap();
+        assert!(
+            res.errors
+                .iter()
+                .any(|e| e.detail.contains("symlink/reparse")),
+            "expected symlink component error, got: {:?}",
+            res.errors
+        );
+        assert!(
+            fs::symlink_metadata(&decoy_link).is_ok(),
+            "file under symlinked ~/.local must NOT be deleted"
+        );
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_validate_sandbox_home_dir_rejects_tmp_symlink_escaping_sandbox() {
+        let sandbox = make_temp_sandbox("sbx-home-escape");
+        // Valid real temp directory passes.
+        assert!(validate_sandbox_home_dir(&sandbox).is_ok());
+
+        // Non-temp directory fails closed.
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(validate_sandbox_home_dir(manifest_dir).is_err());
+
+        // 1. Direct symlink inside /tmp pointing outside temp fails closed.
+        let direct_link = sandbox.join("home-link");
+        std::os::unix::fs::symlink(manifest_dir, &direct_link).unwrap();
+        let err1 = validate_sandbox_home_dir(&direct_link)
+            .expect_err("direct symlink HOME under /tmp must fail closed");
+        assert!(err1.contains("symlink"));
+
+        // 2. Child path under a /tmp symlink pointing outside temp fails canonical sandbox check.
+        let escaped_child = direct_link.join("src");
+        assert!(escaped_child.is_dir());
+        let err2 = validate_sandbox_home_dir(&escaped_child)
+            .expect_err("canonical escape from /tmp must fail closed");
+        assert!(err2.contains("escapes temporary sandbox"));
 
         let _ = fs::remove_dir_all(&sandbox);
     }

@@ -45,8 +45,9 @@ use crate::security::{
 };
 use crate::system::build_desktop_diagnostics_summary;
 use crate::uninstall::{
-    inspect_local_uninstall_targets_host, run_local_uninstall_host, validate_uninstall_options,
-    LocalUninstallInspection, LocalUninstallOptions, LocalUninstallResult,
+    inspect_local_uninstall_targets_host, prepare_local_uninstall_host,
+    run_local_uninstall_prepared, LocalUninstallInspection, LocalUninstallOptions,
+    LocalUninstallResult,
 };
 
 /// Returns true ONLY for built-in Tauri bundled app origins (and the Vite dev origin in
@@ -508,13 +509,15 @@ async fn run_local_uninstall(
     if !is_trusted_tools_window(&window) {
         return Err("Local uninstall is only allowed from a trusted Hydra window".to_string());
     }
-    validate_uninstall_options(&options)?;
-    if !is_sandboxed_service_env() {
+    let (roots, sandboxed) = prepare_local_uninstall_host(&options)?;
+    if !sandboxed {
         pm.shutdown_all();
     }
-    tauri::async_runtime::spawn_blocking(move || run_local_uninstall_host(&options))
-        .await
-        .map_err(|e| format!("Local uninstall task failed: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        run_local_uninstall_prepared(&roots, &options, sandboxed)
+    })
+    .await
+    .map_err(|e| format!("Local uninstall task failed: {e}"))?
 }
 
 fn show_main_window(app: &AppHandle) {

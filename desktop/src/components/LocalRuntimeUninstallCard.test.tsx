@@ -12,6 +12,7 @@ import {
   UNINSTALL_CONFIRM_PHRASE,
   buildLocalUninstallPayload,
   canExecuteLocalUninstall,
+  runSingleFlightUninstall,
 } from "./LocalRuntimeUninstallCard";
 
 const sampleInspection: LocalUninstallInspection = {
@@ -139,6 +140,59 @@ describe("LocalRuntimeUninstallCard helpers", () => {
       remove_data_dir: true,
       confirm_phrase: "UNINSTALL",
     });
+  });
+
+  it("enforces single-flight execution on rapid double clicks and resets after completion", async () => {
+    const inFlightRef = { current: false };
+    let resolveRun: ((res: LocalUninstallResult) => void) | null = null;
+    const executeFn = vi.fn(
+      () =>
+        new Promise<LocalUninstallResult>((resolve) => {
+          resolveRun = resolve;
+        })
+    );
+    const onStart = vi.fn();
+    const onSuccess = vi.fn();
+    const onError = vi.fn();
+    const onFinally = vi.fn();
+    const payload = buildLocalUninstallPayload({
+      removeServices: true,
+      removeCliBinaries: false,
+      removeDataDir: false,
+      confirmPhrase: "",
+    });
+
+    const first = runSingleFlightUninstall({
+      inFlightRef,
+      canExecute: true,
+      payload,
+      executeFn,
+      onStart,
+      onSuccess,
+      onError,
+      onFinally,
+    });
+    const second = runSingleFlightUninstall({
+      inFlightRef,
+      canExecute: true,
+      payload,
+      executeFn,
+      onStart,
+      onSuccess,
+      onError,
+      onFinally,
+    });
+
+    expect(await second).toBe(false);
+    expect(executeFn).toHaveBeenCalledTimes(1);
+    expect(inFlightRef.current).toBe(true);
+
+    resolveRun!(sampleResult);
+    expect(await first).toBe(true);
+    expect(inFlightRef.current).toBe(false);
+    expect(onSuccess).toHaveBeenCalledWith(sampleResult);
+    expect(onError).not.toHaveBeenCalled();
+    expect(onFinally).toHaveBeenCalledTimes(1);
   });
 });
 
