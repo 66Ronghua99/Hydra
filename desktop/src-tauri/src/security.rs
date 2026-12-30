@@ -22,21 +22,6 @@ pub fn has_control_chars(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
-/// Rejects empty values, ASCII control characters, and leading '-' to prevent option injection.
-pub fn validate_cli_arg(name: &str, value: &str) -> Result<String, String> {
-    if has_control_chars(value) {
-        return Err(format!("{name} must not contain control characters"));
-    }
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(format!("{name} must not be empty"));
-    }
-    if trimmed.starts_with('-') {
-        return Err(format!("{name} must not start with '-'"));
-    }
-    Ok(trimmed.to_string())
-}
-
 /// Returns a sanitized environment vector with all Hydra/ACtrls secret variables removed.
 pub fn sanitized_subprocess_env() -> Vec<(String, String)> {
     sanitize_env_pairs(env::vars())
@@ -126,98 +111,6 @@ pub fn sanitized_command(program: &Path) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
-}
-
-/// Strictly normalizes a Hub URL to its origin only (`scheme://host[:port]`).
-/// Strips credentials, path, query, and fragment so tokens can never be embedded.
-pub fn normalize_hub_origin(raw: &str) -> Result<String, String> {
-    if has_control_chars(raw) {
-        return Err("Hub URL must not contain control characters".to_string());
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Hub URL must not be empty".to_string());
-    }
-    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid Hub URL: {e}"))?;
-    let scheme = parsed.scheme();
-    if scheme != "https" && scheme != "http" {
-        return Err(format!(
-            "Hub URL scheme '{scheme}' is not allowed (only https or local loopback http)"
-        ));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("Hub URL must not contain embedded credentials".to_string());
-    }
-    let host_raw = parsed
-        .host_str()
-        .ok_or_else(|| "Hub URL must include a host".to_string())?;
-    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() || host.starts_with('-') {
-        return Err(format!("Invalid Hub URL host '{host_raw}'"));
-    }
-    let port = parsed.port();
-    let effective_port = match (scheme, port) {
-        ("https", Some(443)) | ("http", Some(80)) => None,
-        (_, p) => p,
-    };
-    if let Some(p) = effective_port {
-        Ok(format!("{scheme}://{host}:{p}"))
-    } else {
-        Ok(format!("{scheme}://{host}"))
-    }
-}
-
-pub fn is_loopback_host(host: &str) -> bool {
-    let clean = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if clean == "localhost" {
-        return true;
-    }
-    clean
-        .parse::<IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(false)
-}
-
-/// Returns true if the hostname is a Tailscale MagicDNS FQDN (`*.ts.net`).
-pub fn is_tailscale_magicdns_host(host: &str) -> bool {
-    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    clean.len() > ".ts.net".len() && clean.ends_with(".ts.net")
-}
-
-/// Returns true if the normalized origin is a remote HTTPS host that is neither loopback
-/// nor a Tailscale MagicDNS (`*.ts.net`) domain (used to surface phishing/trust confirmation).
-pub fn is_non_tailscale_remote_origin(origin: &str) -> bool {
-    let Ok(parsed) = Url::parse(origin) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    parsed.scheme() == "https" && !is_loopback_host(host) && !is_tailscale_magicdns_host(host)
-}
-
-/// Validates and normalizes a Hub origin intended to be pinned in `~/.hydra/companion.json`.
-/// Rejects non-loopback `http://`, embedded credentials, control chars, and strips path/query/fragment.
-/// Returns `(canonical_origin, is_non_tailscale_warning)`.
-pub fn validate_pinned_hub_origin(raw: &str) -> Result<(String, bool), String> {
-    let origin = normalize_hub_origin(raw)?;
-    let parsed = Url::parse(&origin).map_err(|e| format!("Invalid Hub URL: {e}"))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "Hub URL must include a host".to_string())?;
-    if parsed.scheme() == "http" && !is_loopback_host(host) {
-        return Err(
-            "Non-HTTPS remote Hub URLs are not allowed; use https:// (Tailscale HTTPS) or local loopback http://"
-                .to_string(),
-        );
-    }
-    let warn = is_non_tailscale_remote_origin(&origin);
-    Ok((origin, warn))
 }
 
 /// Checks whether a Windows path string falls inside a temporary sandbox directory (`[W-SBX-1]`).
@@ -658,374 +551,6 @@ pub fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-pub const WORKBENCH_TOUR_HASH_SUFFIX: &str = "/#tour=1";
-
-/// Validates a URL before opening it in the system default browser (AC-5.2, SEC-PR5-1).
-/// Only allows:
-/// 1. Exact origin match against a pinned `https://<hub-fqdn>[:port]` Hub URL, OR
-/// 2. Exact origin match against a pinned loopback `http://127.0.0.1:<port>` / `http://localhost:<port>` Hub URL.
-///
-/// Strictly rejects `file://`, `javascript:`, `data:`, non-loopback `http://`, and unpinned external URLs.
-pub fn validate_workbench_url(requested: &str, pinned_hub_url: Option<&str>) -> Result<String, String> {
-    let req_origin = normalize_hub_origin(requested)?;
-    let parsed_req = Url::parse(&req_origin).map_err(|e| format!("Invalid URL: {e}"))?;
-    let req_host = parsed_req
-        .host_str()
-        .ok_or_else(|| "URL missing host".to_string())?;
-
-    if parsed_req.scheme() == "http" && !is_loopback_host(req_host) {
-        return Err("Refusing to open non-HTTPS remote URL; use Tailscale HTTPS (https://*.ts.net) or local loopback".to_string());
-    }
-
-    let pinned_raw = pinned_hub_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            "No pinned Hub URL configured yet; complete Hub or Worker setup before opening the Workbench".to_string()
-        })?;
-    let pinned_origin = normalize_hub_origin(pinned_raw)?;
-
-    if req_origin != pinned_origin {
-        return Err(format!(
-            "Refusing to open unpinned URL '{req_origin}' (pinned Hub origin is '{pinned_origin}')"
-        ));
-    }
-    Ok(req_origin)
-}
-
-/// Validates a requested Workbench URL against `pinned_hub_url` with zero relaxation of
-/// `validate_workbench_url`, and when `start_tour` is `true`, appends only the hardcoded
-/// constant `WORKBENCH_TOUR_HASH_SUFFIX` (`/#tour=1`) to the validated origin.
-pub fn build_validated_workbench_url(
-    requested: &str,
-    pinned_hub_url: Option<&str>,
-    start_tour: bool,
-) -> Result<String, String> {
-    let validated_origin = validate_workbench_url(requested, pinned_hub_url)?;
-    if start_tour {
-        Ok(format!("{validated_origin}{WORKBENCH_TOUR_HASH_SUFFIX}"))
-    } else {
-        Ok(validated_origin)
-    }
-}
-
-/// Validates a local HTTP loopback upstream URL for `tailscale serve`.
-pub fn validate_loopback_http_target(raw: &str) -> Result<String, String> {
-    let trimmed = validate_cli_arg("serve target", raw)?;
-    let parsed = Url::parse(&trimmed).map_err(|e| format!("Invalid serve target URL: {e}"))?;
-    if parsed.scheme() != "http" {
-        return Err("Serve target URL must use http:// on loopback".to_string());
-    }
-    if !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-        || (parsed.path() != "" && parsed.path() != "/")
-    {
-        return Err("Serve target URL must be a plain http://loopback:port URL".to_string());
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "Serve target URL missing host".to_string())?;
-    if !is_loopback_host(host) {
-        return Err(format!("Serve target host '{host}' must be loopback"));
-    }
-    let port = parsed
-        .port()
-        .ok_or_else(|| "Serve target URL must specify an explicit port".to_string())?;
-    if port == 0 {
-        return Err("Serve target port must be in 1..65535".to_string());
-    }
-    Ok(format!("http://{host}:{port}"))
-}
-
-const WINDOWS_RESERVED_DEVICE_NAMES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM1", "COM2", "COM3", "COM4", "COM5",
-    "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
-    "LPT8", "LPT9",
-];
-
-fn is_windows_drive_prefix(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-}
-
-fn is_windows_reserved_device_segment(seg: &str) -> bool {
-    let trimmed = seg.trim_end_matches(['.', ' ']);
-    if trimmed.is_empty() {
-        return false;
-    }
-    let stem = trimmed
-        .split('.')
-        .next()
-        .unwrap_or(trimmed)
-        .trim_end_matches(['.', ' ']);
-    if stem.is_empty() {
-        return false;
-    }
-    WINDOWS_RESERVED_DEVICE_NAMES
-        .iter()
-        .any(|reserved| reserved.eq_ignore_ascii_case(stem))
-}
-
-/// Pure pre-syscall syntax validator for `allowed_roots` across Unix and Windows (`[W-FS-1]`, `[W-ENROLL-1]`).
-/// Rejects UNC/device/extended paths, drive roots (`C:\`, `C:`), drive-relative paths (`C:foo`),
-/// Windows driveless `/foo`, `.` / `..` segments (`/./`, `C:\.\`), NTFS ADS (`:`),
-/// reserved Windows device names (including `CON .txt`), trailing dots/spaces, and Unix root `/`.
-pub fn validate_allowed_root_syntax(raw: &str) -> Result<String, String> {
-    validate_allowed_root_syntax_for_platform(raw, cfg!(windows))
-}
-
-pub fn validate_allowed_root_syntax_for_platform(
-    raw: &str,
-    is_windows_host: bool,
-) -> Result<String, String> {
-    if raw.ends_with(' ') || raw.ends_with('.') {
-        return Err(format!(
-            "Refusing path ending with dot or space in allowed_root '{raw}'"
-        ));
-    }
-    let trimmed = validate_cli_arg("allowed_root", raw)?;
-
-    // 1. Reject UNC, extended-length, and device namespace prefixes before any filesystem syscall.
-    if trimmed.starts_with("\\\\")
-        || trimmed.starts_with("//")
-        || trimmed.starts_with("\\??\\")
-        || trimmed.starts_with("/??/")
-    {
-        return Err(format!(
-            "Refusing UNC or device namespace path '{trimmed}' in allowed_roots"
-        ));
-    }
-
-    // 2. Handle Windows drive paths (`C:\...`, `C:/...`, `C:`, `C:rel`).
-    let is_win_drive = is_windows_drive_prefix(&trimmed);
-    if is_win_drive {
-        let rest = &trimmed[2..];
-        if rest.is_empty() {
-            return Err(format!(
-                "Refusing unrestricted drive root '{trimmed}' in allowed_roots; select a specific workspace directory"
-            ));
-        }
-        if !rest.starts_with('\\') && !rest.starts_with('/') {
-            return Err(format!(
-                "Refusing drive-relative path '{trimmed}' in allowed_roots"
-            ));
-        }
-        // Reject NTFS Alternate Data Streams (`:` anywhere after drive letter prefix).
-        if rest.contains(':') {
-            return Err(format!(
-                "Refusing NTFS Alternate Data Stream path '{trimmed}' in allowed_roots"
-            ));
-        }
-        let after_slashes = rest.trim_matches(['\\', '/']);
-        if after_slashes.is_empty() {
-            return Err(format!(
-                "Refusing unrestricted drive root '{trimmed}' in allowed_roots; select a specific workspace directory"
-            ));
-        }
-    } else {
-        // Non-drive path: reject root-relative Windows `\foo`, bare `/`, any `:` ADS,
-        // and driveless `/foo` on Windows hosts.
-        if trimmed.contains(':') {
-            return Err(format!(
-                "Refusing path containing ':' (ADS/colon) '{trimmed}' in allowed_roots"
-            ));
-        }
-        if trimmed.starts_with('\\') {
-            return Err(format!(
-                "Refusing root-relative path '{trimmed}' in allowed_roots"
-            ));
-        }
-        if is_windows_host {
-            return Err(format!(
-                "Refusing driveless path '{trimmed}' on Windows; specify a drive-qualified directory (e.g. C:\\Users\\...)"
-            ));
-        }
-        if !trimmed.starts_with('/') {
-            return Err(format!("Allowed root '{trimmed}' must be an absolute path"));
-        }
-        if trimmed.trim_matches('/').is_empty() {
-            return Err(format!(
-                "Refusing unrestricted filesystem root '{trimmed}' in allowed_roots; select a specific workspace directory"
-            ));
-        }
-    }
-
-    // 3. Per-segment checks: reject `.`, `..`, Windows reserved device names, and trailing dot/space.
-    // Count effective segments so `/./` and `C:\.\` can never bypass root checks.
-    let seg_slice = if is_win_drive { &trimmed[2..] } else { &trimmed[..] };
-    let mut effective_segments = 0usize;
-    for seg in seg_slice.split(['/', '\\']) {
-        if seg.is_empty() {
-            continue;
-        }
-        if seg == "." || seg == ".." {
-            return Err(format!(
-                "Refusing relative traversal segment '{seg}' in allowed_root '{trimmed}'"
-            ));
-        }
-        if seg.ends_with('.') || seg.ends_with(' ') {
-            return Err(format!(
-                "Refusing path segment ending with dot or space in allowed_root '{trimmed}'"
-            ));
-        }
-        if is_windows_reserved_device_segment(seg) {
-            return Err(format!(
-                "Refusing reserved Windows device name '{seg}' in allowed_root '{trimmed}'"
-            ));
-        }
-        effective_segments += 1;
-    }
-
-    if effective_segments == 0 {
-        return Err(format!(
-            "Refusing unrestricted filesystem root '{trimmed}' in allowed_roots; select a specific workspace directory"
-        ));
-    }
-
-    Ok(trimmed)
-}
-
-/// Normalizes a Windows `fs::canonicalize` output, failing closed on `\\?\UNC\...` targets
-/// (e.g. symlink/junction redirecting to a network share) and re-validating syntax.
-pub fn normalize_canonical_windows_root(canonical_str: &str) -> Result<String, String> {
-    let normalized = if let Some(stripped) = canonical_str.strip_prefix("\\\\?\\") {
-        if stripped.len() >= 4 && stripped[..4].eq_ignore_ascii_case("UNC\\") {
-            return Err(format!(
-                "Refusing canonicalized UNC path '{canonical_str}' in allowed_roots"
-            ));
-        }
-        stripped.to_string()
-    } else {
-        canonical_str.to_string()
-    };
-    validate_allowed_root_syntax_for_platform(&normalized, true)
-}
-
-/// Validates a Linux rootless `tailscale_socket` path: must be a clean Unix absolute path
-/// without `..`, `.`, control characters, backslashes, UNC prefixes, or colons, and must not
-/// be a symlink if it already exists on disk (`[MF-3]`).
-pub fn validate_tailscale_socket_path(raw: &str, check_existing_symlink: bool) -> Result<String, String> {
-    let trimmed = validate_cli_arg("tailscale_socket", raw)?;
-    if trimmed.starts_with("\\\\")
-        || trimmed.starts_with("//")
-        || trimmed.starts_with("/??/")
-        || trimmed.contains('\\')
-        || trimmed.contains(':')
-    {
-        return Err(format!(
-            "Invalid tailscale_socket path '{trimmed}': must be a clean Unix absolute path"
-        ));
-    }
-    if !trimmed.starts_with('/') || trimmed.trim_matches('/').is_empty() {
-        return Err(format!(
-            "Invalid tailscale_socket path '{trimmed}': must be an absolute Unix socket path"
-        ));
-    }
-    for seg in trimmed.split('/') {
-        if seg == "." || seg == ".." {
-            return Err(format!(
-                "Refusing traversal segment '{seg}' in tailscale_socket '{trimmed}'"
-            ));
-        }
-    }
-    if check_existing_symlink {
-        let p = Path::new(&trimmed);
-        if let Ok(meta) = fs::symlink_metadata(p) {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "Refusing symlink tailscale_socket path '{trimmed}'"
-                ));
-            }
-        }
-    }
-    Ok(trimmed)
-}
-
-/// Validates an enrollment proxy URL: must be valid `http`/`https`/`socks5`/`socks5h` proxy
-/// WITHOUT embedded `user:pass@` credentials (never expose proxy credentials in enroll argv/logs).
-pub fn validate_enroll_proxy_url(raw: &str) -> Result<String, String> {
-    let valid = validate_proxy_url(raw)?;
-    let parsed = Url::parse(&valid).map_err(|_| "Invalid hub_proxy URL syntax".to_string())?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(
-            "hub_proxy must not contain embedded credentials in enrollment commands".to_string(),
-        );
-    }
-    Ok(valid)
-}
-
-/// Validates an `allowed_roots` directory entry, always rejecting `/` (and drive/UNC roots)
-/// as well as non-existent paths and control characters.
-pub fn validate_allowed_root(raw: &str) -> Result<String, String> {
-    let trimmed = validate_allowed_root_syntax(raw)?;
-    let path = PathBuf::from(&trimmed);
-    if !path.is_absolute() {
-        return Err(format!("Allowed root '{trimmed}' must be an absolute path"));
-    }
-    let canonical = fs::canonicalize(&path)
-        .map_err(|e| format!("Allowed root '{trimmed}' is not accessible: {e}"))?;
-    if !canonical.is_dir() {
-        return Err(format!("Allowed root '{trimmed}' must be a directory"));
-    }
-    if is_unrestricted_root(&canonical) {
-        return Err(format!(
-            "Refusing unrestricted filesystem root '{}' in allowed_roots; select a specific workspace directory",
-            canonical.display()
-        ));
-    }
-    let out = canonical.to_string_lossy().into_owned();
-    #[cfg(windows)]
-    {
-        normalize_canonical_windows_root(&out)
-    }
-    #[cfg(not(windows))]
-    {
-        validate_allowed_root_syntax(&out)
-    }
-}
-
-pub fn is_unrestricted_root(path: &Path) -> bool {
-    path.parent().is_none()
-}
-
-/// Strictly validates an allowlisted Tailscale onboarding/Serve authorization URL
-/// before opening in the default browser (`https://tailscale.com/download*`,
-/// `https://login.tailscale.com/admin/dns`, `https://login.tailscale.com/f/serve*`).
-pub fn validate_tailscale_guide_url(raw: &str) -> Result<String, String> {
-    if has_control_chars(raw) {
-        return Err("Tailscale guide URL must not contain control characters".to_string());
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') {
-        return Err("Invalid Tailscale guide URL".to_string());
-    }
-    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid Tailscale guide URL: {e}"))?;
-    if parsed.scheme() != "https" {
-        return Err("Tailscale guide URL must use https://".to_string());
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
-        return Err("Tailscale guide URL must not contain credentials or custom ports".to_string());
-    }
-    let host = parsed
-        .host_str()
-        .unwrap_or("")
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    let path = parsed.path();
-    let allowed = (host == "tailscale.com"
-        && (path == "/download" || path == "/download/windows"))
-        || (host == "login.tailscale.com"
-            && (path == "/admin/dns" || path.starts_with("/f/serve")));
-    if !allowed {
-        return Err(format!(
-            "Refusing non-allowlisted Tailscale guide URL '{trimmed}'"
-        ));
-    }
-    Ok(parsed.to_string())
-}
-
 pub fn hydra_home_dir() -> Result<PathBuf, String> {
     let home = if cfg!(windows) {
         env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"))
@@ -1116,20 +641,156 @@ pub fn open_hydra_logs_dir(hydra_dir: &Path) -> Result<String, String> {
     }
 }
 
+/// Redacts a pairing token for safe logging/diagnostics output.
+pub fn redact_pairing_token(token: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    for prefix in ["actrl_pair_", "hydra_pair_"] {
+        if trimmed.starts_with(prefix) {
+            return format!("{prefix}••••••••");
+        }
+    }
+    if trimmed.len() > 6 {
+        let prefix: String = trimmed.chars().take(4).collect();
+        format!("{prefix}••••••••")
+    } else {
+        "••••••••".to_string()
+    }
+}
+
+/// Defense-in-depth redaction for any raw text (including log tails and diagnostics):
+/// masks every explicit token, every `actrl_pair_*`/`hydra_pair_*` literal, every `--token`
+/// argument value, and any embedded proxy URL credentials.
+pub fn redact_secrets_in_text(raw: &str, explicit_tokens: &[ZeroizeSecretGuard]) -> String {
+    let mut out = raw.to_string();
+    for tok in explicit_tokens {
+        let s = tok.as_str().trim();
+        if !s.is_empty() {
+            out = out.replace(s, &redact_pairing_token(s));
+        }
+    }
+    for prefix in ["actrl_pair_", "hydra_pair_"] {
+        out = mask_prefixed_literals(&out, prefix);
+    }
+    out = mask_flag_values(&out, "--token");
+    out = mask_proxy_userinfo_in_text(&out);
+    out
+}
+
+fn is_token_delim(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '\'' | '"' | ';' | '|' | '&' | '<' | '>' | '`')
+}
+
+fn mask_prefixed_literals(input: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find(prefix) {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + prefix.len()..];
+        let end = after.find(is_token_delim).unwrap_or(after.len());
+        let val = &after[..end];
+        if val == "••••••••" || val.is_empty() {
+            out.push_str(prefix);
+            out.push_str(val);
+        } else {
+            out.push_str(prefix);
+            out.push_str("••••••••");
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn mask_flag_values(input: &str, flag: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if input[i..].starts_with(flag)
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+        {
+            let after_idx = i + flag.len();
+            if after_idx < bytes.len() {
+                let sep = bytes[after_idx];
+                if sep == b'=' || sep.is_ascii_whitespace() {
+                    out.push_str(flag);
+                    let mut j = after_idx;
+                    if sep == b'=' {
+                        out.push('=');
+                        j += 1;
+                    } else {
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            out.push(bytes[j] as char);
+                            j += 1;
+                        }
+                    }
+                    if j < bytes.len() {
+                        let rest = &input[j..];
+                        if let Some(q) = rest.chars().next().filter(|c| *c == '\'' || *c == '"') {
+                            out.push(q);
+                            let inner = &rest[q.len_utf8()..];
+                            if let Some(close_idx) = inner.find(q) {
+                                let inner_val = &inner[..close_idx];
+                                out.push_str(&redact_pairing_token(inner_val));
+                                out.push(q);
+                                i = j + q.len_utf8() + close_idx + q.len_utf8();
+                                continue;
+                            } else {
+                                out.push_str("••••••••");
+                                return out;
+                            }
+                        } else {
+                            let end = rest.find(is_token_delim).unwrap_or(rest.len());
+                            let val = &rest[..end];
+                            if !val.is_empty() && !val.starts_with("--") {
+                                out.push_str(&redact_pairing_token(val));
+                                i = j + end;
+                                continue;
+                            }
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn mask_proxy_userinfo_in_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    let schemes = ["http://", "https://", "socks5://", "socks5h://"];
+    while let Some((idx, _scheme)) = schemes
+        .iter()
+        .filter_map(|s| rest.find(s).map(|pos| (pos, *s)))
+        .min_by_key(|(pos, _)| *pos)
+    {
+        out.push_str(&rest[..idx]);
+        let url_start = &rest[idx..];
+        let end = url_start.find(is_token_delim).unwrap_or(url_start.len());
+        let candidate = &url_start[..end];
+        if candidate.contains('@') {
+            out.push_str(&redact_proxy_url(candidate));
+        } else {
+            out.push_str(candidate);
+        }
+        rest = &url_start[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_validate_cli_arg_rejects_injection() {
-        assert!(validate_cli_arg("arg", "ok-value").is_ok());
-        assert!(validate_cli_arg("arg", "").is_err());
-        assert!(validate_cli_arg("arg", "   ").is_err());
-        assert!(validate_cli_arg("arg", "--evil").is_err());
-        assert!(validate_cli_arg("arg", "-x").is_err());
-        assert!(validate_cli_arg("arg", "foo\nbar").is_err());
-        assert!(validate_cli_arg("arg", "foo\0bar").is_err());
-    }
 
     #[test]
     fn test_sanitize_env_strips_all_hydra_secrets() {
@@ -1150,160 +811,6 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_workbench_url_allowlist() {
-        let pinned = Some("https://hydra-mac.tail1234.ts.net");
-        assert_eq!(
-            validate_workbench_url("https://hydra-mac.tail1234.ts.net:443/sessions?x=1", pinned)
-                .unwrap(),
-            "https://hydra-mac.tail1234.ts.net"
-        );
-        // Unpinned external HTTPS URL must be rejected.
-        assert!(validate_workbench_url("https://evil.example.com", pinned).is_err());
-        // Dangerous schemes must be rejected.
-        assert!(validate_workbench_url("file:///etc/passwd", pinned).is_err());
-        assert!(validate_workbench_url("javascript:alert(1)", pinned).is_err());
-        // Non-loopback HTTP must be rejected even if pinned.
-        assert!(
-            validate_workbench_url("http://100.64.0.1:8080", Some("http://100.64.0.1:8080"))
-                .is_err()
-        );
-        // Loopback HTTP allowed ONLY when pinned to that exact loopback origin.
-        assert_eq!(
-            validate_workbench_url("http://127.0.0.1:8080", Some("http://127.0.0.1:8080"))
-                .unwrap(),
-            "http://127.0.0.1:8080"
-        );
-        assert!(
-            validate_workbench_url("http://127.0.0.1:9090", Some("http://127.0.0.1:8080"))
-                .is_err()
-        );
-        // Missing pinned URL must fail closed.
-        assert!(validate_workbench_url("https://hydra-mac.tail1234.ts.net", None).is_err());
-    }
-
-    #[test]
-    fn test_build_validated_workbench_url_start_tour_suffix() {
-        let pinned = Some("https://hydra-mac.tail1234.ts.net");
-        // Without start_tour, returns pure validated origin (strips arbitrary path/query/hash).
-        assert_eq!(
-            build_validated_workbench_url(
-                "https://hydra-mac.tail1234.ts.net/evil?redirect=https://attacker.tld#foo",
-                pinned,
-                false
-            )
-            .unwrap(),
-            "https://hydra-mac.tail1234.ts.net"
-        );
-        // With start_tour=true, strips arbitrary user-supplied path/query/hash and appends ONLY constant "/#tour=1".
-        assert_eq!(
-            build_validated_workbench_url(
-                "https://hydra-mac.tail1234.ts.net/custom/path?next=evil#other",
-                pinned,
-                true
-            )
-            .unwrap(),
-            "https://hydra-mac.tail1234.ts.net/#tour=1"
-        );
-        // Local loopback mode appends constant "/#tour=1" strictly to pinned loopback origin.
-        assert_eq!(
-            build_validated_workbench_url(
-                "http://127.0.0.1:8080",
-                Some("http://127.0.0.1:8080"),
-                true
-            )
-            .unwrap(),
-            "http://127.0.0.1:8080/#tour=1"
-        );
-        // Unpinned origin, wrong port, non-loopback HTTP, or dangerous schemes MUST still be rejected even with start_tour=true.
-        assert!(build_validated_workbench_url("https://evil.example.com", pinned, true).is_err());
-        assert!(
-            build_validated_workbench_url(
-                "http://127.0.0.1:9090",
-                Some("http://127.0.0.1:8080"),
-                true
-            )
-            .is_err()
-        );
-        assert!(
-            build_validated_workbench_url(
-                "http://100.64.0.1:8080",
-                Some("http://100.64.0.1:8080"),
-                true
-            )
-            .is_err()
-        );
-        assert!(build_validated_workbench_url("javascript:alert(1)", pinned, true).is_err());
-        assert!(build_validated_workbench_url("file:///etc/passwd", pinned, true).is_err());
-        assert!(build_validated_workbench_url("https://hydra-mac.tail1234.ts.net", None, true).is_err());
-    }
-
-    #[test]
-    fn test_validate_allowed_root_rejects_filesystem_root() {
-        assert!(validate_allowed_root("/").is_err());
-        assert!(validate_allowed_root("relative/path").is_err());
-        for bad in [
-            "/",
-            "///",
-            "/./",
-            "/./.",
-            "C:\\",
-            "C:/",
-            "C:\\.\\",
-            "C:",
-            "C:foo",
-            "\\\\server\\share",
-            "//server/share",
-            "\\\\?\\C:\\Users\\alice",
-            "\\\\.\\pipe\\hydra",
-            "\\??\\C:\\Users\\alice",
-            "/??/C:/Windows",
-            "C:\\Users\\alice\\file:stream",
-            "/foo:stream",
-            "C:\\Users\\CON\\proj",
-            "C:\\Users\\alice\\CON .txt",
-            "C:\\Users\\alice\\nul.txt",
-            "/tmp/trailing-dot.",
-            "/tmp/trailing-space ",
-            "/tmp/../etc",
-        ] {
-            assert!(
-                validate_allowed_root_syntax(bad).is_err(),
-                "expected dangerous allowed_root rejected: {bad}"
-            );
-        }
-        // Windows host must reject driveless `/foo` and canonicalized `\\?\UNC\...` targets.
-        assert!(validate_allowed_root_syntax_for_platform("/Windows", true).is_err());
-        assert!(validate_allowed_root_syntax_for_platform("/foo", true).is_err());
-        assert!(normalize_canonical_windows_root("\\\\?\\UNC\\attacker\\share\\dir").is_err());
-        assert_eq!(
-            normalize_canonical_windows_root("\\\\?\\C:\\Users\\alice\\projects").unwrap(),
-            "C:\\Users\\alice\\projects"
-        );
-        // tailscale_socket validation rejects relative, traversal, UNC, and Windows paths.
-        assert!(validate_tailscale_socket_path("/home/alice/.hydra/ts/tailscaled.sock", false).is_ok());
-        for bad_sock in [
-            "relative.sock",
-            "/tmp/../evil.sock",
-            "\\\\host\\pipe",
-            "C:\\ts.sock",
-            "/foo:bar",
-        ] {
-            assert!(
-                validate_tailscale_socket_path(bad_sock, false).is_err(),
-                "expected bad tailscale_socket rejected: {bad_sock}"
-            );
-        }
-        // Enroll proxy URL must reject embedded userinfo credentials.
-        assert!(validate_enroll_proxy_url("http://127.0.0.1:7890").is_ok());
-        assert!(validate_enroll_proxy_url("http://user:pass@127.0.0.1:7890").is_err());
-
-        assert!(validate_allowed_root_syntax("C:\\Users\\alice\\projects").is_ok());
-        let tmp = env::temp_dir();
-        let res = validate_allowed_root(&tmp.to_string_lossy());
-        assert!(res.is_ok());
-    }
-
-    #[test]
     fn test_sanitize_env_case_insensitive_and_zeroize() {
         let input = vec![
             ("PATH".to_string(), "/usr/bin".to_string()),
@@ -1318,17 +825,6 @@ mod tests {
         let mut secret = "actrl_pair_super_secret".to_string();
         zeroize_string(&mut secret);
         assert!(secret.is_empty());
-    }
-
-    #[test]
-    fn test_validate_loopback_http_target() {
-        assert_eq!(
-            validate_loopback_http_target("http://127.0.0.1:8080").unwrap(),
-            "http://127.0.0.1:8080"
-        );
-        assert!(validate_loopback_http_target("http://0.0.0.0:8080").is_err());
-        assert!(validate_loopback_http_target("http://192.168.1.5:8080").is_err());
-        assert!(validate_loopback_http_target("https://127.0.0.1:8080").is_err());
     }
 
     #[test]
@@ -1357,12 +853,6 @@ mod tests {
             r"C:\Users\alice",
             &[r"C:\Users\alice\AppData\Local\Temp"]
         ));
-        // Allowlisted Tailscale guide URLs only.
-        assert!(validate_tailscale_guide_url("https://tailscale.com/download/windows").is_ok());
-        assert!(validate_tailscale_guide_url("https://login.tailscale.com/admin/dns").is_ok());
-        assert!(validate_tailscale_guide_url("https://login.tailscale.com/f/serve?node=abc").is_ok());
-        assert!(validate_tailscale_guide_url("https://evil.com/f/serve?node=abc").is_err());
-        assert!(validate_tailscale_guide_url("http://login.tailscale.com/admin/dns").is_err());
         // Inside #[cfg(test)], is_sandboxed_service_env is unconditionally true.
         assert!(is_sandboxed_service_env());
     }
@@ -1413,27 +903,23 @@ mod tests {
         assert!(validate_proxy_url("socks5h://user:pass@127.0.0.1:1080").is_ok());
         assert!(validate_proxy_url("ftp://proxy.example.com:21").is_err());
 
-        // Pinned hub origin validation & non-Tailscale warning.
-        let (ts_origin, ts_warn) =
-            validate_pinned_hub_origin("https://mac-mini.tail1234.ts.net/sessions?tok=1").unwrap();
-        assert_eq!(ts_origin, "https://mac-mini.tail1234.ts.net");
-        assert!(!ts_warn);
-
-        let (custom_origin, custom_warn) =
-            validate_pinned_hub_origin("https://hydra.example.com/foo").unwrap();
-        assert_eq!(custom_origin, "https://hydra.example.com");
-        assert!(custom_warn);
-
-        let (local_origin, local_warn) =
-            validate_pinned_hub_origin("http://127.0.0.1:8080/login").unwrap();
-        assert_eq!(local_origin, "http://127.0.0.1:8080");
-        assert!(!local_warn);
-
-        assert!(validate_pinned_hub_origin("http://100.64.0.1:8080").is_err());
-        assert!(validate_pinned_hub_origin("https://user:pass@hydra.example.com").is_err());
-        assert!(validate_pinned_hub_origin("file:///etc/passwd").is_err());
-
         // POSIX single-quote escaping.
         assert_eq!(shell_single_quote("/tmp/a'b c.deb"), "'/tmp/a'\\''b c.deb'");
+    }
+
+    #[test]
+    fn test_redact_secrets_in_text_masks_tokens_flags_and_proxy_credentials() {
+        let explicit = vec![ZeroizeSecretGuard("rawSecretVal999".to_string())];
+        let redacted = redact_secrets_in_text(
+            "cmd --token actrl_pair_1 --token=hydra_pair_2 --token \"quoted_secret\" rawSecretVal999 --hub-proxy http://bob:pw99@127.0.0.1:7890",
+            &explicit,
+        );
+        assert!(!redacted.contains("actrl_pair_1"));
+        assert!(!redacted.contains("hydra_pair_2"));
+        assert!(!redacted.contains("quoted_secret"));
+        assert!(!redacted.contains("rawSecretVal999"));
+        assert!(!redacted.contains("bob"));
+        assert!(!redacted.contains("pw99"));
+        assert!(redacted.contains("127.0.0.1:7890"));
     }
 }

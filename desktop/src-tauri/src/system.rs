@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
 #[cfg(unix)]
 use std::sync::OnceLock;
 #[cfg(unix)]
@@ -12,24 +13,21 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::bundled_binaries::{inspect_bundled_binaries_readonly, StagedBinaryItem};
-use crate::cli_registry::{cli_spec_infos, CliSpecInfo};
-use crate::companion_state::{
-    companion_prefs_path, derive_effective_mode_and_url_with_signals, read_companion_preferences,
-    CompanionPreferences,
-};
-use crate::config::{read_config_summary, AgentConfigSummary};
-use crate::enroll_parse::{validate_transport_binding_for_platform, ValidatedTransportBinding};
-use crate::process_manager::{
-    resolve_bundled_sidecar, ManagedProcessStatus, ManagedRole, ProcessManager,
-};
+#[cfg(windows)]
+use crate::cli_registry::cli_spec_infos;
+use crate::companion_state::CompanionPreferences;
+use crate::desktop_runtime::DesktopRuntimeState;
+#[cfg(windows)]
+use crate::process_manager::resolve_bundled_sidecar;
+use crate::process_manager::{ManagedRole, ProcessManager};
+#[cfg(not(windows))]
+use crate::security::hydra_home_dir;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use crate::security::is_sandboxed_service_env;
 use crate::security::{
-    has_control_chars, hydra_home_dir, is_reparse_or_symlink, is_sandboxed_service_env,
-    normalize_hub_origin, redact_proxy_url, sanitized_command, validate_allowed_root,
-    validate_cli_arg, validate_pinned_hub_origin, ZeroizeSecretGuard,
+    has_control_chars, is_reparse_or_symlink, redact_proxy_url, redact_secrets_in_text,
+    sanitized_command,
 };
-use crate::service_install::{hub_service_unit_has_tailscale_serve, query_hub_service_status};
-use crate::tailscale::{query_tailscale_status, TailscaleStatus};
 
 const MAX_SERVICE_FILE_BYTES: u64 = 128 * 1024;
 #[cfg(unix)]
@@ -49,81 +47,11 @@ const LOGIN_SHELL_ENV_WHITELIST: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BinaryCheck {
-    pub id: String,
-    pub installed: bool,
-    pub path: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HubDbStatus {
-    pub path: String,
-    pub initialized: bool,
-    pub is_laptop: bool,
-    pub laptop_detail: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceStatus {
     pub manager: String,
     pub installed: bool,
     pub running: bool,
     pub detail: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EnvironmentSnapshot {
-    pub platform: String,
-    #[serde(default)]
-    pub hostname: String,
-    #[serde(default)]
-    pub managed_mode: bool,
-    pub tailscale: TailscaleStatus,
-    pub hub_db: HubDbStatus,
-    pub config: AgentConfigSummary,
-    pub service: ServiceStatus,
-    pub hub_service: ServiceStatus,
-    #[serde(default)]
-    pub hub_managed: ManagedProcessStatus,
-    #[serde(default)]
-    pub agent_managed: ManagedProcessStatus,
-    pub hydra_binaries: Vec<BinaryCheck>,
-    pub coding_clis: Vec<BinaryCheck>,
-    #[serde(default)]
-    pub cli_specs: Vec<CliSpecInfo>,
-    pub pinned_workbench_url: String,
-    pub effective_mode: String,
-    pub effective_hub_url: String,
-    #[serde(default)]
-    pub hub_network_mode: Option<String>,
-    #[serde(default)]
-    pub bundled_binaries_available: bool,
-    #[serde(default)]
-    pub bundled_binaries_status: Vec<StagedBinaryItem>,
-    pub companion_prefs: CompanionPreferences,
-    pub companion_version: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WorkerEnrollRequest {
-    pub hub_url: String,
-    pub owner_pubkey: String,
-    pub confirmed_owner_pubkey: String,
-    pub pairing_token: String,
-    pub machine_name: String,
-    pub allowed_roots: Vec<String>,
-    #[serde(default)]
-    pub hub_transport: Option<String>,
-    #[serde(default)]
-    pub hub_proxy: Option<String>,
-    #[serde(default)]
-    pub tailscale_socket: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CommandOutputSummary {
-    pub ok: bool,
-    pub message: String,
 }
 
 /// Returns a bounded, cached-once snapshot of strictly whitelisted environment
@@ -780,60 +708,6 @@ pub fn sanitized_command_with_augmented_path(program: &Path) -> Command {
     cmd
 }
 
-/// Locates the `tailscale` binary. On Windows (`[W-TS-1]`), prefers trusted Program Files
-/// installations (`%ProgramFiles%\Tailscale\tailscale.exe`, `%ProgramFiles(x86)%\Tailscale\tailscale.exe`),
-/// then checks absolute non-UNC `PATH` segments strictly for `tailscale.exe` (rejecting `.cmd`/`.bat`).
-pub fn find_tailscale_binary() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        use crate::win_api::validate_windows_local_abs_path;
-        let mut trusted = Vec::new();
-        for env_key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)", "LOCALAPPDATA"] {
-            if let Ok(raw) = env::var(env_key) {
-                if let Ok(clean) = validate_windows_local_abs_path(&raw) {
-                    trusted.push(PathBuf::from(clean).join("Tailscale").join("tailscale.exe"));
-                }
-            }
-        }
-        trusted.push(PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe"));
-        trusted.push(PathBuf::from(r"C:\Program Files (x86)\Tailscale\tailscale.exe"));
-        for candidate in trusted {
-            if is_non_reparse_exe_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-        if let Some(path_os) = env::var_os("PATH") {
-            for dir in env::split_paths(&path_os) {
-                let Ok(clean) = validate_windows_local_abs_path(&dir.to_string_lossy()) else {
-                    continue;
-                };
-                let candidate = PathBuf::from(clean).join("tailscale.exe");
-                if is_non_reparse_exe_file(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
-        None
-    }
-
-    #[cfg(not(windows))]
-    {
-        let dirs = augmented_search_dirs();
-        if let Some(p) = find_in_dirs(&dirs, "tailscale") {
-            return Some(p);
-        }
-        let mut candidates = vec![
-            PathBuf::from("/opt/homebrew/bin/tailscale"),
-            PathBuf::from("/usr/local/bin/tailscale"),
-            PathBuf::from("/Applications/Tailscale.app/Contents/MacOS/Tailscale"),
-        ];
-        if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-            candidates.push(home.join(".hydra/ts/bin/tailscale"));
-        }
-        candidates.into_iter().find(|p| is_executable(p))
-    }
-}
-
 /// Zero-syscall pre-validation for Windows probe directories (`[W-FS-1]`, `[W-PROC-1]`):
 /// strips outer double quotes and rejects UNC/namespace prefixes, control chars, ADS `:`, and
 /// reserved Windows device names before any filesystem metadata probe.
@@ -874,26 +748,15 @@ fn is_windows_probe_candidate(path: &Path) -> bool {
     !is_reparse_or_symlink(&meta) && meta.is_file()
 }
 
-#[cfg(windows)]
-fn is_non_reparse_exe_file(path: &Path) -> bool {
-    if !is_windows_probe_candidate(path) {
-        return false;
-    }
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.eq_ignore_ascii_case("exe"))
-        .unwrap_or(false)
-}
-
 /// Locates Hydra binaries. On Windows (`[W-SIDECAR-1]`), strictly resolves ONLY bundled sidecars
 /// (`hydra-hub.exe` / `hydra-agent-server.exe`) alongside `current_exe()` — NEVER falls back to `PATH`.
 pub fn find_hydra_binary(name: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         match name {
-            "hub" | "hydra-hub" => resolve_bundled_sidecar(ManagedRole::Hub).ok(),
+            "hub" | "hydra-hub" => resolve_bundled_sidecar(ManagedRole::DesktopGateway).ok(),
             "agent-server" | "hydra-agent-server" => {
-                resolve_bundled_sidecar(ManagedRole::Agent).ok()
+                resolve_bundled_sidecar(ManagedRole::DesktopAgent).ok()
             }
             _ => None,
         }
@@ -926,59 +789,6 @@ fn is_executable(path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         meta.is_file()
-    }
-}
-
-pub fn detect_laptop() -> (bool, String) {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = sanitized_command(Path::new("/usr/bin/pmset"))
-            .args(["-g", "batt"])
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if text.contains("InternalBattery") {
-                    return (true, "macOS InternalBattery".to_string());
-                }
-            }
-        }
-        (false, String::new())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(entries) = fs::read_dir("/sys/class/power_supply") {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name.to_string_lossy().starts_with("BAT") {
-                    return (true, format!("Linux battery {}", name.to_string_lossy()));
-                }
-            }
-        }
-        (false, String::new())
-    }
-    #[cfg(target_os = "windows")]
-    {
-        crate::win_api::detect_windows_laptop()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        (false, String::new())
-    }
-}
-
-pub fn inspect_hub_db(hydra_dir: &Path) -> HubDbStatus {
-    let db_path = hydra_dir.join("hub.db");
-    let initialized = match fs::symlink_metadata(&db_path) {
-        Ok(meta) => !meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0,
-        Err(_) => false,
-    };
-    let (is_laptop, laptop_detail) = detect_laptop();
-    HubDbStatus {
-        path: db_path.to_string_lossy().into_owned(),
-        initialized,
-        is_laptop,
-        laptop_detail,
     }
 }
 
@@ -1058,85 +868,6 @@ pub fn query_user_service_status() -> ServiceStatus {
     }
 }
 
-/// Starts, stops, or restarts the user-level agent service (ZERO sudo, P0 sandbox guarded).
-pub fn control_user_service(action: &str) -> Result<ServiceStatus, String> {
-    if !matches!(action, "start" | "stop" | "restart") {
-        return Err(format!("Unsupported service action '{action}'"));
-    }
-    if is_sandboxed_service_env() {
-        return Err(
-            "Live user service control is disabled in sandbox/test mode (HYDRA_NO_SERVICE_CTL=1 or sandboxed HOME)"
-                .to_string(),
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let uid = current_uid_string();
-        let plist = env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| "Missing HOME".to_string())?
-            .join("Library/LaunchAgents/com.hydra.agent.plist");
-        if !plist.is_file() {
-            return Err("LaunchAgent com.hydra.agent is not installed (run ./scripts/install-agent-service.sh)".to_string());
-        }
-        let domain = format!("gui/{uid}");
-        let label = format!("gui/{uid}/com.hydra.agent");
-        let plist_str = plist.to_string_lossy().into_owned();
-        let out = match action {
-            "start" => {
-                // Bootstrap if unloaded, then kickstart.
-                let _ = sanitized_command(Path::new("/bin/launchctl"))
-                    .args(["bootstrap", &domain, &plist_str])
-                    .output();
-                sanitized_command(Path::new("/bin/launchctl"))
-                    .args(["kickstart", &label])
-                    .output()
-            }
-            "restart" => sanitized_command(Path::new("/bin/launchctl"))
-                .args(["kickstart", "-k", &label])
-                .output(),
-            "stop" => sanitized_command(Path::new("/bin/launchctl"))
-                .args(["bootout", &label])
-                .output(),
-            _ => unreachable!(),
-        }
-        .map_err(|e| format!("Failed to invoke launchctl: {e}"))?;
-
-        if !out.status.success() {
-            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if msg.is_empty() {
-                format!("launchctl {action} failed with {}", out.status)
-            } else {
-                msg
-            });
-        }
-        Ok(query_user_service_status())
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let out = sanitized_command(Path::new("systemctl"))
-            .args(["--user", action, "hydra-agent.service"])
-            .output()
-            .map_err(|e| format!("Failed to invoke systemctl --user: {e}"))?;
-        if !out.status.success() {
-            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(if msg.is_empty() {
-                format!("systemctl --user {action} failed with {}", out.status)
-            } else {
-                msg
-            });
-        }
-        Ok(query_user_service_status())
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        Err("Service management only supported on macOS and Linux".to_string())
-    }
-}
-
 #[cfg(target_os = "macos")]
 fn current_uid_string() -> String {
     sanitized_command(Path::new("/usr/bin/id"))
@@ -1149,616 +880,99 @@ fn current_uid_string() -> String {
         .unwrap_or_else(|| "501".to_string())
 }
 
-pub fn detect_local_hostname() -> String {
-    let sanitize = |raw: &str| -> Option<String> {
-        let trimmed = raw.trim().trim_end_matches(".local");
-        if trimmed.is_empty() || trimmed.starts_with('-') || has_control_chars(trimmed) {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
-    };
-
-    for key in ["COMPUTERNAME", "HOSTNAME"] {
-        if let Ok(val) = env::var(key) {
-            if let Some(clean) = sanitize(&val) {
-                return clean;
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        if let Ok(raw) = fs::read_to_string("/etc/hostname") {
-            if let Some(clean) = sanitize(&raw) {
-                return clean;
-            }
-        }
-        let bin = if Path::new("/bin/hostname").is_file() {
-            Path::new("/bin/hostname")
-        } else {
-            Path::new("hostname")
-        };
-        if let Ok(out) = sanitized_command(bin).arg("-s").output() {
-            if out.status.success() {
-                if let Some(clean) = sanitize(&String::from_utf8_lossy(&out.stdout)) {
-                    return clean;
-                }
-            }
-        }
-    }
-
-    String::new()
-}
-
-pub fn collect_environment_snapshot() -> Result<EnvironmentSnapshot, String> {
-    collect_environment_snapshot_with_manager(None)
-}
-
-pub fn collect_environment_snapshot_with_manager(
+/// Builds a strictly redacted, support-safe plain-text diagnostic summary for the unified
+/// desktop app (ZERO tokens, passwords, passphrases, or proxy credentials).
+pub fn build_desktop_diagnostics_summary(
+    runtime: &DesktopRuntimeState,
     pm: Option<&ProcessManager>,
-) -> Result<EnvironmentSnapshot, String> {
-    let hydra_dir = hydra_home_dir()?;
-    let config_path = hydra_dir.join("config.yaml");
-    let config = read_config_summary(&config_path)?;
-    let companion_prefs =
-        read_companion_preferences(&companion_prefs_path(&hydra_dir)).unwrap_or_default();
-    let tailscale = query_tailscale_status();
-    let hub_db = inspect_hub_db(&hydra_dir);
-
-    let managed_mode = cfg!(windows);
-    let hub_managed = pm
-        .map(|m| m.status(ManagedRole::Hub))
-        .unwrap_or_else(|| ManagedProcessStatus {
-            role: "hub".to_string(),
-            state: "stopped".to_string(),
-            ..Default::default()
-        });
-    let agent_managed = pm
-        .map(|m| m.status(ManagedRole::Agent))
-        .unwrap_or_else(|| ManagedProcessStatus {
-            role: "agent".to_string(),
-            state: "stopped".to_string(),
-            ..Default::default()
-        });
-
-    let (service, hub_service) = if managed_mode {
-        match pm {
-            Some(m) => (
-                m.service_status(ManagedRole::Agent),
-                m.service_status(ManagedRole::Hub),
-            ),
-            None => (
-                ServiceStatus {
-                    manager: "embedded (in-app)".to_string(),
-                    installed: true,
-                    running: false,
-                    detail: "Embedded agent stopped".to_string(),
-                },
-                ServiceStatus {
-                    manager: "embedded (in-app)".to_string(),
-                    installed: true,
-                    running: false,
-                    detail: "Embedded hub stopped".to_string(),
-                },
-            ),
-        }
-    } else {
-        (query_user_service_status(), query_hub_service_status())
-    };
-
-    let search_dirs = augmented_search_dirs();
-
-    let hydra_binaries = if managed_mode {
-        // Windows v1 bundles ONLY hydra-hub.exe and hydra-agent-server.exe (no hydra.exe).
-        [("agent-server", ManagedRole::Agent), ("hub", ManagedRole::Hub)]
-            .into_iter()
-            .map(|(id, role)| {
-                let found = resolve_bundled_sidecar(role).ok();
-                BinaryCheck {
-                    id: id.to_string(),
-                    installed: found.is_some(),
-                    path: found
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                }
-            })
-            .collect()
-    } else {
-        ["hydra", "agent-server", "hub"]
-            .into_iter()
-            .map(|name| {
-                let found = find_in_dirs(&search_dirs, name);
-                BinaryCheck {
-                    id: name.to_string(),
-                    installed: found.is_some(),
-                    path: found
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                }
-            })
-            .collect()
-    };
-
-    let cli_specs = cli_spec_infos();
-    let coding_clis = detect_coding_clis_from_specs(&search_dirs, &cli_specs);
-
-    let hub_unit_has_ts = env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|h| hub_service_unit_has_tailscale_serve(&h))
-        .unwrap_or(false);
-    let (effective_mode, effective_hub_url) = derive_effective_mode_and_url_with_signals(
-        &hub_db,
-        &hub_service,
-        &config,
-        &tailscale,
-        &companion_prefs,
-        hub_unit_has_ts,
-    );
-    let hub_network_mode = match effective_mode.as_str() {
-        "local" => Some("local".to_string()),
-        "hub" => Some("tailscale".to_string()),
-        _ => companion_prefs.hub_network_mode.clone(),
-    };
-    let (bundled_binaries_available, bundled_binaries_status) =
-        inspect_bundled_binaries_readonly(&hydra_dir);
-    let pinned_workbench_url = if !effective_hub_url.is_empty() {
-        effective_hub_url.clone()
-    } else {
-        derive_pinned_workbench_url(&config, &tailscale)
-    };
-
-    Ok(EnvironmentSnapshot {
-        platform: env::consts::OS.to_string(),
-        hostname: detect_local_hostname(),
-        managed_mode,
-        tailscale,
-        hub_db,
-        config,
-        service,
-        hub_service,
-        hub_managed,
-        agent_managed,
-        hydra_binaries,
-        coding_clis,
-        cli_specs,
-        pinned_workbench_url,
-        effective_mode,
-        effective_hub_url,
-        hub_network_mode,
-        bundled_binaries_available,
-        bundled_binaries_status,
-        companion_prefs,
-        companion_version: crate::installer::embedded_companion_version().to_string(),
-    })
-}
-
-#[cfg(test)]
-fn detect_coding_clis(search_dirs: &[PathBuf]) -> Vec<BinaryCheck> {
-    let specs = cli_spec_infos();
-    detect_coding_clis_from_specs(search_dirs, &specs)
-}
-
-fn detect_coding_clis_from_specs(
-    search_dirs: &[PathBuf],
-    specs: &[CliSpecInfo],
-) -> Vec<BinaryCheck> {
-    specs
-        .iter()
-        .map(|spec| {
-            let found = spec
-                .binary_names
-                .iter()
-                .find_map(|bin_name| find_in_dirs(search_dirs, bin_name));
-            BinaryCheck {
-                id: spec.id.clone(),
-                installed: found.is_some(),
-                path: found
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            }
-        })
-        .collect()
-}
-
-/// Builds a strictly redacted, support-safe plain-text diagnostic summary (ZERO tokens,
-/// passwords, vault passphrases, TOTP secrets, recovery codes, or proxy credentials).
-pub fn build_redacted_diagnostics_summary(snap: &EnvironmentSnapshot) -> String {
-    let clis: Vec<String> = snap
-        .coding_clis
-        .iter()
-        .map(|c| format!("{}={}", c.id, if c.installed { "installed" } else { "missing" }))
-        .collect();
-    let bins: Vec<String> = snap
-        .hydra_binaries
-        .iter()
-        .map(|b| format!("{}={}", b.id, if b.installed { "ok" } else { "missing" }))
-        .collect();
-    let proxy_redacted = snap
-        .companion_prefs
+    prefs: &CompanionPreferences,
+) -> String {
+    let gw_status = pm.map(|m| m.status(ManagedRole::DesktopGateway));
+    let ag_status = pm.map(|m| m.status(ManagedRole::DesktopAgent));
+    let gw_err = gw_status
+        .as_ref()
+        .map(|s| redact_secrets_in_text(&s.last_error, &[]))
+        .unwrap_or_default();
+    let ag_err = ag_status
+        .as_ref()
+        .map(|s| redact_secrets_in_text(&s.last_error, &[]))
+        .unwrap_or_default();
+    let runtime_err = redact_secrets_in_text(&runtime.last_error, &[]);
+    let proxy_redacted = prefs
         .update_proxy_url
         .as_deref()
         .map(redact_proxy_url)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "none".to_string());
-    let hub_err = crate::enroll_parse::redact_secrets_in_text(&snap.hub_managed.last_error, &[]);
-    let agent_err =
-        crate::enroll_parse::redact_secrets_in_text(&snap.agent_managed.last_error, &[]);
+    let agent_service = query_user_service_status();
 
     format!(
         "Hydra Desktop Diagnostics (Redacted)\n\
          - version: {}\n\
-         - platform: {} ({}) managed_mode={}\n\
-         - effective_mode: {} hub_network_mode={}\n\
-         - tailscale: installed={} running={} logged_in={} magic_dns={} https_certs={} funnel={} serve_routes={}\n\
-         - hub_db: initialized={} is_laptop={}\n\
-         - hub_service: manager={} installed={} running={} state={}{}\n\
-         - agent_config: exists={} mode={} transport={} allowed_roots_count={}\n\
-         - agent_service: manager={} installed={} running={} state={}{}\n\
-         - hydra_binaries: {}\n\
-         - coding_clis: {}\n\
-         - update_channel: {} proxy={}\n",
-        snap.companion_version,
-        snap.platform,
+         - platform: {} ({})\n\
+         - runtime_phase: {} ready={} gateway_port={}{}\n\
+         - desktop_gateway: state={}{}\n\
+         - desktop_agent: managed={} external_reused={} state={}{}\n\
+         - os_agent_service: manager={} installed={} running={}\n\
+         - update_channel: {} mirror_configured={} proxy={}\n",
+        if runtime.app_version.is_empty() {
+            crate::installer::embedded_companion_version()
+        } else {
+            runtime.app_version.as_str()
+        },
+        if runtime.platform.is_empty() {
+            env::consts::OS
+        } else {
+            runtime.platform.as_str()
+        },
         env::consts::ARCH,
-        snap.managed_mode,
-        snap.effective_mode,
-        snap.hub_network_mode.as_deref().unwrap_or("none"),
-        snap.tailscale.installed,
-        snap.tailscale.running,
-        snap.tailscale.logged_in,
-        snap.tailscale.magic_dns_enabled,
-        snap.tailscale.https_enabled,
-        snap.tailscale.funnel_enabled,
-        snap.tailscale.serve_targets.len(),
-        snap.hub_db.initialized,
-        snap.hub_db.is_laptop,
-        snap.hub_service.manager,
-        snap.hub_service.installed,
-        snap.hub_service.running,
-        if snap.hub_managed.state.is_empty() {
-            "n/a"
-        } else {
-            &snap.hub_managed.state
-        },
-        if hub_err.is_empty() {
+        runtime.phase,
+        runtime.ready,
+        runtime
+            .gateway_port
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| "none".to_string()),
+        if runtime_err.is_empty() {
             String::new()
         } else {
-            format!(" last_error={hub_err}")
+            format!(" last_error={runtime_err}")
         },
-        snap.config.config_exists,
-        snap.config.mode,
-        snap.config.hub_transport_mode,
-        snap.config.allowed_roots.len(),
-        snap.service.manager,
-        snap.service.installed,
-        snap.service.running,
-        if snap.agent_managed.state.is_empty() {
-            "n/a"
-        } else {
-            &snap.agent_managed.state
-        },
-        if agent_err.is_empty() {
+        gw_status
+            .as_ref()
+            .map(|s| s.state.as_str())
+            .unwrap_or("stopped"),
+        if gw_err.is_empty() {
             String::new()
         } else {
-            format!(" last_error={agent_err}")
+            format!(" last_error={gw_err}")
         },
-        bins.join(", "),
-        clis.join(", "),
-        snap.companion_prefs.update_channel,
+        runtime.managed_agent,
+        runtime.external_agent_reused,
+        ag_status
+            .as_ref()
+            .map(|s| s.state.as_str())
+            .unwrap_or("stopped"),
+        if ag_err.is_empty() {
+            String::new()
+        } else {
+            format!(" last_error={ag_err}")
+        },
+        agent_service.manager,
+        agent_service.installed,
+        agent_service.running,
+        prefs.update_channel,
+        prefs
+            .update_mirror_url
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false),
         proxy_redacted,
     )
-}
-
-pub fn derive_pinned_workbench_url(
-    config: &AgentConfigSummary,
-    tailscale: &TailscaleStatus,
-) -> String {
-    if !config.hub_url.trim().is_empty() {
-        if let Ok(origin) = normalize_hub_origin(&config.hub_url) {
-            return origin;
-        }
-    }
-    if tailscale.https_enabled && !tailscale.serve_targets.is_empty() {
-        if let Some(self_node) = &tailscale.self_node {
-            if !self_node.dns_name.is_empty() {
-                if let Ok(origin) = normalize_hub_origin(&format!("https://{}", self_node.dns_name))
-                {
-                    return origin;
-                }
-            }
-        }
-    }
-    String::new()
-}
-
-pub fn run_skills_subcommand(sub: &str) -> Result<CommandOutputSummary, String> {
-    if !matches!(sub, "status" | "sync") {
-        return Err(format!("Unsupported skills action '{sub}'"));
-    }
-    let agent_bin = find_hydra_binary("agent-server").ok_or_else(|| {
-        if cfg!(windows) {
-            "Bundled hydra-agent-server.exe sidecar not found next to Hydra Companion executable"
-                .to_string()
-        } else {
-            "agent-server binary not found in PATH or ~/.local/bin".to_string()
-        }
-    })?;
-    let hydra_dir = hydra_home_dir()?;
-    let out = sanitized_command_with_augmented_path(&agent_bin)
-        .args(["skills", sub, "--dir", &hydra_dir.to_string_lossy()])
-        .output()
-        .map_err(|e| format!("Failed to invoke agent-server skills {sub}: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if !out.status.success() {
-        return Err(if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("agent-server skills {sub} exited with {}", out.status)
-        });
-    }
-    Ok(CommandOutputSummary {
-        ok: true,
-        message: if stdout.is_empty() { stderr } else { stdout },
-    })
-}
-
-/// Enrolls this desktop machine as a Hydra Worker by piping the pairing token STRICTLY via
-/// `agent-server enroll --token-file -` stdin (ZERO token in argv or child env, zeroized on drop).
-/// Enforces `[W-ENROLL-1]` & `[MF-3]`: rejects non-loopback `http://`, embedded credentials,
-/// unrestricted workspace roots (`/` / `C:\` / UNC), mode-unbound transport/proxy/socket fields,
-/// and requires explicit human Owner PubKey Fingerprint match.
-pub fn enroll_worker(mut req: WorkerEnrollRequest) -> Result<CommandOutputSummary, String> {
-    let raw_token = std::mem::take(&mut req.pairing_token);
-    let token_guard = ZeroizeSecretGuard(raw_token);
-    let proxy_guard = req.hub_proxy.take().map(ZeroizeSecretGuard);
-
-    let (hub_origin, _) = validate_pinned_hub_origin(&req.hub_url)?;
-    let owner_fp = validate_cli_arg("owner_pubkey", &req.owner_pubkey)?;
-    let confirmed_fp = validate_cli_arg("confirmed_owner_pubkey", &req.confirmed_owner_pubkey)?;
-    if !owner_fp.eq_ignore_ascii_case(&confirmed_fp) {
-        return Err(
-            "Owner Public Key Fingerprint confirmation does not match; enrollment aborted"
-                .to_string(),
-        );
-    }
-
-    let token_clean = ZeroizeSecretGuard(validate_cli_arg("pairing_token", token_guard.as_str())?);
-    let machine_name = if req.machine_name.trim().is_empty() {
-        let host = detect_local_hostname();
-        if host.is_empty() {
-            "hydra-desktop".to_string()
-        } else {
-            host
-        }
-    } else {
-        validate_cli_arg("machine_name", &req.machine_name)?
-    };
-
-    if req.allowed_roots.is_empty() {
-        return Err("Select at least one allowed workspace directory before enrolling".to_string());
-    }
-    let mut validated_roots = Vec::with_capacity(req.allowed_roots.len());
-    for root in &req.allowed_roots {
-        validated_roots.push(validate_allowed_root(root)?);
-    }
-
-    let ValidatedTransportBinding {
-        hub_transport,
-        hub_proxy,
-        tailscale_socket,
-    } = validate_transport_binding_for_platform(
-        req.hub_transport.as_deref(),
-        proxy_guard.as_ref().map(ZeroizeSecretGuard::as_str),
-        req.tailscale_socket.as_deref(),
-        env::consts::OS,
-        true,
-    )?;
-
-    let hydra_dir = hydra_home_dir()?;
-    let agent_bin = find_hydra_binary("agent-server").ok_or_else(|| {
-        if cfg!(windows) {
-            "Bundled hydra-agent-server.exe sidecar not found next to Hydra Companion executable"
-                .to_string()
-        } else {
-            "agent-server binary not found in PATH or ~/.local/bin".to_string()
-        }
-    })?;
-
-    let mut args = vec![
-        "enroll".to_string(),
-        "--hub".to_string(),
-        hub_origin,
-        "--owner-pubkey".to_string(),
-        owner_fp,
-        "--name".to_string(),
-        machine_name,
-        "--allowed-roots".to_string(),
-        validated_roots.join(","),
-        "--config-dir".to_string(),
-        hydra_dir.to_string_lossy().into_owned(),
-        "--token-file".to_string(),
-        "-".to_string(),
-    ];
-    if let Some(transport) = &hub_transport {
-        args.push("--hub-transport".to_string());
-        args.push(transport.clone());
-    }
-    if let Some(proxy) = &hub_proxy {
-        args.push("--hub-proxy".to_string());
-        args.push(proxy.clone());
-    }
-    if let Some(sock) = &tailscale_socket {
-        args.push("--tailscale-socket".to_string());
-        args.push(sock.clone());
-    }
-
-    let mut child = sanitized_command_with_augmented_path(&agent_bin)
-        .args(&args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to start agent-server enroll: {e}"))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        writeln!(stdin, "{}", token_clean.as_str())
-            .map_err(|e| format!("Failed to pipe pairing token to agent-server: {e}"))?;
-    }
-    drop(token_clean);
-    drop(token_guard);
-    drop(proxy_guard);
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("Wait for agent-server enroll: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr_raw = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let stderr = if let Some(proxy) = &hub_proxy {
-        stderr_raw.replace(proxy, &redact_proxy_url(proxy))
-    } else {
-        stderr_raw
-    };
-    if !output.status.success() {
-        return Err(if !stderr.is_empty() {
-            stderr
-        } else {
-            format!("agent-server enroll failed with {}", output.status)
-        });
-    }
-
-    Ok(CommandOutputSummary {
-        ok: true,
-        message: if stdout.is_empty() {
-            "Enrolled successfully.".to_string()
-        } else {
-            stdout
-        },
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_control_user_service_blocked_in_sandbox_test_mode() {
-        let err = control_user_service("restart").unwrap_err();
-        assert!(err.contains("disabled in sandbox/test mode"));
-    }
-
-    #[test]
-    fn test_enroll_worker_rejects_mismatched_fingerprint_before_spawning() {
-        let err = enroll_worker(WorkerEnrollRequest {
-            hub_url: "https://hydra-mac.tail1234.ts.net".to_string(),
-            owner_pubkey: "ed25519:aaa111".to_string(),
-            confirmed_owner_pubkey: "ed25519:bbb222".to_string(),
-            pairing_token: "tok_secret".to_string(),
-            machine_name: "macbook".to_string(),
-            allowed_roots: vec![env::temp_dir().to_string_lossy().into_owned()],
-            hub_transport: None,
-            hub_proxy: None,
-            tailscale_socket: None,
-        })
-        .unwrap_err();
-        assert!(err.contains("does not match"));
-    }
-
-    #[test]
-    fn test_enroll_worker_rejects_root_directory_and_non_loopback_http() {
-        let err = enroll_worker(WorkerEnrollRequest {
-            hub_url: "https://hydra-mac.tail1234.ts.net".to_string(),
-            owner_pubkey: "ed25519:aaa111".to_string(),
-            confirmed_owner_pubkey: "ed25519:aaa111".to_string(),
-            pairing_token: "tok_secret".to_string(),
-            machine_name: "macbook".to_string(),
-            allowed_roots: vec!["/".to_string()],
-            hub_transport: None,
-            hub_proxy: None,
-            tailscale_socket: None,
-        })
-        .unwrap_err();
-        assert!(
-            err.contains("unrestricted filesystem root") || err.contains("driveless path"),
-            "unexpected root rejection error: {err}"
-        );
-
-        let http_err = enroll_worker(WorkerEnrollRequest {
-            hub_url: "http://100.64.0.1:8080".to_string(),
-            owner_pubkey: "ed25519:aaa111".to_string(),
-            confirmed_owner_pubkey: "ed25519:aaa111".to_string(),
-            pairing_token: "tok_secret".to_string(),
-            machine_name: "macbook".to_string(),
-            allowed_roots: vec![env::temp_dir().to_string_lossy().into_owned()],
-            hub_transport: None,
-            hub_proxy: None,
-            tailscale_socket: None,
-        })
-        .unwrap_err();
-        assert!(http_err.contains("Non-HTTPS remote Hub URLs"));
-
-        let win_root_err = enroll_worker(WorkerEnrollRequest {
-            hub_url: "https://hydra-mac.tail1234.ts.net".to_string(),
-            owner_pubkey: "ed25519:aaa111".to_string(),
-            confirmed_owner_pubkey: "ed25519:aaa111".to_string(),
-            pairing_token: "tok_secret".to_string(),
-            machine_name: "winpc".to_string(),
-            allowed_roots: vec!["C:\\".to_string()],
-            hub_transport: None,
-            hub_proxy: None,
-            tailscale_socket: None,
-        })
-        .unwrap_err();
-        assert!(win_root_err.contains("unrestricted drive root"));
-
-        // Mode-unbound hub_proxy and proxy credentials must be rejected before spawning ([MF-3]).
-        let proxy_unbound_err = enroll_worker(WorkerEnrollRequest {
-            hub_url: "https://hydra-mac.tail1234.ts.net".to_string(),
-            owner_pubkey: "ed25519:aaa111".to_string(),
-            confirmed_owner_pubkey: "ed25519:aaa111".to_string(),
-            pairing_token: "tok_secret".to_string(),
-            machine_name: "macbook".to_string(),
-            allowed_roots: vec![env::temp_dir().to_string_lossy().into_owned()],
-            hub_transport: Some("direct".to_string()),
-            hub_proxy: Some("http://127.0.0.1:7890".to_string()),
-            tailscale_socket: None,
-        })
-        .unwrap_err();
-        assert!(proxy_unbound_err.contains("only permitted when hub_transport"));
-
-        let proxy_creds_err = enroll_worker(WorkerEnrollRequest {
-            hub_url: "https://hydra-mac.tail1234.ts.net".to_string(),
-            owner_pubkey: "ed25519:aaa111".to_string(),
-            confirmed_owner_pubkey: "ed25519:aaa111".to_string(),
-            pairing_token: "tok_secret".to_string(),
-            machine_name: "macbook".to_string(),
-            allowed_roots: vec![env::temp_dir().to_string_lossy().into_owned()],
-            hub_transport: Some("proxy".to_string()),
-            hub_proxy: Some("http://u:secret@127.0.0.1:7890".to_string()),
-            tailscale_socket: None,
-        })
-        .unwrap_err();
-        assert!(proxy_creds_err.contains("embedded credentials"));
-        assert!(!proxy_creds_err.contains("secret"));
-
-        // Standalone tailscale_socket without tailscale_uds must be rejected ([MF-3]).
-        let sock_unbound_err = enroll_worker(WorkerEnrollRequest {
-            hub_url: "https://hydra-mac.tail1234.ts.net".to_string(),
-            owner_pubkey: "ed25519:aaa111".to_string(),
-            confirmed_owner_pubkey: "ed25519:aaa111".to_string(),
-            pairing_token: "tok_secret".to_string(),
-            machine_name: "macbook".to_string(),
-            allowed_roots: vec![env::temp_dir().to_string_lossy().into_owned()],
-            hub_transport: Some("direct".to_string()),
-            hub_proxy: None,
-            tailscale_socket: Some("/tmp/ts.sock".to_string()),
-        })
-        .unwrap_err();
-        assert!(sock_unbound_err.contains("tailscale_socket is only permitted"));
-    }
 
     #[cfg(unix)]
     #[test]
@@ -1943,66 +1157,31 @@ Restart=always
             Some(bin_dir.join("kimi.exe"))
         );
 
-        let snap = EnvironmentSnapshot {
+        let runtime = DesktopRuntimeState {
+            phase: "ready".to_string(),
+            ready: true,
+            gateway_port: Some(18443),
+            gateway_url: "http://127.0.0.1:18443".to_string(),
+            managed_agent: true,
+            external_agent_reused: false,
+            managed_gateway: true,
+            last_error: "failed with actrl_pair_should_be_redacted".to_string(),
+            logs_dir: "/tmp/hydra/logs".to_string(),
             platform: "windows".to_string(),
-            hostname: "WinBox".to_string(),
-            managed_mode: true,
-            tailscale: TailscaleStatus::default(),
-            hub_db: HubDbStatus {
-                path: r"C:\Users\alice\.hydra\hub.db".to_string(),
-                initialized: true,
-                is_laptop: false,
-                laptop_detail: String::new(),
-            },
-            config: AgentConfigSummary {
-                config_exists: true,
-                mode: "control".to_string(),
-                hub_transport_mode: "direct".to_string(),
-                allowed_roots: vec![r"C:\Users\alice\secret-project".to_string()],
-                ..Default::default()
-            },
-            service: ServiceStatus {
-                manager: "embedded (in-app)".to_string(),
-                installed: true,
-                running: true,
-                detail: String::new(),
-            },
-            hub_service: ServiceStatus {
-                manager: "embedded (in-app)".to_string(),
-                installed: true,
-                running: true,
-                detail: String::new(),
-            },
-            hub_managed: ManagedProcessStatus {
-                role: "hub".to_string(),
-                state: "running".to_string(),
-                last_error: "failed with actrl_pair_should_be_redacted".to_string(),
-                ..Default::default()
-            },
-            agent_managed: ManagedProcessStatus::default(),
-            hydra_binaries: vec![],
-            coding_clis: vec![],
-            cli_specs: cli_spec_infos(),
-            pinned_workbench_url: "https://win.tail1234.ts.net".to_string(),
-            effective_mode: "hub".to_string(),
-            effective_hub_url: "https://win.tail1234.ts.net".to_string(),
-            hub_network_mode: Some("tailscale".to_string()),
-            bundled_binaries_available: true,
-            bundled_binaries_status: vec![],
-            companion_prefs: CompanionPreferences {
-                update_proxy_url: Some("http://alice:supersecret@127.0.0.1:7890".to_string()),
-                ..Default::default()
-            },
-            companion_version: "0.1.0".to_string(),
+            app_version: "0.2.0".to_string(),
+        };
+        let prefs = CompanionPreferences {
+            update_channel: "dev".to_string(),
+            update_proxy_url: Some("http://alice:supersecret@127.0.0.1:7890".to_string()),
+            ..Default::default()
         };
 
-        let diag = build_redacted_diagnostics_summary(&snap);
-        assert!(diag.contains("managed_mode=true"));
-        assert!(diag.contains("hub_network_mode=tailscale"));
-        assert!(diag.contains("allowed_roots_count=1"));
+        let diag = build_desktop_diagnostics_summary(&runtime, None, &prefs);
+        assert!(diag.contains("version: 0.2.0"));
+        assert!(diag.contains("runtime_phase: ready ready=true gateway_port=18443"));
+        assert!(diag.contains("update_channel: dev"));
         assert!(!diag.contains("supersecret"));
         assert!(!diag.contains("should_be_redacted"));
-        assert!(!diag.contains("secret-project"));
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -2028,55 +1207,10 @@ Restart=always
             hydra_idx < local_idx,
             "~/.hydra/bin (idx {hydra_idx}) must precede ~/.local/bin (idx {local_idx})"
         );
-    }
-
-    #[test]
-    fn test_detect_coding_clis_uses_cli_registry_specs() {
-        let tmp = env::temp_dir().join(format!(
-            "hydra-detect-clis-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).expect("create temp bin dir");
-
-        #[cfg(windows)]
-        let kimi_bin = tmp.join("kimi.exe");
-        #[cfg(not(windows))]
-        let kimi_bin = tmp.join("kimi");
-
-        fs::write(&kimi_bin, b"#!/bin/sh\necho ok\n").expect("write fake kimi");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&kimi_bin, fs::Permissions::from_mode(0o755))
-                .expect("chmod fake kimi");
-        }
-
-        let detected = detect_coding_clis(std::slice::from_ref(&tmp));
-        let ids: Vec<&str> = detected.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec![
-                "agy",
-                "codex",
-                "omp",
-                "kimi-code",
-                "opencode",
-                "qwen-code",
-                "claude"
-            ]
-        );
-        let kimi = detected.iter().find(|c| c.id == "kimi-code").unwrap();
-        assert!(kimi.installed, "expected kimi-code detected via kimi binary");
-        assert_eq!(PathBuf::from(&kimi.path), kimi_bin);
-
-        let dirs = collect_augmented_search_dirs(None, Some(&tmp), None);
         assert!(
-            dirs.contains(&tmp.join(".opencode/bin")),
+            dirs.contains(&fake_home.join(".opencode/bin")),
             "expected ~/.opencode/bin in collect_augmented_search_dirs"
         );
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[cfg(not(windows))]

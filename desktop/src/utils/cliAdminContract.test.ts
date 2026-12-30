@@ -1,16 +1,23 @@
 import { describe, expect, it } from "vitest";
 import goldenRaw from "../../../internal/agent/cliadmin/testdata/desktop_cli_admin_golden.json";
 import type {
-  CliSpecInfo,
   CodingCliInstallProgressEvent,
   CodingCliInstallResult,
   CodingCliUpdatesSnapshot,
 } from "./tauriApi";
 
+interface GoldenCliSpecInfo {
+  id: string;
+  display_name: string;
+  binary_names?: string[];
+  windows_install_command: string;
+  requires_git_bash_on_windows: boolean;
+}
+
 interface GoldenCliAdminFixture {
   specs: {
     os: string;
-    cli_specs: CliSpecInfo[];
+    cli_specs: GoldenCliSpecInfo[];
   };
   snapshot: CodingCliUpdatesSnapshot;
   progress_line: {

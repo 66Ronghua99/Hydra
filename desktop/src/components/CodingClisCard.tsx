@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DesktopMessages } from "../i18n/en";
-import { allCodingClisMissing } from "../utils/companionHelpers";
 import {
   cancelCodingCliInstall,
   checkCodingCliUpdates,
@@ -9,55 +8,44 @@ import {
   type CodingCliInstallProgressEvent,
   type CodingCliUpdateItem,
   type CodingCliUpdatesSnapshot,
-  type EnvironmentSnapshot,
 } from "../utils/tauriApi";
 import {
-  buildFallbackCodingClisSnapshot,
+  buildEmptyCodingClisSnapshot,
   countCompanionSkippedMajor,
   formatCliVersionBadge,
   formatCompanionRelativeChecked,
   selectSafeCompanionUpdateAll,
   type CompanionBatchUpdateState,
-  type WindowsCliInstallGuideItem,
 } from "./codingClisHelpers";
 import { CodingCliRow } from "./CodingCliRow";
 import {
   CodingCliLogPanel,
   CodingCliMajorConfirmModal,
-  CodingCliWindowsGuides,
 } from "./CodingCliAuxPanels";
 
-export {
-  buildFallbackCodingClisSnapshot,
-  countCompanionSkippedMajor,
-  formatCliVersionBadge,
-  formatCompanionRelativeChecked,
-  sanitizeSafeHttpsUrl,
-  selectSafeCompanionUpdateAll,
-} from "./codingClisHelpers";
-
 export interface CodingClisCardProps {
-  snapshot: EnvironmentSnapshot;
-  isManaged: boolean;
-  windowsInstallGuides: WindowsCliInstallGuideItem[];
+  platform: string;
+  proxyUrl?: string;
   t: DesktopMessages;
   onBanner: (kind: "ok" | "error", text: string) => void;
-  onRefresh: () => Promise<void>;
+  onRefresh?: () => Promise<void>;
   initialUpdatesSnapshot?: CodingCliUpdatesSnapshot | null;
   skipAutoCheck?: boolean;
 }
 
 export function CodingClisCard({
-  snapshot,
-  isManaged,
-  windowsInstallGuides,
+  platform,
+  proxyUrl,
   t,
   onBanner,
   onRefresh,
   initialUpdatesSnapshot = null,
   skipAutoCheck = false,
 }: CodingClisCardProps) {
-  const fallbackSnap = useMemo(() => buildFallbackCodingClisSnapshot(snapshot), [snapshot]);
+  const fallbackSnap = useMemo(
+    () => buildEmptyCodingClisSnapshot(platform, proxyUrl),
+    [platform, proxyUrl]
+  );
 
   const [updatesSnap, setUpdatesSnap] = useState<CodingCliUpdatesSnapshot | null>(
     initialUpdatesSnapshot
@@ -216,7 +204,7 @@ export function CodingClisCard({
       } else if (res.ok) {
         await fetchUpdates(false, true);
       }
-      if (res.ok) {
+      if (res.ok && onRefresh) {
         await onRefresh();
       } else if (res.status === "failed" && res.error) {
         onBanner("error", res.error);
@@ -356,7 +344,7 @@ export function CodingClisCard({
       skippedMajorCount,
       finished: true,
     });
-    if (succeeded.length > 0) {
+    if (succeeded.length > 0 && onRefresh) {
       await onRefresh();
     }
   };
@@ -406,7 +394,7 @@ export function CodingClisCard({
       {/* Header Row */}
       <div className="coding-clis-header">
         <div className="coding-clis-title-group">
-          <h2>{t.dashboard.codingClisTitle}</h2>
+          <h2>{t.codingClis.title}</h2>
           <div className="coding-clis-meta">
             {totalUpdatesCount > 0 && (
               <span className="pill pill-info" data-testid="companion-cli-updates-count">
@@ -592,19 +580,10 @@ export function CodingClisCard({
         />
       )}
 
-      {allCodingClisMissing(snapshot) && (
+      {activeSnap.clis.length > 0 && activeSnap.clis.every((c) => !c.installed) && (
         <div className="alert alert-info" style={{ marginTop: 10, marginBottom: 0 }}>
-          {t.dashboard.codingClisAllMissingHint}
+          {t.codingClis.allMissingHint}
         </div>
-      )}
-
-      {isManaged && (
-        <CodingCliWindowsGuides
-          guides={windowsInstallGuides}
-          copiedKey={copiedKey}
-          t={t}
-          onCopyText={(key, text) => void handleCopyText(key, text)}
-        />
       )}
 
       {/* Major Version Update Confirmation Modal */}

@@ -15,9 +15,11 @@ use tar::{Archive, EntryType};
 use url::Url;
 
 use crate::companion_state::{companion_prefs_path, read_companion_preferences};
+#[cfg(target_os = "macos")]
+use crate::security::sanitized_command;
 use crate::security::{
     has_control_chars, hydra_home_dir, is_blocked_ssrf_ip, is_reparse_or_symlink, redact_proxy_url,
-    sanitized_command, shell_single_quote, validate_mirror_url, validate_proxy_url,
+    shell_single_quote, validate_mirror_url, validate_proxy_url,
 };
 
 pub fn embedded_companion_version() -> &'static str {
@@ -47,22 +49,6 @@ pub struct InstallNetworkOptions {
     pub channel: Option<String>,
     pub mirror_url: Option<String>,
     pub proxy_url: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InstalledBinaryItem {
-    pub name: String,
-    pub path: String,
-    pub sha256: String,
-    pub version_output: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InstallBinariesResult {
-    pub channel: String,
-    pub version_tag: String,
-    pub install_dir: String,
-    pub installed: Vec<InstalledBinaryItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,7 +90,6 @@ pub(crate) struct InstallerRuntimeConfig {
     pub current_version: String,
     pub current_commit: String,
     pub last_applied_sha256: Option<String>,
-    pub install_dir: PathBuf,
     pub downloads_dir: PathBuf,
     pub current_app_bundle: Option<(PathBuf, bool)>,
 }
@@ -144,11 +129,6 @@ impl InstallerRuntimeConfig {
         } else {
             None
         };
-        let install_dir = if target_os == "windows" {
-            home.join(".hydra").join("bin")
-        } else {
-            home.join(".local/bin")
-        };
         let prefs_hydra_dir = hydra_home_dir().ok();
         let last_applied_sha256 = prefs_hydra_dir
             .as_ref()
@@ -165,7 +145,6 @@ impl InstallerRuntimeConfig {
             current_version: embedded_companion_version().to_string(),
             current_commit: embedded_companion_commit().to_string(),
             last_applied_sha256,
-            install_dir,
             downloads_dir: home.join("Downloads"),
             current_app_bundle,
         })
@@ -794,163 +773,6 @@ fn assert_no_symlink_components_under(base_dir: &Path, rel_path: &Path) -> Resul
     Ok(())
 }
 
-/// Strictly validates a Hydra release tarball (`hydra-{agent,hub}-{os}-{arch}.tar.gz`) and
-/// extracts ONLY the allowlisted top-level regular binaries into `extract_dir`.
-/// Refuses symlinks, hardlinks, device nodes, absolute paths, `..`, leading `-`, nested directories,
-/// and enforces cumulative uncompressed byte limit to mitigate gzip bombs.
-pub fn extract_verified_hydra_tarball(
-    tarball_path: &Path,
-    extract_dir: &Path,
-    allowed_binaries: &[&str],
-) -> Result<Vec<(String, PathBuf)>, String> {
-    extract_verified_hydra_tarball_with_limit(
-        tarball_path,
-        extract_dir,
-        allowed_binaries,
-        MAX_UNCOMPRESSED_ARCHIVE_BYTES,
-    )
-}
-
-pub(crate) fn extract_verified_hydra_tarball_with_limit(
-    tarball_path: &Path,
-    extract_dir: &Path,
-    allowed_binaries: &[&str],
-    max_uncompressed_bytes: u64,
-) -> Result<Vec<(String, PathBuf)>, String> {
-    let file = File::open(tarball_path)
-        .map_err(|e| format!("Open tarball '{}': {e}", tarball_path.display()))?;
-    let gz = GzDecoder::new(file);
-    let mut archive = Archive::new(gz);
-
-    let mut extracted: Vec<(String, PathBuf)> = Vec::new();
-    let mut seen = HashSet::new();
-    let mut total_uncompressed: u64 = 0;
-
-    for entry_res in archive
-        .entries()
-        .map_err(|e| format!("Read tar entries: {e}"))?
-    {
-        let mut entry = entry_res.map_err(|e| format!("Inspect tar entry: {e}"))?;
-        let entry_type = entry.header().entry_type();
-        let raw_path = entry
-            .path()
-            .map_err(|e| format!("Read tar entry path: {e}"))?
-            .into_owned();
-        let raw_str = raw_path.to_string_lossy();
-
-        if has_control_chars(&raw_str) || raw_str.starts_with('/') || raw_str.starts_with('-') {
-            return Err(format!("Refusing unsafe tar entry path '{raw_str}'"));
-        }
-        for comp in raw_path.components() {
-            if matches!(comp, Component::RootDir | Component::Prefix(_) | Component::ParentDir) {
-                return Err(format!(
-                    "Refusing path traversal tar entry '{raw_str}'"
-                ));
-            }
-        }
-
-        if matches!(
-            entry_type,
-            EntryType::Symlink
-                | EntryType::Link
-                | EntryType::Block
-                | EntryType::Char
-                | EntryType::Fifo
-        ) {
-            return Err(format!(
-                "Refusing forbidden non-regular tar entry '{raw_str}' ({entry_type:?})"
-            ));
-        }
-
-        let trimmed = raw_str.trim_start_matches("./");
-        if entry_type == EntryType::Directory {
-            if trimmed.is_empty() || trimmed == "." {
-                continue;
-            }
-            return Err(format!(
-                "Refusing unexpected nested directory '{raw_str}' in Hydra archive"
-            ));
-        }
-
-        if entry_type != EntryType::Regular {
-            return Err(format!(
-                "Refusing unsupported tar entry type for '{raw_str}'"
-            ));
-        }
-
-        if trimmed.contains('/') || trimmed.contains('\\') || trimmed.starts_with('-') {
-            return Err(format!(
-                "Refusing non-top-level or unsafe binary path '{raw_str}' in Hydra archive"
-            ));
-        }
-        if !allowed_binaries.contains(&trimmed) {
-            return Err(format!(
-                "Refusing unexpected file '{trimmed}' in Hydra archive"
-            ));
-        }
-        if !seen.insert(trimmed.to_string()) {
-            return Err(format!("Duplicate binary '{trimmed}' in Hydra archive"));
-        }
-
-        let dest = extract_dir.join(trimmed);
-        let mut out_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest)
-            .map_err(|e| format!("Create extracted binary '{}': {e}", dest.display()))?;
-        if let Err(e) = copy_bounded_entry(
-            &mut entry,
-            &mut out_file,
-            &mut total_uncompressed,
-            max_uncompressed_bytes,
-            trimmed,
-        ) {
-            drop(out_file);
-            let _ = fs::remove_file(&dest);
-            return Err(e);
-        }
-        out_file
-            .sync_all()
-            .map_err(|e| format!("Flush extracted binary '{trimmed}': {e}"))?;
-        drop(out_file);
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("Chmod extracted binary '{trimmed}': {e}"))?;
-        }
-
-        extracted.push((trimmed.to_string(), dest));
-    }
-
-    for &req_bin in allowed_binaries {
-        if !seen.contains(req_bin) {
-            return Err(format!(
-                "Hydra archive is missing required binary '{req_bin}'"
-            ));
-        }
-    }
-
-    Ok(extracted)
-}
-
-fn smoke_test_binary(bin_path: &Path, name: &str) -> Result<String, String> {
-    let out = sanitized_command(bin_path)
-        .arg("version")
-        .output()
-        .map_err(|e| format!("Smoke test '{name} version' failed to execute: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!(
-            "Smoke test '{name} version' failed ({}): {stderr}",
-            out.status
-        ));
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    Ok(stdout)
-}
-
 fn atomic_install_file(
     src: &Path,
     dest_dir: &Path,
@@ -1024,136 +846,6 @@ fn atomic_install_file(
         format!("Atomically install '{}': {e}", final_path.display())
     })?;
     Ok(final_path)
-}
-
-pub(crate) fn install_hydra_binaries_with_runtime(
-    components: Vec<String>,
-    opts: InstallNetworkOptions,
-    rt: &InstallerRuntimeConfig,
-) -> Result<InstallBinariesResult, String> {
-    if components.is_empty() {
-        return Err("Select at least one component to install (agent or hub)".to_string());
-    }
-    let mut clean_components: Vec<String> = Vec::new();
-    for c in components {
-        let norm = c.trim().to_ascii_lowercase();
-        if norm != "agent" && norm != "hub" {
-            return Err(format!(
-                "Unsupported component '{norm}' (expected agent or hub)"
-            ));
-        }
-        if !clean_components.contains(&norm) {
-            clean_components.push(norm);
-        }
-    }
-
-    let channel = normalize_channel(opts.channel.as_deref())?;
-    let mirror_url = match opts.mirror_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(m) => Some(validate_mirror_url(m, !rt.allow_test_http_local, rt.allow_test_http_local)?),
-        None => None,
-    };
-    let mirror_host = mirror_url
-        .as_ref()
-        .and_then(|u| u.host_str().map(str::to_string));
-    let pinned_mirror = match &mirror_url {
-        Some(u) => resolve_pinned_mirror_addrs(u, rt.allow_test_http_local)?,
-        None => None,
-    };
-
-    let client = build_secure_http_client(
-        mirror_host,
-        pinned_mirror,
-        opts.proxy_url.as_deref(),
-        rt.allow_test_http_local,
-    )?;
-
-    let (resolved_channel, version_tag, download_base, _) = resolve_release_endpoint(
-        &client,
-        &channel,
-        mirror_url.as_ref(),
-        opts.proxy_url.as_deref(),
-        rt,
-    )?;
-
-    let checksums_url = apply_mirror_url(&format!("{download_base}/checksums.txt"), mirror_url.as_ref());
-    let checksums_raw = fetch_bounded_text(
-        &client,
-        &checksums_url,
-        MAX_METADATA_BYTES,
-        opts.proxy_url.as_deref(),
-    )?;
-    let checksums = parse_checksums_file(&checksums_raw);
-
-    let staging_dir = create_private_staging_dir("hydra-bin-install")?;
-    let install_result = (|| -> Result<Vec<InstalledBinaryItem>, String> {
-        let mut installed_items = Vec::new();
-
-        for comp in &clean_components {
-            let (archive_name, allowlist): (String, &[&str]) = if comp == "agent" {
-                (
-                    format!("hydra-agent-{}-{}.tar.gz", rt.target_os, rt.target_arch),
-                    &["agent-server", "hydra"],
-                )
-            } else {
-                (
-                    format!("hydra-hub-{}-{}.tar.gz", rt.target_os, rt.target_arch),
-                    &["hub"],
-                )
-            };
-
-            let expected_sha = checksums.get(&archive_name).ok_or_else(|| {
-                format!("Release checksums.txt does not contain SHA-256 for '{archive_name}'")
-            })?;
-
-            let tarball_path = staging_dir.join(&archive_name);
-            let archive_url = apply_mirror_url(
-                &format!("{download_base}/{archive_name}"),
-                mirror_url.as_ref(),
-            );
-            let actual_sha = download_bounded_to_file_and_sha256(
-                &client,
-                &archive_url,
-                &tarball_path,
-                MAX_ARCHIVE_BYTES,
-                opts.proxy_url.as_deref(),
-            )?;
-
-            if actual_sha != *expected_sha {
-                return Err(format!(
-                    "SHA-256 checksum mismatch for '{archive_name}': expected {expected_sha}, got {actual_sha}"
-                ));
-            }
-
-            let extract_dir = staging_dir.join(format!("extract-{comp}"));
-            fs::create_dir_all(&extract_dir)
-                .map_err(|e| format!("Create extract dir '{}': {e}", extract_dir.display()))?;
-            let extracted = extract_verified_hydra_tarball(&tarball_path, &extract_dir, allowlist)?;
-
-            for (bin_name, staged_bin) in extracted {
-                let ver_out = smoke_test_binary(&staged_bin, &bin_name)?;
-                let installed_path =
-                    atomic_install_file(&staged_bin, &rt.install_dir, &bin_name, 0o755)?;
-                installed_items.push(InstalledBinaryItem {
-                    name: bin_name,
-                    path: installed_path.to_string_lossy().into_owned(),
-                    sha256: actual_sha.clone(),
-                    version_output: ver_out,
-                });
-            }
-        }
-
-        Ok(installed_items)
-    })();
-
-    let _ = fs::remove_dir_all(&staging_dir);
-    let installed = install_result?;
-
-    Ok(InstallBinariesResult {
-        channel: resolved_channel,
-        version_tag,
-        install_dir: rt.install_dir.to_string_lossy().into_owned(),
-        installed,
-    })
 }
 
 fn companion_strategy_and_asset(rt: &InstallerRuntimeConfig) -> Result<(&'static str, &'static str), String> {
@@ -2123,14 +1815,6 @@ pub fn spawn_macos_relaunch_after_exit(_app_path: &Path, _old_pid: u32) -> Resul
     Err("macOS relaunch helper is only supported on macOS".to_string())
 }
 
-pub fn install_hydra_binaries(
-    components: Vec<String>,
-    opts: InstallNetworkOptions,
-) -> Result<InstallBinariesResult, String> {
-    let rt = InstallerRuntimeConfig::from_host()?;
-    install_hydra_binaries_with_runtime(components, opts, &rt)
-}
-
 pub fn check_companion_update(opts: InstallNetworkOptions) -> Result<UpdateCheckResult, String> {
     let rt = InstallerRuntimeConfig::from_host()?;
     check_companion_update_with_runtime(opts, &rt)
@@ -2237,114 +1921,6 @@ mod tests {
         (format!("http://{addr}"), handle)
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn test_install_hydra_binaries_happy_path_and_sha256_mismatch_and_tar_traversal() {
-        let fake_agent = b"#!/bin/sh\necho 'hydra agent-server v0.2.0'\nexit 0\n";
-        let fake_hydra = b"#!/bin/sh\necho 'hydra v0.2.0'\nexit 0\n";
-        let fake_hub = b"#!/bin/sh\necho 'hydra hub v0.2.0'\nexit 0\n";
-
-        let agent_tar = build_tar_gz(&[
-            ("agent-server", EntryType::Regular, fake_agent, None),
-            ("hydra", EntryType::Regular, fake_hydra, None),
-        ]);
-        let hub_tar = build_tar_gz(&[("hub", EntryType::Regular, fake_hub, None)]);
-
-        let checksums = format!(
-            "{}  hydra-agent-darwin-arm64.tar.gz\n{}  hydra-hub-darwin-arm64.tar.gz\n",
-            sha256_bytes(&agent_tar),
-            sha256_bytes(&hub_tar)
-        );
-
-        let mut routes = BTreeMap::new();
-        routes.insert(
-            "/checksums.txt".to_string(),
-            (200, vec![], checksums.into_bytes()),
-        );
-        routes.insert(
-            "/hydra-agent-darwin-arm64.tar.gz".to_string(),
-            (200, vec![], agent_tar),
-        );
-        routes.insert(
-            "/hydra-hub-darwin-arm64.tar.gz".to_string(),
-            (200, vec![], hub_tar.clone()),
-        );
-
-        let (base_url, _srv) = spawn_mock_http_server(routes);
-        let stage = create_private_staging_dir("hydra-test-inst").unwrap();
-        let install_dir = stage.join("bin");
-        let rt = InstallerRuntimeConfig {
-            release_base_override: Some(base_url),
-            allow_test_http_local: true,
-            target_os: "darwin".to_string(),
-            target_arch: "arm64".to_string(),
-            current_version: "0.1.0".to_string(),
-            install_dir: install_dir.clone(),
-            downloads_dir: stage.join("Downloads"),
-            ..Default::default()
-        };
-
-        let res = install_hydra_binaries_with_runtime(
-            vec!["agent".to_string(), "hub".to_string()],
-            InstallNetworkOptions::default(),
-            &rt,
-        )
-        .unwrap();
-        assert_eq!(res.installed.len(), 3);
-        assert!(install_dir.join("hydra").is_file());
-        assert!(install_dir.join("agent-server").is_file());
-        assert!(install_dir.join("hub").is_file());
-
-        // SHA-256 mismatch must fail closed and leave install dir untouched.
-        let mut bad_routes = BTreeMap::new();
-        bad_routes.insert(
-            "/checksums.txt".to_string(),
-            (
-                200,
-                vec![],
-                format!("{}  hydra-hub-darwin-arm64.tar.gz\n", "0".repeat(64)).into_bytes(),
-            ),
-        );
-        bad_routes.insert(
-            "/hydra-hub-darwin-arm64.tar.gz".to_string(),
-            (200, vec![], hub_tar),
-        );
-        let (bad_url, _srv2) = spawn_mock_http_server(bad_routes);
-        let bad_dir = stage.join("bin-bad");
-        let bad_rt = InstallerRuntimeConfig {
-            release_base_override: Some(bad_url),
-            install_dir: bad_dir.clone(),
-            ..rt.clone()
-        };
-        let err = install_hydra_binaries_with_runtime(
-            vec!["hub".to_string()],
-            InstallNetworkOptions::default(),
-            &bad_rt,
-        )
-        .unwrap_err();
-        assert!(err.contains("SHA-256 checksum mismatch"));
-        assert!(!bad_dir.join("hub").exists());
-
-        // Tar traversal, symlink, leading '-', and nested dir must all be rejected.
-        for bad_tar_bytes in [
-            build_tar_gz(&[("../../evil", EntryType::Regular, b"x", None)]),
-            build_tar_gz(&[("-evil", EntryType::Regular, b"x", None)]),
-            build_tar_gz(&[("hub", EntryType::Symlink, b"", Some("/etc/passwd"))]),
-            build_tar_gz(&[("sub/hub", EntryType::Regular, b"x", None)]),
-        ] {
-            let p = stage.join(format!("bad-{}.tar.gz", sha256_bytes(&bad_tar_bytes)));
-            fs::write(&p, &bad_tar_bytes).unwrap();
-            let ex = stage.join(format!("ex-{}", sha256_bytes(&bad_tar_bytes)));
-            fs::create_dir_all(&ex).unwrap();
-            assert!(
-                extract_verified_hydra_tarball(&p, &ex, &["hub"]).is_err(),
-                "expected bad tarball to be rejected"
-            );
-        }
-
-        let _ = fs::remove_dir_all(&stage);
-    }
-
     #[test]
     fn test_redirect_policy_blocks_downgrade_and_unlisted_host_and_proxy_redacts() {
         let https_next = Url::parse("https://objects.githubusercontent.com/file.tar.gz").unwrap();
@@ -2374,7 +1950,6 @@ mod tests {
             target_os: "darwin".to_string(),
             target_arch: "arm64".to_string(),
             current_version: "0.1.0".to_string(),
-            install_dir: env::temp_dir().join("hydra-never-used-bin"),
             downloads_dir: env::temp_dir().join("hydra-never-used-dl"),
             ..Default::default()
         };
@@ -2385,8 +1960,7 @@ mod tests {
             "https://[::1]:8443",
             "http://mirror.example.com",
         ] {
-            let err = install_hydra_binaries_with_runtime(
-                vec!["hub".to_string()],
+            let err = check_companion_update_with_runtime(
                 InstallNetworkOptions {
                     channel: Some("dev".to_string()),
                     mirror_url: Some(bad_mirror.to_string()),
@@ -2487,7 +2061,6 @@ mod tests {
             target_os: "darwin".to_string(),
             target_arch: "arm64".to_string(),
             current_version: "0.1.0".to_string(),
-            install_dir: stage.join("bin"),
             downloads_dir: stage.join("Downloads"),
             current_app_bundle: Some((existing_app.clone(), true)),
             ..Default::default()
@@ -2634,23 +2207,8 @@ mod tests {
             assert!(extract_verified_macos_app_bundle(&valid_sym_path, &valid_sym_ex).is_ok());
         }
 
-        // 6. Must Fix 2: Enforce cumulative uncompressed byte limit (gzip bomb mitigation) on both extractors.
+        // 6. Enforce cumulative uncompressed byte limit (gzip bomb mitigation).
         let big_payload = vec![b'A'; 4096];
-        let hydra_bomb = build_tar_gz(&[("hub", EntryType::Regular, &big_payload, None)]);
-        let hydra_bomb_path = stage.join("hydra-bomb.tar.gz");
-        fs::write(&hydra_bomb_path, &hydra_bomb).unwrap();
-        let hydra_bomb_ex = stage.join("hydra-bomb-ex");
-        fs::create_dir_all(&hydra_bomb_ex).unwrap();
-        let bomb_err = extract_verified_hydra_tarball_with_limit(
-            &hydra_bomb_path,
-            &hydra_bomb_ex,
-            &["hub"],
-            1024,
-        )
-        .unwrap_err();
-        assert!(bomb_err.contains("uncompressed size exceeded"));
-        assert!(!hydra_bomb_ex.join("hub").exists());
-
         let app_bomb = build_tar_gz(&[
             ("Hydra Companion.app", EntryType::Directory, b"", None),
             ("Hydra Companion.app/Contents", EntryType::Directory, b"", None),
@@ -2699,7 +2257,6 @@ mod tests {
             target_os: "windows".to_string(),
             target_arch: "amd64".to_string(),
             current_version: "0.1.0".to_string(),
-            install_dir: stage.join("bin"),
             downloads_dir: downloads.clone(),
             ..Default::default()
         };
@@ -2774,7 +2331,6 @@ mod tests {
             target_arch: "amd64".to_string(),
             current_version: "0.1.0".to_string(),
             current_commit: "0000000".to_string(),
-            install_dir: stage.join("bin"),
             downloads_dir: stage.join("Downloads"),
             ..Default::default()
         };
@@ -2977,7 +2533,6 @@ mod tests {
             target_arch: "arm64".to_string(),
             current_version: "dev-20261223-aaaaaaa".to_string(),
             current_commit: "aaaaaaa".to_string(),
-            install_dir: stage.join("bin"),
             downloads_dir: stage.join("Downloads"),
             ..Default::default()
         };

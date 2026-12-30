@@ -1,16 +1,8 @@
 import type { DesktopMessages } from "../i18n/en";
-import { redactProxyUrlForDisplay } from "../utils/companionHelpers";
 import type {
   CodingCliUpdateItem,
   CodingCliUpdatesSnapshot,
-  EnvironmentSnapshot,
 } from "../utils/tauriApi";
-
-export interface WindowsCliInstallGuideItem {
-  id: string;
-  command: string;
-  requiresGitBash: boolean;
-}
 
 export interface CompanionBatchUpdateState {
   running: boolean;
@@ -22,6 +14,24 @@ export interface CompanionBatchUpdateState {
   cancelled: boolean;
   skippedMajorCount: number;
   finished: boolean;
+}
+
+/**
+ * Redacts embedded credentials from a proxy URL for safe UI display.
+ */
+export function redactProxyUrlForDisplay(raw: string | undefined | null): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  try {
+    const u = new URL(trimmed);
+    if (u.username || u.password) {
+      u.username = "***";
+      u.password = "***";
+    }
+    return u.toString();
+  } catch {
+    return trimmed.includes("@") ? "<redacted-proxy-url>" : trimmed;
+  }
 }
 
 /**
@@ -101,7 +111,7 @@ export function shouldShowCompanionCLIOriginBadge(
 }
 
 /**
- * Strict filter for Companion "Update All":
+ * Strict filter for "Update All":
  * only installed, auto-managed (`auto_package` or `auto_native`), no missing prereq,
  * update_available, and patch/minor bump.
  * Never includes major, unknown, agy (guided_copy), or missing-prereq items.
@@ -150,40 +160,23 @@ export function formatCompanionRelativeChecked(
 }
 
 /**
- * Builds a zero-regression fallback snapshot from legacy `EnvironmentSnapshot.coding_clis`
- * and `cli_specs` before or when `check_coding_cli_updates` IPC is unavailable.
+ * Builds an empty placeholder snapshot before `check_coding_cli_updates` resolves,
+ * redacting any configured proxy credentials.
  */
-export function buildFallbackCodingClisSnapshot(
-  snapshot: EnvironmentSnapshot
+export function buildEmptyCodingClisSnapshot(
+  platform: string,
+  proxyUrl?: string
 ): CodingCliUpdatesSnapshot {
-  const specById = new Map((snapshot.cli_specs ?? []).map((s) => [s.id, s]));
-  const proxyRaw = snapshot.companion_prefs?.update_proxy_url?.trim() ?? "";
+  const proxyRaw = proxyUrl?.trim() ?? "";
   const proxyActive = Boolean(proxyRaw);
-
-  const clis: CodingCliUpdateItem[] = (snapshot.coding_clis ?? []).map((c) => {
-    const spec = specById.get(c.id);
-    const isAgy = c.id === "agy";
-    return {
-      cli: c.id,
-      display_name: spec?.display_name || c.id,
-      installed: c.installed,
-      binary_path: c.path || undefined,
-      update_available: false,
-      bump_kind: "none",
-      check_status: isAgy ? "unsupported" : "unchecked",
-      install_strategy: "guided_copy",
-      guided_command: spec?.windows_install_command || undefined,
-    };
-  });
-
   return {
-    platform: snapshot.platform || "unknown",
+    platform: platform || "unknown",
     checked_at: 0,
     update_available_count: 0,
     safe_update_available_count: 0,
     proxy_active: proxyActive,
     proxy_summary: proxyActive ? redactProxyUrlForDisplay(proxyRaw) : undefined,
     prereqs: {},
-    clis,
+    clis: [],
   };
 }

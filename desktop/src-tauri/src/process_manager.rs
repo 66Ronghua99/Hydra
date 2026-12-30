@@ -15,22 +15,13 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::companion_state::{
-    companion_prefs_path, read_companion_preferences, update_companion_preferences_at,
-    validate_local_hub_bind_addr, validate_local_hub_origin, CompanionPreferencesPatch,
-    HubNetworkMode,
-};
 use crate::config::ensure_private_config_dir;
 use crate::security::{
-    assert_not_reparse_or_symlink, hydra_home_dir, is_reparse_or_symlink, is_sandboxed_service_env,
+    assert_not_reparse_or_symlink, is_reparse_or_symlink, redact_secrets_in_text,
 };
 #[cfg(unix)]
 use crate::security::sanitized_command;
-use crate::service_install::{
-    validate_allowed_tailscale_users, validate_hub_service_public_url, validate_loopback_bind_addr,
-};
-use crate::system::{inspect_hub_db, sanitized_command_with_augmented_path, ServiceStatus};
-use crate::tailscale::query_tailscale_status;
+use crate::system::sanitized_command_with_augmented_path;
 
 pub const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
 pub const BACKOFF_WINDOW_SECS: u64 = 60;
@@ -39,8 +30,6 @@ pub const BACKOFF_SCHEDULE_SECS: &[u64] = &[1, 2, 5, 10, 10];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManagedRole {
-    Hub,
-    Agent,
     DesktopGateway,
     DesktopAgent,
 }
@@ -48,8 +37,6 @@ pub enum ManagedRole {
 impl ManagedRole {
     pub fn as_str(&self) -> &'static str {
         match self {
-            ManagedRole::Hub => "hub",
-            ManagedRole::Agent => "agent",
             ManagedRole::DesktopGateway => "desktop_gateway",
             ManagedRole::DesktopAgent => "desktop_agent",
         }
@@ -57,17 +44,15 @@ impl ManagedRole {
 
     pub fn sidecar_filename(&self, is_windows: bool) -> &'static str {
         match (self, is_windows) {
-            (ManagedRole::Hub | ManagedRole::DesktopGateway, true) => "hydra-hub.exe",
-            (ManagedRole::Hub | ManagedRole::DesktopGateway, false) => "hydra-hub",
-            (ManagedRole::Agent | ManagedRole::DesktopAgent, true) => "hydra-agent-server.exe",
-            (ManagedRole::Agent | ManagedRole::DesktopAgent, false) => "hydra-agent-server",
+            (ManagedRole::DesktopGateway, true) => "hydra-hub.exe",
+            (ManagedRole::DesktopGateway, false) => "hydra-hub",
+            (ManagedRole::DesktopAgent, true) => "hydra-agent-server.exe",
+            (ManagedRole::DesktopAgent, false) => "hydra-agent-server",
         }
     }
 
     pub fn log_filename(&self) -> &'static str {
         match self {
-            ManagedRole::Hub => "hub.log",
-            ManagedRole::Agent => "agent-server.log",
             ManagedRole::DesktopGateway => "desktop-gateway.log",
             ManagedRole::DesktopAgent => "desktop-agent.log",
         }
@@ -90,19 +75,6 @@ pub struct ManagedProcessStatus {
     pub last_error: String,
     pub log_path: String,
     pub binary_path: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EmbeddedHubStartRequest {
-    #[serde(default)]
-    pub network_mode: Option<HubNetworkMode>,
-    #[serde(default)]
-    pub public_url: String,
-    #[serde(default)]
-    pub addr: Option<String>,
-    #[serde(default)]
-    pub allowed_users: Option<String>,
 }
 
 /// Strictly resolves a bundled sidecar binary (`hydra-hub` / `hydra-agent-server`)
@@ -154,122 +126,6 @@ pub fn resolve_bundled_sidecar(role: ManagedRole) -> Result<PathBuf, String> {
         .parent()
         .ok_or_else(|| "Current executable missing parent directory".to_string())?;
     resolve_bundled_sidecar_in_dir(parent, role, cfg!(windows))
-}
-
-/// Builds locked-down CLI args for the embedded Hub in Tailscale Serve mode (`[W-TS-1]`).
-pub fn build_embedded_hub_args(
-    db_path: &Path,
-    addr: &str,
-    public_url: &str,
-    allowed_users: Option<&str>,
-) -> Result<Vec<String>, String> {
-    build_embedded_hub_args_for_mode(
-        db_path,
-        HubNetworkMode::Tailscale,
-        addr,
-        public_url,
-        allowed_users,
-    )
-}
-
-/// Builds locked-down CLI args for the embedded Hub in either `Local` or `Tailscale` mode (`[LM-HUB-1]`):
-/// - `Local`: `--addr 127.0.0.1:<1024..=65535>`, `--public-url http://127.0.0.1:<port>`,
-///   `--secure-cookies=false`, `--allow-funnel=false`, NO `--tailscale-serve`, NO `--allowed-tailscale-users`.
-/// - `Tailscale`: loopback `--addr`, non-loopback HTTPS `--public-url`, `--secure-cookies=true`,
-///   `--tailscale-serve`, `--allow-funnel=false`, optional `--allowed-tailscale-users`.
-pub fn build_embedded_hub_args_for_mode(
-    db_path: &Path,
-    mode: HubNetworkMode,
-    addr: &str,
-    public_url: &str,
-    allowed_users: Option<&str>,
-) -> Result<Vec<String>, String> {
-    if db_path.as_os_str().is_empty() {
-        return Err("Embedded Hub db_path must not be empty".to_string());
-    }
-    if let Ok(meta) = fs::symlink_metadata(db_path) {
-        if is_reparse_or_symlink(&meta) || meta.is_dir() {
-            return Err(format!(
-                "Refusing invalid or symlink Hub db_path '{}'",
-                db_path.display()
-            ));
-        }
-    }
-
-    match mode {
-        HubNetworkMode::Local => {
-            let (clean_addr, port) = validate_local_hub_bind_addr(addr)?;
-            let canonical_url = format!("http://127.0.0.1:{port}");
-            if !public_url.trim().is_empty() {
-                let (validated_url, url_port) = validate_local_hub_origin(public_url)?;
-                if url_port != port || validated_url != canonical_url {
-                    return Err(format!(
-                        "Embedded Local Hub --public-url '{validated_url}' must match --addr '{clean_addr}'"
-                    ));
-                }
-            }
-            if validate_allowed_tailscale_users(allowed_users)?.is_some() {
-                return Err(
-                    "allowed_users (--allowed-tailscale-users) is forbidden in local standalone mode"
-                        .to_string(),
-                );
-            }
-            Ok(vec![
-                "serve".to_string(),
-                "--db".to_string(),
-                db_path.to_string_lossy().into_owned(),
-                "--addr".to_string(),
-                clean_addr,
-                "--public-url".to_string(),
-                canonical_url,
-                "--secure-cookies=false".to_string(),
-                "--allow-funnel=false".to_string(),
-            ])
-        }
-        HubNetworkMode::Tailscale => {
-            let clean_addr = validate_loopback_bind_addr(addr)?;
-            let clean_url = validate_hub_service_public_url(public_url)?;
-            let clean_users = validate_allowed_tailscale_users(allowed_users)?;
-            let mut args = vec![
-                "serve".to_string(),
-                "--db".to_string(),
-                db_path.to_string_lossy().into_owned(),
-                "--addr".to_string(),
-                clean_addr,
-                "--public-url".to_string(),
-                clean_url,
-                "--secure-cookies=true".to_string(),
-                "--tailscale-serve".to_string(),
-                "--allow-funnel=false".to_string(),
-            ];
-            if let Some(users) = clean_users {
-                args.push("--allowed-tailscale-users".to_string());
-                args.push(users);
-            }
-            Ok(args)
-        }
-    }
-}
-
-/// Builds locked-down CLI args for the embedded Agent Server.
-pub fn build_embedded_agent_args(config_dir: &Path) -> Result<Vec<String>, String> {
-    if config_dir.as_os_str().is_empty() {
-        return Err("Embedded Agent config_dir must not be empty".to_string());
-    }
-    if let Ok(meta) = fs::symlink_metadata(config_dir) {
-        if is_reparse_or_symlink(&meta) || !meta.is_dir() {
-            return Err(format!(
-                "Refusing invalid or symlink Agent config_dir '{}'",
-                config_dir.display()
-            ));
-        }
-    }
-    Ok(vec![
-        "serve".to_string(),
-        "--config-dir".to_string(),
-        config_dir.to_string_lossy().into_owned(),
-        "--peer-enabled".to_string(),
-    ])
 }
 
 /// Pure, deterministic exponential-backoff & circuit-breaker state machine:
@@ -411,7 +267,7 @@ pub fn read_sanitized_log_tail(log_path: &Path, max_lines: usize) -> String {
         .rev()
         .collect::<Vec<_>>()
         .join(" | ");
-    crate::enroll_parse::redact_secrets_in_text(&tail, &[])
+    redact_secrets_in_text(&tail, &[])
 }
 
 #[derive(Debug, Clone)]
@@ -473,37 +329,9 @@ impl ManagedSlot {
                 .unwrap_or_default(),
         }
     }
-
-    fn to_service_status(&self) -> ServiceStatus {
-        let running = self.state == "running" || self.state == "starting";
-        let detail = match self.state.as_str() {
-            "running" => format!(
-                "Embedded {} running{}",
-                self.role.as_str(),
-                self.pid.map(|p| format!(" (PID {p})")).unwrap_or_default()
-            ),
-            "starting" => format!("Embedded {} starting...", self.role.as_str()),
-            "crashed" => {
-                if self.last_error.is_empty() {
-                    format!("Embedded {} crashed (circuit breaker tripped)", self.role.as_str())
-                } else {
-                    format!("Embedded {} crashed: {}", self.role.as_str(), self.last_error)
-                }
-            }
-            _ => format!("Embedded {} stopped", self.role.as_str()),
-        };
-        ServiceStatus {
-            manager: "embedded (in-app)".to_string(),
-            installed: true,
-            running,
-            detail,
-        }
-    }
 }
 
 struct ProcessManagerInner {
-    hub: ManagedSlot,
-    agent: ManagedSlot,
     desktop_gateway: ManagedSlot,
     desktop_agent: ManagedSlot,
     shutting_down: bool,
@@ -514,8 +342,6 @@ struct ProcessManagerInner {
 impl ProcessManagerInner {
     fn slot_mut(&mut self, role: ManagedRole) -> &mut ManagedSlot {
         match role {
-            ManagedRole::Hub => &mut self.hub,
-            ManagedRole::Agent => &mut self.agent,
             ManagedRole::DesktopGateway => &mut self.desktop_gateway,
             ManagedRole::DesktopAgent => &mut self.desktop_agent,
         }
@@ -523,8 +349,6 @@ impl ProcessManagerInner {
 
     fn slot(&self, role: ManagedRole) -> &ManagedSlot {
         match role {
-            ManagedRole::Hub => &self.hub,
-            ManagedRole::Agent => &self.agent,
             ManagedRole::DesktopGateway => &self.desktop_gateway,
             ManagedRole::DesktopAgent => &self.desktop_agent,
         }
@@ -551,7 +375,7 @@ fn stop_slot_locked(slot: &mut ManagedSlot) {
     slot.pid = None;
 }
 
-/// Thread-safe supervisor for embedded `hydra-hub` & `hydra-agent-server` sidecars.
+/// Thread-safe supervisor for app-managed desktop `hub` (loopback gateway) & `agent-server` sidecars.
 pub struct ProcessManager {
     inner: Arc<Mutex<ProcessManagerInner>>,
 }
@@ -568,8 +392,6 @@ impl ProcessManager {
         let job = crate::win_api::WinJobObject::new_kill_on_close().ok();
         Self {
             inner: Arc::new(Mutex::new(ProcessManagerInner {
-                hub: ManagedSlot::new(ManagedRole::Hub),
-                agent: ManagedSlot::new(ManagedRole::Agent),
                 desktop_gateway: ManagedSlot::new(ManagedRole::DesktopGateway),
                 desktop_agent: ManagedSlot::new(ManagedRole::DesktopAgent),
                 shutting_down: false,
@@ -584,236 +406,6 @@ impl ProcessManager {
         guard.slot(role).snapshot()
     }
 
-    pub fn service_status(&self, role: ManagedRole) -> ServiceStatus {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.slot(role).to_service_status()
-    }
-
-    /// Starts the embedded Hub sidecar in either `Local` (loopback HTTP, no Tailscale requirement)
-    /// or `Tailscale` (`--tailscale-serve --allow-funnel=false`, verifying `funnel_enabled == false`)
-    /// mode, and persists normalized preferences in `companion.json` (`[LM-HUB-1]`, `[LM-HUB-4]`).
-    pub fn start_embedded_hub(
-        &self,
-        req: &EmbeddedHubStartRequest,
-    ) -> Result<ManagedProcessStatus, String> {
-        if is_sandboxed_service_env() {
-            return Err(
-                "Embedded Hub start is disabled in sandbox/test mode (HYDRA_NO_SERVICE_CTL=1)"
-                    .to_string(),
-            );
-        }
-
-        let mode = req.network_mode.unwrap_or(HubNetworkMode::Tailscale);
-        if mode == HubNetworkMode::Tailscale {
-            let ts = query_tailscale_status();
-            if ts.funnel_enabled {
-                return Err(
-                    "SECURITY ERROR: Tailscale Funnel is enabled on this node; run `tailscale funnel off` before starting Hub"
-                        .to_string(),
-                );
-            }
-        }
-
-        let hydra_dir = hydra_home_dir()?;
-        ensure_private_config_dir(&hydra_dir)?;
-        let hub_db = inspect_hub_db(&hydra_dir);
-        if !hub_db.initialized {
-            return Err("Hub database is not initialized yet; initialize Hub credentials first".to_string());
-        }
-
-        let raw_addr = req.addr.as_deref().unwrap_or("127.0.0.1:8080");
-        let binary = resolve_bundled_sidecar(ManagedRole::Hub)?;
-        let db_path = hydra_dir.join("hub.db");
-        let args = build_embedded_hub_args_for_mode(
-            &db_path,
-            mode,
-            raw_addr,
-            &req.public_url,
-            req.allowed_users.as_deref(),
-        )?;
-        let log_path = hydra_dir.join("logs").join(ManagedRole::Hub.log_filename());
-
-        match mode {
-            HubNetworkMode::Local => {
-                let (clean_addr, _) = validate_local_hub_bind_addr(raw_addr)?;
-                let _ = update_companion_preferences_at(
-                    &hydra_dir,
-                    CompanionPreferencesPatch {
-                        role_mode: Some("local".to_string()),
-                        hub_network_mode: Some("local".to_string()),
-                        pinned_hub_url: Some(String::new()),
-                        embedded_hub_enabled: Some(true),
-                        embedded_hub_public_url: Some(String::new()),
-                        embedded_hub_addr: Some(clean_addr),
-                        embedded_hub_allowed_users: Some(String::new()),
-                        ..Default::default()
-                    },
-                )?;
-            }
-            HubNetworkMode::Tailscale => {
-                let clean_addr = validate_loopback_bind_addr(raw_addr)?;
-                let public_url = validate_hub_service_public_url(&req.public_url)?;
-                let allowed_users =
-                    validate_allowed_tailscale_users(req.allowed_users.as_deref())?;
-                let _ = update_companion_preferences_at(
-                    &hydra_dir,
-                    CompanionPreferencesPatch {
-                        role_mode: Some("hub".to_string()),
-                        hub_network_mode: Some("tailscale".to_string()),
-                        pinned_hub_url: Some(String::new()),
-                        embedded_hub_enabled: Some(true),
-                        embedded_hub_public_url: Some(public_url),
-                        embedded_hub_addr: Some(clean_addr),
-                        embedded_hub_allowed_users: Some(allowed_users.unwrap_or_default()),
-                        ..Default::default()
-                    },
-                )?;
-            }
-        }
-
-        self.start_role_with_spec(
-            ManagedRole::Hub,
-            SpawnSpec {
-                binary,
-                args,
-                log_path,
-                work_dir: hydra_dir,
-                cleanup_path: None,
-            },
-        )
-    }
-
-    /// Starts the embedded Agent Server sidecar pointing at `%USERPROFILE%\.hydra`.
-    pub fn start_embedded_agent(&self) -> Result<ManagedProcessStatus, String> {
-        if is_sandboxed_service_env() {
-            return Err(
-                "Embedded Agent start is disabled in sandbox/test mode (HYDRA_NO_SERVICE_CTL=1)"
-                    .to_string(),
-            );
-        }
-        let hydra_dir = hydra_home_dir()?;
-        ensure_private_config_dir(&hydra_dir)?;
-        let cfg_path = hydra_dir.join("config.yaml");
-        if !cfg_path.is_file() {
-            return Err("Worker config.yaml not found; complete pairing first".to_string());
-        }
-
-        let binary = resolve_bundled_sidecar(ManagedRole::Agent)?;
-        let args = build_embedded_agent_args(&hydra_dir)?;
-        let log_path = hydra_dir.join("logs").join(ManagedRole::Agent.log_filename());
-
-        let _ = update_companion_preferences_at(
-            &hydra_dir,
-            CompanionPreferencesPatch {
-                embedded_agent_enabled: Some(true),
-                ..Default::default()
-            },
-        )?;
-
-        self.start_role_with_spec(
-            ManagedRole::Agent,
-            SpawnSpec {
-                binary,
-                args,
-                log_path,
-                work_dir: hydra_dir,
-                cleanup_path: None,
-            },
-        )
-    }
-
-    /// Starts or restarts a role using saved preferences / existing spec.
-    pub fn control_role(&self, role: ManagedRole, action: &str) -> Result<ManagedProcessStatus, String> {
-        if !matches!(action, "start" | "stop" | "restart") {
-            return Err(format!("Unsupported process action '{action}'"));
-        }
-        if is_sandboxed_service_env() {
-            return Err(
-                "Embedded process control is disabled in sandbox/test mode (HYDRA_NO_SERVICE_CTL=1)"
-                    .to_string(),
-            );
-        }
-        match action {
-            "stop" => Ok(self.stop_role(role)),
-            "start" | "restart" => {
-                if action == "restart" {
-                    let _ = self.stop_role(role);
-                }
-                match role {
-                    ManagedRole::DesktopGateway | ManagedRole::DesktopAgent => {
-                        Err("Desktop runtime roles are managed via desktop_runtime".to_string())
-                    }
-                    ManagedRole::Agent => self.start_embedded_agent(),
-                    ManagedRole::Hub => {
-                        let hydra_dir = hydra_home_dir()?;
-                        let prefs = read_companion_preferences(&companion_prefs_path(&hydra_dir))?;
-                        let is_local = prefs.hub_network_mode.as_deref() == Some("local")
-                            || (prefs.hub_network_mode.is_none()
-                                && prefs.role_mode.as_deref() == Some("local"));
-                        if is_local {
-                            self.start_embedded_hub(&EmbeddedHubStartRequest {
-                                network_mode: Some(HubNetworkMode::Local),
-                                public_url: String::new(),
-                                addr: prefs.embedded_hub_addr,
-                                allowed_users: None,
-                            })
-                        } else {
-                            let public_url = prefs
-                                .embedded_hub_public_url
-                                .or(prefs.pinned_hub_url)
-                                .ok_or_else(|| {
-                                    "Embedded Hub public URL not configured yet".to_string()
-                                })?;
-                            self.start_embedded_hub(&EmbeddedHubStartRequest {
-                                network_mode: Some(HubNetworkMode::Tailscale),
-                                public_url,
-                                addr: prefs.embedded_hub_addr,
-                                allowed_users: prefs.embedded_hub_allowed_users,
-                            })
-                        }
-                    }
-                }
-            }
-            _ => unreachable!(),
-        }
-    }
-
-    /// Auto-starts configured embedded Hub / Agent on Windows app startup (`companion.json`).
-    pub fn auto_start_configured(&self) {
-        if !cfg!(windows) || is_sandboxed_service_env() {
-            return;
-        }
-        let Ok(hydra_dir) = hydra_home_dir() else {
-            return;
-        };
-        let Ok(prefs) = read_companion_preferences(&companion_prefs_path(&hydra_dir)) else {
-            return;
-        };
-        if prefs.embedded_hub_enabled == Some(true) {
-            let is_local = prefs.hub_network_mode.as_deref() == Some("local")
-                || (prefs.hub_network_mode.is_none()
-                    && prefs.role_mode.as_deref() == Some("local"));
-            if is_local {
-                let _ = self.start_embedded_hub(&EmbeddedHubStartRequest {
-                    network_mode: Some(HubNetworkMode::Local),
-                    public_url: String::new(),
-                    addr: prefs.embedded_hub_addr.clone(),
-                    allowed_users: None,
-                });
-            } else if let Some(public_url) = prefs.embedded_hub_public_url.clone() {
-                let _ = self.start_embedded_hub(&EmbeddedHubStartRequest {
-                    network_mode: Some(HubNetworkMode::Tailscale),
-                    public_url,
-                    addr: prefs.embedded_hub_addr.clone(),
-                    allowed_users: prefs.embedded_hub_allowed_users.clone(),
-                });
-            }
-        }
-        if prefs.embedded_agent_enabled == Some(true) && hydra_dir.join("config.yaml").is_file() {
-            let _ = self.start_embedded_agent();
-        }
-    }
-
     /// Starts an app-managed desktop runtime process (`DesktopGateway` or `DesktopAgent`)
     /// with cross-platform supervision and deterministic exit cleanup.
     pub(crate) fn start_desktop_managed_role(
@@ -825,12 +417,6 @@ impl ProcessManager {
         work_dir: PathBuf,
         cleanup_path: Option<PathBuf>,
     ) -> Result<ManagedProcessStatus, String> {
-        if !matches!(role, ManagedRole::DesktopGateway | ManagedRole::DesktopAgent) {
-            return Err(format!(
-                "start_desktop_managed_role only accepts desktop roles (got '{}')",
-                role.as_str()
-            ));
-        }
         self.start_role_with_spec(
             role,
             SpawnSpec {
@@ -1001,23 +587,19 @@ impl ProcessManager {
         slot.snapshot()
     }
 
-    /// Stops Hub and Agent sidecars cleanly WITHOUT setting `shutting_down = true` or dropping
+    /// Stops managed desktop processes cleanly WITHOUT setting `shutting_down = true` or dropping
     /// the Win32 Job Object — used before launching the Windows NSIS installer so failure/cancel
     /// leaves the process manager recoverable (`[W-UPD-1]`).
     pub fn stop_all_temporarily(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        stop_slot_locked(&mut guard.hub);
-        stop_slot_locked(&mut guard.agent);
         stop_slot_locked(&mut guard.desktop_gateway);
         stop_slot_locked(&mut guard.desktop_agent);
     }
 
-    /// Gracefully stops all embedded sidecar processes and closes the Win32 Job Object.
+    /// Gracefully stops all managed sidecar processes and closes the Win32 Job Object.
     pub fn shutdown_all(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.shutting_down = true;
-        stop_slot_locked(&mut guard.hub);
-        stop_slot_locked(&mut guard.agent);
         stop_slot_locked(&mut guard.desktop_gateway);
         stop_slot_locked(&mut guard.desktop_agent);
 
@@ -1169,57 +751,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_embedded_hub_and_agent_args_enforces_security_invariants() {
-        let dir = temp_dir("hydra-pm-args");
-        let db = dir.join("hub.db");
-        let args = build_embedded_hub_args(
-            &db,
-            "127.0.0.1:8080",
-            "https://win-box.tail1234.ts.net",
-            Some("alice@example.com"),
-        )
-        .unwrap();
-        assert!(args.contains(&"--tailscale-serve".to_string()));
-        assert!(args.contains(&"--secure-cookies=true".to_string()));
-        assert!(args.contains(&"--allow-funnel=false".to_string()));
-        assert!(args.contains(&"--allowed-tailscale-users".to_string()));
-
-        // Non-loopback bind addr or non-HTTPS public_url MUST be rejected in Tailscale mode.
-        assert!(build_embedded_hub_args(&db, "0.0.0.0:8080", "https://win.tail.ts.net", None).is_err());
-        assert!(build_embedded_hub_args(&db, "127.0.0.1:8080", "http://win.tail.ts.net", None).is_err());
-        assert!(build_embedded_hub_args(&db, "127.0.0.1:8080", "https://127.0.0.1:8443", None).is_err());
-
-        // Local mode builds loopback-only args with --secure-cookies=false and --allow-funnel=false (NO --tailscale-serve).
-        let local_args = build_embedded_hub_args_for_mode(
-            &db,
-            HubNetworkMode::Local,
-            "127.0.0.1:8085",
-            "",
-            None,
-        )
-        .unwrap();
-        assert!(local_args.contains(&"127.0.0.1:8085".to_string()));
-        assert!(local_args.contains(&"http://127.0.0.1:8085".to_string()));
-        assert!(local_args.contains(&"--secure-cookies=false".to_string()));
-        assert!(local_args.contains(&"--allow-funnel=false".to_string()));
-        assert!(!local_args.contains(&"--tailscale-serve".to_string()));
-        assert!(!local_args.contains(&"--allowed-tailscale-users".to_string()));
-
-        // Local mode rejects privileged port, non-127.0.0.1, https url, port mismatch, and allowed_users.
-        assert!(build_embedded_hub_args_for_mode(&db, HubNetworkMode::Local, "127.0.0.1:80", "", None).is_err());
-        assert!(build_embedded_hub_args_for_mode(&db, HubNetworkMode::Local, "0.0.0.0:8080", "", None).is_err());
-        assert!(build_embedded_hub_args_for_mode(&db, HubNetworkMode::Local, "127.0.0.1:8080", "https://x.ts.net", None).is_err());
-        assert!(build_embedded_hub_args_for_mode(&db, HubNetworkMode::Local, "127.0.0.1:8080", "http://127.0.0.1:8081", None).is_err());
-        assert!(build_embedded_hub_args_for_mode(&db, HubNetworkMode::Local, "127.0.0.1:8080", "", Some("alice@example.com")).is_err());
-
-        let agent_args = build_embedded_agent_args(&dir).unwrap();
-        assert_eq!(agent_args[0], "serve");
-        assert_eq!(agent_args[1], "--config-dir");
-        assert!(agent_args.contains(&"--peer-enabled".to_string()));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn test_resolve_bundled_sidecar_and_log_rotation() {
         let dir = temp_dir("hydra-pm-bin");
         let hub_exe = dir.join("hydra-hub.exe");
@@ -1228,11 +759,11 @@ mod tests {
         fs::write(&agent_exe, b"MZ").unwrap();
 
         assert_eq!(
-            resolve_bundled_sidecar_in_dir(&dir, ManagedRole::Hub, true).unwrap(),
+            resolve_bundled_sidecar_in_dir(&dir, ManagedRole::DesktopGateway, true).unwrap(),
             hub_exe
         );
         assert_eq!(
-            resolve_bundled_sidecar_in_dir(&dir, ManagedRole::Agent, true).unwrap(),
+            resolve_bundled_sidecar_in_dir(&dir, ManagedRole::DesktopAgent, true).unwrap(),
             agent_exe
         );
 
@@ -1245,16 +776,20 @@ mod tests {
             fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
             let sym = dir.join("hydra-hub");
             std::os::unix::fs::symlink(&real, &sym).unwrap();
-            assert!(resolve_bundled_sidecar_in_dir(&dir, ManagedRole::Hub, false).is_err());
+            assert!(
+                resolve_bundled_sidecar_in_dir(&dir, ManagedRole::DesktopGateway, false).is_err()
+            );
             let _ = fs::remove_file(&sym);
 
             // Non-executable regular file on Unix rejected.
             fs::write(&sym, b"#!/bin/sh\n").unwrap();
             fs::set_permissions(&sym, fs::Permissions::from_mode(0o644)).unwrap();
-            assert!(resolve_bundled_sidecar_in_dir(&dir, ManagedRole::Hub, false).is_err());
+            assert!(
+                resolve_bundled_sidecar_in_dir(&dir, ManagedRole::DesktopGateway, false).is_err()
+            );
             fs::set_permissions(&sym, fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(
-                resolve_bundled_sidecar_in_dir(&dir, ManagedRole::Hub, false).unwrap(),
+                resolve_bundled_sidecar_in_dir(&dir, ManagedRole::DesktopGateway, false).unwrap(),
                 sym
             );
         }

@@ -23,17 +23,15 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{ensure_private_config_dir, rename_with_windows_retry};
 use crate::security::{
-    assert_not_reparse_or_symlink, hydra_home_dir, is_reparse_or_symlink, is_sandboxed_service_env,
+    assert_not_reparse_or_symlink, is_reparse_or_symlink, is_sandboxed_service_env,
     sanitized_command,
 };
-use crate::service_install::{control_hub_service, query_hub_service_status};
-use crate::system::{control_user_service, query_user_service_status};
 
 pub const VERSION_PROBE_TIMEOUT_SECS: u64 = 5;
 pub const MAX_VERSION_STDOUT_BYTES: usize = 4 * 1024;
 
-/// Serializes concurrent startup auto-staging, manual `stage_bundled_binaries` IPC,
-/// and `setup_local_standalone` calls to prevent `O_CREAT|O_EXCL` / `rename` races (`[MF-3]`).
+/// Serializes concurrent bundled binary staging calls to prevent `O_CREAT|O_EXCL` / `rename`
+/// races (`[MF-3]`).
 static STAGE_BINARIES_LOCK: Mutex<()> = Mutex::new(());
 static STAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -661,26 +659,14 @@ fn atomic_stage_unix_binary(src: &Path, dest_dir: &Path, name: &str) -> Result<P
     Ok(dest_path)
 }
 
-/// Core testable staging implementation for Unix (`~/.hydra/bin/{hub,agent-server,hydra}`)
+/// Core testable pure-file staging implementation for Unix (`~/.hydra/bin/{hub,agent-server,hydra}`)
 /// and Windows (read-only direct sidecar verification next to `current_exe()`).
+/// Never invokes OS service control (`launchctl`/`systemctl`).
 pub fn stage_bundled_binaries_in(
     bundled_dir: &Path,
     hydra_dir: &Path,
     force_sync: bool,
     is_windows: bool,
-) -> Result<StageBundledBinariesResult, String> {
-    stage_bundled_binaries_in_with_options(bundled_dir, hydra_dir, force_sync, is_windows, true)
-}
-
-/// Pure file-staging variant with explicit `restart_services` control so unified desktop
-/// startup can stage into a caller-specified `hydra_dir` without ever invoking OS service
-/// control (`launchctl`/`systemctl`).
-pub fn stage_bundled_binaries_in_with_options(
-    bundled_dir: &Path,
-    hydra_dir: &Path,
-    force_sync: bool,
-    is_windows: bool,
-    restart_services: bool,
 ) -> Result<StageBundledBinariesResult, String> {
     let _guard = STAGE_BINARIES_LOCK
         .lock()
@@ -739,8 +725,6 @@ pub fn stage_bundled_binaries_in_with_options(
 
     let mut items = Vec::new();
     let mut any_bundled = false;
-    let mut hub_replaced = false;
-    let mut agent_replaced = false;
 
     for &kind in BundledBinaryKind::ALL_UNIX {
         let name = kind.installed_filename();
@@ -791,11 +775,6 @@ pub fn stage_bundled_binaries_in_with_options(
         match decision {
             StageDecision::Install => {
                 atomic_stage_unix_binary(&bundled_path, &bin_dir, name)?;
-                if kind == BundledBinaryKind::Hub {
-                    hub_replaced = true;
-                } else if kind == BundledBinaryKind::AgentServer {
-                    agent_replaced = true;
-                }
                 items.push(StagedBinaryItem {
                     name: name.to_string(),
                     action: "installed".to_string(),
@@ -808,11 +787,6 @@ pub fn stage_bundled_binaries_in_with_options(
             }
             StageDecision::Upgrade(reason) => {
                 atomic_stage_unix_binary(&bundled_path, &bin_dir, name)?;
-                if kind == BundledBinaryKind::Hub {
-                    hub_replaced = true;
-                } else if kind == BundledBinaryKind::AgentServer {
-                    agent_replaced = true;
-                }
                 items.push(StagedBinaryItem {
                     name: name.to_string(),
                     action: "upgraded".to_string(),
@@ -825,11 +799,6 @@ pub fn stage_bundled_binaries_in_with_options(
             }
             StageDecision::ForceReplace(reason) => {
                 atomic_stage_unix_binary(&bundled_path, &bin_dir, name)?;
-                if kind == BundledBinaryKind::Hub {
-                    hub_replaced = true;
-                } else if kind == BundledBinaryKind::AgentServer {
-                    agent_replaced = true;
-                }
                 items.push(StagedBinaryItem {
                     name: name.to_string(),
                     action: "force_replaced".to_string(),
@@ -882,18 +851,6 @@ pub fn stage_bundled_binaries_in_with_options(
         }
     }
 
-    let sandboxed = is_sandboxed_service_env();
-    let mut hub_restarted = false;
-    let mut agent_restarted = false;
-    if restart_services && !sandboxed {
-        if hub_replaced && query_hub_service_status().running {
-            hub_restarted = control_hub_service("restart").is_ok();
-        }
-        if agent_replaced && query_user_service_status().running {
-            agent_restarted = control_user_service("restart").is_ok();
-        }
-    }
-
     Ok(StageBundledBinariesResult {
         platform,
         bundled_available: any_bundled
@@ -902,9 +859,9 @@ pub fn stage_bundled_binaries_in_with_options(
                 .all(|it| it.action != "unavailable"),
         target_dir: bin_dir.to_string_lossy().into_owned(),
         items,
-        hub_restarted,
-        agent_restarted,
-        skipped_live_control: sandboxed || !restart_services,
+        hub_restarted: false,
+        agent_restarted: false,
+        skipped_live_control: true,
     })
 }
 
@@ -918,84 +875,7 @@ pub fn stage_bundled_binaries_to_dir_no_restart(
     let exe_dir = exe
         .parent()
         .ok_or_else(|| "Current executable missing parent directory".to_string())?;
-    stage_bundled_binaries_in_with_options(exe_dir, hydra_dir, false, cfg!(windows), false)
-}
-
-/// Production entry point using `current_exe().parent()` and `~/.hydra`.
-pub fn stage_bundled_binaries_default(force_sync: bool) -> Result<StageBundledBinariesResult, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("Failed to locate current executable: {e}"))?;
-    let exe_dir = exe
-        .parent()
-        .ok_or_else(|| "Current executable missing parent directory".to_string())?;
-    let hydra_dir = hydra_home_dir()?;
-    stage_bundled_binaries_in(exe_dir, &hydra_dir, force_sync, cfg!(windows))
-}
-
-/// Read-only inspection used by `EnvironmentSnapshot` (zero writes, zero restarts, fast).
-pub fn inspect_bundled_binaries_readonly(hydra_dir: &Path) -> (bool, Vec<StagedBinaryItem>) {
-    let Ok(exe) = std::env::current_exe() else {
-        return (false, Vec::new());
-    };
-    let Some(exe_dir) = exe.parent() else {
-        return (false, Vec::new());
-    };
-    let kinds = if cfg!(windows) {
-        BundledBinaryKind::ALL_WINDOWS
-    } else {
-        BundledBinaryKind::ALL_UNIX
-    };
-    let bin_dir = hydra_dir.join("bin");
-    let mut items = Vec::new();
-    let mut all_available = true;
-    for &kind in kinds {
-        let name = kind.installed_filename();
-        match resolve_bundled_binary_in_dir(exe_dir, kind, cfg!(windows)) {
-            Ok(bundled_path) => {
-                let dest = if cfg!(windows) {
-                    bundled_path.clone()
-                } else {
-                    bin_dir.join(name)
-                };
-                let dest_regular = fs::symlink_metadata(&dest)
-                    .map(|m| !is_reparse_or_symlink(&m) && m.is_file())
-                    .unwrap_or(false);
-                let action = if cfg!(windows) {
-                    "bundled_direct"
-                } else if dest_regular {
-                    "staged"
-                } else {
-                    "pending_stage"
-                };
-                items.push(StagedBinaryItem {
-                    name: name.to_string(),
-                    action: action.to_string(),
-                    dest_path: dest.to_string_lossy().into_owned(),
-                    bundled_version: String::new(),
-                    installed_version: String::new(),
-                    sha256: String::new(),
-                    reason: String::new(),
-                });
-            }
-            Err(e) => {
-                all_available = false;
-                items.push(StagedBinaryItem {
-                    name: name.to_string(),
-                    action: "unavailable".to_string(),
-                    dest_path: if cfg!(windows) {
-                        String::new()
-                    } else {
-                        bin_dir.join(name).to_string_lossy().into_owned()
-                    },
-                    bundled_version: String::new(),
-                    installed_version: String::new(),
-                    sha256: String::new(),
-                    reason: e,
-                });
-            }
-        }
-    }
-    (all_available, items)
+    stage_bundled_binaries_in(exe_dir, hydra_dir, false, false)
 }
 
 #[cfg(test)]

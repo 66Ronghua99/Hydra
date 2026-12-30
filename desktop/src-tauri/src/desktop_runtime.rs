@@ -66,6 +66,10 @@ pub struct DesktopRuntimeState {
     pub managed_gateway: bool,
     pub last_error: String,
     pub logs_dir: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub app_version: String,
 }
 
 impl Default for DesktopRuntimeState {
@@ -80,6 +84,8 @@ impl Default for DesktopRuntimeState {
             managed_gateway: false,
             last_error: String::new(),
             logs_dir: String::new(),
+            platform: std::env::consts::OS.to_string(),
+            app_version: crate::installer::embedded_companion_version().to_string(),
         }
     }
 }
@@ -400,8 +406,8 @@ pub fn resolve_desktop_binaries(hydra_dir: &Path) -> Result<ResolvedDesktopBinar
     #[cfg(windows)]
     {
         let _ = hydra_dir;
-        let hub_bin = resolve_bundled_sidecar(ManagedRole::Hub)?;
-        let agent_bin = resolve_bundled_sidecar(ManagedRole::Agent)?;
+        let hub_bin = resolve_bundled_sidecar(ManagedRole::DesktopGateway)?;
+        let agent_bin = resolve_bundled_sidecar(ManagedRole::DesktopAgent)?;
         Ok(ResolvedDesktopBinaries { hub_bin, agent_bin })
     }
 
@@ -417,11 +423,11 @@ pub fn resolve_desktop_binaries(hydra_dir: &Path) -> Result<ResolvedDesktopBinar
 
         let hub_bin = match staged_hub {
             Some(p) => p,
-            None => resolve_bundled_sidecar(ManagedRole::Hub)?,
+            None => resolve_bundled_sidecar(ManagedRole::DesktopGateway)?,
         };
         let agent_bin = match staged_agent {
             Some(p) => p,
-            None => resolve_bundled_sidecar(ManagedRole::Agent)?,
+            None => resolve_bundled_sidecar(ManagedRole::DesktopAgent)?,
         };
         Ok(ResolvedDesktopBinaries { hub_bin, agent_bin })
     }
@@ -530,9 +536,6 @@ where
         return Ok((true, false));
     }
     if is_local_peer_admin_socket_healthy(hydra_dir) {
-        return Ok((false, true));
-    }
-    if pm.status(ManagedRole::Agent).state == "running" {
         return Ok((false, true));
     }
     if is_os_service_running() {
@@ -1391,9 +1394,17 @@ mod tests {
             "launch.token must be removed on shutdown_all"
         );
 
-        // Control plane still blocks OS service actions under HYDRA_NO_SERVICE_CTL=1.
-        std::env::set_var("HYDRA_NO_SERVICE_CTL", "1");
-        assert!(pm.control_role(ManagedRole::Agent, "start").is_err());
+        // After shutdown_all(), spawning new desktop roles is rejected fail-closed.
+        assert!(pm
+            .start_desktop_managed_role(
+                ManagedRole::DesktopAgent,
+                tmp.join("noop"),
+                vec![],
+                tmp.join("noop.log"),
+                tmp.clone(),
+                None,
+            )
+            .is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
