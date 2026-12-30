@@ -22,7 +22,7 @@ import {
   type HydraClient,
   type UpdateWorkroomRequest,
   type UpdateWorkroomResponse,
-  type VaultKeyManager,
+  type WriteSigner,
   type WorkroomMember,
   type WorkroomSummary,
 } from "@hydra/protocol";
@@ -43,7 +43,7 @@ import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 export interface WorkroomStageHeaderProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   workroom: WorkroomSummary;
   perspective: WorkroomCenterPerspective;

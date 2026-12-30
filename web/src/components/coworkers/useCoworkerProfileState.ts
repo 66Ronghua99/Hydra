@@ -11,7 +11,7 @@ import {
   type TrustCoworkerResponse,
   type UpdateCoworkerRequest,
   type UpdateCoworkerResponse,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import type { TranslateFn } from "../../i18n/index.js";
 import {
@@ -114,7 +114,7 @@ export function initFieldsFromSummary(
 
 export interface UseCoworkerProfileStateOptions {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   coworker: CoworkerSummary;
   initialDetail?: CoworkerDetail | null;

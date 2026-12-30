@@ -4,7 +4,7 @@ import type {
   HydraClient,
   MachineInfo,
   ParsedFileLink,
-  VaultKeyManager,
+  WriteSigner,
 } from "@hydra/protocol";
 import { ConfirmActionModal } from "./ConfirmActionModal.js";
 import {
@@ -29,7 +29,7 @@ import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
 
 interface Props {
   client: HydraClient;
-  vault?: VaultKeyManager;
+  vault?: WriteSigner;
   machine?: MachineInfo | null;
   machineId: string;
   projectPath: string;

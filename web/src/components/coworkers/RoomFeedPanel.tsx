@@ -9,7 +9,7 @@ import {
   type HydraClient,
   type ParsedFileLink,
   type PostWorkroomMessageResponse,
-  type VaultKeyManager,
+  type WriteSigner,
   type WithdrawWorkroomMessageResponse,
   type WorkroomActionResponse,
   type WorkroomMessage,
@@ -35,7 +35,7 @@ import { useTranslation } from "../../i18n/index.js";
 
 export interface RoomFeedPanelProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   workroom: WorkroomSummary;
   messages: ReadonlyArray<WorkroomMessage>;

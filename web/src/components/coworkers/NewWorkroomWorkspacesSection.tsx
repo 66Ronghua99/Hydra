@@ -1,6 +1,6 @@
 import React from "react";
 import { Folder, FolderGit2, FolderPlus, GitBranch, Info, Loader2, Trash2 } from "lucide-react";
-import type { HydraClient, VaultKeyManager } from "@hydra/protocol";
+import type { HydraClient, WriteSigner } from "@hydra/protocol";
 import { DirectoryPicker } from "../DirectoryPicker.js";
 import { shortenPathLabel } from "./coworkerUtils.js";
 import type { WorkspaceMountDraft } from "./newWorkroomDraft.js";
@@ -9,7 +9,7 @@ import type { TranslateFn } from "../../i18n/index.js";
 export function renderNewWorkroomWorkspacesSection(opts: {
   t: TranslateFn;
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   recentPaths: string[];
   machineReadOnly: boolean;

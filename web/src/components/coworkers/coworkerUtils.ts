@@ -8,7 +8,7 @@ import {
   type CoworkerTemplate,
   type CoworkerTrustStatus,
   type HydraClient,
-  type VaultKeyManager,
+  type WriteSigner,
   type WorkroomMemberContextHealth,
   type WorkroomMemberStatus,
   type WorkroomStatus,
@@ -410,7 +410,7 @@ export function workroomStatusBadgeClass(
 
 export async function dispatchSignedCoworkerAction<T = unknown>(opts: {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   action: string;
   payload: unknown;

@@ -14,7 +14,7 @@ import type {
   CoworkerGroup,
   CoworkerSummary,
   HydraClient,
-  VaultKeyManager,
+  WriteSigner,
   WorkroomMember,
   WorkroomMessage,
   WorkroomSchedule,
@@ -47,7 +47,7 @@ export {
 
 export interface WorkroomRightRailProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   workroom: WorkroomSummary;
   messages?: ReadonlyArray<WorkroomMessage>;

@@ -8,7 +8,7 @@ import type {
   MachineInfo,
   ParsedFileLink,
   PostWorkroomMessageResponse,
-  VaultKeyManager,
+  WriteSigner,
   WithdrawWorkroomMessageResponse,
   WorkroomMember,
   WorkroomMessage,
@@ -30,7 +30,7 @@ import type { TranslateFn } from "../../i18n/index.js";
 export interface WorkroomsStagePaneProps {
   t: TranslateFn;
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   activeMachine: MachineInfo | null;
   activeMachineId: string;
   isOnline: boolean;

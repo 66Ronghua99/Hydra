@@ -14,7 +14,7 @@ import type {
   HydraClient,
   MachineInfo,
   SessionSummary,
-  VaultKeyManager,
+  WriteSigner,
   WorkroomSummary,
 } from "@hydra/protocol";
 import { useTranslation } from "../i18n/index.js";
@@ -43,7 +43,7 @@ const LazyTasksView = React.lazy(() =>
 
 export interface MobileAppShellProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machines?: MachineInfo[];
   activeMachine: MachineInfo | null;
   activeMachineId: string | null;
@@ -70,6 +70,7 @@ export interface MobileAppShellProps {
   onCoworkersMobileImmersiveChange?: (immersive: boolean) => void;
   mainScrollRef: React.RefObject<HTMLDivElement | null>;
   unlocked?: boolean;
+  isDesktopLocal?: boolean;
   bannerErr?: string;
   onDismissBannerErr?: () => void;
   skillsNeedsUpdate: boolean;
@@ -142,6 +143,7 @@ export function MobileAppShell({
   onCoworkersMobileImmersiveChange: onCoworkersMobileImmersiveChangeProp,
   mainScrollRef,
   unlocked: unlockedProp,
+  isDesktopLocal: isDesktopLocalProp,
   bannerErr: bannerErrProp,
   onDismissBannerErr: onDismissBannerErrProp,
   skillsNeedsUpdate,
@@ -176,6 +178,7 @@ export function MobileAppShell({
   const storeSyncGeneration = useFleetStore((s) => s.syncGeneration);
   const storeReleaseUpdateAvailable = useFleetStore((s) => s.releaseUpdateAvailable);
   const storeUnlocked = useAuthVaultStore((s) => s.unlocked);
+  const storeIsDesktopLocal = useAuthVaultStore((s) => s.authMeta?.auth_mode === "desktop_local");
   const storeNav = useNavigationStore((s) => s.nav);
   const storeFallbackActiveSession = useNavigationStore((s) => s.fallbackActiveSession);
   const storeMountedMobileSections = useNavigationStore((s) => s.mountedMobileSections);
@@ -203,6 +206,7 @@ export function MobileAppShell({
   const onCoworkersMobileImmersiveChange =
     onCoworkersMobileImmersiveChangeProp ?? defaultSetCoworkersMobileImmersive;
   const unlocked = unlockedProp ?? storeUnlocked;
+  const isDesktopLocal = isDesktopLocalProp ?? storeIsDesktopLocal;
   const bannerErr = bannerErrProp ?? storeBannerErr;
   const onDismissBannerErr = onDismissBannerErrProp ?? defaultDismissBannerErr;
   const releaseUpdateAvailable = releaseUpdateAvailableProp ?? storeReleaseUpdateAvailable;
@@ -271,30 +275,38 @@ export function MobileAppShell({
               <Languages className="h-3.5 w-3.5" />
               <span>{locale === "en" ? "EN" : "中"}</span>
             </button>
-            <button
-              type="button"
-              onClick={onToggleUnlock}
-              aria-label={unlocked ? t("nav.signingKeyUnlocked") : t("nav.unlockSigningKey")}
-              title={unlocked ? t("nav.signingKeyUnlocked") : t("nav.unlockSigningKey")}
-              className={`h-7 sm:h-8 inline-flex items-center justify-center gap-1 rounded-lg border px-1.5 sm:px-2.5 text-[11px] font-medium transition ${
-                unlocked
-                  ? "border-success-line bg-success-subtle text-success"
-                  : "border-warning-line bg-warning-subtle text-warning"
-              }`}
-            >
-              {unlocked ? <KeyRound className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
-              <span className="hidden sm:inline">
-                {unlocked ? t("nav.unlocked") : t("nav.unlock")}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={onLogout}
-              aria-label={t("nav.logout")}
-              className="h-7 w-7 sm:h-8 sm:w-8 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-            </button>
+            {!isDesktopLocal && (
+              <>
+                <button
+                  type="button"
+                  onClick={onToggleUnlock}
+                  aria-label={unlocked ? t("nav.signingKeyUnlocked") : t("nav.unlockSigningKey")}
+                  title={unlocked ? t("nav.signingKeyUnlocked") : t("nav.unlockSigningKey")}
+                  className={`h-7 sm:h-8 inline-flex items-center justify-center gap-1 rounded-lg border px-1.5 sm:px-2.5 text-[11px] font-medium transition ${
+                    unlocked
+                      ? "border-success-line bg-success-subtle text-success"
+                      : "border-warning-line bg-warning-subtle text-warning"
+                  }`}
+                >
+                  {unlocked ? (
+                    <KeyRound className="h-3.5 w-3.5" />
+                  ) : (
+                    <Lock className="h-3.5 w-3.5" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {unlocked ? t("nav.unlocked") : t("nav.unlock")}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  aria-label={t("nav.logout")}
+                  className="h-7 w-7 sm:h-8 sm:w-8 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg transition"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
           </div>
         </header>
       )}

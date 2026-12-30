@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/hub/auth"
 	"github.com/66Ronghua99/Hydra/internal/hub/compress"
+	"github.com/66Ronghua99/Hydra/internal/hub/desktop"
 	"github.com/66Ronghua99/Hydra/internal/hub/notify"
 	"github.com/66Ronghua99/Hydra/internal/hub/relay"
 	"github.com/66Ronghua99/Hydra/internal/hub/security"
@@ -52,14 +55,40 @@ func main() {
 	}
 }
 
-func runServe(args []string) {
-	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+type serveOptions struct {
+	DBPath                string
+	Addr                  string
+	PublicURL             string
+	SecureCookies         bool
+	TLSCert               string
+	TLSKey                string
+	DesktopLocal          bool
+	DesktopDataDir        string
+	DesktopTokenFile      string
+	TailscaleServe        bool
+	AllowFunnel           bool
+	AllowedTailscaleUsers []string
+	UpdateRepo            string
+	UpdateMode            string
+	UpdateProxy           string
+	UpdateMirror          string
+	HubServiceLabel       string
+	HubServiceName        string
+	HubSystemdSystem      bool
+	SecurityConfig        security.Config
+}
+
+func parseServeOptions(args []string) (*serveOptions, error) {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	dbPath := fs.String("db", "hub.db", "SQLite database path")
 	addr := fs.String("addr", ":8080", "Listen address")
 	publicURL := fs.String("public-url", "https://localhost:8080", "External Hub URL")
 	secureCookies := fs.Bool("secure-cookies", true, "Set Secure flag on auth cookies")
 	tlsCert := fs.String("tls-cert", "", "Optional TLS certificate PEM path (for direct HTTPS)")
 	tlsKey := fs.String("tls-key", "", "Optional TLS private key PEM path")
+	desktopLocal := fs.Bool("desktop-local", false, "Run isolated loopback desktop local gateway (no login/TOTP; strictly 127.0.0.1/[::1])")
+	desktopDataDir := fs.String("desktop-data-dir", "", "Desktop local mode data directory for controller.key and local db (requires --desktop-local)")
+	desktopTokenFile := fs.String("desktop-token-file", "", "Desktop local mode one-time launch bootstrap token file path (requires --desktop-local)")
 	tailscaleServe := fs.Bool("tailscale-serve", false, "Run Hub behind local tailscale serve HTTPS reverse proxy (requires loopback --addr, https:// --public-url, and --secure-cookies=true)")
 	allowFunnel := fs.Bool("allow-funnel", false, "Allow Tailscale Funnel public internet requests (default false: fail-closed 403)")
 	allowedTailscaleUsersRaw := fs.String("allowed-tailscale-users", "", "Optional comma-separated Tailscale-User-Login allowlist for Owner routes (requires --tailscale-serve)")
@@ -71,40 +100,103 @@ func runServe(args []string) {
 	hubServiceName := fs.String("hub-service-name", updater.DefaultHubService, "Linux systemd unit name for Hub self-updates")
 	hubSystemdSystem := fs.Bool("hub-systemd-system", false, "Use system-wide systemd unit instead of user unit for Hub self-updates")
 	if err := fs.Parse(args); err != nil {
-		log.Fatalf("parse flags: %v", err)
+		return nil, fmt.Errorf("parse flags: %w", err)
 	}
 
+	explicit := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		explicit[f.Name] = true
+	})
+
 	if (*tlsCert == "") != (*tlsKey == "") {
-		log.Fatalf("--tls-cert and --tls-key must either both be provided or both be empty")
+		return nil, fmt.Errorf("--tls-cert and --tls-key must either both be provided or both be empty")
 	}
+	if !*desktopLocal && (strings.TrimSpace(*desktopDataDir) != "" || strings.TrimSpace(*desktopTokenFile) != "") {
+		return nil, fmt.Errorf("--desktop-data-dir and --desktop-token-file require --desktop-local")
+	}
+
+	effDBPath := *dbPath
+	effAddr := *addr
+	effPublicURL := *publicURL
+	effSecureCookies := *secureCookies
+	effDesktopDataDir := strings.TrimSpace(*desktopDataDir)
+	effDesktopTokenFile := strings.TrimSpace(*desktopTokenFile)
+
+	if *desktopLocal {
+		if *tlsCert != "" || *tlsKey != "" {
+			return nil, fmt.Errorf("--desktop-local cannot be combined with --tls-cert/--tls-key")
+		}
+		if !explicit["addr"] {
+			effAddr = "127.0.0.1:8080"
+		}
+		if !explicit["public-url"] {
+			if host, port, err := net.SplitHostPort(strings.TrimSpace(effAddr)); err == nil && host != "" && port != "" {
+				effPublicURL = "http://" + net.JoinHostPort(host, port)
+			}
+		}
+		if !explicit["secure-cookies"] {
+			effSecureCookies = false
+		}
+		if effDesktopDataDir == "" {
+			homeDir, err := os.UserHomeDir()
+			if err != nil {
+				return nil, fmt.Errorf("resolve home directory for --desktop-data-dir: %w", err)
+			}
+			effDesktopDataDir = filepath.Join(homeDir, ".hydra", "desktop")
+		}
+		if !explicit["db"] {
+			effDBPath = filepath.Join(effDesktopDataDir, "hub.db")
+		}
+		if effDesktopTokenFile == "" {
+			effDesktopTokenFile = filepath.Join(effDesktopDataDir, "launch.token")
+		}
+	}
+
 	allowedTailscaleUsers, err := security.ParseAllowedTailscaleUsers(*allowedTailscaleUsersRaw)
 	if err != nil {
-		log.Fatalf("invalid --allowed-tailscale-users: %v", err)
+		return nil, fmt.Errorf("invalid --allowed-tailscale-users: %w", err)
 	}
 	secCfg := security.Config{
-		Addr:                  *addr,
-		PublicURL:             *publicURL,
-		SecureCookies:         *secureCookies,
+		Addr:                  effAddr,
+		PublicURL:             effPublicURL,
+		SecureCookies:         effSecureCookies,
+		DesktopLocal:          *desktopLocal,
 		TailscaleServe:        *tailscaleServe,
 		AllowFunnel:           *allowFunnel,
 		AllowedTailscaleUsers: allowedTailscaleUsers,
 	}
 	if err := security.ValidateConfig(secCfg); err != nil {
-		log.Fatalf("invalid hub security config: %v", err)
-	}
-	if *allowFunnel {
-		log.Printf("WARNING: --allow-funnel is enabled; Tailscale Funnel requests from the public internet will NOT be blocked by Hub")
+		return nil, fmt.Errorf("invalid hub security config: %w", err)
 	}
 
-	st, err := store.Open(*dbPath)
-	if err != nil {
-		log.Fatalf("open db: %v", err)
-	}
-	defer st.Close()
+	return &serveOptions{
+		DBPath:                effDBPath,
+		Addr:                  effAddr,
+		PublicURL:             effPublicURL,
+		SecureCookies:         effSecureCookies,
+		TLSCert:               *tlsCert,
+		TLSKey:                *tlsKey,
+		DesktopLocal:          *desktopLocal,
+		DesktopDataDir:        effDesktopDataDir,
+		DesktopTokenFile:      effDesktopTokenFile,
+		TailscaleServe:        *tailscaleServe,
+		AllowFunnel:           *allowFunnel,
+		AllowedTailscaleUsers: allowedTailscaleUsers,
+		UpdateRepo:            *updateRepo,
+		UpdateMode:            *updateMode,
+		UpdateProxy:           *updateProxy,
+		UpdateMirror:          *updateMirror,
+		HubServiceLabel:       *hubServiceLabel,
+		HubServiceName:        *hubServiceName,
+		HubSystemdSystem:      *hubSystemdSystem,
+		SecurityConfig:        secCfg,
+	}, nil
+}
 
-	netCfg, netSource, netUpdatedAt, err := resolveInitialNetworkConfig(st, *updateMode, *updateProxy, *updateMirror, os.Getenv)
+func buildServeHandler(opts *serveOptions, st *store.Store, getenv func(string) string) (http.Handler, *desktop.Identity, error) {
+	netCfg, netSource, netUpdatedAt, err := resolveInitialNetworkConfig(st, opts.UpdateMode, opts.UpdateProxy, opts.UpdateMirror, getenv)
 	if err != nil {
-		log.Fatalf("invalid hub update network config: %v", err)
+		return nil, nil, fmt.Errorf("invalid hub update network config: %w", err)
 	}
 	if netCfg.Mode != updater.NetworkModeDirect {
 		maskedProxy, _ := updater.RedactProxyURL(netCfg.ProxyURL)
@@ -112,35 +204,67 @@ func runServe(args []string) {
 	}
 
 	disp := notify.NewDispatcher(st, nil)
-	authSvc := auth.NewService(st, *secureCookies, func(title, body string) {
+	authSvc := auth.NewService(st, opts.SecureCookies, func(title, body string) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), alertNotifyTimeout)
 			defer cancel()
-			disp.Send(ctx, title, body, *publicURL)
+			disp.Send(ctx, title, body, opts.PublicURL)
 		}()
 	})
-	authSvc.SetTrustTailscaleProxy(*tailscaleServe)
-	router := relay.NewRouter(st, authSvc, disp, *publicURL)
-	router.SetTailscaleServe(*tailscaleServe)
+	authSvc.SetTrustTailscaleProxy(opts.TailscaleServe)
+
+	var desktopIdentity *desktop.Identity
+	var desktopHandler *desktop.Handler
+	if opts.DesktopLocal {
+		desktopIdentity, err = desktop.LoadOrCreateIdentity(opts.DesktopDataDir)
+		if err != nil {
+			return nil, nil, fmt.Errorf("init desktop identity: %w", err)
+		}
+		sessionSecret := make([]byte, 32)
+		if _, err := rand.Read(sessionSecret); err != nil {
+			return nil, nil, fmt.Errorf("generate desktop session secret: %w", err)
+		}
+		err = authSvc.EnableDesktopLocal(auth.DesktopLocalConfig{
+			ControllerID:     desktopIdentity.ControllerID,
+			ControllerName:   desktopIdentity.ControllerName,
+			ControllerPubKey: desktopIdentity.PublicKeyB64,
+			SessionSecret:    sessionSecret,
+		})
+		clear(sessionSecret)
+		if err != nil {
+			return nil, nil, fmt.Errorf("enable desktop local auth: %w", err)
+		}
+		bootstrapMgr, err := desktop.NewBootstrapManager(opts.DesktopTokenFile, desktop.DefaultBootstrapTTL, nil)
+		if err != nil {
+			return nil, nil, fmt.Errorf("init desktop bootstrap token: %w", err)
+		}
+		desktopHandler, err = desktop.NewHandler(desktopIdentity, bootstrapMgr, authSvc, opts.PublicURL)
+		if err != nil {
+			return nil, nil, fmt.Errorf("init desktop handler: %w", err)
+		}
+	}
+
+	router := relay.NewRouter(st, authSvc, disp, opts.PublicURL)
+	router.SetTailscaleServe(opts.TailscaleServe)
 
 	hubSelfUpdater := updater.New(updater.Options{
 		Role:          updater.RoleHub,
-		Repo:          *updateRepo,
-		ServiceLabel:  *hubServiceLabel,
-		ServiceName:   *hubServiceName,
-		SystemdSystem: *hubSystemdSystem,
-		HealthURL:     deriveLocalHealthURL(*addr, *tlsCert != ""),
+		Repo:          opts.UpdateRepo,
+		ServiceLabel:  opts.HubServiceLabel,
+		ServiceName:   opts.HubServiceName,
+		SystemdSystem: opts.HubSystemdSystem,
+		HealthURL:     deriveLocalHealthURL(opts.Addr, opts.TLSCert != ""),
 		NetworkConfig: netCfg,
 	})
 	rolloutCoord := hubupdater.NewCoordinator(hubupdater.CoordinatorOptions{
-		Repo:       *updateRepo,
+		Repo:       opts.UpdateRepo,
 		Store:      st,
 		Router:     router,
 		HubUpdater: hubSelfUpdater,
 	})
 	router.SetOnMachineConnected(rolloutCoord.OnMachineConnected)
 	manifestSvc := hubupdater.NewManifestService(hubupdater.ManifestOptions{
-		Repo:          *updateRepo,
+		Repo:          opts.UpdateRepo,
 		Store:         st,
 		Router:        router,
 		HubUpdater:    hubSelfUpdater,
@@ -160,6 +284,9 @@ func runServe(args []string) {
 
 	mux := http.NewServeMux()
 	authSvc.RegisterRoutes(mux)
+	if desktopHandler != nil {
+		desktopHandler.RegisterRoutes(mux)
+	}
 	router.RegisterRoutes(mux)
 	updateHandler.RegisterRoutes(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -167,17 +294,43 @@ func runServe(args []string) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	mux.Handle("/", webui.HandlerWithOptions(webui.Options{PublicURL: *publicURL}))
+	mux.Handle("/", webui.HandlerWithOptions(webui.Options{PublicURL: opts.PublicURL}))
 
+	secCfg := opts.SecurityConfig
 	secCfg.Audit = st
 	secCfg.ClientIPFunc = authSvc.ClientIP
 	securedHandler, err := security.Wrap(secCfg, compress.Wrap(mux))
 	if err != nil {
-		log.Fatalf("init hub security middleware: %v", err)
+		return nil, nil, fmt.Errorf("init hub security middleware: %w", err)
+	}
+	return securedHandler, desktopIdentity, nil
+}
+
+func runServe(args []string) {
+	opts, err := parseServeOptions(args)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	if opts.AllowFunnel {
+		log.Printf("WARNING: --allow-funnel is enabled; Tailscale Funnel requests from the public internet will NOT be blocked by Hub")
+	}
+
+	st, err := store.Open(opts.DBPath)
+	if err != nil {
+		log.Fatalf("open db: %v", err)
+	}
+	defer st.Close()
+
+	securedHandler, desktopIdentity, err := buildServeHandler(opts, st, os.Getenv)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	if desktopIdentity != nil {
+		log.Printf("Hydra Hub desktop-local mode active (controller_id=%s)", desktopIdentity.ControllerID)
 	}
 
 	srv := &http.Server{
-		Addr:              *addr,
+		Addr:              opts.Addr,
 		Handler:           securedHandler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -202,10 +355,10 @@ func runServe(args []string) {
 		}
 	}()
 
-	log.Printf("Hydra Hub listening on %s", *addr)
+	log.Printf("Hydra Hub listening on %s", opts.Addr)
 	var serveErr error
-	if *tlsCert != "" && *tlsKey != "" {
-		serveErr = srv.ListenAndServeTLS(*tlsCert, *tlsKey)
+	if opts.TLSCert != "" && opts.TLSKey != "" {
+		serveErr = srv.ListenAndServeTLS(opts.TLSCert, opts.TLSKey)
 	} else {
 		serveErr = srv.ListenAndServe()
 	}

@@ -10,7 +10,7 @@ import {
   type PermissionMode,
   type SessionSummary,
   type SlashCommand,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import { groupProjectsForMachine, splitProjectsByActivity } from "../views/sorting.js";
 import { DirectoryPicker } from "./DirectoryPicker.js";
@@ -67,7 +67,7 @@ const SUPPORTED_CLIS = BUILTIN_CLI_ORDER;
 
 interface Props {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machines: MachineInfo[];
   sessions: SessionSummary[];
   defaultMachineId?: string;

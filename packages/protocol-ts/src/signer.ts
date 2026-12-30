@@ -112,7 +112,49 @@ async function verifyNativeKeyMatchesPublicKey(
   return subtle.verify({ name: "Ed25519" }, pubKey, sig, challenge);
 }
 
-export class VaultKeyManager {
+export interface WriteSigner {
+  isUnlocked(): boolean;
+  signWriteEnvelope<P>(
+    machineId: string,
+    action: string,
+    payload: P
+  ): Promise<SignedWriteEnvelope<P>>;
+  lock(clearPersisted?: boolean): Promise<void>;
+}
+
+export interface DesktopSignClient {
+  desktopSignWrite<P>(
+    machineId: string,
+    action: string,
+    payload: P
+  ): Promise<SignedWriteEnvelope<P>>;
+}
+
+export class DesktopWriteSigner implements WriteSigner {
+  private readonly client: DesktopSignClient;
+
+  constructor(client: DesktopSignClient) {
+    this.client = client;
+  }
+
+  isUnlocked(): boolean {
+    return true;
+  }
+
+  async signWriteEnvelope<P>(
+    machineId: string,
+    action: string,
+    payload: P
+  ): Promise<SignedWriteEnvelope<P>> {
+    return this.client.desktopSignWrite(machineId, action, payload);
+  }
+
+  async lock(): Promise<void> {
+    // Desktop local mode signs via the loopback gateway; lock is a no-op.
+  }
+}
+
+export class VaultKeyManager implements WriteSigner {
   private signingKey: ActiveSigningKey | null = null;
   private stateEpoch = 0;
   private idbQueue: Promise<void> = Promise.resolve();

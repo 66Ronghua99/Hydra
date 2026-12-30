@@ -6,7 +6,7 @@ import type {
   CoworkerSummary,
   HydraClient,
   MachineInfo,
-  VaultKeyManager,
+  WriteSigner,
 } from "@hydra/protocol";
 import { isScopeSelectionValid, type CoworkerScopeMode } from "./CoworkerScopeSelector.js";
 import {
@@ -51,7 +51,7 @@ export {
 export interface CoworkerTransferModalProps {
   mode: CoworkerTransferModalMode;
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   targetMachine: MachineInfo;
   initialTargetCoworkers?: ReadonlyArray<CoworkerSummary>;
   initialTargetKnownScopes?: ReadonlyArray<CoworkerScopeSummary>;

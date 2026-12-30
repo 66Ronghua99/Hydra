@@ -4,7 +4,7 @@ import {
   type CreateCoworkerResponse,
   type HydraClient,
   type UpdateCoworkerResponse,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import {
   buildTransferCreatePayload,
@@ -42,7 +42,7 @@ export interface TransferExecutionSummary {
 
 export async function executeCoworkerTransfer(opts: {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   targetMachineId: string;
   targetScopeRoot?: string;
   autoTrust?: boolean;

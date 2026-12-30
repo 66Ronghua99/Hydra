@@ -34,6 +34,9 @@ export function registerHydraServiceWorker(): void {
   if (typeof window === "undefined" || typeof navigator === "undefined") {
     return;
   }
+  if ("__TAURI_INTERNALS__" in window) {
+    return;
+  }
   if (!window.isSecureContext || !("serviceWorker" in navigator)) {
     return;
   }

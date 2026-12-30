@@ -15,7 +15,7 @@ import {
   type ListClaudeProfilesResponse,
   type MachineAPIKeyItem,
   type MachineInfo,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import { isUnsupportedAccountsError } from "./AccountQuotaBadges.js";
 import {
@@ -46,7 +46,7 @@ export type { AccountsSubTab } from "./AccountsHeaderBars.js";
 
 export interface AccountsSettingsSectionProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machine: MachineInfo | null;
   onRequestUnlock: () => void;
   initialData?: ListCLIAccountsResponse | null;

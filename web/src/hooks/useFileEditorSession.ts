@@ -5,7 +5,7 @@ import {
   type FileWriteRequest,
   type HydraClient,
   type MachineInfo,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import type { VideoFileMetadata } from "../components/VideoFilePreview.js";
 import {
@@ -42,7 +42,7 @@ interface FileConflictState {
 
 interface UseFileEditorSessionOptions {
   client: HydraClient;
-  vault?: VaultKeyManager;
+  vault?: WriteSigner;
   machine?: MachineInfo | null;
   machineId: string;
   projectPath: string;

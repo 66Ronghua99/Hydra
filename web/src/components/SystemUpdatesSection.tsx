@@ -9,7 +9,7 @@ import type {
   SessionSummary,
   SystemUpdatesResponse,
   UpdateNodeStatus,
-  VaultKeyManager,
+  WriteSigner,
 } from "@hydra/protocol";
 import {
   buildSignedFleetUpdateRequest,
@@ -45,7 +45,7 @@ export type { UpdateTab };
 
 export interface SystemUpdatesSectionProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machines: MachineInfo[];
   activeMachine?: MachineInfo | null;
   sessions: SessionSummary[];

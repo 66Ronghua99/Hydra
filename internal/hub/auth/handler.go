@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
@@ -19,10 +20,16 @@ import (
 )
 
 const (
-	AccessCookieName  = "actrl_access"
-	RefreshCookieName = "actrl_refresh"
-	AccessTTL         = 15 * time.Minute
-	RefreshTTL        = 30 * 24 * time.Hour
+	AccessCookieName         = "actrl_access"
+	RefreshCookieName        = "actrl_refresh"
+	DesktopSessionCookieName = "hydra_desktop_session"
+	AccessTTL                = 15 * time.Minute
+	RefreshTTL               = 30 * 24 * time.Hour
+	DesktopSessionTTL        = 30 * 24 * time.Hour
+
+	AuthModeRemoteWeb    = "remote_web"
+	AuthModeDesktopLocal = "desktop_local"
+	DesktopDeviceID      = "desktop_local"
 
 	globalRateLimitKey  = "__global__"
 	maxConcurrentLogins = 2
@@ -30,6 +37,15 @@ const (
 	maxDeviceLabelLen   = 128
 	maxUserAgentLen     = 512
 )
+
+// DesktopLocalConfig configures isolated loopback session authentication for
+// `hub serve --desktop-local`. When nil, Hub runs strictly in Remote Web mode.
+type DesktopLocalConfig struct {
+	ControllerID     string
+	ControllerName   string
+	ControllerPubKey string
+	SessionSecret    []byte
+}
 
 type deviceIDContextKey struct{}
 
@@ -53,6 +69,7 @@ type Service struct {
 	refreshMu       sync.Mutex
 	hookMu          sync.RWMutex
 	onDeviceRevoked func(deviceID string)
+	desktopLocal    *DesktopLocalConfig
 	now             func() time.Time
 }
 
@@ -73,6 +90,71 @@ func (s *Service) SetOnDeviceRevoked(fn func(deviceID string)) {
 	s.hookMu.Lock()
 	s.onDeviceRevoked = fn
 	s.hookMu.Unlock()
+}
+
+// EnableDesktopLocal switches this auth.Service instance into isolated
+// desktop-local loopback mode using a process-scoped session secret rather than
+// Remote Web Password+TOTP owner credentials.
+func (s *Service) EnableDesktopLocal(cfg DesktopLocalConfig) error {
+	if len(cfg.SessionSecret) < 32 {
+		return fmt.Errorf("desktop session secret must be at least 32 bytes")
+	}
+	ctrlID := strings.TrimSpace(cfg.ControllerID)
+	ctrlPub := strings.TrimSpace(cfg.ControllerPubKey)
+	if ctrlID == "" || ctrlPub == "" {
+		return fmt.Errorf("desktop controller_id and controller_pubkey are required")
+	}
+	secretCopy := make([]byte, len(cfg.SessionSecret))
+	copy(secretCopy, cfg.SessionSecret)
+	copied := &DesktopLocalConfig{
+		ControllerID:     ctrlID,
+		ControllerName:   strings.TrimSpace(cfg.ControllerName),
+		ControllerPubKey: ctrlPub,
+		SessionSecret:    secretCopy,
+	}
+	s.hookMu.Lock()
+	s.desktopLocal = copied
+	s.hookMu.Unlock()
+	return nil
+}
+
+func (s *Service) getDesktopLocal() *DesktopLocalConfig {
+	s.hookMu.RLock()
+	cfg := s.desktopLocal
+	s.hookMu.RUnlock()
+	return cfg
+}
+
+// IssueDesktopSessionCookie mints a desktop loopback session cookie
+// (HttpOnly; SameSite=Lax; Path=/) strictly when desktop-local mode is active.
+func (s *Service) IssueDesktopSessionCookie(w http.ResponseWriter) error {
+	cfg := s.getDesktopLocal()
+	if cfg == nil {
+		return fmt.Errorf("desktop local mode is not enabled")
+	}
+	now := s.now()
+	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub":  AuthModeDesktopLocal,
+		"mode": AuthModeDesktopLocal,
+		"dev":  DesktopDeviceID,
+		"ctrl": cfg.ControllerID,
+		"iat":  now.Unix(),
+		"exp":  now.Add(DesktopSessionTTL).Unix(),
+	})
+	signed, err := tok.SignedString(cfg.SessionSecret)
+	if err != nil {
+		return err
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     DesktopSessionCookieName,
+		Value:    signed,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   false,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(DesktopSessionTTL.Seconds()),
+	})
+	return nil
 }
 
 // SetTrustTailscaleProxy enables loopback-only rightmost X-Forwarded-For resolution
@@ -128,6 +210,10 @@ type loginRequest struct {
 }
 
 func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if s.getDesktopLocal() != nil {
+		writeError(w, http.StatusForbidden, "password login is disabled in desktop local mode")
+		return
+	}
 	select {
 	case s.loginSem <- struct{}{}:
 		defer func() { <-s.loginSem }()
@@ -232,6 +318,19 @@ func (s *Service) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleRefresh(w http.ResponseWriter, r *http.Request) {
+	if s.getDesktopLocal() != nil {
+		devID, ok := s.ValidateRequest(r)
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		if err := s.IssueDesktopSessionCookie(w); err != nil {
+			writeError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "device_id": devID})
+		return
+	}
 	now := s.now()
 	ip := s.ClientIP(r)
 	if !s.refreshLimiter.Allow(ip, now) {
@@ -312,6 +411,10 @@ func (s *Service) handleRefresh(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if s.getDesktopLocal() != nil {
+		writeError(w, http.StatusForbidden, "logout is disabled in desktop local mode")
+		return
+	}
 	var revokedID string
 	if c, err := r.Cookie(RefreshCookieName); err == nil && c.Value != "" {
 		if dev, err := s.store.GetDeviceByRefreshHash(crypto.HashToken(c.Value)); err == nil && dev != nil && !dev.Revoked {
@@ -336,6 +439,17 @@ func (s *Service) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
+	if cfg := s.getDesktopLocal(); cfg != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"auth_mode":         AuthModeDesktopLocal,
+			"vault_salt":        "",
+			"owner_pubkey":      cfg.ControllerPubKey,
+			"controller_id":     cfg.ControllerID,
+			"controller_pubkey": cfg.ControllerPubKey,
+			"controller_name":   cfg.ControllerName,
+		})
+		return
+	}
 	owner, err := s.store.GetOwner()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal error")
@@ -346,12 +460,17 @@ func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"auth_mode":    AuthModeRemoteWeb,
 		"vault_salt":   base64.StdEncoding.EncodeToString(owner.VaultSalt),
 		"owner_pubkey": owner.OwnerPubKey,
 	})
 }
 
 func (s *Service) handleListDevices(w http.ResponseWriter, r *http.Request) {
+	if s.getDesktopLocal() != nil {
+		writeError(w, http.StatusForbidden, "device management is disabled in desktop local mode")
+		return
+	}
 	devs, err := s.store.ListDevices()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list devices")
@@ -361,6 +480,10 @@ func (s *Service) handleListDevices(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
+	if s.getDesktopLocal() != nil {
+		writeError(w, http.StatusForbidden, "device management is disabled in desktop local mode")
+		return
+	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		writeError(w, http.StatusBadRequest, "missing device id")
@@ -380,6 +503,10 @@ func (s *Service) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleRevokeAllDevices(w http.ResponseWriter, r *http.Request) {
+	if s.getDesktopLocal() != nil {
+		writeError(w, http.StatusForbidden, "device management is disabled in desktop local mode")
+		return
+	}
 	if err := s.store.RevokeAllDevices(); err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to revoke devices")
 		return
@@ -391,43 +518,16 @@ func (s *Service) handleRevokeAllDevices(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Service) ValidateRequest(r *http.Request) (string, bool) {
+	if cfg := s.getDesktopLocal(); cfg != nil {
+		return s.validateDesktopRequest(r, cfg)
+	}
 	owner, err := s.store.GetOwner()
 	if err != nil || owner == nil || len(owner.JWTSecret) == 0 {
 		return "", false
 	}
 
-	var tokenStr string
-	if c, err := r.Cookie(AccessCookieName); err == nil && c.Value != "" {
-		tokenStr = c.Value
-	} else if authz := r.Header.Get("Authorization"); strings.HasPrefix(authz, "Bearer ") {
-		tokenStr = strings.TrimSpace(strings.TrimPrefix(authz, "Bearer "))
-	}
-	if tokenStr == "" {
-		return "", false
-	}
-
-	tok, err := jwt.Parse(
-		tokenStr,
-		func(t *jwt.Token) (any, error) {
-			if t.Method.Alg() != jwt.SigningMethodHS256.Alg() {
-				return nil, jwt.ErrSignatureInvalid
-			}
-			return owner.JWTSecret, nil
-		},
-		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
-		jwt.WithExpirationRequired(),
-		jwt.WithSubject("owner"),
-		jwt.WithTimeFunc(s.now),
-	)
-	if err != nil || !tok.Valid {
-		return "", false
-	}
-	claims, ok := tok.Claims.(jwt.MapClaims)
+	claims, ok := s.parseSignedHS256Claims(r, AccessCookieName, owner.JWTSecret, "owner")
 	if !ok {
-		return "", false
-	}
-	sub, err := claims.GetSubject()
-	if err != nil || sub != "owner" {
 		return "", false
 	}
 	devID, _ := claims["dev"].(string)
@@ -439,6 +539,64 @@ func (s *Service) ValidateRequest(r *http.Request) (string, bool) {
 		return "", false
 	}
 	return devID, true
+}
+
+func (s *Service) validateDesktopRequest(r *http.Request, cfg *DesktopLocalConfig) (string, bool) {
+	if cfg == nil || len(cfg.SessionSecret) < 32 {
+		return "", false
+	}
+	claims, ok := s.parseSignedHS256Claims(r, DesktopSessionCookieName, cfg.SessionSecret, AuthModeDesktopLocal)
+	if !ok {
+		return "", false
+	}
+	mode, _ := claims["mode"].(string)
+	devID, _ := claims["dev"].(string)
+	ctrlID, _ := claims["ctrl"].(string)
+	if mode != AuthModeDesktopLocal || devID != DesktopDeviceID || ctrlID != cfg.ControllerID {
+		return "", false
+	}
+	return devID, true
+}
+
+func (s *Service) parseSignedHS256Claims(r *http.Request, cookieName string, secret []byte, expectedSub string) (jwt.MapClaims, bool) {
+	if r == nil || len(secret) == 0 {
+		return nil, false
+	}
+	var tokenStr string
+	if c, err := r.Cookie(cookieName); err == nil && c.Value != "" {
+		tokenStr = c.Value
+	} else if authz := r.Header.Get("Authorization"); strings.HasPrefix(authz, "Bearer ") {
+		tokenStr = strings.TrimSpace(strings.TrimPrefix(authz, "Bearer "))
+	}
+	if tokenStr == "" {
+		return nil, false
+	}
+
+	tok, err := jwt.Parse(
+		tokenStr,
+		func(t *jwt.Token) (any, error) {
+			if t.Method.Alg() != jwt.SigningMethodHS256.Alg() {
+				return nil, jwt.ErrSignatureInvalid
+			}
+			return secret, nil
+		},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithExpirationRequired(),
+		jwt.WithSubject(expectedSub),
+		jwt.WithTimeFunc(s.now),
+	)
+	if err != nil || !tok.Valid {
+		return nil, false
+	}
+	claims, ok := tok.Claims.(jwt.MapClaims)
+	if !ok {
+		return nil, false
+	}
+	sub, err := claims.GetSubject()
+	if err != nil || sub != expectedSub {
+		return nil, false
+	}
+	return claims, true
 }
 
 func (s *Service) RequireAuth(next http.Handler) http.Handler {

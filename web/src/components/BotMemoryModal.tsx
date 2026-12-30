@@ -5,13 +5,13 @@ import {
   ActionSaveBotMemory,
   type BotMemoryResponse,
   type HydraClient,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import { useTranslation } from "../i18n/index.js";
 
 interface Props {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   scopeRoot: string;
   botId: string;

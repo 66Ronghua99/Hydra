@@ -6,7 +6,7 @@ import {
   type HydraClient,
   type MachineInfo,
   type ParsedFileLink,
-  type VaultKeyManager,
+  type WriteSigner,
   type WorkroomMember,
   type WorkroomMessage,
   type WorkroomSchedule,
@@ -88,7 +88,7 @@ export async function refreshCoworkersView(opts: {
 
 export interface CoworkersViewProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machines: MachineInfo[];
   selectedMachineId: string | null;
   onRequestUnlock: () => void;

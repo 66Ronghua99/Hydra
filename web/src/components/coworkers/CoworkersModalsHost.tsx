@@ -12,7 +12,7 @@ import type {
   MachineInfo,
   ParsedFileLink,
   UpdateWorkroomScheduleRequest,
-  VaultKeyManager,
+  WriteSigner,
   WorkroomSchedule,
   WorkroomSummary,
 } from "@hydra/protocol";
@@ -49,7 +49,7 @@ import { upsertDraftJobInList } from "../../hooks/coworkersDataHelpers.js";
 
 export interface CoworkersModalsHostProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   activeMachine: MachineInfo | null;
   activeMachineId: string;
   writesDisabled: boolean;

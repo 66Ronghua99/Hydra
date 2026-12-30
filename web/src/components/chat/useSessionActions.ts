@@ -12,7 +12,7 @@ import {
   type SendPromptResponse,
   type SessionConfigState,
   type SessionSummary,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import type { TranslateFn } from "../../i18n/index.js";
 import type { ConfigUpdatePatch } from "../ComposerControlStrip.js";
@@ -43,7 +43,7 @@ import { useSessionControlActions } from "./useSessionControlActions.js";
 
 export interface UseSessionActionsParams {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   session: SessionSummary;
   sessionKey: string;
   machine: MachineInfo | null;

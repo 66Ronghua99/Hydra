@@ -15,7 +15,7 @@ import {
   type InstallMachineCLIResponse,
   type MachineInfo,
   type UpdateMachineConfigPayload,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import {
   captureCacheEpoch,
@@ -51,7 +51,7 @@ import { useTranslation } from "../i18n/index.js";
 
 export interface UseMachineCLIInstallOptions {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machine: MachineInfo | null;
   machineConfig?: GetMachineConfigResponse | null;
   savingConfig?: boolean;

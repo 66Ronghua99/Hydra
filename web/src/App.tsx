@@ -59,8 +59,10 @@ export function App() {
 function AppContent({ isDesktop }: { isDesktop: boolean }) {
   const { t } = useTranslation();
   const client = useAuthVaultStore((s) => s.client);
+  const remoteVault = useAuthVaultStore((s) => s.remoteVault);
   const vault = useAuthVaultStore((s) => s.vault);
   const authMeta = useAuthVaultStore((s) => s.authMeta);
+  const isDesktopLocal = authMeta?.auth_mode === "desktop_local";
   const checkedAuth = useAuthVaultStore((s) => s.checkedAuth);
   const showUnlock = useAuthVaultStore((s) => s.showUnlock);
   const toggleUnlock = useAuthVaultStore((s) => s.toggleUnlock);
@@ -164,7 +166,7 @@ function AppContent({ isDesktop }: { isDesktop: boolean }) {
 
   useMobileBackLayer({
     id: "app:vault-unlock-modal",
-    active: !isDesktop && showUnlock,
+    active: !isDesktop && showUnlock && !isDesktopLocal,
     priority: MOBILE_BACK_PRIORITY.sheet,
     onBack: closeUnlockModal,
   });
@@ -329,9 +331,9 @@ function AppContent({ isDesktop }: { isDesktop: boolean }) {
         </React.Suspense>
       )}
 
-      {showUnlock && (
+      {showUnlock && !isDesktopLocal && (
         <VaultUnlockModal
-          vault={vault}
+          vault={remoteVault}
           vaultSalt={authMeta.vault_salt}
           ownerPubKey={authMeta.owner_pubkey}
           onUnlocked={() => {

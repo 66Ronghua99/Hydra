@@ -18,7 +18,7 @@ import {
   type MemoryRevision,
   type RollbackMemoryRevisionResponse,
   type UpdateWorkroomMemoryResponse,
-  type VaultKeyManager,
+  type WriteSigner,
   type WorkroomSummary,
 } from "@hydra/protocol";
 import { dispatchSignedCoworkerAction, formatRelativeTime } from "./coworkerUtils.js";
@@ -29,7 +29,7 @@ import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 export interface WorkroomMemoryCardProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   workroom: WorkroomSummary;
   writesDisabled?: boolean;

@@ -19,7 +19,7 @@ import {
   type CLILoginUpdatedEvent,
   type HydraClient,
   type StartCLILoginRequest,
-  type VaultKeyManager,
+  type WriteSigner,
   type WireFrame,
 } from "@hydra/protocol";
 import { useTranslation } from "../../i18n/index.js";
@@ -73,7 +73,7 @@ export function extractLoginUpdatedFlow(
 
 export interface HeadlessLoginModalProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   cli: CLIAccountCLI;
   accountId?: string;

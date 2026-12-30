@@ -14,7 +14,7 @@ import {
   type HydraClient,
   type UpdateWorkroomOrgRequest,
   type UpdateWorkroomOrgResponse,
-  type VaultKeyManager,
+  type WriteSigner,
   type WorkroomMemberOrgPatch,
   type WorkroomSummary,
 } from "@hydra/protocol";
@@ -64,7 +64,7 @@ function buildInitialMemberDrafts(workroom: WorkroomSummary): MemberOrgDraftRow[
 
 export interface WorkroomOrgModalProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   workroom: WorkroomSummary;
   writesDisabled?: boolean;

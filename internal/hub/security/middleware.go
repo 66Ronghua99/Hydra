@@ -30,6 +30,7 @@ type Config struct {
 	Addr                  string
 	PublicURL             string
 	SecureCookies         bool
+	DesktopLocal          bool
 	TailscaleServe        bool
 	AllowFunnel           bool
 	AllowedTailscaleUsers []string
@@ -165,6 +166,11 @@ func compileConfig(cfg Config) (*compiledConfig, error) {
 	}
 
 	pubIsLoopback := isLoopbackHostString(pubHostname)
+	if cfg.DesktopLocal {
+		if err := validateDesktopLocalConfig(cfg, pubU, scheme, pubHostname, pubPort); err != nil {
+			return nil, err
+		}
+	}
 	isLocalHTTPOrInsecure := !cfg.TailscaleServe && (!cfg.SecureCookies || scheme == "http")
 
 	var listenHost, listenPort string
@@ -746,21 +752,6 @@ func IsLoopbackRemoteAddr(remoteAddr string) bool {
 	return addr.Unmap().IsLoopback()
 }
 
-func isLoopbackHostString(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if h == "" {
-		return false
-	}
-	if h == "localhost" {
-		return true
-	}
-	addr, err := netip.ParseAddr(h)
-	if err != nil {
-		return false
-	}
-	return addr.Unmap().IsLoopback()
-}
-
 func rawRemoteIP(r *http.Request) string {
 	if r == nil {
 		return ""
@@ -778,18 +769,6 @@ func rawRemoteAddrHost(remoteAddr string) string {
 		return strings.Trim(trimmed, "[]")
 	}
 	return strings.Trim(strings.TrimSpace(host), "[]")
-}
-
-func parseValidPort(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", false
-	}
-	n, err := strconv.Atoi(trimmed)
-	if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != trimmed {
-		return "", false
-	}
-	return trimmed, true
 }
 
 func defaultPortForScheme(scheme string) string {

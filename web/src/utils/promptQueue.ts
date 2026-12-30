@@ -9,7 +9,7 @@ import type {
   SessionLiveState,
   SessionQueueUpdatedEvent,
   SessionSummary,
-  VaultKeyManager,
+  WriteSigner,
   WireFrame,
 } from "@hydra/protocol";
 import { translate, type Locale, type MessageKey } from "../i18n/index.js";
@@ -371,7 +371,7 @@ export function matchesQueueEventSession(
 
 export async function executeSignedQueuedPromptAction(params: {
   client: Pick<HydraClient, "rpc">;
-  vault: Pick<VaultKeyManager, "signWriteEnvelope">;
+  vault: Pick<WriteSigner, "signWriteEnvelope">;
   machineId: string;
   agent: string;
   sessionId: string;

@@ -1,0 +1,204 @@
+package desktop
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/66Ronghua99/Hydra/internal/fssec"
+)
+
+const (
+	// DefaultBootstrapTTL is the maximum lifetime of a one-time launch bootstrap token.
+	DefaultBootstrapTTL = 5 * time.Minute
+
+	bootstrapTokenRawBytes  = 32
+	maxBootstrapBodyBytes   = 4096
+	maxBootstrapTokenLength = 256
+)
+
+var (
+	ErrInvalidBootstrapToken  = errors.New("invalid bootstrap token")
+	ErrBootstrapTokenConsumed = errors.New("bootstrap token already consumed")
+	ErrBootstrapTokenExpired  = errors.New("bootstrap token expired")
+)
+
+// SessionAuth abstracts auth.Service operations needed by desktop-local handlers.
+type SessionAuth interface {
+	ValidateRequest(r *http.Request) (string, bool)
+	RequireAuth(next http.Handler) http.Handler
+	IssueDesktopSessionCookie(w http.ResponseWriter) error
+}
+
+// BootstrapManager manages a single-use, time-bounded, high-entropy launch
+// bootstrap token for desktop-local gateway authentication.
+type BootstrapManager struct {
+	mu        sync.Mutex
+	tokenHash [sha256.Size]byte
+	expiresAt time.Time
+	consumed  bool
+	now       func() time.Time
+}
+
+// NewBootstrapManager generates a high-entropy launch token, stores only its
+// SHA-256 digest in RAM, and writes the raw token to tokenFile with 0600 perms.
+// Raw token bytes are never logged.
+func NewBootstrapManager(tokenFile string, ttl time.Duration, nowFn func() time.Time) (*BootstrapManager, error) {
+	if ttl <= 0 {
+		ttl = DefaultBootstrapTTL
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	raw := make([]byte, bootstrapTokenRawBytes)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, fmt.Errorf("generate desktop bootstrap token: %w", err)
+	}
+	token := base64.RawURLEncoding.EncodeToString(raw)
+	clear(raw)
+
+	sum := sha256.Sum256([]byte(token))
+	if trimmedFile := strings.TrimSpace(tokenFile); trimmedFile != "" {
+		payload := []byte(token + "\n")
+		err := fssec.WriteFileAtomic(trimmedFile, payload, 0o600)
+		clear(payload)
+		if err != nil {
+			return nil, fmt.Errorf("write desktop bootstrap token file: %w", err)
+		}
+	}
+
+	return &BootstrapManager{
+		tokenHash: sum,
+		expiresAt: nowFn().Add(ttl),
+		now:       nowFn,
+	}, nil
+}
+
+// Consume validates candidate in constant time and atomically consumes the
+// one-time launch token.
+func (m *BootstrapManager) Consume(candidate string) error {
+	if m == nil {
+		return ErrInvalidBootstrapToken
+	}
+	trimmed := strings.TrimSpace(candidate)
+	if trimmed == "" || len(trimmed) > maxBootstrapTokenLength {
+		return ErrInvalidBootstrapToken
+	}
+	candHash := sha256.Sum256([]byte(trimmed))
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	match := subtle.ConstantTimeCompare(candHash[:], m.tokenHash[:]) == 1
+	if m.consumed {
+		return ErrBootstrapTokenConsumed
+	}
+	if !m.now().Before(m.expiresAt) {
+		return ErrBootstrapTokenExpired
+	}
+	if !match {
+		return ErrInvalidBootstrapToken
+	}
+	m.consumed = true
+	clear(m.tokenHash[:])
+	return nil
+}
+
+// Handler serves /api/desktop/* endpoints strictly when --desktop-local is active.
+type Handler struct {
+	identity  *Identity
+	bootstrap *BootstrapManager
+	auth      SessionAuth
+	publicURL string
+	now       func() time.Time
+}
+
+// NewHandler creates a desktop-local HTTP handler.
+func NewHandler(identity *Identity, bootstrap *BootstrapManager, auth SessionAuth, publicURL string) (*Handler, error) {
+	if identity == nil {
+		return nil, fmt.Errorf("desktop identity is required")
+	}
+	if bootstrap == nil {
+		return nil, fmt.Errorf("desktop bootstrap manager is required")
+	}
+	if auth == nil {
+		return nil, fmt.Errorf("desktop session auth is required")
+	}
+	return &Handler{
+		identity:  identity,
+		bootstrap: bootstrap,
+		auth:      auth,
+		publicURL: strings.TrimSpace(publicURL),
+		now:       time.Now,
+	}, nil
+}
+
+// RegisterRoutes registers desktop-local routes on mux. Must ONLY be invoked
+// when Hub runs with --desktop-local=true.
+func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/desktop/bootstrap", h.handleBootstrapGet)
+	mux.HandleFunc("POST /api/desktop/bootstrap", h.handleBootstrapPost)
+	mux.Handle("POST /api/desktop/sign", h.auth.RequireAuth(http.HandlerFunc(h.handleSign)))
+}
+
+func (h *Handler) handleBootstrapGet(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+
+	// Preserve existing valid desktop session across page reloads/redirects.
+	if _, ok := h.auth.ValidateRequest(r); ok {
+		http.Redirect(w, r, "/", http.StatusFound)
+		return
+	}
+
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+	if err := h.bootstrap.Consume(token); err != nil {
+		writeDesktopError(w, http.StatusUnauthorized, "invalid or expired desktop bootstrap token")
+		return
+	}
+	if err := h.auth.IssueDesktopSessionCookie(w); err != nil {
+		writeDesktopError(w, http.StatusInternalServerError, "failed to issue desktop session")
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusFound)
+}
+
+type bootstrapPostRequest struct {
+	Token string `json:"token"`
+}
+
+func (h *Handler) handleBootstrapPost(w http.ResponseWriter, r *http.Request) {
+	var req bootstrapPostRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBootstrapBodyBytes)).Decode(&req); err != nil {
+		writeDesktopError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if err := h.bootstrap.Consume(req.Token); err != nil {
+		writeDesktopError(w, http.StatusUnauthorized, "invalid or expired desktop bootstrap token")
+		return
+	}
+	if err := h.auth.IssueDesktopSessionCookie(w); err != nil {
+		writeDesktopError(w, http.StatusInternalServerError, "failed to issue desktop session")
+		return
+	}
+	writeDesktopJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func writeDesktopError(w http.ResponseWriter, status int, msg string) {
+	writeDesktopJSON(w, status, map[string]string{"error": msg})
+}
+
+func writeDesktopJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

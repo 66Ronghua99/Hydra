@@ -7,7 +7,7 @@ import {
   type CoworkerSummary,
   type CreateWorkroomResponse,
   type HydraClient,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import {
   analyzeLinkedGroupsForCreate,
@@ -52,7 +52,7 @@ export {
 
 export interface NewWorkroomModalProps {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machineId: string;
   coworkers: ReadonlyArray<CoworkerSummary>;
   groups?: ReadonlyArray<CoworkerGroup>;

@@ -21,7 +21,7 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import type { HydraClient, MachineInfo, VaultKeyManager } from "@hydra/protocol";
+import type { HydraClient, MachineInfo, WriteSigner } from "@hydra/protocol";
 import type {
   ActiveProjectContext,
   ResolvedRightFileTreeContext,
@@ -143,7 +143,7 @@ const EMPTY_REASON_KEYS: Record<RightFileTreeEmptyReason, MessageKey> = {
 
 export interface RightFileTreeSidebarProps {
   client: HydraClient;
-  vault?: VaultKeyManager;
+  vault?: WriteSigner;
   machines?: MachineInfo[];
   resolvedContext: ResolvedRightFileTreeContext;
   availableProjects: ActiveProjectContext[];

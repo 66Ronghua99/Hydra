@@ -4,7 +4,7 @@ import type {
   MachineInfo,
   SessionSummary,
   TaskHubDraftMode,
-  VaultKeyManager,
+  WriteSigner,
 } from "@hydra/protocol";
 import { BotMemoryModal } from "../components/BotMemoryModal.js";
 import { NewTaskModal } from "../components/NewTaskModal.js";
@@ -71,7 +71,7 @@ export {
 
 interface Props {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   machines: MachineInfo[];
   selectedMachineId: string | null;
   onOpenBotSession: (opts: {

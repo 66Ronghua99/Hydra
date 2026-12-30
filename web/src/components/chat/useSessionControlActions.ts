@@ -10,7 +10,7 @@ import {
   type RenameSessionResponse,
   type SessionConfigState,
   type SessionSummary,
-  type VaultKeyManager,
+  type WriteSigner,
 } from "@hydra/protocol";
 import type { TranslateFn } from "../../i18n/index.js";
 import type { ConfigUpdatePatch } from "../ComposerControlStrip.js";
@@ -22,7 +22,7 @@ import {
 
 export interface UseSessionControlActionsParams {
   client: HydraClient;
-  vault: VaultKeyManager;
+  vault: WriteSigner;
   session: SessionSummary;
   sessionKey: string;
   machineOffline: boolean;

@@ -1,12 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/crypto"
 	"github.com/66Ronghua99/Hydra/internal/hub/auth"
 	"github.com/66Ronghua99/Hydra/internal/hub/compress"
 	"github.com/66Ronghua99/Hydra/internal/hub/notify"
@@ -15,6 +20,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/hub/store"
 	hubupdater "github.com/66Ronghua99/Hydra/internal/hub/updater"
 	"github.com/66Ronghua99/Hydra/internal/hub/webui"
+	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/66Ronghua99/Hydra/internal/updater"
 )
 
@@ -195,5 +201,263 @@ func TestHubTailscaleServeSecurityStackIntegration(t *testing.T) {
 	secured.ServeHTTP(enrollRec, enrollReq)
 	if enrollRec.Code != http.StatusBadRequest || enrollRec.Header().Get("Content-Encoding") != "" {
 		t.Fatalf("machine enroll expected uncompressed 400 from router (not 403 from outer wall), got %d CE=%q (%s)", enrollRec.Code, enrollRec.Header().Get("Content-Encoding"), enrollRec.Body.String())
+	}
+}
+
+func TestParseServeOptionsDesktopLocalFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name    string
+		args    []string
+		wantSub string
+	}{
+		{
+			name:    "rejects 0.0.0.0 listen addr",
+			args:    []string{"--desktop-local", "--addr", "0.0.0.0:18443", "--desktop-data-dir", dir},
+			wantSub: "loopback",
+		},
+		{
+			name:    "rejects :8080 wildcard listen addr",
+			args:    []string{"--desktop-local", "--addr", ":8080", "--desktop-data-dir", dir},
+			wantSub: "loopback",
+		},
+		{
+			name:    "rejects LAN IP listen addr",
+			args:    []string{"--desktop-local", "--addr", "192.168.1.20:18443", "--desktop-data-dir", dir},
+			wantSub: "loopback",
+		},
+		{
+			name:    "rejects --tailscale-serve",
+			args:    []string{"--desktop-local", "--addr", "127.0.0.1:18443", "--tailscale-serve", "--desktop-data-dir", dir},
+			wantSub: "--tailscale-serve",
+		},
+		{
+			name:    "rejects --allow-funnel",
+			args:    []string{"--desktop-local", "--addr", "127.0.0.1:18443", "--allow-funnel", "--desktop-data-dir", dir},
+			wantSub: "--allow-funnel",
+		},
+		{
+			name:    "rejects --desktop-data-dir without --desktop-local",
+			args:    []string{"--desktop-data-dir", dir},
+			wantSub: "require --desktop-local",
+		},
+		{
+			name:    "rejects --desktop-token-file without --desktop-local",
+			args:    []string{"--desktop-token-file", filepath.Join(dir, "launch.token")},
+			wantSub: "require --desktop-local",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseServeOptions(tc.args)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got %q", tc.wantSub, err.Error())
+			}
+		})
+	}
+}
+
+func TestRemoteWebIsolatesDesktopRoutesAndPreservesPasswordTOTP(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "hub.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	pwHash, err := crypto.HashPassword("StrongRemotePass123!")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	totpSecret, err := crypto.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatalf("GenerateTOTPSecret: %v", err)
+	}
+	vaultSalt := []byte("0123456789abcdef0123456789abcdef")
+	ownerPub, _, err := crypto.DeriveOwnerKeyFromPassphrase("VaultPassphrase123!", vaultSalt)
+	if err != nil {
+		t.Fatalf("DeriveOwnerKeyFromPassphrase: %v", err)
+	}
+	if err := st.InitOwner(store.OwnerAuth{
+		PasswordHash: pwHash,
+		TOTPSecret:   totpSecret,
+		VaultSalt:    vaultSalt,
+		OwnerPubKey:  crypto.EncodePublicKey(ownerPub),
+		JWTSecret:    []byte("0123456789abcdef0123456789abcdef"),
+	}); err != nil {
+		t.Fatalf("InitOwner: %v", err)
+	}
+
+	opts, err := parseServeOptions([]string{
+		"--db", dbPath,
+		"--addr", "127.0.0.1:18444",
+		"--public-url", "http://127.0.0.1:18444",
+		"--secure-cookies=false",
+	})
+	if err != nil {
+		t.Fatalf("parseServeOptions: %v", err)
+	}
+	handler, desktopID, err := buildServeHandler(opts, st, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("buildServeHandler: %v", err)
+	}
+	if desktopID != nil {
+		t.Fatalf("expected nil desktop identity in Remote Web mode")
+	}
+
+	// 1. All /api/desktop/* endpoints MUST return 404 in standard Remote Web mode.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/desktop/bootstrap?token=abc", ""},
+		{http.MethodPost, "/api/desktop/bootstrap", `{"token":"abc"}`},
+		{http.MethodPost, "/api/desktop/sign", `{"machine_id":"m1","action":"send_prompt","payload":{}}`},
+	} {
+		req := httptest.NewRequest(tc.method, "http://127.0.0.1:18444"+tc.path, strings.NewReader(tc.body))
+		req.RemoteAddr = "127.0.0.1:50100"
+		req.Header.Set("Origin", "http://127.0.0.1:18444")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("Remote Web %s %s expected 404, got %d (%s)", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Existing Password + TOTP login works identically and reports auth_mode=remote_web.
+	totpCode, err := crypto.ComputeTOTP(totpSecret, time.Now())
+	if err != nil {
+		t.Fatalf("ComputeTOTP: %v", err)
+	}
+	loginBody, _ := json.Marshal(map[string]string{
+		"password":  "StrongRemotePass123!",
+		"totp_code": totpCode,
+	})
+	loginReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18444/api/auth/login", bytes.NewReader(loginBody))
+	loginReq.RemoteAddr = "127.0.0.1:50101"
+	loginReq.Header.Set("Origin", "http://127.0.0.1:18444")
+	loginReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	loginRec := httptest.NewRecorder()
+	handler.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("Remote Web login expected 200, got %d (%s)", loginRec.Code, loginRec.Body.String())
+	}
+
+	meReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18444/api/auth/me", nil)
+	meReq.RemoteAddr = "127.0.0.1:50102"
+	for _, c := range loginRec.Result().Cookies() {
+		meReq.AddCookie(c)
+	}
+	meRec := httptest.NewRecorder()
+	handler.ServeHTTP(meRec, meReq)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("Remote Web /api/auth/me expected 200, got %d (%s)", meRec.Code, meRec.Body.String())
+	}
+	var me map[string]string
+	if err := json.Unmarshal(meRec.Body.Bytes(), &me); err != nil {
+		t.Fatalf("decode /api/auth/me: %v", err)
+	}
+	if me["auth_mode"] != auth.AuthModeRemoteWeb || me["owner_pubkey"] != crypto.EncodePublicKey(ownerPub) {
+		t.Fatalf("unexpected Remote Web /api/auth/me: %+v", me)
+	}
+}
+
+func TestDesktopLocalFullStackColdStartWithoutHubInit(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "launch.token")
+
+	opts, err := parseServeOptions([]string{
+		"--desktop-local",
+		"--addr", "127.0.0.1:18445",
+		"--public-url", "http://127.0.0.1:18445",
+		"--desktop-data-dir", dir,
+		"--desktop-token-file", tokenFile,
+	})
+	if err != nil {
+		t.Fatalf("parseServeOptions: %v", err)
+	}
+	st, err := store.Open(opts.DBPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// Note: NO hub init! owner_auth table is completely empty.
+	handler, desktopID, err := buildServeHandler(opts, st, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("buildServeHandler: %v", err)
+	}
+	if desktopID == nil {
+		t.Fatalf("expected non-nil desktop identity")
+	}
+
+	rawToken, err := os.ReadFile(tokenFile)
+	if err != nil {
+		t.Fatalf("read tokenFile: %v", err)
+	}
+	token := strings.TrimSpace(string(rawToken))
+
+	// Non-loopback peer IP is rejected fail-closed even with valid token.
+	nonLoopReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18445/api/desktop/bootstrap?token="+token, nil)
+	nonLoopReq.RemoteAddr = "192.168.1.99:50123"
+	nonLoopRec := httptest.NewRecorder()
+	handler.ServeHTTP(nonLoopRec, nonLoopReq)
+	if nonLoopRec.Code != http.StatusForbidden {
+		t.Fatalf("non-loopback peer expected 403, got %d", nonLoopRec.Code)
+	}
+
+	// Loopback bootstrap exchanges token for desktop session cookie.
+	bootReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18445/api/desktop/bootstrap?token="+token, nil)
+	bootReq.RemoteAddr = "127.0.0.1:50124"
+	bootRec := httptest.NewRecorder()
+	handler.ServeHTTP(bootRec, bootReq)
+	if bootRec.Code != http.StatusFound || bootRec.Header().Get("Location") != "/" {
+		t.Fatalf("bootstrap expected 302 -> /, got %d loc=%q", bootRec.Code, bootRec.Header().Get("Location"))
+	}
+	cookies := bootRec.Result().Cookies()
+
+	// Dashboard APIs (/api/auth/me, /api/machines, /api/desktop/sign) all pass RequireAuth seamlessly.
+	machinesReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18445/api/machines", nil)
+	machinesReq.RemoteAddr = "127.0.0.1:50125"
+	for _, c := range cookies {
+		machinesReq.AddCookie(c)
+	}
+	machinesRec := httptest.NewRecorder()
+	handler.ServeHTTP(machinesRec, machinesReq)
+	if machinesRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/machines expected 200, got %d (%s)", machinesRec.Code, machinesRec.Body.String())
+	}
+
+	signReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18445/api/desktop/sign", strings.NewReader(`{"machine_id":"m_1","action":"set_machine_mode","payload":{"mode":"control"}}`))
+	signReq.RemoteAddr = "127.0.0.1:50126"
+	signReq.Header.Set("Origin", "http://127.0.0.1:18445")
+	signReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	for _, c := range cookies {
+		signReq.AddCookie(c)
+	}
+	signRec := httptest.NewRecorder()
+	handler.ServeHTTP(signRec, signReq)
+	if signRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/desktop/sign expected 200, got %d (%s)", signRec.Code, signRec.Body.String())
+	}
+	var signResp struct {
+		Envelope protocol.SignedWriteEnvelope `json:"envelope"`
+	}
+	if err := json.Unmarshal(signRec.Body.Bytes(), &signResp); err != nil {
+		t.Fatalf("decode sign response: %v", err)
+	}
+	canonical, err := protocol.CanonicalWriteBytes(signResp.Envelope)
+	if err != nil {
+		t.Fatalf("CanonicalWriteBytes: %v", err)
+	}
+	if !crypto.VerifyBytes(desktopID.PublicKey, canonical, signResp.Envelope.OwnerSig) {
+		t.Fatalf("desktop sign envelope signature failed Ed25519 verification")
 	}
 }
