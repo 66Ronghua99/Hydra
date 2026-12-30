@@ -292,9 +292,9 @@ func (m *Manager) launchScriptRun(
 	}
 
 	if cancelled {
-		m.revokeRun(run.ID, false)
 		m.releaseBranchWorktreeIfClean(persistCtx, task.ID, run.ID)
 		_ = m.store.FinishRun(persistCtx, run.ID, RunStatusCancelled, "script cancelled")
+		m.revokeRun(run.ID, false)
 		return
 	}
 	if timedOut {
@@ -310,12 +310,13 @@ func (m *Manager) launchScriptRun(
 		return
 	}
 
-	// If the script explicitly escalated to Needs You via `hydra task ask`, release the
-	// script run's token file, clean worktree, and concurrency slot while leaving the task in Needs You.
+	// If the script explicitly escalated to Needs You via `hydra task ask`, finish the
+	// run row BEFORE releasing the concurrency slot and token file so observers never
+	// race on a stale "running" row.
 	if curTask, tErr := m.store.GetTask(persistCtx, task.ID); tErr == nil && curTask != nil && curTask.Status == TaskStatusNeedsYou {
-		m.revokeRun(run.ID, false)
 		m.releaseBranchWorktreeIfClean(persistCtx, task.ID, run.ID)
 		_ = m.store.FinishRun(persistCtx, run.ID, RunStatusInterrupted, "script paused on task ask")
+		m.revokeRun(run.ID, false)
 		return
 	}
 

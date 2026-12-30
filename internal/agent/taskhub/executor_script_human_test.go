@@ -1421,15 +1421,31 @@ script:
 		t.Fatal(err)
 	}
 
-	waitForCondition(t, 10*time.Second, "task paused on ask and run cleaned up", func() bool {
+	waitForCondition(t, 10*time.Second, "task paused on ask, run interrupted, and token cleaned up", func() bool {
 		cur, err := st.GetTask(ctx, tk.ID)
 		if err != nil || cur.Status != TaskStatusNeedsYou {
+			return false
+		}
+		runs, err := st.ListRuns(ctx, tk.ID)
+		if err != nil || len(runs) != 1 || runs[0].Status != RunStatusInterrupted {
 			return false
 		}
 		mgr.mu.Lock()
 		active := len(mgr.runsByID)
 		mgr.mu.Unlock()
-		return active == 0
+		if active != 0 {
+			return false
+		}
+		tokBytes, err := os.ReadFile(tokenPathMarker)
+		if err != nil {
+			return false
+		}
+		tokPath := strings.TrimSpace(string(tokBytes))
+		if tokPath == "" {
+			return false
+		}
+		_, statErr := os.Stat(tokPath)
+		return os.IsNotExist(statErr)
 	})
 
 	tokPathBytes, err := os.ReadFile(tokenPathMarker)
