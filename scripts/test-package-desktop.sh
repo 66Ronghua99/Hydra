@@ -226,7 +226,7 @@ for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APP
   fi
 done
 printf '%s\n' "$*" > "${FAKE_PNPM_ARGS_LOG}"
-app_macos="${FAKE_REPO_ROOT}/desktop/src-tauri/target/release/bundle/macos/Hydra Companion.app/Contents/MacOS"
+app_macos="${FAKE_REPO_ROOT}/desktop/src-tauri/target/release/bundle/macos/Hydra.app/Contents/MacOS"
 mkdir -p "${app_macos}"
 for bin in hydra-hub hydra-agent-server hydra; do
   printf '#!/bin/sh\necho ok\n' > "${app_macos}/${bin}"
@@ -271,6 +271,19 @@ EOF
   fi
   PASS_COUNT=$((PASS_COUNT + 1))
   echo "PASS [darwin_signed_uses_app_bundle_only]"
+
+  case "$(uname -m)" in
+    arm64|aarch64) host_plat="darwin-arm64" ;;
+    x86_64|amd64)  host_plat="darwin-amd64" ;;
+    *)             host_plat="darwin-arm64" ;;
+  esac
+  if [[ ! -s "${fake_out}/hydra-${host_plat}.dmg" || ! -s "${fake_out}/hydra-${host_plat}.app.tar.gz" ]]; then
+    echo "FAIL [darwin_normalized_artifact_names]: expected hydra-${host_plat}.dmg and hydra-${host_plat}.app.tar.gz in ${fake_out}" >&2
+    ls -la "${fake_out}" >&2
+    exit 1
+  fi
+  PASS_COUNT=$((PASS_COUNT + 1))
+  echo "PASS [darwin_normalized_artifact_names]"
 fi
 
 echo "All ${PASS_COUNT} package-desktop.sh tests passed."

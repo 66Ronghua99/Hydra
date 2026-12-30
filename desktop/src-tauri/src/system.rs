@@ -1217,7 +1217,7 @@ Restart=always
     #[test]
     fn test_finder_minimal_path_defers_usr_bin_after_homebrew_and_local_bin() {
         let fake_home = PathBuf::from("/Users/testuser");
-        let app_macos_dir = PathBuf::from("/Applications/Hydra Companion.app/Contents/MacOS");
+        let app_macos_dir = PathBuf::from("/Applications/Hydra.app/Contents/MacOS");
         let dirs = collect_augmented_search_dirs_with_login_path(
             Some(OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")),
             Some(OsStr::new("/custom/login/bin:/usr/bin")),

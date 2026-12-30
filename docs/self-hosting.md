@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/66Ronghua99/Hydra/main/scripts/inst
 
 ## Local-Only Single-Machine Mode (`http://127.0.0.1:8080`)
 
-> **Recommended for everyday use:** The easiest way to run Hydra locally on macOS, Windows, or Linux is the all-in-one **Hydra Companion** desktop app—see [Getting Started](getting-started.md#1-quick-start-local-standalone-mode-recommended). Use the manual steps below only when running directly from a source checkout.
+> **Recommended for everyday use:** The easiest way to run Hydra locally on macOS, Windows, or Linux is the all-in-one **Hydra** desktop app—see [Getting Started](getting-started.md#1-quick-start-hydra-desktop-app-direct-p2p). Use the manual steps below only when running an independent **Hydra Server Hub** directly from a source checkout.
 
 Browsers treat `http://127.0.0.1` and `http://localhost` as a Secure Context for Ed25519 Web Crypto Vault signing, so you can run Hub and `agent-server` entirely on one machine without Tailscale or a VPS:
 
@@ -59,8 +59,8 @@ Open `http://127.0.0.1:8080`, sign in, and generate a one-time **Pairing Token**
 
 Requirements:
 - **Go 1.26+**
-- **Node.js 22+ / pnpm 10+** (for the Web UI and Desktop Companion frontend)
-- **Rust stable** (only if building the Tauri v2 Desktop Companion under `desktop/`)
+- **Node.js 22+ / pnpm 10+** (for the Web UI and Hydra Desktop frontend)
+- **Rust stable** (only if building the Tauri v2 Hydra Desktop app under `desktop/`)
 
 ```bash
 git clone https://github.com/66Ronghua99/Hydra.git
@@ -89,7 +89,7 @@ pnpm --dir packages/protocol-ts test
 pnpm --dir web test
 pnpm --dir web build
 
-# Hydra Companion desktop app (Tauri v2)
+# Hydra desktop app (Tauri v2)
 pnpm --dir desktop install
 pnpm --dir desktop test
 pnpm --dir desktop build
@@ -107,7 +107,7 @@ See [AGENTS.md](../AGENTS.md) for architecture invariants, safe remote hot-updat
 Both `.github/workflows/dev-build.yml` and `.github/workflows/release.yml` support optional, fail-closed Apple Developer ID signing and notarization via `scripts/macos-sign-and-notarize.sh`:
 
 - **Signed & notarized artifacts**:
-  - **Hydra Companion** (`Hydra Companion.app` with its 3 embedded Go sidecars `hydra-hub`, `hydra-agent-server`, `hydra`, signed inside-out with hardened runtime, notarized & stapled, then packaged into a signed, notarized, stapled `.dmg` and `.app.tar.gz`).
+  - **Hydra Desktop** (`Hydra.app` with its 3 embedded Go sidecars `hydra-hub`, `hydra-agent-server`, `hydra`, signed inside-out with hardened runtime, notarized & stapled, then packaged into a signed, notarized, stapled `.dmg` and `.app.tar.gz`).
   - **Core `darwin-arm64` OTA binaries** (`hydra-hub`, `hydra-agent-server`, `hydra` inside `hydra-hub-darwin-arm64.tar.gz` and `hydra-agent-darwin-arm64.tar.gz`, overlaid into `checksums.txt` and `manifest.json` with verified SHA-256 parity).
 - **Graceful skip**: When `APPLE_CERTIFICATE` is not set (such as on forks or PR CI), signing is skipped cleanly and unsigned builds continue to pass. When `APPLE_CERTIFICATE` is set, missing passwords or notarization credentials fail closed.
 

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # macOS Apple Developer ID code signing, Apple Notarization, and dual-layer
-# Stapler verification script for Hydra Companion (.app + .dmg) and Core
+# Stapler verification script for Hydra (.app + .dmg) and Core
 # darwin-arm64 binaries (hydra-hub, hydra-agent-server, hydra).
 #
 # Security & hygiene invariants:
@@ -483,7 +483,7 @@ if [[ "${MODE}" == "app-and-dmg" ]]; then
   rm -f "${DMG_OUT}"
   echo "[macos-sign] Creating read-only UDZO DMG: ${DMG_OUT}"
   hdiutil create \
-    -volname "Hydra Companion" \
+    -volname "Hydra" \
     -srcfolder "${DMG_STAGE}" \
     -ov \
     -format UDZO \

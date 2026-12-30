@@ -37,21 +37,21 @@ When Hub runs with `--tailscale-serve`:
 
 ---
 
-## Mobile PWA & Desktop Companion Boundaries
+## Mobile PWA & Hydra Desktop Boundaries
 
 - **PWA Zero-Business-Cache Service Worker**: `sw.js` caches only immutable static shell assets (`/assets/*`, `/icons/*`) and explicitly refuses query strings, encoded traversal paths, `no-cache` responses, HTML documents, `/api/*`, `/ws/*`, and `/healthz`.
 - **Offline QR Codes**: Generated 100% locally in-app (zero third-party QR APIs) and encode **only** the normalized Hub origin—never tokens or credentials.
-- **Hydra Companion Minimal Surface**:
-  - Zero embedded Workbench WebView, zero local TCP listening ports, zero `sh -c`, zero automatic `sudo`.
-  - Tauri capabilities are locked to `["core:default", "dialog:allow-open"]` (no WebView `shell`, `fs`, or `http` permissions).
-  - Never collects or persists Owner passwords, TOTP secrets, or Vault passphrases (Hub initialization stays in your terminal TTY).
-  - `~/.hydra/companion.json` is stored `0600` inside `0700` `~/.hydra`, enforces a strict schema allowlist (`deny_unknown_fields`), refuses symlinks, and never mutates `config.yaml`.
+- **Hydra Desktop Minimal Surface**:
+  - Local loopback gateway (`127.0.0.1:<port>`) protected by a one-time launch token, strict Same-Origin validation, and `HttpOnly` session cookies; zero `sh -c`, zero automatic `sudo`.
+  - Direct P2P peer connections enforce mutual Ed25519 challenge-response authentication, TLS certificate public-key pinning, and local `ControlGuard` write-signature verification.
+  - Tauri capabilities are locked to `["core:default"]` (no WebView `shell`, `fs`, or `http` permissions).
+  - `~/.hydra/companion.json` (update preferences) is stored `0600` inside `0700` `~/.hydra`, enforces a strict schema allowlist (`deny_unknown_fields`), refuses symlinks, and never mutates `config.yaml`.
 
 ---
 
 ## Supply-Chain & Update Verification
 
-- **Mandatory SHA-256 Verification**: `scripts/install.sh`, Fleet OTA, and Hydra Companion all verify downloaded release archives, installers, and `uninstall.sh` against 64-hex SHA-256 checksums before extraction or replacement.
+- **Mandatory SHA-256 Verification**: `scripts/install.sh`, Fleet OTA, and Hydra Desktop all verify downloaded release archives, installers, and `uninstall.sh` against 64-hex SHA-256 checksums before extraction or replacement.
 - **SSRF & Redirect Defenses**: Custom HTTPS mirrors reject non-HTTPS schemes, credentials, traversal segments, trailing-dot FQDN bypasses, and private/loopback/link-local/metadata IPs with DNS IP pinning; redirects block `https -> http` downgrades and non-allowlisted hosts.
 - **Archive Safety**: Two-phase extraction rejects path traversal, symlink escapes (including chained relative symlinks), unexpected files, and enforces a 256 MiB uncompressed size cap against gzip bombs.
 - **Safe Uninstall & Sandbox Guards**: `uninstall.sh` canonicalizes paths, unlinks nested symlinks before `--purge` so external repositories are never followed, and fails closed against live host service managers when run inside sandboxed environments.

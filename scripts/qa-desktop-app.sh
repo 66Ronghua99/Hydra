@@ -17,7 +17,7 @@ usage() {
 Usage: scripts/qa-desktop-app.sh [options]
 
 Options:
-  --app-path <path>   Path to existing Hydra Companion.app bundle or hydra-companion binary
+  --app-path <path>   Path to existing Hydra.app bundle or hydra-desktop binary
   --bin-dir <dir>     Path to directory containing prebuilt hub, agent-server, hydra binaries
   --debug             Build/use debug Cargo profile instead of release (when building from source)
   --keep-sandbox      Preserve /tmp/hdqa-* sandbox directory after run for inspection
@@ -75,7 +75,7 @@ snapshot_host_hydra_pids() {
     /\.test([[:space:]]|$)/ { next }
     /qa-desktop-app\.sh/ { next }
     /awk / { next }
-    /(^|[\/ ])(agent-server|hydra-agent-server|hub|hydra-hub|hydra-companion)([[:space:]]|$)/ {
+    /(^|[\/ ])(agent-server|hydra-agent-server|hub|hydra-hub|hydra-desktop|hydra-companion)([[:space:]]|$)/ {
       print $1
     }
   ' | sort -n | tr '\n' ' ' | sed 's/[[:space:]]*$//'
@@ -152,8 +152,8 @@ prepare_desktop_app_binary() {
   local src_bin=""
 
   if [[ -n "$APP_PATH" ]]; then
-    if [[ -d "$APP_PATH" && -x "$APP_PATH/Contents/MacOS/hydra-companion" ]]; then
-      src_bin="$APP_PATH/Contents/MacOS/hydra-companion"
+    if [[ -d "$APP_PATH" && -x "$APP_PATH/Contents/MacOS/hydra-desktop" ]]; then
+      src_bin="$APP_PATH/Contents/MacOS/hydra-desktop"
     elif [[ -x "$APP_PATH" ]]; then
       src_bin="$APP_PATH"
     else
@@ -171,33 +171,33 @@ prepare_desktop_app_binary() {
         cargo build --features tauri/custom-protocol --manifest-path desktop/src-tauri/Cargo.toml
       fi
     )
-    src_bin="$REPO_ROOT/desktop/src-tauri/target/$BUILD_PROFILE/hydra-companion"
+    src_bin="$REPO_ROOT/desktop/src-tauri/target/$BUILD_PROFILE/hydra-desktop"
     [[ -x "$src_bin" ]] || fail "Built desktop binary not found at $src_bin"
   fi
 
   # Stage real binary + bundled sidecars in an isolated app directory matching Tauri layout
-  # (`hydra-hub`, `hydra-agent-server`, `hydra-cli` siblings of `hydra-companion`).
+  # (`hydra-hub`, `hydra-agent-server`, `hydra` siblings of `hydra-desktop`).
   if [[ "$OS_NAME" == "Darwin" ]]; then
-    local macos_dir="$STAGE_APP_DIR/Hydra Companion.app/Contents/MacOS"
+    local macos_dir="$STAGE_APP_DIR/Hydra.app/Contents/MacOS"
     mkdir -p "$macos_dir"
-    cp "$src_bin" "$macos_dir/hydra-companion"
+    cp "$src_bin" "$macos_dir/hydra-desktop"
     cp "$sidecar_dir/hub" "$macos_dir/hydra-hub"
     cp "$sidecar_dir/agent-server" "$macos_dir/hydra-agent-server"
     if [[ -x "$sidecar_dir/hydra" ]]; then
       cp "$sidecar_dir/hydra" "$macos_dir/hydra"
     fi
     chmod 0755 "$macos_dir/"*
-    cat > "$STAGE_APP_DIR/Hydra Companion.app/Contents/Info.plist" <<'PLIST'
+    cat > "$STAGE_APP_DIR/Hydra.app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>CFBundleExecutable</key>
-  <string>hydra-companion</string>
+  <string>hydra-desktop</string>
   <key>CFBundleIdentifier</key>
   <string>io.hydra.companion.qa</string>
   <key>CFBundleName</key>
-  <string>Hydra Companion</string>
+  <string>Hydra</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleVersion</key>
@@ -211,16 +211,16 @@ prepare_desktop_app_binary() {
 </dict>
 </plist>
 PLIST
-    echo "$macos_dir/hydra-companion"
+    echo "$macos_dir/hydra-desktop"
   else
-    cp "$src_bin" "$STAGE_APP_DIR/hydra-companion"
+    cp "$src_bin" "$STAGE_APP_DIR/hydra-desktop"
     cp "$sidecar_dir/hub" "$STAGE_APP_DIR/hydra-hub"
     cp "$sidecar_dir/agent-server" "$STAGE_APP_DIR/hydra-agent-server"
     if [[ -x "$sidecar_dir/hydra" ]]; then
       cp "$sidecar_dir/hydra" "$STAGE_APP_DIR/hydra"
     fi
     chmod 0755 "$STAGE_APP_DIR/"*
-    echo "$STAGE_APP_DIR/hydra-companion"
+    echo "$STAGE_APP_DIR/hydra-desktop"
   fi
 }
 
@@ -293,14 +293,14 @@ stop_and_verify_clean_teardown() {
     # On macOS, Cocoa/Tauri apps trigger RunEvent::Exit -> pm.shutdown_all() on
     # NSRunningApplication.terminate() (equivalent to Cmd+Q / Dock Quit / OS shutdown),
     # whereas raw SIGTERM kills the process immediately before NSApplication exits.
-    # Target ONLY the exact sandbox PID so host Hydra Companion.app is never touched.
-    log "[$label] Requesting graceful Cocoa app quit for hydra-companion (pid=$app_pid)..."
+    # Target ONLY the exact sandbox PID so host Hydra.app is never touched.
+    log "[$label] Requesting graceful Cocoa app quit for hydra-desktop (pid=$app_pid)..."
     osascript \
       -e 'use framework "AppKit"' \
       -e "set targetApp to current application's NSRunningApplication's runningApplicationWithProcessIdentifier:${app_pid}" \
       -e 'if targetApp is not missing value then targetApp'\''s terminate()' >/dev/null 2>&1 || kill -TERM "$app_pid" 2>/dev/null || true
   else
-    log "[$label] Sending SIGTERM to hydra-companion (pid=$app_pid)..."
+    log "[$label] Sending SIGTERM to hydra-desktop (pid=$app_pid)..."
     kill -TERM "$app_pid" 2>/dev/null || true
   fi
 
@@ -310,7 +310,7 @@ stop_and_verify_clean_teardown() {
     waited=$((waited + 1))
   done
   if kill -0 "$app_pid" 2>/dev/null; then
-    fail "[$label] hydra-companion (pid=$app_pid) did not exit after graceful quit"
+    fail "[$label] hydra-desktop (pid=$app_pid) did not exit after graceful quit"
   fi
 
   # Allow brief grace for child sidecars to finish exiting after RunEvent::Exit / shutdown_all.
@@ -434,7 +434,7 @@ PROF
   while [[ "$SECONDS" -lt "$deadline" ]]; do
     if ! kill -0 "$app_pid" 2>/dev/null; then
       cat "$app_log" >&2 || true
-      fail "[Scenario A] hydra-companion exited prematurely"
+      fail "[Scenario A] hydra-desktop exited prematurely"
     fi
     if [[ -z "$status_json" ]]; then
       status_json="$(probe_peer_admin_status "$sock_path" || true)"
@@ -519,7 +519,7 @@ PY
   while [[ "$SECONDS" -lt "$deadline" ]]; do
     if ! kill -0 "$app_pid" 2>/dev/null; then
       cat "$app_log" >&2 || true
-      fail "[Scenario B] hydra-companion exited prematurely"
+      fail "[Scenario B] hydra-desktop exited prematurely"
     fi
     if [[ -z "$status_json" ]]; then
       status_json="$(probe_peer_admin_status "$sock_path" || true)"
