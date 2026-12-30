@@ -1,8 +1,16 @@
 name: Dev Build
 
 on:
+  schedule:
+    # Hourly lightweight drift/retry check: skips all build runners when dev-latest is current,
+    # and automatically retries only missing or stale platforms (e.g., queued macOS runners).
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
+      force_rebuild:
+        description: "Force rebuild all 4 targets regardless of dev-latest commit/asset state"
+        default: false
+        type: boolean
       core_unix:
         description: "Core Unix (macOS/Linux) Go+Web release tarballs"
         default: auto
@@ -50,6 +58,7 @@ concurrency:
 jobs:
   changes:
     name: Detect Per-Platform Build Requirements
+    if: github.event_name != 'schedule' || github.repository == '66Ronghua99/Hydra'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -71,6 +80,8 @@ jobs:
       - name: Determine per-platform build plan
         id: detect
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_FORCE_REBUILD: ${{ inputs.force_rebuild || 'false' }}
           INPUT_CORE_UNIX: ${{ inputs.core_unix || 'auto' }}
           INPUT_DESKTOP_DARWIN: ${{ inputs.desktop_darwin || 'auto' }}
           INPUT_DESKTOP_LINUX: ${{ inputs.desktop_linux || 'auto' }}
