@@ -12,6 +12,7 @@ import {
   UNINSTALL_CONFIRM_PHRASE,
   buildLocalUninstallPayload,
   canExecuteLocalUninstall,
+  resolveLocalizedNextSteps,
   runSingleFlightUninstall,
 } from "./LocalRuntimeUninstallCard";
 
@@ -194,6 +195,23 @@ describe("LocalRuntimeUninstallCard helpers", () => {
     expect(onError).not.toHaveBeenCalled();
     expect(onFinally).toHaveBeenCalledTimes(1);
   });
+
+  it("localizes platform next steps for macOS, Windows, Linux, and falls back for unknown OS", () => {
+    expect(resolveLocalizedNextSteps("macos", [], zhCN)).toEqual([
+      zhCN.uninstall.nextStepMacosQuit,
+      zhCN.uninstall.nextStepMacosApp,
+    ]);
+    expect(resolveLocalizedNextSteps("windows", [], zhCN)).toEqual([
+      zhCN.uninstall.nextStepWindowsQuit,
+      zhCN.uninstall.nextStepWindowsApps,
+    ]);
+    expect(resolveLocalizedNextSteps("linux", [], en)).toEqual([
+      en.uninstall.nextStepLinuxQuit,
+      en.uninstall.nextStepLinuxPkg,
+    ]);
+    expect(resolveLocalizedNextSteps("freebsd", ["Custom step"], en)).toEqual(["Custom step"]);
+    expect(resolveLocalizedNextSteps("freebsd", [], en)).toEqual([en.uninstall.nextStepGeneric]);
+  });
 });
 
 describe("LocalRuntimeUninstallCard rendering (EN & zh-CN)", () => {
@@ -225,10 +243,13 @@ describe("LocalRuntimeUninstallCard rendering (EN & zh-CN)", () => {
       />
     );
     expect(htmlZhDanger).toContain(zhCN.uninstall.title);
+    expect(htmlZhDanger).toContain('class="uninstall-options"');
     expect(htmlZhDanger).toContain('data-testid="uninstall-danger-warning"');
     expect(htmlZhDanger).toContain('data-testid="uninstall-confirm-phrase-input"');
     expect(htmlZhDanger).toContain('data-testid="uninstall-result-removed"');
     expect(htmlZhDanger).toContain('data-testid="uninstall-result-preserved"');
+    expect(htmlZhDanger).toContain("废纸篓");
+    expect(htmlZhDanger).not.toContain("Quit Hydra from the menu bar icon.");
     // Execute button must be disabled when confirmPhrase is empty and removeDataDir is true
     expect(htmlZhDanger).toContain('disabled="" data-testid="uninstall-execute-btn"');
   });

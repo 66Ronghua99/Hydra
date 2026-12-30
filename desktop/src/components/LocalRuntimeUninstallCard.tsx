@@ -68,6 +68,23 @@ export async function runSingleFlightUninstall(params: {
   }
 }
 
+export function resolveLocalizedNextSteps(
+  platform: string | undefined,
+  fallbackSteps: string[],
+  t: DesktopMessages
+): string[] {
+  switch (platform) {
+    case "macos":
+      return [t.uninstall.nextStepMacosQuit, t.uninstall.nextStepMacosApp];
+    case "windows":
+      return [t.uninstall.nextStepWindowsQuit, t.uninstall.nextStepWindowsApps];
+    case "linux":
+      return [t.uninstall.nextStepLinuxQuit, t.uninstall.nextStepLinuxPkg];
+    default:
+      return fallbackSteps.length > 0 ? fallbackSteps : [t.uninstall.nextStepGeneric];
+  }
+}
+
 export interface LocalRuntimeUninstallCardProps {
   t: DesktopMessages;
   onBanner: (kind: "ok" | "error", text: string) => void;
@@ -207,7 +224,12 @@ export function LocalRuntimeUninstallCard({
     });
   };
 
-  const nextSteps = result?.next_steps ?? inspection?.next_steps ?? [];
+  const activePlatform = result?.platform ?? inspection?.platform;
+  const fallbackNextSteps = result?.next_steps ?? inspection?.next_steps ?? [];
+  const nextSteps =
+    activePlatform || fallbackNextSteps.length > 0
+      ? resolveLocalizedNextSteps(activePlatform, fallbackNextSteps, t)
+      : [];
 
   return (
     <section className="card" data-testid="local-uninstall-card">
@@ -303,7 +325,7 @@ export function LocalRuntimeUninstallCard({
             <p className="muted">{t.uninstall.dataPreservedHint}</p>
           </div>
 
-          <div className="form-grid" style={{ marginTop: 10 }}>
+          <div className="uninstall-options">
             <label className="uninstall-check-row">
               <input
                 type="checkbox"
