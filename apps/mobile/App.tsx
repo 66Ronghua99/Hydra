@@ -1,12 +1,25 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, AppState, StyleSheet, Text, View } from "react-native";
+import {
+  ActivityIndicator,
+  AppState,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import type { SessionSummary } from "@hydra/protocol/p2p";
 import { BottomTabBar } from "./src/components/BottomTabBar";
+import {
+  createPeerBridgeFromManager,
+  FileExplorerModal,
+  WorkroomsScreen,
+  type MobilePeerBridge,
+  type WorkroomDeepLinkTarget,
+} from "./src/features";
 import { InboxScreen } from "./src/screens/InboxScreen";
 import { MachinesScreen } from "./src/screens/MachinesScreen";
-import { PlaceholderTabScreen } from "./src/screens/PlaceholderTabScreen";
 import { SessionChatScreen } from "./src/screens/SessionChatScreen";
 import { SessionsScreen } from "./src/screens/SessionsScreen";
 import {
@@ -35,6 +48,12 @@ import type {
   PeerRuntimeSnapshot,
 } from "./src/types/peer";
 
+interface FileExplorerTarget {
+  machineId: string;
+  projectPath: string;
+  title?: string;
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<MobileTabKey>("machines");
   const [identity, setIdentity] = useState<MobileControllerIdentity | null>(null);
@@ -42,6 +61,10 @@ export default function App() {
   const [snapshots, setSnapshots] = useState<Record<string, PeerRuntimeSnapshot>>({});
   const [bootError, setBootError] = useState<string | null>(null);
   const [activeSession, setActiveSession] = useState<SessionSummary | null>(null);
+  const [pendingWorkroomTarget, setPendingWorkroomTarget] =
+    useState<WorkroomDeepLinkTarget | null>(null);
+  const [fileExplorerTarget, setFileExplorerTarget] =
+    useState<FileExplorerTarget | null>(null);
 
   const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
   const [inboxLoading, setInboxLoading] = useState(false);
@@ -56,6 +79,8 @@ export default function App() {
     pairingServiceRef.current = new PeerPairingService();
   }
   const connMgrRef = useRef<PeerConnectionManager | null>(null);
+  const peerBridgeRef = useRef<MobilePeerBridge | null>(null);
+  const workroomNavNonceRef = useRef(0);
   const mountedRef = useRef(true);
   const hasLoadedInboxRef = useRef(false);
   const peersRef = useRef<PairedPeerRecord[]>(peers);
@@ -88,6 +113,10 @@ export default function App() {
         activeWsFactory = wsFactory;
         const mgr = new PeerConnectionManager(id, wsFactory);
         connMgrRef.current = mgr;
+        peerBridgeRef.current = createPeerBridgeFromManager(
+          mgr,
+          () => peersRef.current
+        );
         mgr.attachAppState({
           currentState: AppState.currentState as MobileAppState,
           addEventListener: (_type, listener) =>
@@ -120,6 +149,7 @@ export default function App() {
       cancelled = true;
       connMgrRef.current?.dispose();
       connMgrRef.current = null;
+      peerBridgeRef.current = null;
       activeWsFactory?.dispose();
       activeWsFactory = null;
       void activeIdentity?.signer.lock();
@@ -224,12 +254,49 @@ export default function App() {
     connMgrRef.current?.syncPeers(updated);
   };
 
+  const handleOpenWorkroomFromInbox = useCallback(
+    (machineId: string, roomId: string) => {
+      workroomNavNonceRef.current += 1;
+      setActiveSession(null);
+      setPendingWorkroomTarget({
+        machineId,
+        roomId,
+        nonce: workroomNavNonceRef.current,
+      });
+      setActiveTab("workrooms");
+    },
+    []
+  );
+
+  const handleConsumeWorkroomTarget = useCallback(() => {
+    setPendingWorkroomTarget(null);
+  }, []);
+
+  const handleOpenFiles = useCallback(
+    (machineId: string, projectPath: string, title?: string) => {
+      const cleanPath = projectPath.trim();
+      if (!machineId || !cleanPath) return;
+      setFileExplorerTarget({
+        machineId,
+        projectPath: cleanPath,
+        title,
+      });
+    },
+    []
+  );
+
   const handleUnpairPeer = async (machineId: string) => {
     connMgrRef.current?.disconnectPeer(machineId);
     const updated = await peerStoreRef.current!.remove(machineId);
     setPeers(updated);
     if (activeSession?.machine_id === machineId) {
       setActiveSession(null);
+    }
+    if (pendingWorkroomTarget?.machineId === machineId) {
+      setPendingWorkroomTarget(null);
+    }
+    if (fileExplorerTarget?.machineId === machineId) {
+      setFileExplorerTarget(null);
     }
   };
 
@@ -239,6 +306,7 @@ export default function App() {
   );
 
   const mgr = connMgrRef.current;
+  const peerBridge = peerBridgeRef.current;
 
   return (
     <SafeAreaProvider>
@@ -249,7 +317,7 @@ export default function App() {
             <Text style={styles.errorTitle}>Initialization Failed</Text>
             <Text style={styles.errorDesc}>{bootError}</Text>
           </View>
-        ) : !identity || !mgr ? (
+        ) : !identity || !mgr || !peerBridge ? (
           <View style={styles.center}>
             <ActivityIndicator color={theme.accent} size="large" />
             <Text style={styles.bootText}>Unlocking device identity...</Text>
@@ -264,6 +332,25 @@ export default function App() {
             snapshot={snapshots[activeSession.machine_id]}
             connMgr={mgr}
             onBack={() => setActiveSession(null)}
+            headerActions={
+              activeSession.project_path ? (
+                <Pressable
+                  onPress={() =>
+                    handleOpenFiles(
+                      activeSession.machine_id,
+                      activeSession.project_path,
+                      activeSession.project_name || activeSession.title
+                    )
+                  }
+                  style={({ pressed }) => [
+                    styles.headerFilesBtn,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Text style={styles.headerFilesBtnText}>Files</Text>
+                </Pressable>
+              ) : undefined
+            }
           />
         ) : (
           <>
@@ -296,14 +383,15 @@ export default function App() {
                   connMgr={mgr}
                   onRefresh={() => void refreshInbox(true)}
                   onOpenSession={(s) => setActiveSession(s)}
-                  onOpenWorkroom={() => setActiveTab("workrooms")}
+                  onOpenWorkroom={handleOpenWorkroomFromInbox}
                   onGoToMachines={() => setActiveTab("machines")}
                 />
               ) : (
-                <PlaceholderTabScreen
-                  tab="workrooms"
-                  onlinePeerCount={onlinePeerCount}
-                  pairedPeerCount={peers.length}
+                <WorkroomsScreen
+                  bridge={peerBridge}
+                  initialTarget={pendingWorkroomTarget}
+                  onConsumeInitialTarget={handleConsumeWorkroomTarget}
+                  onOpenFiles={handleOpenFiles}
                   onGoToMachines={() => setActiveTab("machines")}
                 />
               )}
@@ -317,6 +405,16 @@ export default function App() {
             />
           </>
         )}
+        {peerBridge && fileExplorerTarget ? (
+          <FileExplorerModal
+            visible
+            bridge={peerBridge}
+            machineId={fileExplorerTarget.machineId}
+            projectPath={fileExplorerTarget.projectPath}
+            title={fileExplorerTarget.title}
+            onClose={() => setFileExplorerTarget(null)}
+          />
+        ) : null}
       </SafeAreaView>
     </SafeAreaProvider>
   );
@@ -329,6 +427,24 @@ const styles = StyleSheet.create({
   },
   content: {
     flex: 1,
+  },
+  headerFilesBtn: {
+    height: 38,
+    paddingHorizontal: 11,
+    borderRadius: 10,
+    backgroundColor: theme.surface,
+    borderWidth: 1,
+    borderColor: theme.border,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  headerFilesBtnText: {
+    fontSize: 12.5,
+    fontWeight: "700",
+    color: theme.text,
+  },
+  pressed: {
+    opacity: 0.78,
   },
   center: {
     flex: 1,
