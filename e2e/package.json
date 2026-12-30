@@ -6,6 +6,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "playwright test",
+    "test:webkit": "HYDRA_E2E_WEBKIT=1 playwright test --project=webkit",
     "test:smoke": "playwright test tests/smoke.spec.ts",
     "test:live-agy": "HYDRA_QA_MODE=live-agy playwright test tests/live-agy.spec.ts",
     "env:up": "tsx src/cli.ts up",

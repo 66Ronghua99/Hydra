@@ -7,7 +7,30 @@ import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
 import { findFreeLoopbackPort } from "./desktop-hub.js";
-import { buildSanitizedQAEnv, killProcessGroup, REPO_ROOT } from "./qa-env.js";
+import { buildSanitizedQAEnv, isPidAlive, killProcessGroup, REPO_ROOT } from "./qa-env.js";
+
+async function hardKillProcessGroup(pid: number, timeoutMs = 5_000): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 1) return;
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Already exited.
+    }
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  if (isPidAlive(pid)) {
+    throw new Error(`Peer node process ${pid} still alive after SIGKILL`);
+  }
+}
 
 /** Allocates a free ephemeral UDP port on 127.0.0.1 for isolated sandbox mDNS tests. */
 export async function findFreeLoopbackUDPPort(): Promise<number> {
@@ -113,6 +136,17 @@ export interface StandalonePeerNodeHandle {
   adminEndpointPath: string;
   logPath: string;
   proc: ChildProcess;
+  /**
+   * Abruptly terminates `agent-server --peer-enabled` (preserving `configDir`,
+   * paired controller state, transcripts, and `peerPort` on disk) to simulate
+   * a mid-session node crash / unexpected host restart.
+   */
+  crash: () => Promise<void>;
+  /**
+   * Respawns `agent-server --peer-enabled` in-place using the preserved
+   * `configDir` and `peerPort`, waiting until `/peer/info` returns 200 OK.
+   */
+  restart: () => Promise<void>;
   stop: () => Promise<void>;
 }
 
@@ -209,31 +243,63 @@ export async function startStandalonePeerNode(
     HYDRA_OMP_SESSIONS_DIR: emptyDir,
     HYDRA_KIMI_DIR: emptyDir,
   });
-  const fd = fs.openSync(logPath, "a");
-  const proc = spawn(
-    agentServerBin,
-    [
-      "serve",
-      "--config-dir",
-      configDir,
-      "--peer-enabled",
-      "--peer-listen",
-      peerAddr,
-      "--peer-discoverable=true",
-    ],
-    {
-      cwd: REPO_ROOT,
-      env,
-      detached: true,
-      stdio: ["ignore", fd, fd],
-    },
-  );
-  fs.closeSync(fd);
+  let activePid: number | null = null;
+
+  const spawnNodeProcess = (): ChildProcess => {
+    const fd = fs.openSync(logPath, "a");
+    const child = spawn(
+      agentServerBin,
+      [
+        "serve",
+        "--config-dir",
+        configDir,
+        "--peer-enabled",
+        "--peer-listen",
+        peerAddr,
+        "--peer-discoverable=true",
+      ],
+      {
+        cwd: REPO_ROOT,
+        env,
+        detached: true,
+        stdio: ["ignore", fd, fd],
+      },
+    );
+    fs.closeSync(fd);
+    const childPid = child.pid ?? null;
+    activePid = childPid;
+    child.once("exit", () => {
+      if (activePid === childPid) {
+        activePid = null;
+      }
+    });
+    return child;
+  };
+
+  let currentProc = spawnNodeProcess();
+
+  const takeActivePid = (): number | null => {
+    const pid = activePid;
+    activePid = null;
+    return pid !== null && Number.isInteger(pid) && pid > 1 ? pid : null;
+  };
+
+  const terminateCurrent = async (mode: "graceful" | "hard"): Promise<void> => {
+    const pid = takeActivePid();
+    if (pid !== null) {
+      if (mode === "hard") {
+        await hardKillProcessGroup(pid);
+      } else {
+        await killProcessGroup(pid);
+      }
+    }
+    if (fs.existsSync(adminEndpointPath)) {
+      fs.rmSync(adminEndpointPath, { force: true });
+    }
+  };
 
   const stop = async () => {
-    if (proc.pid) {
-      await killProcessGroup(proc.pid);
-    }
+    await terminateCurrent("graceful");
     try {
       spawnSync(agentServerBin, ["runtime", "kill-all", "--config-dir", configDir], {
         cwd: REPO_ROOT,
@@ -249,7 +315,7 @@ export async function startStandalonePeerNode(
 
   try {
     await waitForPeerNodeReady(peerPort, adminEndpointPath);
-    return {
+    const handle: StandalonePeerNodeHandle = {
       machineId: opts.machineId,
       machineName: opts.machineName,
       rootDir,
@@ -261,9 +327,19 @@ export async function startStandalonePeerNode(
       peerAddr,
       adminEndpointPath,
       logPath,
-      proc,
+      proc: currentProc,
+      crash: async () => {
+        await terminateCurrent("hard");
+      },
+      restart: async () => {
+        await terminateCurrent("graceful");
+        currentProc = spawnNodeProcess();
+        handle.proc = currentProc;
+        await waitForPeerNodeReady(peerPort, adminEndpointPath);
+      },
       stop,
     };
+    return handle;
   } catch (err) {
     const tail = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
     await stop();

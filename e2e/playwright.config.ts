@@ -11,6 +11,28 @@ function resolveWorkers(): number {
   return process.env.CI ? 2 : 3;
 }
 
+/**
+ * Registers the opt-in `webkit` (WKWebView-aligned) project only when explicitly
+ * requested via `--project=webkit` / `--project webkit` or `HYDRA_E2E_WEBKIT=1`.
+ * Propagating `HYDRA_E2E_WEBKIT=1` into `process.env` ensures Playwright child
+ * worker processes see the same project list while default `pnpm --dir e2e test`
+ * stays strictly Chromium-only (zero CI breakage when WebKit is not installed).
+ */
+function isWebKitProjectRequested(): boolean {
+  if (process.env.HYDRA_E2E_WEBKIT === "1") {
+    return true;
+  }
+  const argv = process.argv;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] ?? "";
+    if (arg === "--project=webkit" || (arg === "--project" && argv[i + 1] === "webkit")) {
+      process.env.HYDRA_E2E_WEBKIT = "1";
+      return true;
+    }
+  }
+  return false;
+}
+
 export default defineConfig({
   testDir: "./tests",
   globalSetup: "./src/global-setup.ts",
@@ -38,5 +60,18 @@ export default defineConfig({
       name: "chromium",
       use: { browserName: "chromium" },
     },
+    ...(isWebKitProjectRequested()
+      ? [
+          {
+            name: "webkit",
+            use: { browserName: "webkit" as const },
+            testMatch: [
+              "**/chat-sync.spec.ts",
+              "**/workroom-feed-nav.spec.ts",
+              "**/p2p-resilience-stress.spec.ts",
+            ],
+          },
+        ]
+      : []),
   ],
 });
