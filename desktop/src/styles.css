@@ -1157,3 +1157,176 @@ select {
   background: color-mix(in srgb, var(--primary) 16%, transparent);
   color: var(--primary);
 }
+
+/* Phase 4: Unified Desktop Launcher Splash */
+.launcher-shell {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 20px;
+  background:
+    radial-gradient(circle at top, color-mix(in srgb, var(--primary) 10%, transparent), transparent 55%),
+    var(--bg);
+}
+
+.launcher-topbar {
+  position: fixed;
+  top: 16px;
+  right: 20px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.launcher-card {
+  width: 100%;
+  max-width: 460px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 28px 26px 24px;
+  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.12);
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.launcher-header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.launcher-mark {
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--primary) 15%, var(--surface-subtle));
+  border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--border));
+  color: var(--primary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 20px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.launcher-title {
+  margin: 0;
+  font-size: 18px;
+  letter-spacing: -0.015em;
+  color: var(--text);
+}
+
+.launcher-subtitle {
+  margin: 3px 0 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.launcher-steps {
+  list-style: none;
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.launcher-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.launcher-step-active {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.launcher-step-done {
+  color: var(--ok-text);
+}
+
+.launcher-step-dot {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+  background: var(--neutral-bg);
+  color: var(--neutral-text);
+}
+
+.launcher-step-active .launcher-step-dot {
+  background: var(--primary);
+  color: var(--primary-text);
+  animation: launcher-pulse 1.3s ease-in-out infinite;
+}
+
+.launcher-step-done .launcher-step-dot {
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+@keyframes launcher-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.65;
+    transform: scale(0.92);
+  }
+}
+
+.launcher-error-box {
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.launcher-error-title {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.launcher-error-detail {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.launcher-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.launcher-footer-note {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+}

@@ -527,6 +527,25 @@ export const en = {
     shadowedWarningLabel: "PATH warning:",
     batchDismissAria: "Dismiss batch update summary",
   },
+  launcher: {
+    title: "Starting Hydra...",
+    subtitle: "Preparing your local engine and desktop workspace.",
+    stageBinaries: "Preparing local runtime",
+    stageAgent: "Starting local P2P engine",
+    stageGateway: "Starting local desktop gateway",
+    stageReady: "Entering Hydra Dashboard",
+    errorTitle: "Hydra could not finish starting",
+    errorHint:
+      "Retry launching the local engine, open the logs folder to inspect details, or open Advanced System Tools.",
+    invalidBootstrapUrlError:
+      "Blocked an invalid local gateway redirect URL. Check Hydra logs and retry.",
+    retryBtn: "Retry",
+    retryingBtn: "Retrying...",
+    openLogsBtn: "Open Logs Folder",
+    openAdvancedBtn: "Open Advanced System Tools",
+    trayKeepAliveHint:
+      "Closing this window keeps Hydra running in the menu bar / system tray so paired devices can continue connecting to this machine.",
+  },
 };
 
 export type DesktopMessages = typeof en;

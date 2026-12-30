@@ -3,6 +3,7 @@ pub mod cli_registry;
 pub mod cli_updater;
 pub mod companion_state;
 pub mod config;
+pub mod desktop_runtime;
 pub mod enroll_parse;
 pub mod hub_init;
 pub mod installer;
@@ -34,6 +35,7 @@ use crate::companion_state::{
     SetPinnedHubUrlResult,
 };
 use crate::config::{update_config_fields, AgentConfigPatch, AgentConfigSummary};
+use crate::desktop_runtime::{DesktopBootstrapResult, DesktopRuntime, DesktopRuntimeState};
 use crate::enroll_parse::{parse_enroll_command_preview, ParsedEnrollCommand};
 use crate::hub_init::{initialize_embedded_hub_once, HubInitRequest, HubInitResponse};
 use crate::installer::{
@@ -54,7 +56,7 @@ use crate::process_manager::{
 use crate::security::{
     build_validated_workbench_url, hydra_home_dir, is_sandboxed_service_env, open_hydra_logs_dir,
     open_validated_url_in_browser, sanitized_command, validate_tailscale_guide_url,
-    validate_workbench_url, ZeroizeSecretGuard,
+    ZeroizeSecretGuard,
 };
 use crate::service_install::{
     control_hub_service, install_agent_service as run_install_agent_service,
@@ -321,8 +323,99 @@ async fn apply_companion_update(
     Ok(res)
 }
 
+fn is_trusted_companion_window(window: &WebviewWindow) -> bool {
+    matches!(window.label(), "main" | "companion")
+}
+
+fn open_or_focus_companion_window(app: &AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("companion") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        return Ok(());
+    }
+    tauri::WebviewWindowBuilder::new(
+        app,
+        "companion",
+        tauri::WebviewUrl::App("index.html?view=companion".into()),
+    )
+    .title("Hydra Companion — Remote Web & System Tools")
+    .inner_size(820.0, 680.0)
+    .min_inner_size(640.0, 520.0)
+    .resizable(true)
+    .visible(true)
+    .build()
+    .map_err(|e| format!("Failed to open Companion Tools window: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn bootstrap_desktop_workbench(
+    window: WebviewWindow,
+    app: AppHandle,
+    pm: State<'_, Arc<ProcessManager>>,
+    runtime: State<'_, Arc<DesktopRuntime>>,
+) -> Result<DesktopBootstrapResult, String> {
+    if window.label() != "main" {
+        return Err("Desktop workbench bootstrap is only allowed from the main window".to_string());
+    }
+    let mgr = Arc::clone(pm.inner());
+    let rt = Arc::clone(runtime.inner());
+    let emit_app = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        rt.bootstrap(&mgr, false, |st| {
+            let _ = emit_app.emit("hydra://desktop-phase", st);
+        })
+    })
+    .await
+    .map_err(|e| format!("Desktop workbench bootstrap task failed: {e}"))??;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+async fn retry_desktop_workbench(
+    window: WebviewWindow,
+    app: AppHandle,
+    pm: State<'_, Arc<ProcessManager>>,
+    runtime: State<'_, Arc<DesktopRuntime>>,
+) -> Result<DesktopBootstrapResult, String> {
+    if window.label() != "main" {
+        return Err("Desktop workbench retry is only allowed from the main window".to_string());
+    }
+    let mgr = Arc::clone(pm.inner());
+    let rt = Arc::clone(runtime.inner());
+    let emit_app = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        rt.bootstrap(&mgr, true, |st| {
+            let _ = emit_app.emit("hydra://desktop-phase", st);
+        })
+    })
+    .await
+    .map_err(|e| format!("Desktop workbench retry task failed: {e}"))??;
+    let _ = refresh_tray_menu_for_app(&app);
+    Ok(res)
+}
+
+#[tauri::command]
+fn get_desktop_runtime_state(
+    runtime: State<'_, Arc<DesktopRuntime>>,
+) -> Result<DesktopRuntimeState, String> {
+    Ok(runtime.snapshot())
+}
+
+#[tauri::command]
+fn open_companion_tools_window(window: WebviewWindow, app: AppHandle) -> Result<(), String> {
+    if !is_trusted_companion_window(&window) {
+        return Err(
+            "Opening Companion Tools is only allowed from a trusted Hydra window".to_string(),
+        );
+    }
+    open_or_focus_companion_window(&app)
+}
+
 /// Zero-terminal Hub initialization (Plan A, `[H-INIT-1..6]`):
-/// - Strictly restricted to `window.label() == "main"`
+/// - Strictly restricted to trusted built-in windows (`main` / `companion`)
 /// - Never writes credentials or stdout/stderr to disk/logs
 /// - Never caches returned TOTP/recovery codes in Rust
 #[tauri::command]
@@ -331,8 +424,8 @@ async fn initialize_embedded_hub(
     app: AppHandle,
     request: HubInitRequest,
 ) -> Result<HubInitResponse, String> {
-    if window.label() != "main" {
-        return Err("Hub initialization is only allowed from the main window".to_string());
+    if !is_trusted_companion_window(&window) {
+        return Err("Hub initialization is only allowed from a trusted Hydra window".to_string());
     }
     let resp = tauri::async_runtime::spawn_blocking(move || initialize_embedded_hub_once(request))
         .await
@@ -412,8 +505,10 @@ async fn inspect_local_hub_status(
     window: WebviewWindow,
     request: Option<InspectLocalHubStatusRequest>,
 ) -> Result<LocalHubStatus, String> {
-    if window.label() != "main" {
-        return Err("Local Hub status inspection is only allowed from the main window".to_string());
+    if !is_trusted_companion_window(&window) {
+        return Err(
+            "Local Hub status inspection is only allowed from a trusted Hydra window".to_string(),
+        );
     }
     let req = request.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || inspect_local_hub_status_default(req))
@@ -427,8 +522,8 @@ async fn stage_bundled_binaries(
     app: AppHandle,
     request: Option<StageBundledBinariesRequest>,
 ) -> Result<StageBundledBinariesResult, String> {
-    if window.label() != "main" {
-        return Err("Bundled binary staging is only allowed from the main window".to_string());
+    if !is_trusted_companion_window(&window) {
+        return Err("Bundled binary staging is only allowed from a trusted Hydra window".to_string());
     }
     let force_sync = request.unwrap_or_default().force_sync;
     let res = tauri::async_runtime::spawn_blocking(move || stage_bundled_binaries_default(force_sync))
@@ -445,8 +540,8 @@ fn manage_hub_service(
     pm: State<'_, Arc<ProcessManager>>,
     request: ManageHubServiceRequest,
 ) -> Result<ServiceStatus, String> {
-    if window.label() != "main" {
-        return Err("Hub service control is only allowed from the main window".to_string());
+    if !is_trusted_companion_window(&window) {
+        return Err("Hub service control is only allowed from a trusted Hydra window".to_string());
     }
     let status = if cfg!(windows) {
         let _ = pm.control_role(ManagedRole::Hub, &request.action)?;
@@ -465,8 +560,8 @@ async fn setup_local_standalone(
     pm: State<'_, Arc<ProcessManager>>,
     request: SetupLocalStandaloneRequest,
 ) -> Result<SetupLocalStandaloneResult, String> {
-    if window.label() != "main" {
-        return Err("Local standalone setup is only allowed from the main window".to_string());
+    if !is_trusted_companion_window(&window) {
+        return Err("Local standalone setup is only allowed from a trusted Hydra window".to_string());
     }
     let mgr = Arc::clone(pm.inner());
     let res = tauri::async_runtime::spawn_blocking(move || setup_local_standalone_once(&mgr, request))
@@ -483,8 +578,10 @@ async fn switch_hub_network_mode(
     pm: State<'_, Arc<ProcessManager>>,
     request: SwitchHubNetworkModeRequest,
 ) -> Result<SwitchHubNetworkModeResult, String> {
-    if window.label() != "main" {
-        return Err("Hub network mode switching is only allowed from the main window".to_string());
+    if !is_trusted_companion_window(&window) {
+        return Err(
+            "Hub network mode switching is only allowed from a trusted Hydra window".to_string(),
+        );
     }
     let mgr = Arc::clone(pm.inner());
     let res = tauri::async_runtime::spawn_blocking(move || switch_hub_network_mode_once(&mgr, request))
@@ -663,43 +760,53 @@ fn tray_status_summary(snap: Option<&EnvironmentSnapshot>) -> (String, String) {
     (role_line, tooltip)
 }
 
+fn desktop_tray_status_summary(
+    desktop: Option<&DesktopRuntimeState>,
+    snap: Option<&EnvironmentSnapshot>,
+) -> (String, String) {
+    if let Some(dt) = desktop {
+        match dt.phase.as_str() {
+            "ready" => {
+                let port_note = dt
+                    .gateway_port
+                    .map(|p| format!("127.0.0.1:{p}"))
+                    .unwrap_or_else(|| "local".to_string());
+                return (
+                    "Hydra · Running in background".to_string(),
+                    format!("Hydra — Running in background ({port_note})"),
+                );
+            }
+            "preparing_binaries" | "starting_agent" | "starting_gateway" => {
+                return (
+                    "Hydra · Starting...".to_string(),
+                    "Hydra — Starting local engine...".to_string(),
+                );
+            }
+            "error" => {
+                return (
+                    "Hydra · Startup needs attention".to_string(),
+                    "Hydra — Startup needs attention".to_string(),
+                );
+            }
+            _ => {}
+        }
+    }
+    tray_status_summary(snap)
+}
+
 fn build_dynamic_tray_menu(
     app: &AppHandle,
+    desktop: Option<&DesktopRuntimeState>,
     snap: Option<&EnvironmentSnapshot>,
 ) -> tauri::Result<Menu<tauri::Wry>> {
-    let has_hub_url = snap
-        .map(|s| !s.effective_hub_url.is_empty() || !s.pinned_workbench_url.is_empty())
-        .unwrap_or(false);
-    let is_worker_or_hub = snap
-        .map(|s| matches!(s.effective_mode.as_str(), "worker" | "hub" | "local"))
-        .unwrap_or(false);
-    let managed_mode = snap.map(|s| s.managed_mode).unwrap_or(false);
-    let has_hub_init = snap.map(|s| s.hub_db.initialized).unwrap_or(false);
-    let hub_running = snap.map(|s| s.hub_service.running).unwrap_or(false);
-    let agent_running = snap.map(|s| s.service.running).unwrap_or(false);
-    let has_worker_config = snap.map(|s| s.config.config_exists).unwrap_or(false);
-    let has_agent_service = snap.map(|s| s.service.installed).unwrap_or(false);
-    let (status_line, _) = tray_status_summary(snap);
+    let (status_line, _) = desktop_tray_status_summary(desktop, snap);
 
     let status_item = MenuItem::with_id(app, "status_info", status_line, false, None::<&str>)?;
-    let open_workbench = MenuItem::with_id(
+    let open_hydra = MenuItem::with_id(app, "open_hydra", "Open Hydra", true, None::<&str>)?;
+    let open_companion_tools = MenuItem::with_id(
         app,
-        "open_workbench",
-        "Open Hydra Workbench",
-        has_hub_url,
-        None::<&str>,
-    )?;
-    let show_qr = MenuItem::with_id(
-        app,
-        "show_qr",
-        "Show Mobile QR Code",
-        has_hub_url,
-        None::<&str>,
-    )?;
-    let show_companion = MenuItem::with_id(
-        app,
-        "show_companion",
-        "Show Hydra",
+        "open_companion_tools",
+        "Advanced: Remote Web & System Tools...",
         true,
         None::<&str>,
     )?;
@@ -708,90 +815,25 @@ fn build_dynamic_tray_menu(
     let menu = Menu::new(app)?;
     menu.append(&status_item)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&open_workbench)?;
-    if has_hub_url {
-        menu.append(&show_qr)?;
-    }
-
-    if managed_mode && (has_hub_init || has_worker_config) {
-        menu.append(&PredefinedMenuItem::separator(app)?)?;
-        if has_hub_init {
-            let hub_toggle = MenuItem::with_id(
-                app,
-                if hub_running { "stop_hub" } else { "start_hub" },
-                if hub_running { "Stop Embedded Hub" } else { "Start Embedded Hub" },
-                true,
-                None::<&str>,
-            )?;
-            let hub_restart = MenuItem::with_id(
-                app,
-                "restart_hub",
-                "Restart Embedded Hub",
-                true,
-                None::<&str>,
-            )?;
-            menu.append(&hub_toggle)?;
-            menu.append(&hub_restart)?;
-        }
-        if has_worker_config {
-            let mode_label = snap
-                .filter(|s| s.config.mode == "control")
-                .map(|_| "Switch to Read-Only Mode")
-                .unwrap_or("Switch to Control Mode");
-            menu.append(&MenuItem::with_id(app, "toggle_mode", mode_label, true, None::<&str>)?)?;
-            let ag_toggle = MenuItem::with_id(
-                app,
-                if agent_running { "stop_agent" } else { "start_agent" },
-                if agent_running { "Stop Embedded Agent" } else { "Start Embedded Agent" },
-                true,
-                None::<&str>,
-            )?;
-            let ag_restart = MenuItem::with_id(
-                app,
-                "restart_service",
-                "Restart Embedded Agent",
-                true,
-                None::<&str>,
-            )?;
-            menu.append(&ag_toggle)?;
-            menu.append(&ag_restart)?;
-        }
-    } else if is_worker_or_hub && (has_worker_config || has_agent_service) {
-        menu.append(&PredefinedMenuItem::separator(app)?)?;
-        if has_worker_config {
-            let mode_label = snap
-                .filter(|s| s.config.mode == "control")
-                .map(|_| "Switch to Read-Only Mode")
-                .unwrap_or("Switch to Control Mode");
-            let toggle_mode = MenuItem::with_id(app, "toggle_mode", mode_label, true, None::<&str>)?;
-            menu.append(&toggle_mode)?;
-        }
-        if has_agent_service {
-            let restart_service = MenuItem::with_id(
-                app,
-                "restart_service",
-                "Restart Agent Service",
-                true,
-                None::<&str>,
-            )?;
-            menu.append(&restart_service)?;
-        }
-    }
+    menu.append(&open_hydra)?;
+    menu.append(&open_companion_tools)?;
     menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&show_companion)?;
     menu.append(&quit)?;
     Ok(menu)
 }
 
 fn refresh_tray_menu_for_app(app: &AppHandle) -> Result<(), String> {
     let pm = app.try_state::<Arc<ProcessManager>>().map(|s| s.inner().clone());
+    let desktop = app
+        .try_state::<Arc<DesktopRuntime>>()
+        .map(|s| s.inner().snapshot());
     let snap = collect_environment_snapshot_with_manager(pm.as_deref()).ok();
     let Some(tray) = app.tray_by_id("hydra-tray") else {
         return Ok(());
     };
-    let menu = build_dynamic_tray_menu(app, snap.as_ref())
+    let menu = build_dynamic_tray_menu(app, desktop.as_ref(), snap.as_ref())
         .map_err(|e| format!("Build dynamic tray menu: {e}"))?;
-    let (_, tooltip) = tray_status_summary(snap.as_ref());
+    let (_, tooltip) = desktop_tray_status_summary(desktop.as_ref(), snap.as_ref());
     tray.set_menu(Some(menu))
         .map_err(|e| format!("Update tray menu: {e}"))?;
     let _ = tray.set_tooltip(Some(tooltip));
@@ -802,9 +844,12 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let pm = app
         .try_state::<Arc<ProcessManager>>()
         .map(|s| s.inner().clone());
+    let desktop = app
+        .try_state::<Arc<DesktopRuntime>>()
+        .map(|s| s.inner().snapshot());
     let initial_snap = collect_environment_snapshot_with_manager(pm.as_deref()).ok();
-    let menu = build_dynamic_tray_menu(app.handle(), initial_snap.as_ref())?;
-    let (_, tooltip) = tray_status_summary(initial_snap.as_ref());
+    let menu = build_dynamic_tray_menu(app.handle(), desktop.as_ref(), initial_snap.as_ref())?;
+    let (_, tooltip) = desktop_tray_status_summary(desktop.as_ref(), initial_snap.as_ref());
 
     let mut tray_builder = TrayIconBuilder::with_id("hydra-tray")
         .menu(&menu)
@@ -814,55 +859,9 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                 .try_state::<Arc<ProcessManager>>()
                 .map(|s| s.inner().clone());
             match event.id().as_ref() {
-                "open_workbench" => {
-                    if let Ok(snap) = collect_environment_snapshot_with_manager(pm.as_deref()) {
-                        let target = if !snap.effective_hub_url.is_empty() {
-                            snap.effective_hub_url.as_str()
-                        } else {
-                            snap.pinned_workbench_url.as_str()
-                        };
-                        if !target.is_empty() {
-                            if let Ok(validated) = validate_workbench_url(target, Some(target)) {
-                                let _ = open_validated_url_in_browser(&validated);
-                                return;
-                            }
-                        }
-                    }
-                    show_main_window(app, Some("wizard"));
-                }
-                "toggle_mode" => {
-                    let _ = toggle_machine_mode_inner();
-                    let _ = refresh_tray_menu_for_app(app);
-                    let _ = app.emit("hydra://refresh", ());
-                }
-                "show_qr" => show_main_window(app, Some("mobile")),
-                "show_companion" | "open_settings" => show_main_window(app, Some("dashboard")),
-                "start_hub" | "stop_hub" | "restart_hub" => {
-                    if let Some(ref mgr) = pm {
-                        let act = event.id().as_ref().trim_end_matches("_hub");
-                        let _ = mgr.control_role(ManagedRole::Hub, act);
-                    }
-                    let _ = refresh_tray_menu_for_app(app);
-                    let _ = app.emit("hydra://refresh", ());
-                }
-                "start_agent" | "stop_agent" => {
-                    if let Some(ref mgr) = pm {
-                        let act = event.id().as_ref().trim_end_matches("_agent");
-                        let _ = mgr.control_role(ManagedRole::Agent, act);
-                    }
-                    let _ = refresh_tray_menu_for_app(app);
-                    let _ = app.emit("hydra://refresh", ());
-                }
-                "restart_service" => {
-                    if cfg!(windows) {
-                        if let Some(ref mgr) = pm {
-                            let _ = mgr.control_role(ManagedRole::Agent, "restart");
-                        }
-                    } else {
-                        let _ = control_user_service("restart");
-                    }
-                    let _ = refresh_tray_menu_for_app(app);
-                    let _ = app.emit("hydra://refresh", ());
+                "open_hydra" => show_main_window(app, None),
+                "open_companion_tools" => {
+                    let _ = open_or_focus_companion_window(app);
                 }
                 "quit" => {
                     if let Some(ref mgr) = pm {
@@ -896,8 +895,11 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
 pub fn run() {
     win_api::harden_dll_search_path();
     let process_manager = Arc::new(ProcessManager::new());
+    let desktop_runtime = Arc::new(DesktopRuntime::new());
 
-    let mut builder = tauri::Builder::default().manage(Arc::clone(&process_manager));
+    let mut builder = tauri::Builder::default()
+        .manage(Arc::clone(&process_manager))
+        .manage(Arc::clone(&desktop_runtime));
     // Only enforce OS single-instance lock outside sandboxed QA/test runs (`[W-SBX-1]`).
     if !is_sandboxed_service_env() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -910,8 +912,8 @@ pub fn run() {
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             {
-                // Run purely as a macOS menu bar tray accessory (hidden from Dock).
-                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                // Run as a regular desktop app visible in the Dock and Cmd+Tab switcher.
+                app.set_activation_policy(tauri::ActivationPolicy::Regular);
             }
             process_manager.auto_start_configured();
             #[cfg(not(windows))]
@@ -934,12 +936,19 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // Keep tray companion alive when closing main window.
-                let _ = window.hide();
-                api.prevent_close();
+                if window.label() == "main" {
+                    // Keep Hydra running in the tray when closing the main window so
+                    // paired devices can continue discovering and connecting to this machine.
+                    let _ = window.hide();
+                    api.prevent_close();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
+            bootstrap_desktop_workbench,
+            retry_desktop_workbench,
+            get_desktop_runtime_state,
+            open_companion_tools_window,
             get_environment_snapshot,
             get_redacted_diagnostics,
             open_hydra_workbench,
@@ -978,12 +987,22 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Hydra Companion");
 
-    app.run(|app_handle, event| {
-        if let tauri::RunEvent::Exit = event {
+    app.run(|app_handle, event| match event {
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows,
+            ..
+        } => {
+            if !has_visible_windows {
+                show_main_window(app_handle, None);
+            }
+        }
+        tauri::RunEvent::Exit => {
             if let Some(pm) = app_handle.try_state::<Arc<ProcessManager>>() {
                 pm.shutdown_all();
             }
         }
+        _ => {}
     });
 }
 
@@ -1089,5 +1108,35 @@ mod tests {
         let (comb_line, _) = tray_status_summary(Some(&combined));
         assert!(comb_line.contains("Hub: Running"));
         assert!(comb_line.contains("Agent: Running"));
+    }
+
+    #[test]
+    fn test_desktop_tray_status_summary_covers_desktop_phases() {
+        let ready = DesktopRuntimeState {
+            phase: "ready".to_string(),
+            ready: true,
+            gateway_port: Some(18443),
+            gateway_url: "http://127.0.0.1:18443".to_string(),
+            ..Default::default()
+        };
+        let (line, tip) = desktop_tray_status_summary(Some(&ready), None);
+        assert!(line.contains("Running in background"));
+        assert!(tip.contains("127.0.0.1:18443"));
+        assert!(!tip.contains("token"));
+
+        let starting = DesktopRuntimeState {
+            phase: "starting_gateway".to_string(),
+            ..Default::default()
+        };
+        let (start_line, _) = desktop_tray_status_summary(Some(&starting), None);
+        assert!(start_line.contains("Starting"));
+
+        let err_state = DesktopRuntimeState {
+            phase: "error".to_string(),
+            last_error: "port unavailable".to_string(),
+            ..Default::default()
+        };
+        let (err_line, _) = desktop_tray_status_summary(Some(&err_state), None);
+        assert!(err_line.contains("attention"));
     }
 }

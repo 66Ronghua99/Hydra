@@ -514,4 +514,23 @@ export const zhCN: DesktopMessages = {
     shadowedWarningLabel: "PATH 冲突提示：",
     batchDismissAria: "关闭批量更新摘要",
   },
+  launcher: {
+    title: "正在启动 Hydra...",
+    subtitle: "正在准备本机引擎与桌面工作台。",
+    stageBinaries: "准备本机运行组件",
+    stageAgent: "启动本机 P2P 引擎",
+    stageGateway: "启动本地桌面网关",
+    stageReady: "正在进入 Hydra",
+    errorTitle: "Hydra 启动未完成",
+    errorHint:
+      "可以点击重试重新启动本地引擎，打开日志目录排查原因，或打开高级系统工具。",
+    invalidBootstrapUrlError:
+      "已拦截非法的本地网关跳转地址，请检查日志后重试。",
+    retryBtn: "重试",
+    retryingBtn: "正在重试...",
+    openLogsBtn: "打开日志目录",
+    openAdvancedBtn: "打开高级系统工具",
+    trayKeepAliveHint:
+      "关闭窗口后 Hydra 会保持在托盘后台运行，让已配对设备可以继续发现并连接本机。",
+  },
 };
