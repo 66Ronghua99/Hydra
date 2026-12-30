@@ -23,8 +23,9 @@ use crate::companion_state::{
 use crate::config::ensure_private_config_dir;
 use crate::security::{
     assert_not_reparse_or_symlink, hydra_home_dir, is_reparse_or_symlink, is_sandboxed_service_env,
-    sanitized_command,
 };
+#[cfg(unix)]
+use crate::security::sanitized_command;
 use crate::service_install::{
     validate_allowed_tailscale_users, validate_hub_service_public_url, validate_loopback_bind_addr,
 };
