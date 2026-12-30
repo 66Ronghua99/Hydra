@@ -50,7 +50,7 @@ fn cached_specs_slot() -> &'static Mutex<Option<Vec<CliSpecInfo>>> {
 
 fn load_cli_specs_from_sidecar() -> Option<Vec<CliSpecInfo>> {
     let agent_bin = crate::system::find_hydra_binary("agent-server")?;
-    let output = crate::security::sanitized_command(&agent_bin)
+    let output = crate::system::sanitized_command_with_augmented_path(&agent_bin)
         .args(["cli-admin", "specs", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

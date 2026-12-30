@@ -23,12 +23,13 @@ use crate::companion_state::{
 use crate::config::ensure_private_config_dir;
 use crate::security::{
     assert_not_reparse_or_symlink, hydra_home_dir, is_reparse_or_symlink, is_sandboxed_service_env,
-    sanitized_command,
 };
+#[cfg(unix)]
+use crate::security::sanitized_command;
 use crate::service_install::{
     validate_allowed_tailscale_users, validate_hub_service_public_url, validate_loopback_bind_addr,
 };
-use crate::system::{inspect_hub_db, ServiceStatus};
+use crate::system::{inspect_hub_db, sanitized_command_with_augmented_path, ServiceStatus};
 use crate::tailscale::query_tailscale_status;
 
 pub const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
@@ -1049,7 +1050,7 @@ fn spawn_sidecar_child(spec: &SpawnSpec, inner: &mut ProcessManagerInner) -> Res
         .try_clone()
         .map_err(|e| format!("Clone log handle: {e}"))?;
 
-    let mut cmd = sanitized_command(&spec.binary);
+    let mut cmd = sanitized_command_with_augmented_path(&spec.binary);
     cmd.args(&spec.args)
         .current_dir(&spec.work_dir)
         .stdin(Stdio::null())
@@ -1266,6 +1267,64 @@ mod tests {
         drop(f);
         assert!(log_path.with_extension("1.log").is_file());
         assert_eq!(fs::metadata(&log_path).unwrap().len(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_spawn_sidecar_child_injects_augmented_path_and_utf8_lang() {
+        let dir = temp_dir("hydra-pm-env");
+        let log_path = dir.join("desktop-agent.log");
+
+        let expected_path = crate::system::sanitized_command_with_augmented_path(Path::new("/bin/sh"))
+            .get_envs()
+            .find_map(|(k, v)| (k == "PATH").then(|| v.map(|val| val.to_string_lossy().into_owned())))
+            .flatten()
+            .unwrap_or_default();
+        assert!(
+            !expected_path.is_empty(),
+            "sanitized_command_with_augmented_path must populate PATH"
+        );
+
+        let pm = ProcessManager::new();
+        pm.start_desktop_managed_role(
+            ManagedRole::DesktopGateway,
+            PathBuf::from("/bin/sh"),
+            vec![
+                "-c".to_string(),
+                "printf 'CHILD_PATH=%s\\nCHILD_LANG=%s\\n' \"$PATH\" \"$LANG\"".to_string(),
+            ],
+            log_path.clone(),
+            dir.clone(),
+            None,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(&log_path) {
+                if text.contains("CHILD_LANG=") {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        pm.shutdown_all();
+
+        let output = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            output.contains(&format!("CHILD_PATH={expected_path}")),
+            "spawned sidecar must receive augmented PATH '{expected_path}', got: {output}"
+        );
+        let lang_val = output
+            .lines()
+            .find_map(|line| line.strip_prefix("CHILD_LANG="))
+            .unwrap_or("");
+        assert!(
+            !lang_val.trim().is_empty(),
+            "spawned sidecar must have non-empty LANG on Unix, got: {output}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

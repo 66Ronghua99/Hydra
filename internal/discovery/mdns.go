@@ -3,8 +3,10 @@ package discovery
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,7 +65,7 @@ type MDNSAdvertiser struct {
 	mu           sync.Mutex
 	enabled      bool
 	closed       bool
-	conn         net.PacketConn
+	conns        []net.PacketConn
 	target       *net.UDPAddr
 	done         chan struct{}
 	stopCtxWatch func() bool
@@ -115,10 +117,10 @@ func (a *MDNSAdvertiser) Start(ctx context.Context) error {
 func (a *MDNSAdvertiser) Addr() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.conn == nil {
+	if len(a.conns) == 0 {
 		return ""
 	}
-	return a.conn.LocalAddr().String()
+	return a.conns[0].LocalAddr().String()
 }
 
 // SetEnabled dynamically toggles advertising when agent-server's discoverable flag changes.
@@ -163,14 +165,14 @@ func (a *MDNSAdvertiser) Close() {
 func (a *MDNSAdvertiser) reconcileLocked() error {
 	a.mu.Lock()
 	wantRunning := a.enabled && !a.closed
-	isRunning := a.conn != nil
+	isRunning := len(a.conns) > 0
 	a.mu.Unlock()
 
 	if wantRunning {
 		if isRunning {
 			return nil
 		}
-		conn, target, err := a.openSocket()
+		conns, target, err := a.openSockets()
 		if err != nil {
 			return err
 		}
@@ -178,25 +180,37 @@ func (a *MDNSAdvertiser) reconcileLocked() error {
 
 		a.mu.Lock()
 		if a.closed || !a.enabled {
-			// Desired state flipped while opening the socket; tear down cleanly.
+			// Desired state flipped while opening sockets; tear down cleanly.
 			a.mu.Unlock()
-			_ = conn.Close()
+			for _, c := range conns {
+				_ = c.Close()
+			}
 			return nil
 		}
-		a.conn = conn
+		a.conns = conns
 		a.target = target
 		a.done = done
 		a.mu.Unlock()
 
 		// Send initial announcement when targeting multicast.
 		if target != nil && target.IP.IsMulticast() {
-			a.sendAnnouncement(conn, target, mdnsDefaultTTLSec)
+			for _, c := range conns {
+				a.sendAnnouncement(c, target, mdnsDefaultTTLSec)
+			}
 		}
 
-		go func(c net.PacketConn, d chan struct{}) {
-			defer close(d)
-			a.serveLoop(c)
-		}(conn, done)
+		var serveWG sync.WaitGroup
+		serveWG.Add(len(conns))
+		for _, c := range conns {
+			go func(pc net.PacketConn) {
+				defer serveWG.Done()
+				a.serveLoop(pc)
+			}(c)
+		}
+		go func(d chan struct{}) {
+			serveWG.Wait()
+			close(d)
+		}(done)
 		return nil
 	}
 
@@ -206,19 +220,19 @@ func (a *MDNSAdvertiser) reconcileLocked() error {
 	return nil
 }
 
-// stopSocketLocked tears down the active socket and waits for its serveLoop goroutine.
+// stopSocketLocked tears down active sockets and waits for all serveLoop goroutines.
 // Caller must hold a.opMu.
 func (a *MDNSAdvertiser) stopSocketLocked() {
 	a.mu.Lock()
-	conn := a.conn
+	conns := a.conns
 	target := a.target
 	done := a.done
-	a.conn = nil
+	a.conns = nil
 	a.target = nil
 	a.done = nil
 	a.mu.Unlock()
 
-	if conn != nil {
+	for _, conn := range conns {
 		if target != nil && target.IP.IsMulticast() {
 			a.sendAnnouncement(conn, target, 0) // RFC 6762 goodbye packet (TTL=0)
 		}
@@ -229,24 +243,39 @@ func (a *MDNSAdvertiser) stopSocketLocked() {
 	}
 }
 
-func (a *MDNSAdvertiser) openSocket() (net.PacketConn, *net.UDPAddr, error) {
+func (a *MDNSAdvertiser) openSockets() ([]net.PacketConn, *net.UDPAddr, error) {
 	if a.listenAddr != "" {
 		pc, err := net.ListenPacket("udp4", a.listenAddr)
 		if err != nil {
 			return nil, nil, err
 		}
 		udpAddr, _ := pc.LocalAddr().(*net.UDPAddr)
-		return pc, udpAddr, nil
+		return []net.PacketConn{pc}, udpAddr, nil
 	}
 	mcastAddr, err := net.ResolveUDPAddr("udp4", defaultMDNSMulticastAddr)
 	if err != nil {
 		return nil, nil, err
 	}
+
+	lanIfaces := collectLANMulticastInterfaces()
+	conns := make([]net.PacketConn, 0, len(lanIfaces))
+	for i := range lanIfaces {
+		ifi := lanIfaces[i].Iface
+		conn, lerr := net.ListenMulticastUDP("udp4", &ifi, mcastAddr)
+		if lerr != nil {
+			continue
+		}
+		conns = append(conns, conn)
+	}
+	if len(conns) > 0 {
+		return conns, mcastAddr, nil
+	}
+
 	conn, err := net.ListenMulticastUDP("udp4", nil, mcastAddr)
 	if err != nil {
 		return nil, nil, err
 	}
-	return conn, mcastAddr, nil
+	return []net.PacketConn{conn}, mcastAddr, nil
 }
 
 func (a *MDNSAdvertiser) sendAnnouncement(conn net.PacketConn, dst net.Addr, ttl uint32) {
@@ -301,13 +330,15 @@ type MDNSBrowser struct {
 	TargetAddr string
 }
 
-// Browse sends an mDNS PTR query for _hydra-peer._tcp.local. and collects
-// responses until timeout or ctx cancellation, then closes its socket cleanly.
+// Browse sends an mDNS PTR query for _hydra-peer._tcp.local. across all active
+// LAN multicast interfaces and collects responses until timeout or ctx cancellation,
+// then closes all sockets cleanly.
 func (b *MDNSBrowser) Browse(ctx context.Context, timeout time.Duration) ([]MDNSEntry, bool, error) {
 	if timeout <= 0 {
 		timeout = mdnsDefaultBrowseTimeout
 	}
-	targetStr := strings.TrimSpace(b.TargetAddr)
+	customTarget := strings.TrimSpace(b.TargetAddr)
+	targetStr := customTarget
 	if targetStr == "" {
 		targetStr = defaultMDNSMulticastAddr
 	}
@@ -316,14 +347,9 @@ func (b *MDNSBrowser) Browse(ctx context.Context, timeout time.Duration) ([]MDNS
 		return nil, false, err
 	}
 
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
-	if err != nil {
-		return nil, false, err
-	}
-	defer conn.Close()
-
 	query := encodeMDNSQuery(MDNSServiceName)
-	if _, err := conn.WriteToUDP(query, dst); err != nil {
+	conns, err := openBrowseSockets(dst, query, customTarget == "")
+	if err != nil {
 		return nil, false, err
 	}
 
@@ -331,10 +357,15 @@ func (b *MDNSBrowser) Browse(ctx context.Context, timeout time.Duration) ([]MDNS
 	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 		deadline = ctxDeadline
 	}
-	_ = conn.SetReadDeadline(deadline)
+	for _, conn := range conns {
+		_ = conn.SetReadDeadline(deadline)
+	}
 
 	stopClose := context.AfterFunc(ctx, func() {
-		_ = conn.SetReadDeadline(time.Now())
+		now := time.Now()
+		for _, conn := range conns {
+			_ = conn.SetReadDeadline(now)
+		}
 	})
 	defer stopClose()
 
@@ -350,30 +381,46 @@ func (b *MDNSBrowser) Browse(ctx context.Context, timeout time.Duration) ([]MDNS
 		defer timer.Stop()
 		select {
 		case <-timer.C:
-			_, _ = conn.WriteToUDP(query, dst)
+			for _, conn := range conns {
+				_, _ = conn.WriteToUDP(query, dst)
+			}
 		case <-browseDone:
 		case <-ctx.Done():
 		}
 	}()
-	defer func() {
-		close(browseDone)
-		_ = conn.Close()
-		<-retransmitDone
-	}()
 
-	entriesByKey := make(map[string]*MDNSEntry)
-	buf := make([]byte, 4096)
-	for {
-		n, src, rerr := conn.ReadFromUDP(buf)
-		if rerr != nil {
-			break
-		}
-		isResp, _, rrs, derr := decodeMDNSPacket(buf[:n])
-		if derr != nil || !isResp {
-			continue
-		}
-		parseMDNSResponseInto(entriesByKey, rrs, src)
+	var (
+		entriesMu    sync.Mutex
+		entriesByKey = make(map[string]*MDNSEntry)
+		readWG       sync.WaitGroup
+	)
+	readWG.Add(len(conns))
+	for _, c := range conns {
+		go func(conn *net.UDPConn) {
+			defer readWG.Done()
+			buf := make([]byte, 4096)
+			for {
+				n, src, rerr := conn.ReadFromUDP(buf)
+				if rerr != nil {
+					break
+				}
+				isResp, _, rrs, derr := decodeMDNSPacket(buf[:n])
+				if derr != nil || !isResp {
+					continue
+				}
+				entriesMu.Lock()
+				parseMDNSResponseInto(entriesByKey, rrs, src)
+				entriesMu.Unlock()
+			}
+		}(c)
 	}
+	readWG.Wait()
+
+	close(browseDone)
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+	<-retransmitDone
 
 	out := make([]MDNSEntry, 0, len(entriesByKey))
 	for _, e := range entriesByKey {
@@ -382,6 +429,61 @@ func (b *MDNSBrowser) Browse(ctx context.Context, timeout time.Duration) ([]MDNS
 		}
 	}
 	return out, true, nil
+}
+
+func openBrowseSockets(dst *net.UDPAddr, query []byte, multicastMode bool) ([]*net.UDPConn, error) {
+	if multicastMode && dst != nil && dst.IP != nil && dst.IP.IsMulticast() {
+		lanIfaces := collectLANMulticastInterfaces()
+		conns := make([]*net.UDPConn, 0, len(lanIfaces))
+		var lastErr error
+		for _, item := range lanIfaces {
+			conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if err := bindMulticastSendInterface(conn, item.Iface, item.IPv4); err != nil {
+				_ = conn.Close()
+				lastErr = err
+				continue
+			}
+			if _, err := conn.WriteToUDP(query, dst); err != nil {
+				_ = conn.Close()
+				lastErr = err
+				continue
+			}
+			conns = append(conns, conn)
+		}
+		if len(conns) > 0 {
+			return conns, nil
+		}
+		// Fallback once to OS-default multicast route if no interface-bound socket succeeded.
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+		if err != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, err
+		}
+		if _, err := conn.WriteToUDP(query, dst); err != nil {
+			_ = conn.Close()
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, err
+		}
+		return []*net.UDPConn{conn}, nil
+	}
+
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := conn.WriteToUDP(query, dst); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return []*net.UDPConn{conn}, nil
 }
 
 func parseMDNSResponseInto(dest map[string]*MDNSEntry, rrs []dnsRR, src *net.UDPAddr) {
@@ -480,8 +582,82 @@ func CollectLANIPv4Strings() []string {
 	return out
 }
 
-func collectLANIPv4s() []net.IP {
+type lanMulticastInterface struct {
+	Iface net.Interface
+	IPv4  net.IP
+}
+
+func bindMulticastSendInterface(conn *net.UDPConn, ifi net.Interface, ip4 net.IP) error {
+	v4 := ip4.To4()
+	if v4 == nil {
+		return fmt.Errorf("interface %s has no IPv4 address", ifi.Name)
+	}
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var addr4 [4]byte
+	copy(addr4[:], v4)
+	var sockErr error
+	if ctrlErr := raw.Control(func(fd uintptr) {
+		sockErr = setMulticastSendSockOpts(fd, ifi.Index, addr4)
+	}); ctrlErr != nil {
+		return ctrlErr
+	}
+	return sockErr
+}
+
+func isUsableLANIPv4(ip net.IP) (net.IP, bool) {
+	if ip == nil {
+		return nil, false
+	}
+	parsed, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return nil, false
+	}
+	parsed = parsed.Unmap()
 	cgnat := netip.MustParsePrefix("100.64.0.0/10")
+	if !parsed.Is4() || parsed.IsLoopback() || parsed.IsLinkLocalUnicast() || parsed.IsMulticast() || parsed.IsUnspecified() || cgnat.Contains(parsed) {
+		return nil, false
+	}
+	return net.ParseIP(parsed.String()).To4(), true
+}
+
+func collectLANMulticastInterfaces() []lanMulticastInterface {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []lanMulticastInterface
+	for _, ifi := range ifaces {
+		if ifi.Flags&net.FlagUp == 0 ||
+			ifi.Flags&net.FlagMulticast == 0 ||
+			ifi.Flags&net.FlagLoopback != 0 ||
+			ifi.Flags&net.FlagPointToPoint != 0 {
+			continue
+		}
+		addrs, err := ifi.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			if v4, ok := isUsableLANIPv4(ipNet.IP); ok {
+				out = append(out, lanMulticastInterface{Iface: ifi, IPv4: v4})
+				break
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Iface.Index < out[j].Iface.Index
+	})
+	return out
+}
+
+func collectLANIPv4s() []net.IP {
 	ifAddrs, err := net.InterfaceAddrs()
 	if err != nil {
 		return nil
@@ -490,23 +666,19 @@ func collectLANIPv4s() []net.IP {
 	seen := make(map[string]struct{})
 	for _, a := range ifAddrs {
 		ipNet, ok := a.(*net.IPNet)
-		if !ok || ipNet.IP == nil {
-			continue
-		}
-		parsed, ok := netip.AddrFromSlice(ipNet.IP)
 		if !ok {
 			continue
 		}
-		parsed = parsed.Unmap()
-		if !parsed.Is4() || parsed.IsLoopback() || parsed.IsLinkLocalUnicast() || parsed.IsMulticast() || parsed.IsUnspecified() || cgnat.Contains(parsed) {
+		v4, ok := isUsableLANIPv4(ipNet.IP)
+		if !ok {
 			continue
 		}
-		s := parsed.String()
+		s := v4.String()
 		if _, dup := seen[s]; dup {
 			continue
 		}
 		seen[s] = struct{}{}
-		out = append(out, net.ParseIP(s).To4())
+		out = append(out, v4)
 	}
 	return out
 }

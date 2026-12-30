@@ -371,8 +371,11 @@ build_sidecars_into_dir() {
   fi
 
   local commit short_sha build_time channel version version_pkg ldflags
-  commit="$(git -C "${ROOT_DIR}" rev-parse HEAD 2>/dev/null || echo "local")"
+  commit="${HYDRA_BUILD_COMMIT:-$(git -C "${ROOT_DIR}" rev-parse HEAD 2>/dev/null || echo "local")}"
   short_sha="${commit:0:7}"
+  if [[ -z "${HYDRA_BUILD_COMMIT:-}" ]] && [[ -n "$(git -C "${ROOT_DIR}" status --porcelain 2>/dev/null)" ]]; then
+    commit="dirty-${short_sha}"
+  fi
   build_time="${HYDRA_BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
   channel="${HYDRA_BUILD_CHANNEL:-dev}"
   version="${HYDRA_BUILD_VERSION:-dev-$(date -u +%Y%m%d)-${short_sha}}"

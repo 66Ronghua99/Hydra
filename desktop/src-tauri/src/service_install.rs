@@ -364,6 +364,7 @@ pub fn render_agent_launchd_plist(
     <string>serve</string>
     <string>--config-dir</string>
     <string>{config_dir}</string>
+    <string>--peer-enabled</string>
   </array>
   <key>WorkingDirectory</key>
   <string>{home_dir}</string>
@@ -404,7 +405,7 @@ pub fn render_agent_systemd_unit(
     service_path: &str,
 ) -> String {
     let exec_start = format!(
-        "\"{}\" serve --config-dir \"{}\"",
+        "\"{}\" serve --config-dir \"{}\" --peer-enabled",
         systemd_escape(&agent_bin.to_string_lossy()),
         systemd_escape(&config_dir.to_string_lossy()),
     );
@@ -1233,6 +1234,12 @@ mod tests {
         assert!(agent_res.skipped_live_control);
         let agent_unit = fs::read_to_string(&agent_res.unit_path).unwrap();
         assert!(agent_unit.contains("serve --config-dir"));
+        assert!(agent_unit.contains("--peer-enabled"));
+
+        let mac_agent_res = install_agent_service_at(&home, &hydra_dir, &agent_bin, "macos").unwrap();
+        assert!(mac_agent_res.skipped_live_control);
+        let mac_agent_plist = fs::read_to_string(&mac_agent_res.unit_path).unwrap();
+        assert!(mac_agent_plist.contains("<string>--peer-enabled</string>"));
 
         // Symlink service file target must be rejected.
         #[cfg(unix)]

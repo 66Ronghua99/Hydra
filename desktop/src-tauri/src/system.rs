@@ -239,19 +239,32 @@ pub fn collect_augmented_search_dirs(
         push_dir(home_dir.join(".hydra/bin"));
     }
 
-    for sys_dir in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin"] {
+    for sys_dir in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/go/bin",
+    ] {
         push_dir(PathBuf::from(sys_dir));
     }
 
     if let Some(home_dir) = home {
         for rel in [
             ".local/bin",
+            ".gemini/antigravity-cli/bin",
             ".kimi-code/bin",
             ".opencode/bin",
+            ".claude/local",
             "bin",
+            "go/bin",
             ".npm-global/bin",
             "Library/pnpm",
             ".local/share/pnpm",
+            ".volta/bin",
+            ".fnm/current/bin",
+            ".asdf/shims",
+            ".local/share/mise/shims",
+            ".pyenv/shims",
             ".bun/bin",
             ".cargo/bin",
         ] {
@@ -503,6 +516,15 @@ pub fn sanitized_command_with_augmented_path(program: &Path) -> Command {
         .collect();
     if let Ok(joined) = env::join_paths(existing_dirs) {
         cmd.env("PATH", joined);
+    }
+    #[cfg(unix)]
+    {
+        let lang_missing = env::var("LANG")
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true);
+        if lang_missing {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
     }
     cmd
 }

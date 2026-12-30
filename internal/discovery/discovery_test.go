@@ -658,3 +658,35 @@ func TestEngineTailscaleStatusTimeoutIndependentOfProbeTimeout(t *testing.T) {
 		t.Fatalf("expected TailscaleStatusTimeout override ~250ms, got %s", overrideRemaining)
 	}
 }
+
+func TestUsableLANIPv4FilteringAndProbeTimeoutHeadroom(t *testing.T) {
+	if defaultProbeTimeout < 3*time.Second {
+		t.Fatalf("defaultProbeTimeout=%s is too short for Tailscale DERP / waking peer probes (want >= 3s)", defaultProbeTimeout)
+	}
+	valid := []string{"192.168.3.33", "10.0.0.5", "172.16.1.20"}
+	for _, raw := range valid {
+		v4, ok := isUsableLANIPv4(net.ParseIP(raw))
+		if !ok || v4.String() != raw {
+			t.Fatalf("expected %s to be accepted as usable LAN IPv4, got (%v, %v)", raw, v4, ok)
+		}
+	}
+	rejected := []string{"127.0.0.1", "169.254.1.2", "100.64.0.1", "100.94.247.66", "224.0.0.251", "0.0.0.0", "fd7a:115c::1"}
+	for _, raw := range rejected {
+		if v4, ok := isUsableLANIPv4(net.ParseIP(raw)); ok {
+			t.Fatalf("expected %s to be rejected as non-LAN IPv4, got %v", raw, v4)
+		}
+	}
+}
+
+func TestMDNSBrowserMulticastDoesNotFailOnActiveLAN(t *testing.T) {
+	ifaces := collectLANMulticastInterfaces()
+	if len(ifaces) == 0 {
+		t.Skip("no active LAN multicast interfaces in test environment")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, avail, err := (&MDNSBrowser{}).Browse(ctx, 300*time.Millisecond)
+	if err != nil || !avail {
+		t.Fatalf("expected interface-bound mDNS Browse to succeed on active LAN (%d ifaces), got avail=%v err=%v", len(ifaces), avail, err)
+	}
+}
