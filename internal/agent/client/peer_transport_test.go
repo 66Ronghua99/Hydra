@@ -48,7 +48,7 @@ func TestEmitEventFanOutNonBlockingAcrossSlowPeerAndHub(t *testing.T) {
 		if err != nil {
 			return
 		}
-		_ = tc.ServePeerConn(ctx, ctrlID, c)
+		_ = tc.ServePeerConn(ctx, ctrlID, c, nil)
 	}))
 	defer peerSrv.Close()
 

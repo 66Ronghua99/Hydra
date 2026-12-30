@@ -670,7 +670,7 @@ func runServe(args []string) {
 	}
 
 	// 7. Start optional P2P Peer listener + admin UDS, watcher, and optional Hub tunnel.
-	peerRT, err := startPeerRuntime(ctx, *dir, cfg, priv, g, tc)
+	peerRT, err := startPeerRuntime(ctx, *dir, cfg, priv, g, tc, visited["peer-discoverable"])
 	if err != nil {
 		log.Fatalf("start peer runtime: %v", err)
 	}

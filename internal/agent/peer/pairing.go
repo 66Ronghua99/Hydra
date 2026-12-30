@@ -23,7 +23,6 @@ const (
 
 	defaultIPRateWindow   = time.Minute
 	defaultIPRateMaxCalls = 10
-	maxTrackedRateIPs     = 1024
 )
 
 var (
@@ -50,18 +49,15 @@ type PairingManagerOptions struct {
 // constant-time comparison, 5-failure invalidation + cooldown, per-IP rate limiting,
 // and live pairing event fan-out for `hydra pair --wait`.
 type PairingManager struct {
-	mu           sync.Mutex
-	nowFn        func() time.Time
-	cooldownDur  time.Duration
-	ipWindow     time.Duration
-	ipMaxCalls   int
+	mu          sync.Mutex
+	nowFn       func() time.Time
+	cooldownDur time.Duration
+	ipLimiter   *ipRateLimiter
 
 	activeCode    string
 	expiresAt     time.Time
 	failures      int
 	cooldownUntil time.Time
-
-	ipAttempts map[string][]time.Time
 
 	nextSubID uint64
 	subs      map[uint64]chan protocol.PeerPairingEvent
@@ -92,9 +88,7 @@ func NewPairingManager(opts ...PairingManagerOptions) *PairingManager {
 	return &PairingManager{
 		nowFn:       nowFn,
 		cooldownDur: cooldown,
-		ipWindow:    ipWindow,
-		ipMaxCalls:  ipMax,
-		ipAttempts:  make(map[string][]time.Time),
+		ipLimiter:   newIPRateLimiter(nowFn, ipWindow, ipMax),
 		subs:        make(map[uint64]chan protocol.PeerPairingEvent),
 	}
 }
@@ -161,9 +155,10 @@ func (pm *PairingManager) Cancel() {
 // CheckIPRateLimit records an incoming pairing attempt from remoteIP and
 // rejects callers exceeding the sliding-window rate limit.
 func (pm *PairingManager) CheckIPRateLimit(remoteIP string) error {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-	return pm.checkIPRateLimitLocked(pm.nowFn(), remoteIP)
+	if !pm.ipLimiter.Allow(remoteIP) {
+		return ErrRateLimited
+	}
+	return nil
 }
 
 // ConsumeCode validates code in constant time, enforces the 5-failure lockout
@@ -172,17 +167,6 @@ func (pm *PairingManager) ConsumeCode(code string) error {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 	return pm.consumeCodeLocked(pm.nowFn(), code)
-}
-
-// Consume combines per-IP rate limiting with atomic single-use code verification.
-func (pm *PairingManager) Consume(remoteIP, code string) error {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-	now := pm.nowFn()
-	if err := pm.checkIPRateLimitLocked(now, remoteIP); err != nil {
-		return err
-	}
-	return pm.consumeCodeLocked(now, code)
 }
 
 // Subscribe registers a listener notified whenever NotifyPaired is called.
@@ -246,36 +230,6 @@ func (pm *PairingManager) stateLocked(now time.Time) protocol.PairingCodeState {
 	}
 }
 
-func (pm *PairingManager) checkIPRateLimitLocked(now time.Time, remoteIP string) error {
-	ip := strings.TrimSpace(remoteIP)
-	if ip == "" {
-		ip = "unknown"
-	}
-	cutoff := now.Add(-pm.ipWindow)
-
-	if _, exists := pm.ipAttempts[ip]; !exists && len(pm.ipAttempts) >= maxTrackedRateIPs {
-		for k, tsList := range pm.ipAttempts {
-			kept := pruneOldTimestamps(tsList, cutoff)
-			if len(kept) == 0 {
-				delete(pm.ipAttempts, k)
-			} else {
-				pm.ipAttempts[k] = kept
-			}
-		}
-		if len(pm.ipAttempts) >= maxTrackedRateIPs {
-			return ErrRateLimited
-		}
-	}
-
-	recent := pruneOldTimestamps(pm.ipAttempts[ip], cutoff)
-	if len(recent) >= pm.ipMaxCalls {
-		pm.ipAttempts[ip] = recent
-		return ErrRateLimited
-	}
-	pm.ipAttempts[ip] = append(recent, now)
-	return nil
-}
-
 func (pm *PairingManager) consumeCodeLocked(now time.Time, rawCode string) error {
 	if now.Before(pm.cooldownUntil) {
 		return ErrPairingCooldown
@@ -312,23 +266,6 @@ func (pm *PairingManager) consumeCodeLocked(now time.Time, rawCode string) error
 	pm.expiresAt = time.Time{}
 	pm.failures = 0
 	return nil
-}
-
-func pruneOldTimestamps(list []time.Time, cutoff time.Time) []time.Time {
-	if len(list) == 0 {
-		return nil
-	}
-	idx := 0
-	for idx < len(list) && list[idx].Before(cutoff) {
-		idx++
-	}
-	if idx == 0 {
-		return list
-	}
-	if idx >= len(list) {
-		return nil
-	}
-	return append([]time.Time(nil), list[idx:]...)
 }
 
 func isAllDigits(s string) bool {

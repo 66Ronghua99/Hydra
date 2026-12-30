@@ -14,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/client"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/guard"
 	"github.com/66Ronghua99/Hydra/internal/agent/peer"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
@@ -242,5 +244,62 @@ func TestStandalonePeerAgentServerSmoke(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatalf("agent-server did not exit cleanly after SIGTERM:\n%s", logs.String())
+	}
+}
+
+func TestStartPeerRuntimeExplicitDiscoverableFlagOverridesPersisted(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("peer-admin.sock requires Unix peer credentials")
+	}
+	cfgDir, err := os.MkdirTemp("/tmp", "hpov-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(cfgDir) })
+
+	// Pre-populate peers_trusted.json with discoverable=true.
+	stInit, err := peer.NewStore(filepath.Join(cfgDir, "peers_trusted.json"), true)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := stInit.SetDiscoverable(true); err != nil {
+		t.Fatalf("SetDiscoverable(true): %v", err)
+	}
+
+	_, priv, _ := crypto.GenerateEd25519Keypair()
+	discFalse := false
+	cfg := &config.Config{
+		MachineID:        "m_disc_override",
+		MachineName:      "Override Box",
+		Mode:             config.ModeControl,
+		PeerEnabled:      true,
+		PeerListen:       "127.0.0.1:0",
+		PeerDiscoverable: &discFalse,
+	}
+	g, err := guard.New(cfg, filepath.Join(cfgDir, "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("guard.New: %v", err)
+	}
+	tc := client.NewTunnelClient(cfg, priv, g, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	// Explicit CLI flag (--peer-discoverable=false) MUST override persisted discoverable=true.
+	pr, err := startPeerRuntime(ctx, cfgDir, cfg, priv, g, tc, true)
+	if err != nil {
+		t.Fatalf("startPeerRuntime: %v", err)
+	}
+	t.Cleanup(pr.Close)
+
+	if pr.store.Discoverable() {
+		t.Fatalf("expected explicit --peer-discoverable=false to override persisted discoverable=true")
+	}
+	reloaded, err := peer.NewStore(filepath.Join(cfgDir, "peers_trusted.json"), true)
+	if err != nil {
+		t.Fatalf("reload store: %v", err)
+	}
+	if reloaded.Discoverable() {
+		t.Fatalf("expected overridden discoverable=false to persist to disk")
 	}
 }

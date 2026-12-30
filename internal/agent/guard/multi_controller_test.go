@@ -56,6 +56,15 @@ func TestGuardPeerStandaloneAllowsEmptyOwnerPubKey(t *testing.T) {
 		t.Fatalf("expected guard.New to reject malformed owner_pubkey even when peer_enabled=true")
 	}
 
+	// With peer_enabled=true and hub_url set, empty owner_pubkey MUST fail closed (MEDIUM-3).
+	if _, err := New(&config.Config{
+		MachineID:   "m_hub_peer_no_owner",
+		HubURL:      "https://hub.example.com",
+		PeerEnabled: true,
+	}, ""); err == nil {
+		t.Fatalf("expected guard.New to fail closed when hub_url is set and owner_pubkey is empty")
+	}
+
 	// With peer_enabled=true and empty owner_pubkey, initializes cleanly and rejects unknown signers.
 	g, err := New(&config.Config{
 		MachineID:   "m_peer_only",

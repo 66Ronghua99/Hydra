@@ -136,7 +136,9 @@ func (u *UDSServer) Close() error {
 
 	if srv != nil {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = srv.Shutdown(shutCtx)
+		if err := srv.Shutdown(shutCtx); err != nil {
+			_ = srv.Close()
+		}
 		cancel()
 	}
 	if ln != nil {

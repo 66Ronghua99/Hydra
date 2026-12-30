@@ -25,8 +25,8 @@ import (
 const (
 	DefaultAdminSocketName = "peer-admin.sock"
 	maxAdminBodyBytes      = 16 << 10 // 16 KiB
-	defaultPairingWaitSec  = 300
-	maxPairingWaitSec      = 600
+	defaultPairingWaitSec  = int(DefaultPairingTTL / time.Second)
+	maxPairingWaitSec      = int(MaxPairingTTL / time.Second)
 	localAddrProbeTimeout  = 1500 * time.Millisecond
 )
 
@@ -62,8 +62,10 @@ type AdminUDSServer struct {
 	peerVerifier     udsauth.PeerVerifier
 	localAddressesFn func(ctx context.Context) LocalNetworkAddresses
 
-	mu  sync.Mutex
-	srv *orch.UDSServer
+	mu        sync.Mutex
+	srv       *orch.UDSServer
+	closedCh  chan struct{}
+	closeOnce sync.Once
 }
 
 // NewAdminUDSServer constructs an AdminUDSServer bound to opts.SockPath.
@@ -88,6 +90,7 @@ func NewAdminUDSServer(opts AdminUDSOptions) (*AdminUDSServer, error) {
 		transport:        opts.Transport,
 		peerVerifier:     opts.PeerVerifier,
 		localAddressesFn: addrFn,
+		closedCh:         make(chan struct{}),
 	}, nil
 }
 
@@ -119,14 +122,24 @@ func (a *AdminUDSServer) Start(ctx context.Context) error {
 	a.mu.Lock()
 	a.srv = srv
 	a.mu.Unlock()
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = a.Close()
+		case <-a.closedCh:
+		}
+	}()
 	return nil
 }
 
-// Close shuts down the UDS server and removes its socket file.
+// Close wakes all long-polling waiters, shuts down the UDS server, and removes its socket file.
 func (a *AdminUDSServer) Close() error {
 	if a == nil {
 		return nil
 	}
+	a.closeOnce.Do(func() {
+		close(a.closedCh)
+	})
 	a.mu.Lock()
 	srv := a.srv
 	a.srv = nil
@@ -217,6 +230,11 @@ func (a *AdminUDSServer) handlePairingWait(w http.ResponseWriter, r *http.Reques
 	select {
 	case ev := <-evCh:
 		orch.WriteJSON(w, http.StatusOK, ev)
+	case <-a.closedCh:
+		orch.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"code":  string(protocol.ErrInternal),
+			"error": "peer admin server shutting down",
+		})
 	case <-timer.C:
 		orch.WriteJSON(w, http.StatusRequestTimeout, map[string]string{
 			"code":  "ERR_PAIRING_TIMEOUT",
@@ -319,7 +337,7 @@ func (a *AdminUDSServer) handleAuthorizeLocal(w http.ResponseWriter, r *http.Req
 		})
 		return
 	}
-	rec, ctrlPub, err := a.store.UpsertController(protocol.TrustedControllerRecord{
+	rec, ctrlPub, keyChanged, err := a.store.UpsertController(protocol.TrustedControllerRecord{
 		ControllerID: req.ControllerID,
 		Name:         req.ControllerName,
 		PubKey:       req.ControllerPubKey,
@@ -338,6 +356,9 @@ func (a *AdminUDSServer) handleAuthorizeLocal(w http.ResponseWriter, r *http.Req
 			"error": err.Error(),
 		})
 		return
+	}
+	if keyChanged {
+		a.transport.DisconnectController(rec.ControllerID)
 	}
 	a.guard.RecordAudit("peer_authorize_local", "ok", "controller="+rec.ControllerID)
 	orch.WriteJSON(w, http.StatusOK, a.peerSrv.buildPairResponse())

@@ -62,7 +62,7 @@ func New(cfg *config.Config, auditPath string) (*Guard, error) {
 	var pub ed25519.PublicKey
 	trimmedOwnerPub := strings.TrimSpace(cfg.OwnerPubKey)
 	if trimmedOwnerPub == "" {
-		if !cfg.PeerEnabled {
+		if !cfg.PeerEnabled || strings.TrimSpace(cfg.HubURL) != "" {
 			return nil, fmt.Errorf("decode owner pubkey: owner_pubkey is required")
 		}
 	} else {

@@ -87,6 +87,10 @@ func runPairCmd(args []string, globalJSON bool, stdout, stderr io.Writer) error 
 	if waitSec <= 0 {
 		waitSec = int(ttl.Seconds())
 	}
+	// Ensure HTTP client timeout exceeds requested wait TTL (up to MaxPairingTTL = 30m).
+	if needed := time.Duration(waitSec)*time.Second + 30*time.Second; c.hc.Timeout < needed {
+		c.hc.Timeout = needed
+	}
 	rawPaired, err := c.doJSON(http.MethodGet, fmt.Sprintf("/admin/pairing-wait?timeout=%d", waitSec), nil)
 	if err != nil {
 		return err

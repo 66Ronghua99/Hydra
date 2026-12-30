@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
@@ -139,14 +140,15 @@ func (s *Store) SetDiscoverable(enabled bool) error {
 }
 
 // UpsertController validates, stores, and atomically persists a trusted controller.
-func (s *Store) UpsertController(rec protocol.TrustedControllerRecord) (protocol.TrustedControllerRecord, ed25519.PublicKey, error) {
+// keyChanged is true when controllerID already existed with a different Ed25519 public key.
+func (s *Store) UpsertController(rec protocol.TrustedControllerRecord) (protocol.TrustedControllerRecord, ed25519.PublicKey, bool, error) {
 	id := strings.TrimSpace(rec.ControllerID)
 	if err := ValidateControllerID(id); err != nil {
-		return protocol.TrustedControllerRecord{}, nil, err
+		return protocol.TrustedControllerRecord{}, nil, false, err
 	}
 	pub, err := crypto.DecodePublicKey(strings.TrimSpace(rec.PubKey))
 	if err != nil {
-		return protocol.TrustedControllerRecord{}, nil, fmt.Errorf("invalid controller_pubkey: %w", err)
+		return protocol.TrustedControllerRecord{}, nil, false, fmt.Errorf("invalid controller_pubkey: %w", err)
 	}
 	nowUnix := time.Now().Unix()
 	normalized := protocol.TrustedControllerRecord{
@@ -161,6 +163,7 @@ func (s *Store) UpsertController(rec protocol.TrustedControllerRecord) (protocol
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev, hadPrev := s.controllers[id]
+	keyChanged := hadPrev && !bytes.Equal(prev.pubKey, pub)
 	if hadPrev && normalized.PairedAt == 0 {
 		normalized.PairedAt = prev.record.PairedAt
 	}
@@ -177,11 +180,11 @@ func (s *Store) UpsertController(rec protocol.TrustedControllerRecord) (protocol
 		} else {
 			delete(s.controllers, id)
 		}
-		return protocol.TrustedControllerRecord{}, nil, err
+		return protocol.TrustedControllerRecord{}, nil, false, err
 	}
 	pubCopy := make(ed25519.PublicKey, len(pub))
 	copy(pubCopy, pub)
-	return normalized, pubCopy, nil
+	return normalized, pubCopy, keyChanged, nil
 }
 
 // RemoveController removes controllerID and atomically persists the updated list.

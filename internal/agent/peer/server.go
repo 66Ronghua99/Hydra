@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
@@ -23,44 +24,66 @@ import (
 )
 
 const (
-	DefaultListenAddr = ":7331"
-	maxPairBodyBytes  = 8 << 10 // 8 KiB
-	wsAuthTimeout     = 15 * time.Second
+	DefaultListenAddr           = ":7331"
+	maxPairBodyBytes            = 8 << 10 // 8 KiB
+	defaultPairReadTimeout      = 10 * time.Second
+	wsAuthTimeout               = 15 * time.Second
+	defaultMaxConcurrentWSAuth  = 16
+	defaultMaxConcurrentWSPeers = 64
+	defaultWSAuthFailWindow     = time.Minute
+	defaultWSAuthMaxFailures    = 10
 )
 
 // PeerTransport is the shared agent RPC/media/event transport implemented by
 // *client.TunnelClient.
 type PeerTransport interface {
 	Capabilities() *protocol.AgentCapabilities
-	ServePeerConn(ctx context.Context, controllerID string, conn *websocket.Conn) error
+	ServePeerConn(ctx context.Context, controllerID string, conn *websocket.Conn, stillTrusted func() bool) error
 	DisconnectController(controllerID string) int
+	DisconnectAllPeers() int
 }
 
 // ServerOptions configures the TLS/WSS P2P Peer Server.
 type ServerOptions struct {
-	MachineID     string
-	MachineNameFn func() string
-	ModeFn        func() string
-	ListenAddr    string
-	PrivKey       ed25519.PrivateKey
-	Store         *Store
-	Pairing       *PairingManager
-	Guard         *guard.Guard
-	Transport     PeerTransport
+	MachineID               string
+	MachineNameFn           func() string
+	ModeFn                  func() string
+	ListenAddr              string
+	PrivKey                 ed25519.PrivateKey
+	Store                   *Store
+	Pairing                 *PairingManager
+	Guard                   *guard.Guard
+	Transport               PeerTransport
+	PairReadTimeout         time.Duration
+	MaxConcurrentHandshakes int
+	MaxConcurrentSessions   int
+	WSAuthFailWindow        time.Duration
+	WSAuthMaxFailures       int
 }
 
 // Server exposes the encrypted P2P Peer listener (/peer/info, /peer/pair, /ws/peer).
 type Server struct {
-	machineID     string
-	machineNameFn func() string
-	modeFn        func() string
-	listenAddr    string
-	pubKey        ed25519.PublicKey
-	tlsCfg        *tls.Config
-	store         *Store
-	pairing       *PairingManager
-	guard         *guard.Guard
-	transport     PeerTransport
+	machineID       string
+	machineNameFn   func() string
+	modeFn          func() string
+	listenAddr      string
+	pubKey          ed25519.PublicKey
+	tlsCfg          *tls.Config
+	store           *Store
+	pairing         *PairingManager
+	guard           *guard.Guard
+	transport       PeerTransport
+	pairReadTimeout time.Duration
+	wsHandshakeSem  chan struct{}
+	wsSessionSem    chan struct{}
+	wsAuthFailLimit *ipRateLimiter
+
+	srvCtx    context.Context
+	srvCancel context.CancelFunc
+	wsWG      sync.WaitGroup
+
+	// Optional test hook invoked strictly between authenticatePeerWS and ServePeerConn.
+	beforeServePeerHook func()
 
 	mu        sync.Mutex
 	ln        net.Listener
@@ -99,19 +122,47 @@ func NewServer(opts ServerOptions) (*Server, error) {
 	if listenAddr == "" {
 		listenAddr = DefaultListenAddr
 	}
+	pairReadTimeout := opts.PairReadTimeout
+	if pairReadTimeout <= 0 {
+		pairReadTimeout = defaultPairReadTimeout
+	}
+	maxHandshakes := opts.MaxConcurrentHandshakes
+	if maxHandshakes <= 0 {
+		maxHandshakes = defaultMaxConcurrentWSAuth
+	}
+	maxSessions := opts.MaxConcurrentSessions
+	if maxSessions <= 0 {
+		maxSessions = defaultMaxConcurrentWSPeers
+	}
+	failWin := opts.WSAuthFailWindow
+	if failWin <= 0 {
+		failWin = defaultWSAuthFailWindow
+	}
+	maxFails := opts.WSAuthMaxFailures
+	if maxFails <= 0 {
+		maxFails = defaultWSAuthMaxFailures
+	}
+
 	pub := opts.PrivKey.Public().(ed25519.PublicKey)
+	srvCtx, srvCancel := context.WithCancel(context.Background())
 	return &Server{
-		machineID:     machineID,
-		machineNameFn: opts.MachineNameFn,
-		modeFn:        opts.ModeFn,
-		listenAddr:    listenAddr,
-		pubKey:        pub,
-		tlsCfg:        tlsCfg,
-		store:         opts.Store,
-		pairing:       opts.Pairing,
-		guard:         opts.Guard,
-		transport:     opts.Transport,
-		closedCh:      make(chan struct{}),
+		machineID:       machineID,
+		machineNameFn:   opts.MachineNameFn,
+		modeFn:          opts.ModeFn,
+		listenAddr:      listenAddr,
+		pubKey:          pub,
+		tlsCfg:          tlsCfg,
+		store:           opts.Store,
+		pairing:         opts.Pairing,
+		guard:           opts.Guard,
+		transport:       opts.Transport,
+		pairReadTimeout: pairReadTimeout,
+		wsHandshakeSem:  make(chan struct{}, maxHandshakes),
+		wsSessionSem:    make(chan struct{}, maxSessions),
+		wsAuthFailLimit: newIPRateLimiter(nil, failWin, maxFails),
+		srvCtx:          srvCtx,
+		srvCancel:       srvCancel,
+		closedCh:        make(chan struct{}),
 	}, nil
 }
 
@@ -156,14 +207,19 @@ func (s *Server) Start(ctx context.Context) error {
 	return nil
 }
 
-// Close gracefully shuts down the Peer Server listener.
+// Close deterministically terminates all active /ws/peer sessions, stops the
+// HTTP/TLS listener, and waits for in-flight WebSocket handlers to exit so no
+// goroutines leak and no post-close RPCs can execute during daemon teardown.
 func (s *Server) Close() error {
 	if s == nil {
 		return nil
 	}
 	s.closeOnce.Do(func() {
 		close(s.closedCh)
+		s.srvCancel()
 	})
+	s.transport.DisconnectAllPeers()
+
 	s.mu.Lock()
 	srv := s.httpSrv
 	ln := s.ln
@@ -173,12 +229,17 @@ func (s *Server) Close() error {
 
 	if srv != nil {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = srv.Shutdown(shutCtx)
+		if err := srv.Shutdown(shutCtx); err != nil {
+			_ = srv.Close()
+		}
 		cancel()
 	}
 	if ln != nil {
 		_ = ln.Close()
 	}
+	// Disconnect again in case a handshake raced into ServePeerConn right before Shutdown closed the listener.
+	s.transport.DisconnectAllPeers()
+	s.wsWG.Wait()
 	return nil
 }
 
@@ -279,9 +340,21 @@ func (s *Server) handlePeerPair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Enforce strict per-request read deadline to mitigate Slow-Loris body stalls.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(s.pairReadTimeout))
+
 	defer r.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxPairBodyBytes+1))
 	if err != nil {
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			orch.WriteJSON(w, http.StatusRequestTimeout, map[string]string{
+				"code":  string(protocol.ErrBadRequest),
+				"error": "request body read timeout",
+			})
+			return
+		}
 		orch.WriteJSON(w, http.StatusBadRequest, map[string]string{
 			"code":  string(protocol.ErrBadRequest),
 			"error": "failed to read request body",
@@ -334,7 +407,7 @@ func (s *Server) handlePeerPair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rec, ctrlPub, err := s.store.UpsertController(protocol.TrustedControllerRecord{
+	rec, ctrlPub, keyChanged, err := s.store.UpsertController(protocol.TrustedControllerRecord{
 		ControllerID: req.ControllerID,
 		Name:         req.ControllerName,
 		PubKey:       req.ControllerPubKey,
@@ -354,6 +427,9 @@ func (s *Server) handlePeerPair(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if keyChanged {
+		s.transport.DisconnectController(rec.ControllerID)
+	}
 	s.guard.RecordAudit("peer_pair", "accepted", "controller="+rec.ControllerID)
 	s.pairing.NotifyPaired(protocol.PeerPairingEvent{
 		ControllerID:   rec.ControllerID,
@@ -364,6 +440,43 @@ func (s *Server) handlePeerPair(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePeerWS(w http.ResponseWriter, r *http.Request) {
+	if s.srvCtx.Err() != nil {
+		orch.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"code":  string(protocol.ErrInternal),
+			"error": "peer server is shutting down",
+		})
+		return
+	}
+	remoteIP := extractRemoteIP(r.RemoteAddr)
+	if s.wsAuthFailLimit.IsLimited(remoteIP) {
+		orch.WriteJSON(w, http.StatusTooManyRequests, map[string]string{
+			"code":  "ERR_RATE_LIMITED",
+			"error": "too many failed peer auth attempts from client IP",
+		})
+		return
+	}
+
+	select {
+	case s.wsHandshakeSem <- struct{}{}:
+	default:
+		orch.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"code":  string(protocol.ErrInternal),
+			"error": "too many concurrent peer handshakes",
+		})
+		return
+	}
+	handshakeHeld := true
+	releaseHandshake := func() {
+		if handshakeHeld {
+			handshakeHeld = false
+			<-s.wsHandshakeSem
+		}
+	}
+	defer releaseHandshake()
+
+	s.wsWG.Add(1)
+	defer s.wsWG.Done()
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		CompressionMode: websocket.CompressionNoContextTakeover,
 	})
@@ -374,23 +487,62 @@ func (s *Server) handlePeerWS(w http.ResponseWriter, r *http.Request) {
 		_ = conn.CloseNow()
 	}()
 
-	ctx := r.Context()
-	controllerID, err := s.authenticatePeerWS(ctx, conn)
+	connCtx, connCancel := context.WithCancel(s.srvCtx)
+	stopCancel := context.AfterFunc(r.Context(), connCancel)
+	defer func() {
+		stopCancel()
+		connCancel()
+	}()
+
+	controllerID, ctrlPub, err := s.authenticatePeerWS(connCtx, remoteIP, conn)
+	releaseHandshake()
 	if err != nil {
 		_ = conn.Close(websocket.StatusPolicyViolation, err.Error())
 		return
 	}
 
-	_ = s.transport.ServePeerConn(ctx, controllerID, conn)
+	select {
+	case s.wsSessionSem <- struct{}{}:
+		defer func() { <-s.wsSessionSem }()
+	default:
+		_ = conn.Close(websocket.StatusTryAgainLater, "too many active peer sessions")
+		return
+	}
+
+	if s.beforeServePeerHook != nil {
+		s.beforeServePeerHook()
+	}
+
+	// Re-verify store membership & exact authenticated pubkey AFTER registration in
+	// TunnelClient.peerConns (closing the revoke/key-rotation TOCTOU window completely).
+	stillTrusted := func() bool {
+		if s.srvCtx.Err() != nil {
+			return false
+		}
+		_, curPub, ok := s.store.GetController(controllerID)
+		return ok && bytes.Equal(curPub, ctrlPub)
+	}
+	_ = s.transport.ServePeerConn(connCtx, controllerID, conn, stillTrusted)
 }
 
-func (s *Server) authenticatePeerWS(ctx context.Context, conn *websocket.Conn) (string, error) {
+func (s *Server) recordWSAuthFailure(remoteIP, detail string) {
+	limited, justCrossed := s.wsAuthFailLimit.RecordFailure(remoteIP)
+	if !limited {
+		s.guard.RecordAudit("peer_ws_auth", "rejected", detail)
+		return
+	}
+	if justCrossed {
+		s.guard.RecordAudit("peer_ws_auth", "rate_limited", detail)
+	}
+}
+
+func (s *Server) authenticatePeerWS(ctx context.Context, remoteIP string, conn *websocket.Conn) (string, ed25519.PublicKey, error) {
 	hsCtx, cancel := context.WithTimeout(ctx, wsAuthTimeout)
 	defer cancel()
 
 	nonce, err := crypto.RandomToken("", 24)
 	if err != nil {
-		return "", errors.New("challenge generation failed")
+		return "", nil, errors.New("challenge generation failed")
 	}
 	ts := time.Now().Unix()
 
@@ -400,7 +552,7 @@ func (s *Server) authenticatePeerWS(ctx context.Context, conn *websocket.Conn) (
 		Timestamp: ts,
 	})
 	if err != nil {
-		return "", errors.New("marshal challenge failed")
+		return "", nil, errors.New("marshal challenge failed")
 	}
 	chalFrame, err := json.Marshal(protocol.WireFrame{
 		Type:      protocol.FrameTypeAuthChallenge,
@@ -408,36 +560,39 @@ func (s *Server) authenticatePeerWS(ctx context.Context, conn *websocket.Conn) (
 		Payload:   chalPayload,
 	})
 	if err != nil {
-		return "", errors.New("marshal challenge frame failed")
+		return "", nil, errors.New("marshal challenge frame failed")
 	}
 	if err := conn.Write(hsCtx, websocket.MessageText, chalFrame); err != nil {
-		return "", fmt.Errorf("write auth challenge: %w", err)
+		return "", nil, fmt.Errorf("write auth challenge: %w", err)
 	}
 
 	_, rawResp, err := conn.Read(hsCtx)
 	if err != nil {
-		return "", fmt.Errorf("read auth response: %w", err)
+		return "", nil, fmt.Errorf("read auth response: %w", err)
 	}
 	var respFrame protocol.WireFrame
 	if err := json.Unmarshal(rawResp, &respFrame); err != nil || respFrame.Type != protocol.FrameTypeAuthResponse {
-		return "", errors.New("invalid auth response frame")
+		s.recordWSAuthFailure(remoteIP, "invalid_auth_frame")
+		return "", nil, errors.New("invalid auth response frame")
 	}
 	var authResp protocol.PeerAuthResponse
 	if err := json.Unmarshal(respFrame.Payload, &authResp); err != nil {
-		return "", errors.New("invalid auth response payload")
+		s.recordWSAuthFailure(remoteIP, "invalid_auth_payload")
+		return "", nil, errors.New("invalid auth response payload")
 	}
 	if authResp.Nonce != nonce || authResp.Timestamp != ts {
-		return "", errors.New("auth challenge mismatch")
+		s.recordWSAuthFailure(remoteIP, "challenge_mismatch")
+		return "", nil, errors.New("auth challenge mismatch")
 	}
 	rec, ctrlPub, ok := s.store.GetController(authResp.ControllerID)
 	if !ok {
-		s.guard.RecordAudit("peer_ws_auth", "rejected", "untrusted_controller")
-		return "", errors.New("untrusted controller")
+		s.recordWSAuthFailure(remoteIP, "untrusted_controller")
+		return "", nil, errors.New("untrusted controller")
 	}
 	msg := protocol.PeerAuthChallengeMessage(s.machineID, rec.ControllerID, nonce, ts)
 	if !crypto.VerifyBytes(ctrlPub, msg, authResp.Signature) {
-		s.guard.RecordAudit("peer_ws_auth", "rejected", "invalid_signature controller="+rec.ControllerID)
-		return "", errors.New("invalid controller signature")
+		s.recordWSAuthFailure(remoteIP, "invalid_signature controller="+rec.ControllerID)
+		return "", nil, errors.New("invalid controller signature")
 	}
 
 	_ = s.store.TouchLastSeen(rec.ControllerID, time.Now().Unix())
@@ -455,7 +610,7 @@ func (s *Server) authenticatePeerWS(ctx context.Context, conn *websocket.Conn) (
 		Capabilities: s.transport.Capabilities(),
 	})
 	if err != nil {
-		return "", errors.New("marshal auth_ok failed")
+		return "", nil, errors.New("marshal auth_ok failed")
 	}
 	okFrame, err := json.Marshal(protocol.WireFrame{
 		Type:      protocol.FrameTypeAuthOK,
@@ -463,12 +618,12 @@ func (s *Server) authenticatePeerWS(ctx context.Context, conn *websocket.Conn) (
 		Payload:   okPayload,
 	})
 	if err != nil {
-		return "", errors.New("marshal auth_ok frame failed")
+		return "", nil, errors.New("marshal auth_ok frame failed")
 	}
 	if err := conn.Write(hsCtx, websocket.MessageText, okFrame); err != nil {
-		return "", fmt.Errorf("write auth_ok: %w", err)
+		return "", nil, fmt.Errorf("write auth_ok: %w", err)
 	}
-	return rec.ControllerID, nil
+	return rec.ControllerID, ctrlPub, nil
 }
 
 func extractRemoteIP(remoteAddr string) string {

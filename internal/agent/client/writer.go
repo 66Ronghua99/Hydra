@@ -246,16 +246,6 @@ func (tc *TunnelClient) broadcastFrame(ctx context.Context, f protocol.WireFrame
 	return nil
 }
 
-func (tc *TunnelClient) writeFrame(ctx context.Context, f protocol.WireFrame) error {
-	tc.mu.Lock()
-	ac := tc.active
-	tc.mu.Unlock()
-	if ac == nil {
-		return fmt.Errorf("tunnel not connected")
-	}
-	return tc.writeFrameTo(ctx, ac, f)
-}
-
 func (tc *TunnelClient) writeFrameTo(ctx context.Context, ac *activeConn, f protocol.WireFrame) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()

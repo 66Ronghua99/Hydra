@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -16,7 +17,17 @@ type peerSession struct {
 
 // ServePeerConn attaches an already-authenticated inbound P2P controller
 // WebSocket connection to the shared RPC, binary-media, and event transport.
-func (tc *TunnelClient) ServePeerConn(ctx context.Context, controllerID string, conn *websocket.Conn) error {
+//
+// When stillTrusted is non-nil, it is invoked strictly AFTER registering the
+// session in peerConns. Combined with revoke callers updating the store BEFORE
+// calling DisconnectController, this closes the revoke-during-handshake TOCTOU
+// window completely.
+func (tc *TunnelClient) ServePeerConn(
+	ctx context.Context,
+	controllerID string,
+	conn *websocket.Conn,
+	stillTrusted func() bool,
+) error {
 	if conn == nil {
 		return fmt.Errorf("peer websocket conn must not be nil")
 	}
@@ -42,11 +53,22 @@ func (tc *TunnelClient) ServePeerConn(ctx context.Context, controllerID string, 
 		tc.mu.Unlock()
 	}()
 
+	if stillTrusted != nil && !stillTrusted() {
+		tc.mu.Lock()
+		delete(tc.peerConns, ps)
+		tc.mu.Unlock()
+		ac.setCloseReason("controller revoked during handshake")
+		connCancel()
+		_ = conn.CloseNow()
+		<-ac.writerDone
+		return errors.New("controller revoked during handshake")
+	}
+
 	return tc.serveConn(connCtx, connCancel, ac, conn)
 }
 
 // DisconnectController immediately terminates all active P2P WebSocket sessions
-// belonging to controllerID (e.g., upon trust revocation).
+// belonging to controllerID (e.g., upon trust revocation or public key rotation).
 func (tc *TunnelClient) DisconnectController(controllerID string) int {
 	id := strings.TrimSpace(controllerID)
 	if id == "" {
@@ -64,6 +86,25 @@ func (tc *TunnelClient) DisconnectController(controllerID string) int {
 
 	for _, ps := range victims {
 		ps.ac.setCloseReason("controller revoked")
+		ps.cancel()
+		_ = ps.ac.conn.CloseNow()
+	}
+	return len(victims)
+}
+
+// DisconnectAllPeers immediately terminates all active inbound P2P WebSocket
+// sessions (used during deterministic Peer Server shutdown).
+func (tc *TunnelClient) DisconnectAllPeers() int {
+	tc.mu.Lock()
+	victims := make([]*peerSession, 0, len(tc.peerConns))
+	for ps := range tc.peerConns {
+		victims = append(victims, ps)
+		delete(tc.peerConns, ps)
+	}
+	tc.mu.Unlock()
+
+	for _, ps := range victims {
+		ps.ac.setCloseReason("peer server shutting down")
 		ps.cancel()
 		_ = ps.ac.conn.CloseNow()
 	}

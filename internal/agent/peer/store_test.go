@@ -31,20 +31,20 @@ func TestStorePersistenceAndPermissions(t *testing.T) {
 	}
 
 	// Reject invalid controller IDs and keys.
-	if _, _, err := st.UpsertController(protocol.TrustedControllerRecord{
+	if _, _, _, err := st.UpsertController(protocol.TrustedControllerRecord{
 		ControllerID: "../evil",
 		PubKey:       crypto.EncodePublicKey(pubA),
 	}); err == nil {
 		t.Fatalf("expected path-traversal controller_id to be rejected")
 	}
-	if _, _, err := st.UpsertController(protocol.TrustedControllerRecord{
+	if _, _, _, err := st.UpsertController(protocol.TrustedControllerRecord{
 		ControllerID: "ctrl-bad-key",
 		PubKey:       "not-base64",
 	}); err == nil {
 		t.Fatalf("expected invalid pubkey to be rejected")
 	}
 
-	recA, _, err := st.UpsertController(protocol.TrustedControllerRecord{
+	recA, _, keyChangedA, err := st.UpsertController(protocol.TrustedControllerRecord{
 		ControllerID: "ctrl-macbook",
 		Name:         "Cory MacBook",
 		PubKey:       crypto.EncodePublicKey(pubA),
@@ -53,11 +53,11 @@ func TestStorePersistenceAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertController A: %v", err)
 	}
-	if recA.PairedAt == 0 || !recA.IsLocal {
-		t.Fatalf("unexpected record A: %+v", recA)
+	if recA.PairedAt == 0 || !recA.IsLocal || keyChangedA {
+		t.Fatalf("unexpected record A: %+v keyChanged=%v", recA, keyChangedA)
 	}
 
-	if _, _, err := st.UpsertController(protocol.TrustedControllerRecord{
+	if _, _, _, err := st.UpsertController(protocol.TrustedControllerRecord{
 		ControllerID: "ctrl-linux",
 		Name:         "Build Box",
 		PubKey:       crypto.EncodePublicKey(pubB),

@@ -11,6 +11,13 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
+func tryConsume(pm *PairingManager, remoteIP, code string) error {
+	if err := pm.CheckIPRateLimit(remoteIP); err != nil {
+		return err
+	}
+	return pm.ConsumeCode(code)
+}
+
 func TestPairingCodeEntropyFormatTTLAndSingleUse(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	pm := NewPairingManager(PairingManagerOptions{
@@ -50,7 +57,7 @@ func TestPairingCodeEntropyFormatTTLAndSingleUse(t *testing.T) {
 	if pm.IsActive() {
 		t.Fatalf("expected code to be inactive past TTL")
 	}
-	if err := pm.Consume("10.0.0.1", st.Code); !errors.Is(err, ErrPairingInactive) && !errors.Is(err, ErrPairingExpired) {
+	if err := tryConsume(pm, "10.0.0.1", st.Code); !errors.Is(err, ErrPairingInactive) && !errors.Is(err, ErrPairingExpired) {
 		t.Fatalf("expected inactive/expired error, got %v", err)
 	}
 
@@ -60,7 +67,7 @@ func TestPairingCodeEntropyFormatTTLAndSingleUse(t *testing.T) {
 		t.Fatalf("Generate TTL test 2: %v", err)
 	}
 	now = now.Add(61 * time.Second)
-	if err := pm.Consume("10.0.0.2", st2.Code); !errors.Is(err, ErrPairingExpired) {
+	if err := tryConsume(pm, "10.0.0.2", st2.Code); !errors.Is(err, ErrPairingExpired) {
 		t.Fatalf("expected ErrPairingExpired, got %v", err)
 	}
 
@@ -69,14 +76,14 @@ func TestPairingCodeEntropyFormatTTLAndSingleUse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Generate single-use: %v", err)
 	}
-	if err := pm.Consume("10.0.0.3", st3.Code); err != nil {
-		t.Fatalf("first Consume failed: %v", err)
+	if err := tryConsume(pm, "10.0.0.3", st3.Code); err != nil {
+		t.Fatalf("first ConsumeCode failed: %v", err)
 	}
 	if pm.IsActive() {
 		t.Fatalf("code must be cleared immediately after single use")
 	}
-	if err := pm.Consume("10.0.0.3", st3.Code); !errors.Is(err, ErrPairingInactive) {
-		t.Fatalf("second Consume of same code must fail with ErrPairingInactive, got %v", err)
+	if err := tryConsume(pm, "10.0.0.3", st3.Code); !errors.Is(err, ErrPairingInactive) {
+		t.Fatalf("second ConsumeCode of same code must fail with ErrPairingInactive, got %v", err)
 	}
 }
 
@@ -100,7 +107,7 @@ func TestPairingLockoutCooldownAndIPRateLimit(t *testing.T) {
 
 	// First 4 failures return ErrPairingInvalidCode while code stays active.
 	for i := 1; i <= 4; i++ {
-		if err := pm.Consume("192.168.1.50", wrongCode); !errors.Is(err, ErrPairingInvalidCode) {
+		if err := tryConsume(pm, "192.168.1.50", wrongCode); !errors.Is(err, ErrPairingInvalidCode) {
 			t.Fatalf("attempt %d: expected ErrPairingInvalidCode, got %v", i, err)
 		}
 		if !pm.IsActive() {
@@ -109,15 +116,15 @@ func TestPairingLockoutCooldownAndIPRateLimit(t *testing.T) {
 	}
 
 	// 5th consecutive failure invalidates code and activates 30s cooldown.
-	if err := pm.Consume("192.168.1.50", wrongCode); !errors.Is(err, ErrPairingLocked) {
+	if err := tryConsume(pm, "192.168.1.50", wrongCode); !errors.Is(err, ErrPairingLocked) {
 		t.Fatalf("5th failure: expected ErrPairingLocked, got %v", err)
 	}
 	if pm.IsActive() {
 		t.Fatalf("code must be invalidated immediately on 5th failure")
 	}
 
-	// During cooldown, both Consume and Generate fail with ErrPairingCooldown.
-	if err := pm.Consume("192.168.1.51", st.Code); !errors.Is(err, ErrPairingCooldown) {
+	// During cooldown, both ConsumeCode and Generate fail with ErrPairingCooldown.
+	if err := tryConsume(pm, "192.168.1.51", st.Code); !errors.Is(err, ErrPairingCooldown) {
 		t.Fatalf("expected ErrPairingCooldown during lockout, got %v", err)
 	}
 	if _, err := pm.Generate(5 * time.Minute); !errors.Is(err, ErrPairingCooldown) {
@@ -125,10 +132,10 @@ func TestPairingLockoutCooldownAndIPRateLimit(t *testing.T) {
 	}
 
 	// IP 192.168.1.50 already made 5 calls; 6th succeeds rate check (hits cooldown), 7th hits IP rate limit.
-	if err := pm.Consume("192.168.1.50", wrongCode); !errors.Is(err, ErrPairingCooldown) {
+	if err := tryConsume(pm, "192.168.1.50", wrongCode); !errors.Is(err, ErrPairingCooldown) {
 		t.Fatalf("6th call from .50: expected ErrPairingCooldown, got %v", err)
 	}
-	if err := pm.Consume("192.168.1.50", wrongCode); !errors.Is(err, ErrRateLimited) {
+	if err := tryConsume(pm, "192.168.1.50", wrongCode); !errors.Is(err, ErrRateLimited) {
 		t.Fatalf("7th call from .50: expected ErrRateLimited, got %v", err)
 	}
 
@@ -138,10 +145,10 @@ func TestPairingLockoutCooldownAndIPRateLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Generate after cooldown: %v", err)
 	}
-	if err := pm.Consume("192.168.1.50", st2.Code); !errors.Is(err, ErrRateLimited) {
+	if err := tryConsume(pm, "192.168.1.50", st2.Code); !errors.Is(err, ErrRateLimited) {
 		t.Fatalf("expected .50 to remain rate-limited within 1m window, got %v", err)
 	}
-	if err := pm.Consume("192.168.1.99", st2.Code); err != nil {
+	if err := tryConsume(pm, "192.168.1.99", st2.Code); err != nil {
 		t.Fatalf("expected clean IP .99 to succeed after cooldown, got %v", err)
 	}
 
@@ -151,7 +158,7 @@ func TestPairingLockoutCooldownAndIPRateLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Generate after rate window: %v", err)
 	}
-	if err := pm.Consume("192.168.1.50", st3.Code); err != nil {
+	if err := tryConsume(pm, "192.168.1.50", st3.Code); err != nil {
 		t.Fatalf("expected .50 to recover after IP rate window, got %v", err)
 	}
 }
@@ -174,7 +181,7 @@ func TestPairingConcurrentConsumeRaceSingleWinner(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			<-start
-			if err := pm.Consume("10.0.0.10", st.Code); err == nil {
+			if err := tryConsume(pm, "10.0.0.10", st.Code); err == nil {
 				wins.Add(1)
 			}
 		}(i)

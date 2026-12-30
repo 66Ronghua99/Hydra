@@ -219,4 +219,47 @@ func TestHydraPairAndPeerCLIAgainstRealUDS(t *testing.T) {
 	if _, _, ok := st.GetController("ctrl-desk"); ok {
 		t.Fatalf("expected ctrl-desk to be removed from peer store")
 	}
+
+	// 6. Verify --ttl > 10m (e.g. 20m) aligns with server maxPairingWaitSec and CLI timeout without premature error.
+	waitLongDone := make(chan error, 1)
+	var longOut, longErr bytes.Buffer
+	go func() {
+		waitLongDone <- runPairCmd([]string{"--config-dir", cfgDir, "--ttl", "20m", "--wait"}, false, &longOut, &longErr)
+	}()
+	var longCode string
+	longDeadline := time.Now().Add(3 * time.Second)
+	for {
+		cur := pm.State()
+		if cur.Active && cur.RemainingSeconds > 600 {
+			longCode = cur.Code
+			break
+		}
+		if time.Now().After(longDeadline) {
+			t.Fatalf("timed out waiting for 20m pairing code")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	longPairReq, _ := json.Marshal(protocol.PeerPairRequest{
+		Code:             longCode,
+		ControllerID:     "ctrl-long-ttl",
+		ControllerName:   "Long TTL Mac",
+		ControllerPubKey: crypto.EncodePublicKey(ctrlPub),
+	})
+	respLong, err := tlsHTTP.Post("https://"+srv.Addr()+"/peer/pair", "application/json", bytes.NewReader(longPairReq))
+	if err != nil {
+		t.Fatalf("POST /peer/pair (20m): %v", err)
+	}
+	_ = respLong.Body.Close()
+	select {
+	case err := <-waitLongDone:
+		if err != nil {
+			t.Fatalf("hydra pair --ttl 20m --wait failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("hydra pair --ttl 20m --wait did not exit")
+	}
+	if !strings.Contains(longOut.String(), "Paired with Long TTL Mac (ctrl-long-ttl)") {
+		t.Fatalf("unexpected 20m wait output:\n%s", longOut.String())
+	}
 }

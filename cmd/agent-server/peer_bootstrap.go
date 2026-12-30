@@ -108,6 +108,7 @@ func startPeerRuntime(
 	priv ed25519.PrivateKey,
 	g *guard.Guard,
 	tc *client.TunnelClient,
+	discoverableExplicit bool,
 ) (*peerRuntime, error) {
 	if cfg == nil || !cfg.PeerEnabled {
 		return nil, nil
@@ -116,6 +117,11 @@ func startPeerRuntime(
 	st, err := peer.NewStore(storePath, cfg.EffectivePeerDiscoverable())
 	if err != nil {
 		return nil, fmt.Errorf("init peer store: %w", err)
+	}
+	if discoverableExplicit {
+		if err := st.SetDiscoverable(cfg.EffectivePeerDiscoverable()); err != nil {
+			return nil, fmt.Errorf("apply --peer-discoverable override: %w", err)
+		}
 	}
 	g.SetTrustedControllers(st.PublicKeysMap())
 
