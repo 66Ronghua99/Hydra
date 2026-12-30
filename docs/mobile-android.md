@@ -51,9 +51,9 @@ hydra pair --qr --wait
 
 ## Maintainer Notes: Release Keystore Signing
 
-By default, `.github/workflows/dev-build.yml` and `.github/workflows/mobile-android.yml` package a standalone Hermes-bundled `hydra-android.apk` signed with Expo's debug keystore when no release keystore secrets are configured, so testers can sideload immediately without extra setup.
+By default, `.github/workflows/dev-build.yml` packages a standalone Hermes-bundled `hydra-android.apk` signed with Expo's debug keystore when no release keystore secrets are configured, so testers can sideload immediately without extra setup. Pull-request CI (`.github/workflows/mobile-android.yml`) always runs keyless in self-signed mode and never accesses release signing secrets.
 
-To sign official builds with a persistent release keystore, configure all four repository secrets in GitHub Settings → Secrets and variables → Actions:
+To sign trusted release builds (`.github/workflows/dev-build.yml` and release workflows) with a persistent release keystore, configure all four repository secrets in GitHub Settings → Secrets and variables → Actions:
 
 | Secret | Description |
 | --- | --- |

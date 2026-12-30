@@ -187,7 +187,11 @@ describe("Mobile Settings & Diagnostics", () => {
         channelKind: null,
         version: "",
         mode: "",
-        lastError: `auth failed Bearer ${secretToken} code=${secretPairingCode} hydra://pair?v=1&c=${secretPairingCode}&k=abc seed=${secretSeedB64}`,
+        lastError:
+          `dial 192.168.1.42:7331 and 100.64.0.22:7331 or [fd7a:115c:a1e0::1]:7331\n` +
+          `fallback 2001:db8::dead:beef failed\r\n` +
+          `Bearer ${secretToken} code=${secretPairingCode} privkey=pk_secret_123 private_key:raw_priv_456 ` +
+          `owner_sig=sig_abc987 sig=sig_xyz654 hydra://pair?v=1&c=${secretPairingCode}&k=abc seed=${secretSeedB64}`,
       },
     };
 
@@ -214,18 +218,40 @@ describe("Mobile Settings & Diagnostics", () => {
     expect(report.text).toContain("Channels: LAN=1, Tailscale=1, Direct=0");
     expect(report.text).toContain("Key Storage: android-keystore");
 
-    // Hard security assertions: zero secret/IP/code leakage
+    // Hard security assertions: zero secret, IPv4, IPv6, code, or newline injection leakage
     expect(report.text).not.toContain(secretSeedB64);
     expect(report.text).not.toContain(secretToken);
     expect(report.text).not.toContain(secretPairingCode);
+    expect(report.text).not.toContain("pk_secret_123");
+    expect(report.text).not.toContain("raw_priv_456");
+    expect(report.text).not.toContain("sig_abc987");
+    expect(report.text).not.toContain("sig_xyz654");
     expect(report.text).not.toContain("hydra://pair");
     expect(report.text).not.toContain("192.168.1.42");
     expect(report.text).not.toContain("100.64.0.22");
     expect(report.text).not.toContain("10.0.0.88");
+    expect(report.text).not.toContain("fd7a:115c:a1e0::1");
+    expect(report.text).not.toContain("2001:db8::dead:beef");
+
+    // Peer entry must stay a single line (newlines collapsed) and bounded
+    const offlineLine = report.text
+      .split("\n")
+      .find((l) => l.includes("Offline Box"));
+    expect(offlineLine).toBeDefined();
+    expect(offlineLine).toContain("[REDACTED_IP]");
 
     expect(
-      sanitizeDiagnosticText("pair code 654321 token=abc123")
-    ).toBe("pair code [REDACTED_CODE] token=[REDACTED]");
+      sanitizeDiagnosticText(
+        "dial 10.0.0.5:7331 [fe80::1]:7331\npair code 654321 token=abc123 owner_sig=deadbeef"
+      )
+    ).toBe(
+      "dial [REDACTED_IP] [REDACTED_IP] pair code [REDACTED_CODE] token=[REDACTED] owner_sig=[REDACTED]"
+    );
+
+    // Bounded truncation guard
+    const longErr = sanitizeDiagnosticText("x".repeat(400));
+    expect(longErr.length).toBeLessThanOrEqual(240);
+    expect(longErr.endsWith("…")).toBe(true);
   });
 
   it("persists English and Simplified Chinese language preferences safely and handles corrupt storage", async () => {

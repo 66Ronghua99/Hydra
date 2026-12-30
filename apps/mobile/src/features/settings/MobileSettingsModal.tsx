@@ -45,6 +45,14 @@ export function MobileSettingsModal({
   const [locale, setLocale] = useState<MobileLocale>("en");
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [showPreview, setShowPreview] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -97,9 +105,13 @@ export function MobileSettingsModal({
         title: "Hydra Mobile Diagnostics",
         message: report.text,
       });
-      setStatusNotice(copy.copiedFeedback);
+      if (mountedRef.current) {
+        setStatusNotice(copy.copiedFeedback);
+      }
     } catch {
-      setStatusNotice(copy.copiedFeedback);
+      if (mountedRef.current) {
+        setStatusNotice(copy.copiedFeedback);
+      }
     }
   };
 

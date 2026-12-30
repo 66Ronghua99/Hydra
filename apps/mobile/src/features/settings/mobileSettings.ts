@@ -241,12 +241,36 @@ export function computeEd25519Fingerprint(publicKeyBase64: string | null | undef
   }
 }
 
-export function sanitizeDiagnosticText(input: string): string {
-  return input
+const MAX_DIAGNOSTIC_FIELD_LEN = 240;
+
+export function sanitizeDiagnosticText(
+  input: string,
+  maxLength: number = MAX_DIAGNOSTIC_FIELD_LEN
+): string {
+  const collapsed = input
+    .replace(/[\r\n\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+
+  const redacted = collapsed
     .replace(/hydra:\/\/pair\S*/gi, "[REDACTED_PAIRING_URI]")
     .replace(/(bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
-    .replace(/((?:seed|secret|token|password|code)\s*[:=]\s*)\S+/gi, "$1[REDACTED]")
+    .replace(
+      /(\b(?:seed|secret|token|password|code|privkey|private_key|owner_sig|sig)\s*[:=]\s*)\S+/gi,
+      "$1[REDACTED]"
+    )
+    .replace(/\[[0-9a-fA-F:]+\](?::\d{1,5})?/g, "[REDACTED_IP]")
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g, "[REDACTED_IP]")
+    .replace(
+      /(?<![0-9a-fA-F:])(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}(?![0-9a-fA-F:])/g,
+      "[REDACTED_IP]"
+    )
     .replace(/\b\d{6}\b/g, "[REDACTED_CODE]");
+
+  if (maxLength > 1 && redacted.length > maxLength) {
+    return `${redacted.slice(0, maxLength - 1)}…`;
+  }
+  return redacted;
 }
 
 function summarizeHostId(machineId: string): string {

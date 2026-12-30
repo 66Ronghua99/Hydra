@@ -255,15 +255,21 @@ fi
 pass "mobile_android_packager_invalid_base64_fail_closed"
 
 # 9. Verify dev-build.yml exposes schedule cron, force_rebuild/mobile_android inputs via env:,
-#    concurrency guard, and pins every actions/checkout@v4 ref (including build-mobile-android).
-python3 - "${DEV_YML}" <<'PYEOF'
+#    concurrency guard, pins every actions/checkout@v4 ref (including build-mobile-android),
+#    and mobile-android.yml PR CI NEVER references release keystore signing secrets.
+MOBILE_YML="${ROOT_DIR}/.github/workflows/mobile-android.yml"
+python3 - "${DEV_YML}" "${MOBILE_YML}" <<'PYEOF'
 import json
 import shutil
 import subprocess
 import sys
 
 yml_path = sys.argv[1]
+mobile_yml_path = sys.argv[2]
 raw = open(yml_path, encoding="utf-8").read()
+mobile_raw = open(mobile_yml_path, encoding="utf-8").read()
+for forbidden in ("ANDROID_KEYSTORE_B64", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD"):
+    assert forbidden not in mobile_raw, f"PR CI workflow mobile-android.yml must never reference {forbidden}"
 assert 'cron: "17 * * * *"' in raw, "dev-build.yml missing hourly cron schedule"
 assert "force_rebuild:" in raw, "dev-build.yml missing force_rebuild input"
 assert "mobile_android:" in raw, "dev-build.yml missing mobile_android input"

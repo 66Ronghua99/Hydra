@@ -78,12 +78,7 @@ jobs:
           chmod +x gradlew
           ./gradlew :hydra-peer-transport:testDebugUnitTest --no-daemon
 
-      - name: Build & package standalone Hydra Android APK
-        env:
-          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      - name: Build & package standalone Hydra Android APK (keyless PR CI)
         run: |
           set -euo pipefail
           ./scripts/build-mobile-android.sh --out dist/mobile

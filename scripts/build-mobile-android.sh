@@ -152,8 +152,9 @@ FINAL_APK="${OUT_DIR}/hydra-android.apk"
 
 if [[ "${SIGNING_MODE}" == "release_keystore" ]]; then
   KEYSTORE_FILE="${TMP_WORK}/release.keystore"
-  umask 077
-  if ! python3 - "${KEYSTORE_FILE}" <<'PYEOF'
+  if ! (
+    umask 077
+    python3 - "${KEYSTORE_FILE}" <<'PYEOF'
 import base64
 import binascii
 import os
@@ -169,23 +170,24 @@ if len(decoded) == 0:
 with open(sys.argv[1], "wb") as fh:
     fh.write(decoded)
 PYEOF
-  then
+  ); then
     exit 1
   fi
   chmod 0600 "${KEYSTORE_FILE}"
 
   ZIPALIGN_BIN="$(find_android_build_tool zipalign || true)"
   APKSIGNER_BIN="$(find_android_build_tool apksigner || true)"
+  if [[ -z "${ZIPALIGN_BIN}" ]]; then
+    echo "ERROR: zipalign not found in PATH or ANDROID_HOME/build-tools" >&2
+    exit 1
+  fi
   if [[ -z "${APKSIGNER_BIN}" ]]; then
     echo "ERROR: apksigner not found in PATH or ANDROID_HOME/build-tools" >&2
     exit 1
   fi
 
-  APK_TO_SIGN="${SOURCE_APK}"
-  if [[ -n "${ZIPALIGN_BIN}" ]]; then
-    APK_TO_SIGN="${TMP_WORK}/aligned.apk"
-    "${ZIPALIGN_BIN}" -p -f 4 "${SOURCE_APK}" "${APK_TO_SIGN}"
-  fi
+  APK_TO_SIGN="${TMP_WORK}/aligned.apk"
+  "${ZIPALIGN_BIN}" -p -f 4 "${SOURCE_APK}" "${APK_TO_SIGN}"
 
   "${APKSIGNER_BIN}" sign \
     --ks "${KEYSTORE_FILE}" \
