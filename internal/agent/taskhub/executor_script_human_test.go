@@ -506,19 +506,23 @@ script:
 	if err != nil {
 		t.Fatalf("CreateTask(silent): %v", err)
 	}
-	waitForCondition(t, 5*time.Second, "silent-script task completed", func() bool {
-		cur, err := st.GetTask(ctx, tSilent.ID)
-		return err == nil && cur.Status == TaskStatusCompleted
-	})
-	evMu.Lock()
 	var silentNotify *bool
-	for _, ce := range chainEvents {
-		if ce.RootID == tSilent.RootID {
-			v := ce.Notify
-			silentNotify = &v
+	waitForCondition(t, 5*time.Second, "silent-script task completed and chain event delivered", func() bool {
+		cur, err := st.GetTask(ctx, tSilent.ID)
+		if err != nil || cur.Status != TaskStatusCompleted {
+			return false
 		}
-	}
-	evMu.Unlock()
+		evMu.Lock()
+		defer evMu.Unlock()
+		for _, ce := range chainEvents {
+			if ce.RootID == tSilent.RootID {
+				v := ce.Notify
+				silentNotify = &v
+				return true
+			}
+		}
+		return false
+	})
 	if silentNotify == nil || *silentNotify {
 		t.Fatalf("expected silent_if_no_emit chain completion with Notify=false, got %v", silentNotify)
 	}
@@ -532,11 +536,19 @@ script:
 	if err != nil {
 		t.Fatalf("CreateTask(retry): %v", err)
 	}
-	waitForCondition(t, 8*time.Second, "retry-script completed on attempt 2", func() bool {
+	var runs []TaskRun
+	waitForCondition(t, 8*time.Second, "retry-script completed on attempt 2 with finalized runs", func() bool {
 		cur, err := st.GetTask(ctx, tRetry.ID)
-		return err == nil && cur.Status == TaskStatusCompleted
+		if err != nil || cur.Status != TaskStatusCompleted {
+			return false
+		}
+		r, err := st.ListRuns(ctx, tRetry.ID)
+		if err != nil || len(r) != 2 || r[0].Status != RunStatusFailed || r[1].Status != RunStatusCompleted {
+			return false
+		}
+		runs = r
+		return true
 	})
-	runs, _ := st.ListRuns(ctx, tRetry.ID)
 	if len(runs) != 2 || runs[0].Status != RunStatusFailed || runs[1].Status != RunStatusCompleted {
 		t.Fatalf("expected 2 runs (failed then completed), got %+v", runs)
 	}
@@ -550,11 +562,19 @@ script:
 	if err != nil {
 		t.Fatalf("CreateTask(timeout): %v", err)
 	}
-	waitForCondition(t, 6*time.Second, "timeout-script failed", func() bool {
+	var timeoutRuns []TaskRun
+	waitForCondition(t, 6*time.Second, "timeout-script failed with interrupted run", func() bool {
 		cur, err := st.GetTask(ctx, tTimeout.ID)
-		return err == nil && cur.Status == TaskStatusFailed
+		if err != nil || cur.Status != TaskStatusFailed {
+			return false
+		}
+		r, err := st.ListRuns(ctx, tTimeout.ID)
+		if err != nil || len(r) != 1 || r[0].Status != RunStatusInterrupted {
+			return false
+		}
+		timeoutRuns = r
+		return true
 	})
-	timeoutRuns, _ := st.ListRuns(ctx, tTimeout.ID)
 	if len(timeoutRuns) != 1 || timeoutRuns[0].Status != RunStatusInterrupted {
 		t.Fatalf("expected 1 interrupted run after timeout, got %+v", timeoutRuns)
 	}
@@ -788,8 +808,12 @@ form:
 	}
 	var finishAsk TaskAsk
 	waitForCondition(t, 5*time.Second, "finish human ask opened", func() bool {
+		cur, err := st.GetTask(ctx, tFinish.ID)
+		if err != nil || cur.Status != TaskStatusNeedsYou {
+			return false
+		}
 		asks, err := st.ListAsksByTask(ctx, tFinish.ID)
-		if err == nil && len(asks) > 0 && asks[0].Status == AskStatusOpen {
+		if err == nil && len(asks) > 0 && asks[0].Kind == AskKindHumanForm && asks[0].Status == AskStatusOpen {
 			finishAsk = asks[0]
 			return true
 		}
@@ -820,8 +844,12 @@ form:
 	}
 	var cancelAsk TaskAsk
 	waitForCondition(t, 5*time.Second, "cancel human ask opened", func() bool {
+		cur, err := st.GetTask(ctx, tCancel.ID)
+		if err != nil || cur.Status != TaskStatusNeedsYou {
+			return false
+		}
 		asks, err := st.ListAsksByTask(ctx, tCancel.ID)
-		if err == nil && len(asks) > 0 && asks[0].Status == AskStatusOpen {
+		if err == nil && len(asks) > 0 && asks[0].Kind == AskKindHumanForm && asks[0].Status == AskStatusOpen {
 			cancelAsk = asks[0]
 			return true
 		}
@@ -1067,7 +1095,7 @@ script:
 	}
 
 	// Wait for stage 4 (deployer-script) to finish and write the propagated fields!
-	waitForCondition(t, 10*time.Second, "stage 4 deployer-script completed", func() bool {
+	waitForCondition(t, 10*time.Second, "stage 4 deployer-script completed with marker written", func() bool {
 		chain, err := st.ListTasksByRoot(ctx, rootTask.RootID)
 		if err != nil || len(chain) != 4 {
 			return false
@@ -1077,7 +1105,8 @@ script:
 				return false
 			}
 		}
-		return true
+		_, statErr := os.Stat(deployMarker)
+		return statErr == nil
 	})
 
 	deployedRaw, err := os.ReadFile(deployMarker)
@@ -1148,7 +1177,12 @@ form:
 	}
 	defer st.Close()
 
-	mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{GlobalDir: filepath.Join(root, "global")})
+	mgr := NewManager(cfg, g, st, &fakeRuntime{}, ManagerOptions{
+		GlobalDir:   filepath.Join(root, "global"),
+		SchedTick:   50 * time.Millisecond,
+		CronTick:    time.Hour,
+		JanitorTick: time.Hour,
+	})
 	mgr.RegisterProject(projDir)
 	if _, err := mgr.TrustBot(ctx, protocol.TrustBotRequest{ScopeRoot: projDir, BotID: "gate-human"}, "owner"); err != nil {
 		t.Fatalf("TrustBot: %v", err)
@@ -1168,6 +1202,10 @@ form:
 
 	var openAsk TaskAsk
 	waitForCondition(t, 5*time.Second, "human_form ask opened", func() bool {
+		cur, err := st.GetTask(ctx, tk.ID)
+		if err != nil || cur.Status != TaskStatusNeedsYou {
+			return false
+		}
 		asks, err := st.ListAsksByTask(ctx, tk.ID)
 		if err != nil || len(asks) == 0 {
 			return false
@@ -1629,6 +1667,10 @@ script:
 	waitForCondition(t, 10*time.Second, "silent explicit-complete task done and chain event emitted", func() bool {
 		cur, err := st.GetTask(ctx, tk.ID)
 		if err != nil || cur.Status != TaskStatusCompleted {
+			return false
+		}
+		runs, err := st.ListRuns(ctx, tk.ID)
+		if err != nil || len(runs) != 1 || runs[0].Status != RunStatusCompleted {
 			return false
 		}
 		mu.Lock()
