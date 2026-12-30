@@ -543,9 +543,20 @@ export function buildQABinaries(
     ["fake-acp", "./cmd/fake-acp"],
   ];
   for (const [name, pkg] of targets) {
-    runChecked("go", ["build", "-o", path.join(binDir, binaryFileName(name)), pkg], {
-      label: `go build ${pkg}`,
-    });
+    const finalPath = path.join(binDir, binaryFileName(name));
+    const tmpPath = path.join(
+      binDir,
+      `.${binaryFileName(name)}.tmp.${process.pid}.${crypto.randomBytes(3).toString("hex")}`,
+    );
+    try {
+      runChecked("go", ["build", "-o", tmpPath, pkg], {
+        label: `go build ${pkg}`,
+      });
+      fs.renameSync(tmpPath, finalPath);
+    } catch (err) {
+      fs.rmSync(tmpPath, { force: true });
+      throw err;
+    }
   }
 }
 

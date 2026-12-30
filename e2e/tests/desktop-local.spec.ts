@@ -1,6 +1,12 @@
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test as base, expect } from "@playwright/test";
-import { ensureDesktopHubBinary, startDesktopLocalHub } from "../src/desktop-hub.js";
+import {
+  ensureDesktopHubBinary,
+  resolveWorktreeBinCacheDir,
+  startDesktopLocalHub,
+} from "../src/desktop-hub.js";
 
 const test = base;
 
@@ -112,6 +118,27 @@ test.describe("Desktop-Local Loopback Gateway E2E", () => {
     } finally {
       await context.close();
       await hub.stop();
+    }
+  });
+
+  test("isolates QA binary cache directories per worktree path so parallel QA sandboxes never collide", () => {
+    const wtRoot = fs.mkdtempSync(path.join(os.tmpdir(), "hydra-wt-iso-test-"));
+    try {
+      const wtA = path.join(wtRoot, "wt-alpha");
+      const wtB = path.join(wtRoot, "wt-beta");
+      fs.mkdirSync(wtA);
+      fs.mkdirSync(wtB);
+
+      const dirA1 = resolveWorktreeBinCacheDir(wtA);
+      const dirA2 = resolveWorktreeBinCacheDir(wtA);
+      const dirB = resolveWorktreeBinCacheDir(wtB);
+
+      expect(dirA1).toBe(dirA2);
+      expect(dirA1).not.toBe(dirB);
+      expect(path.basename(dirA1)).toMatch(/^hydra-e2e-bins-[0-9a-f]{12}$/);
+      expect(path.basename(dirB)).toMatch(/^hydra-e2e-bins-[0-9a-f]{12}$/);
+    } finally {
+      fs.rmSync(wtRoot, { recursive: true, force: true });
     }
   });
 });

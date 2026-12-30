@@ -70,7 +70,8 @@ fail() {
 
 snapshot_host_hydra_pids() {
   ps -eo pid=,args= | awk '
-    /\/tmp\/hdqa-/ { next }
+    /\/(private\/)?tmp\/(hdqa|hqa|hp2p|hdupd|hset|hydra)-/ { next }
+    /\/var\/folders\/.*\/(hdqa|hqa|hp2p|hdupd|hset|hydra)-/ { next }
     /\/go-build[0-9]+\// { next }
     /\.test([[:space:]]|$)/ { next }
     /qa-desktop-app\.sh/ { next }

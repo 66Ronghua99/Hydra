@@ -17,6 +17,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/hub/store"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	selfupdater "github.com/66Ronghua99/Hydra/internal/updater"
+	"github.com/66Ronghua99/Hydra/internal/version"
 )
 
 func TestManifestServiceProxyModeSucceedsWhileDirectBlocksLoopback(t *testing.T) {
@@ -389,5 +390,98 @@ func TestBuildMachineNodeStatusesWindowsManagedByDesktop(t *testing.T) {
 	wantReason := "self-update on Windows is managed by Hydra Desktop"
 	if st.IneligibleReason != wantReason {
 		t.Fatalf("IneligibleReason = %q, want %q", st.IneligibleReason, wantReason)
+	}
+}
+
+func TestBuildNodeStatusesDevAheadOfReleaseSuppressesFalseUpdateBadge(t *testing.T) {
+	env := newTestEnv(t)
+	if err := env.st.RegisterMachine(store.MachineRecord{
+		ID:         "m-linux-dev",
+		Name:       "linux-dev-box",
+		OS:         "linux",
+		PubKey:     "pub-linux",
+		LastSeenAt: 1700000000,
+	}); err != nil {
+		t.Fatalf("RegisterMachine: %v", err)
+	}
+	env.router.meta["m-linux-dev"] = relay.MachineRuntimeMeta{
+		OS:      "linux",
+		Arch:    "amd64",
+		Mode:    "control",
+		Version: "dev-20261230-96d774b",
+		Channel: "dev",
+		Commit:  "96d774b",
+	}
+
+	devHubVersion := func() version.Info {
+		return version.Info{
+			Version:   "dev-20261230-96d774b",
+			Channel:   "dev",
+			Commit:    "96d774b1234567890abcdef",
+			BuildTime: "2026-12-30T12:00:00Z",
+			OS:        "linux",
+			Arch:      "amd64",
+		}
+	}
+
+	svc := NewManifestService(ManifestOptions{
+		Store:          env.st,
+		Router:         env.router,
+		HubUpdater:     env.hubApplier,
+		CurrentVersion: devHubVersion,
+		Now:            env.now,
+	})
+
+	olderRelease := &protocol.UpdateManifest{
+		Version: "v0.1.0",
+		Channel: "release",
+		Commit:  "a9e7199abcdef0123456789",
+		BuiltAt: "2026-12-30T08:00:00Z",
+		Artifacts: map[string]protocol.ReleaseArtifact{
+			"hub-linux-amd64": {
+				Filename: "hydra-hub-linux-amd64.tar.gz",
+				URL:      "https://github.com/66Ronghua99/Hydra/releases/download/v0.1.0/hydra-hub-linux-amd64.tar.gz",
+				SHA256:   testSHA256,
+			},
+			"agent-linux-amd64": {
+				Filename: "hydra-agent-linux-amd64.tar.gz",
+				URL:      "https://github.com/66Ronghua99/Hydra/releases/download/v0.1.0/hydra-agent-linux-amd64.tar.gz",
+				SHA256:   testSHA256,
+			},
+		},
+	}
+
+	hubSt := svc.buildHubNodeStatus(devHubVersion(), "release", olderRelease)
+	if hubSt.UpdateAvailable {
+		t.Fatalf("expected Hub UpdateAvailable=false when dev BuildTime is ahead of v0.1.0, got %+v", hubSt)
+	}
+	if !hubSt.Eligible {
+		t.Fatalf("expected Hub Eligible=true so user can still switch to release manually, got %+v", hubSt)
+	}
+
+	machines, err := svc.buildMachineNodeStatuses("release", olderRelease)
+	if err != nil {
+		t.Fatalf("buildMachineNodeStatuses(olderRelease): %v", err)
+	}
+	if len(machines) != 1 || machines[0].UpdateAvailable || !machines[0].Eligible {
+		t.Fatalf("expected dev machine UpdateAvailable=false & Eligible=true for older v0.1.0, got %+v", machines)
+	}
+
+	// When a genuinely newer release ships later, both Hub and connected dev machine flip to UpdateAvailable=true.
+	newerRelease := *olderRelease
+	newerRelease.Version = "v0.1.1"
+	newerRelease.Commit = "ff001122334455667788990"
+	newerRelease.BuiltAt = "2026-12-31T02:00:00Z"
+
+	hubNew := svc.buildHubNodeStatus(devHubVersion(), "release", &newerRelease)
+	if !hubNew.UpdateAvailable {
+		t.Fatalf("expected Hub UpdateAvailable=true when newer v0.1.1 ships after dev BuildTime, got %+v", hubNew)
+	}
+	machinesNew, err := svc.buildMachineNodeStatuses("release", &newerRelease)
+	if err != nil {
+		t.Fatalf("buildMachineNodeStatuses(newerRelease): %v", err)
+	}
+	if len(machinesNew) != 1 || !machinesNew[0].UpdateAvailable {
+		t.Fatalf("expected dev machine UpdateAvailable=true for newer v0.1.1, got %+v", machinesNew)
 	}
 }
