@@ -90,6 +90,50 @@ pub(crate) fn is_safe_external_https_url(url: &Url) -> bool {
         && !has_control_chars(url.as_str())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NavigationDecision {
+    AllowInWebview,
+    OpenExternalHttps,
+    Block,
+}
+
+/// Evaluates whether a webview navigation should proceed inside the window, open externally
+/// in the system browser (returning `false` to the webview), or be silently blocked.
+pub(crate) fn decide_window_navigation(
+    window_label: &str,
+    url: &Url,
+    gateway_port: Option<u16>,
+) -> NavigationDecision {
+    let allowed = match window_label {
+        "main" => is_allowed_main_window_navigation(url, gateway_port),
+        "tools" => is_allowed_tools_window_navigation(url),
+        _ => false,
+    };
+    if allowed {
+        return NavigationDecision::AllowInWebview;
+    }
+    if matches!(window_label, "main" | "tools") && is_safe_external_https_url(url) {
+        return NavigationDecision::OpenExternalHttps;
+    }
+    NavigationDecision::Block
+}
+
+fn apply_window_navigation_decision(decision: NavigationDecision, url: &Url) -> bool {
+    match decision {
+        NavigationDecision::AllowInWebview => true,
+        NavigationDecision::OpenExternalHttps => {
+            if !is_sandboxed_service_env() {
+                let external = url.as_str().to_string();
+                std::thread::spawn(move || {
+                    let _ = open_validated_url_in_browser(&external);
+                });
+            }
+            false
+        }
+        NavigationDecision::Block => false,
+    }
+}
+
 fn is_trusted_window_with_labels(window: &WebviewWindow, allowed_labels: &[&str]) -> bool {
     if !allowed_labels.contains(&window.label()) {
         return false;
@@ -125,7 +169,9 @@ fn open_or_focus_tools_window(app: &AppHandle) -> Result<(), String> {
     .min_inner_size(640.0, 520.0)
     .resizable(true)
     .visible(true)
-    .on_navigation(is_allowed_tools_window_navigation)
+    .on_navigation(|url| {
+        apply_window_navigation_decision(decide_window_navigation("tools", url, None), url)
+    })
     .build()
     .map_err(|e| format!("Failed to open Updates & System Tools window: {e}"))?;
     Ok(())
@@ -574,22 +620,14 @@ fn build_navigation_guard_plugin(
     desktop_runtime: Arc<DesktopRuntime>,
 ) -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri::plugin::Builder::new("hydra-nav-guard")
-        .on_navigation(move |webview, url| match webview.label() {
-            "main" => {
-                let active_port = desktop_runtime.snapshot().gateway_port;
-                if is_allowed_main_window_navigation(url, active_port) {
-                    return true;
-                }
-                if !is_sandboxed_service_env() && is_safe_external_https_url(url) {
-                    let external = url.as_str().to_string();
-                    std::thread::spawn(move || {
-                        let _ = open_validated_url_in_browser(&external);
-                    });
-                }
-                false
-            }
-            "tools" => is_allowed_tools_window_navigation(url),
-            _ => false,
+        .on_navigation(move |webview, url| {
+            let active_port = if webview.label() == "main" {
+                desktop_runtime.snapshot().gateway_port
+            } else {
+                None
+            };
+            let decision = decide_window_navigation(webview.label(), url, active_port);
+            apply_window_navigation_decision(decision, url)
         })
         .build()
 }
@@ -756,9 +794,30 @@ mod tests {
         let external = Url::parse("https://github.com/66Ronghua99/Hydra").unwrap();
         assert!(!is_allowed_main_window_navigation(&external, Some(18443)));
         assert!(is_safe_external_https_url(&external));
+        assert_eq!(
+            decide_window_navigation("main", &external, Some(18443)),
+            NavigationDecision::OpenExternalHttps
+        );
+        // Tools window stays locked to bundled origin but hands off safe https:// docs links to system browser.
+        assert_eq!(
+            decide_window_navigation("tools", &external, Some(18443)),
+            NavigationDecision::OpenExternalHttps
+        );
+        assert_eq!(
+            decide_window_navigation("tools", &gw_ok, Some(18443)),
+            NavigationDecision::Block
+        );
+        assert_eq!(
+            decide_window_navigation("unknown", &external, Some(18443)),
+            NavigationDecision::Block
+        );
 
         let non_https = Url::parse("http://example.com/").unwrap();
         assert!(!is_safe_external_https_url(&non_https));
+        assert_eq!(
+            decide_window_navigation("tools", &non_https, None),
+            NavigationDecision::Block
+        );
 
         // IPC DesktopBootstrapResult must never serialize a launch token or bootstrap_url.
         let ipc_res = DesktopBootstrapResult {

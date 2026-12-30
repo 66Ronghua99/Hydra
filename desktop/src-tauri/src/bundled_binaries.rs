@@ -30,8 +30,8 @@ use crate::security::{
 pub const VERSION_PROBE_TIMEOUT_SECS: u64 = 5;
 pub const MAX_VERSION_STDOUT_BYTES: usize = 4 * 1024;
 
-/// Serializes concurrent startup auto-staging, manual `stage_bundled_binaries` IPC,
-/// and `setup_local_standalone` calls to prevent `O_CREAT|O_EXCL` / `rename` races (`[MF-3]`).
+/// Serializes concurrent bundled binary staging calls to prevent `O_CREAT|O_EXCL` / `rename`
+/// races (`[MF-3]`).
 static STAGE_BINARIES_LOCK: Mutex<()> = Mutex::new(());
 static STAGE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
