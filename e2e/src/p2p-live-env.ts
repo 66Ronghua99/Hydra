@@ -349,11 +349,24 @@ export async function startStandalonePeerNode(
   }
 }
 
+export interface HydraPairCLIResult {
+  code: string;
+  pairingUri: string;
+  machineId: string;
+  machineName: string;
+  machinePubKey: string;
+  peerListen: string;
+}
+
 /**
  * Invokes the real compiled `hydra pair --config-dir <dir> --json` CLI binary
- * against a running standalone peer node and returns the minted 6-digit code.
+ * against a running standalone peer node and returns the minted 6-digit code,
+ * canonical `hydra://pair?v=1&...` URI, and peer status metadata.
  */
-export function runHydraPairCLI(binDir: string, node: StandalonePeerNodeHandle): string {
+export function runHydraPairCLIResult(
+  binDir: string,
+  node: StandalonePeerNodeHandle,
+): HydraPairCLIResult {
   const hydraBin = binPath(binDir, "hydra");
   const res = spawnSync(
     hydraBin,
@@ -371,10 +384,35 @@ export function runHydraPairCLI(binDir: string, node: StandalonePeerNodeHandle):
   if (res.status !== 0) {
     throw new Error(`hydra pair exited ${res.status}:\n${res.stdout}\n${res.stderr}`);
   }
-  const parsed = JSON.parse(res.stdout) as { pairing?: { code?: string; active?: boolean } };
+  const parsed = JSON.parse(res.stdout) as {
+    pairing?: { code?: string; active?: boolean };
+    pairing_uri?: string;
+    status?: {
+      machine_id?: string;
+      machine_name?: string;
+      machine_pubkey?: string;
+      peer_listen?: string;
+    };
+  };
   const code = parsed.pairing?.code?.trim() ?? "";
   if (!/^\d{6}$/.test(code)) {
     throw new Error(`hydra pair returned unexpected payload: ${res.stdout}`);
   }
-  return code;
+  const pairingUri = parsed.pairing_uri?.trim() ?? "";
+  return {
+    code,
+    pairingUri,
+    machineId: parsed.status?.machine_id?.trim() ?? "",
+    machineName: parsed.status?.machine_name?.trim() ?? "",
+    machinePubKey: parsed.status?.machine_pubkey?.trim() ?? "",
+    peerListen: parsed.status?.peer_listen?.trim() ?? "",
+  };
+}
+
+/**
+ * Invokes the real compiled `hydra pair --config-dir <dir> --json` CLI binary
+ * against a running standalone peer node and returns the minted 6-digit code.
+ */
+export function runHydraPairCLI(binDir: string, node: StandalonePeerNodeHandle): string {
+  return runHydraPairCLIResult(binDir, node).code;
 }
