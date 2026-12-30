@@ -459,6 +459,13 @@ function SessionChatViewInner({
     onBack: cb.handleCloseRewindModal,
   });
 
+  // Memoize minimal projection slice for SessionMessageList so high-frequency live_update
+  // frames during `thinking` (which only bump liveRevision/activity) never bypass React.memo.
+  const messageListProjection = useMemo(
+    () => ({ status: projection.status }),
+    [projection.status]
+  );
+
   return (
     <div className="flex flex-col h-full min-h-0 bg-canvas">
       <SessionChatHeader
@@ -522,7 +529,7 @@ function SessionChatViewInner({
         messages={messages}
         visibleOptimisticUserMsgs={visibleOptimisticUserMsgs}
         displayTail={displayTail}
-        projection={projection}
+        projection={messageListProjection}
         loadingMessages={loadingMessages}
         isActiveTurn={isActiveTurn}
         isNativeControl={isNativeControl}

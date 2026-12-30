@@ -254,4 +254,18 @@ describe("SessionMessageList", () => {
     tree = renderList({ ...props, sessionKey: "m-1:agy:sess-2" });
     expect(findElements(tree, (el) => el.props["aria-label"] === "Copy reply")).toHaveLength(1);
   });
+
+  it("preserves stable user message ref callbacks across re-renders within the same session", () => {
+    const props = makeProps({ messages: sampleMessages });
+    const tree1 = renderList(props);
+    const tree2 = renderList({ ...props, isActiveTurn: true });
+
+    const userRow1 = findElements(tree1, (el) => el.props["data-turn-seq"] === 1)[0];
+    const userRow2 = findElements(tree2, (el) => el.props["data-turn-seq"] === 1)[0];
+    expect(userRow1).toBeDefined();
+    expect(userRow2).toBeDefined();
+    expect((userRow1 as unknown as { ref?: unknown }).ref).toBe(
+      (userRow2 as unknown as { ref?: unknown }).ref
+    );
+  });
 });

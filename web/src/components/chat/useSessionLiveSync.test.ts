@@ -1151,4 +1151,61 @@ describe("useSessionLiveSync", () => {
       vi.useRealTimers();
     }
   });
+
+  it("keeps displayTail and liveActivity referentially stable across repeated thinking live_update frames", async () => {
+    const { client, emit } = makeMockClient();
+    const session = makeSession({ session_id: "sess-think-stable", status: "running" });
+    const params = makeParams(client, { session });
+
+    let state = renderHook(params);
+    await flushMicrotasks();
+    state = renderHook(params);
+
+    // Emit initial thinking event.
+    emit({
+      type: "event",
+      machine_id: "m-1",
+      action: "session.live_update",
+      payload: {
+        machine_id: "m-1",
+        agent_type: "agy",
+        session_id: "sess-think-stable",
+        live_revision: 1,
+        status: "running",
+        turn_id: "t-think",
+        activity: { phase: "thinking", label: "Thinking...", updated_at: 1700000100 },
+      },
+    });
+    await flushMicrotasks();
+    state = renderHook(params);
+
+    const baselineTail = state.displayTail;
+    const baselineActivity = state.liveActivity;
+    expect(baselineTail).toHaveLength(0);
+    expect(baselineActivity?.phase).toBe("thinking");
+
+    // 10 consecutive thinking updates with advancing live_revision & updated_at must NOT churn
+    // displayTail or liveActivity references (preventing React.memo invalidation and scroll flicker).
+    for (let rev = 2; rev <= 11; rev += 1) {
+      emit({
+        type: "event",
+        machine_id: "m-1",
+        action: "session.live_update",
+        payload: {
+          machine_id: "m-1",
+          agent_type: "agy",
+          session_id: "sess-think-stable",
+          live_revision: rev,
+          status: "running",
+          turn_id: "t-think",
+          activity: { phase: "thinking", label: "Thinking...", updated_at: 1700000100 + rev },
+        },
+      });
+      await flushMicrotasks();
+      state = renderHook(params);
+      expect(state.projection.liveRevision).toBe(rev);
+      expect(state.displayTail).toBe(baselineTail);
+      expect(state.liveActivity).toBe(baselineActivity);
+    }
+  });
 });

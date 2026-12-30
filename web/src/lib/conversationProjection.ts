@@ -730,6 +730,8 @@ export function hasPersistedTurnAssistantMessage(
   return false;
 }
 
+const EMPTY_LIVE_SEGMENTS: LiveSegment[] = Object.freeze([]) as unknown as LiveSegment[];
+
 /**
  * Selects the clean list of live segments to render after persisted `messages`:
  * - During active turns (`running` | `waiting_input`): returns non-empty `state.segments`.
@@ -742,16 +744,24 @@ export function selectDisplayTail(
   state: LiveProjectionState
 ): LiveSegment[] {
   if (state.status === "running" || state.status === "waiting_input") {
-    return state.segments.filter((seg) => seg.markdown.length > 0);
+    if (state.segments.length === 0) {
+      return EMPTY_LIVE_SEGMENTS;
+    }
+    if (state.segments.every((seg) => seg.markdown.length > 0)) {
+      return state.segments;
+    }
+    const filtered = state.segments.filter((seg) => seg.markdown.length > 0);
+    return filtered.length === 0 ? EMPTY_LIVE_SEGMENTS : filtered;
   }
   if (
     state.unpersistedPartialSegments.length > 0 &&
     (isAbnormalOutcome(state.lastOutcome) || state.status === "error") &&
     !hasPersistedTurnAssistantMessage(messages, state.turnBaseSeq, state.turnId)
   ) {
-    return state.unpersistedPartialSegments
+    const filtered = state.unpersistedPartialSegments
       .filter((seg) => seg.markdown.length > 0)
       .map((seg) => (seg.status === "sealed" ? seg : { ...seg, status: "sealed" as const }));
+    return filtered.length === 0 ? EMPTY_LIVE_SEGMENTS : filtered;
   }
-  return [];
+  return EMPTY_LIVE_SEGMENTS;
 }

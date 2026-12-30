@@ -136,6 +136,22 @@ export interface UseSessionLiveSyncResult {
   handleDismissError: () => Promise<void>;
 }
 
+function areLiveSegmentListsEqual(
+  a: ReturnType<typeof selectDisplayTail>,
+  b: ReturnType<typeof selectDisplayTail>
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i]!;
+    const y = b[i]!;
+    if (x.segment_id !== y.segment_id || x.markdown !== y.markdown || x.status !== y.status) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function useSessionLiveSync({
   client,
   session,
@@ -241,7 +257,15 @@ export function useSessionLiveSync({
       ? session.last_activity_at || session.running_since || Math.floor(Date.now() / 1000)
       : 0
   );
-  const displayTail = useMemo(() => selectDisplayTail(messages, projection), [messages, projection]);
+  const rawDisplayTail = useMemo(
+    () => selectDisplayTail(messages, projection),
+    [messages, projection]
+  );
+  const stableDisplayTailRef = useRef(rawDisplayTail);
+  if (!areLiveSegmentListsEqual(stableDisplayTailRef.current, rawDisplayTail)) {
+    stableDisplayTailRef.current = rawDisplayTail;
+  }
+  const displayTail = stableDisplayTailRef.current;
   const [availableCommands, setAvailableCommands] = useState<SlashCommand[]>([]);
 
   const reqSeqRef = useRef(0);

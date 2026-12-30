@@ -1130,3 +1130,109 @@ func TestManagerPersistsNormalizedModelAndEffortToStateDB(t *testing.T) {
 		t.Fatalf("expected nil Effort patch to preserve existing persisted Effort=\"high\", got %q", sc2.Effort)
 	}
 }
+
+func TestHandleActivityThrottlesIdenticalThinkingAndEmitsPhaseChangesImmediately(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg := &config.Config{
+		MachineID: "m-act-throttle",
+		CLIPolicies: map[string]config.CLIPolicy{
+			"agy": {DefaultPermission: "default"},
+		},
+	}
+	drv := newFakeDriver("agy")
+
+	var mu sync.Mutex
+	var liveEvents []protocol.SessionLiveUpdateEvent
+	var listenerCount int
+	now := time.Unix(1700000000, 0)
+
+	mgr := NewManager(cfg, st, []Driver{drv}, ManagerCallbacks{
+		OnLiveUpdate: func(_ context.Context, ev protocol.SessionLiveUpdateEvent) {
+			mu.Lock()
+			liveEvents = append(liveEvents, ev)
+			mu.Unlock()
+		},
+	})
+	mgr.nowFunc = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	mgr.activityThrottle = 2 * time.Second
+	mgr.AddActivityListener(func(_ SessionKey, _ protocol.LiveActivity) {
+		mu.Lock()
+		listenerCount++
+		mu.Unlock()
+	})
+	defer mgr.Shutdown(context.Background())
+
+	ctx := context.Background()
+	if rpcErr := mgr.SendPrompt(ctx, "agy", "s-think", "/proj", PromptInput{Text: "hello"}, ConfigPatch{}); rpcErr != nil {
+		t.Fatalf("SendPrompt: %+v", rpcErr)
+	}
+	key := SessionKey{AgentType: "agy", SessionID: "s-think"}
+
+	mu.Lock()
+	liveEvents = nil
+	mu.Unlock()
+
+	// 20 rapid identical "thinking" activity tokens within 500ms must coalesce into 1 live_update.
+	for i := 0; i < 20; i++ {
+		mu.Lock()
+		now = now.Add(25 * time.Millisecond)
+		mu.Unlock()
+		drv.cb.OnActivity(key, protocol.LiveActivity{Phase: "thinking", Label: "Thinking..."})
+	}
+
+	mu.Lock()
+	thinkingBurstCount := len(liveEvents)
+	gotListeners := listenerCount
+	mu.Unlock()
+	if thinkingBurstCount != 1 {
+		t.Fatalf("expected 1 coalesced live_update for 20 identical thinking tokens, got %d", thinkingBurstCount)
+	}
+	if gotListeners != 20 {
+		t.Fatalf("expected all 20 activity listeners to fire, got %d", gotListeners)
+	}
+
+	// Once activityThrottle elapses, a single heartbeat live_update is emitted.
+	mu.Lock()
+	now = now.Add(2100 * time.Millisecond)
+	mu.Unlock()
+	drv.cb.OnActivity(key, protocol.LiveActivity{Phase: "thinking", Label: "Thinking..."})
+	mu.Lock()
+	afterHeartbeat := len(liveEvents)
+	mu.Unlock()
+	if afterHeartbeat != 2 {
+		t.Fatalf("expected 1 heartbeat live_update after throttle interval, got total %d", afterHeartbeat)
+	}
+
+	// Phase/label transitions (thinking -> tool -> thinking) emit immediately without waiting.
+	mu.Lock()
+	now = now.Add(10 * time.Millisecond)
+	mu.Unlock()
+	drv.cb.OnActivity(key, protocol.LiveActivity{Phase: "tool", Label: "Reading files..."})
+
+	mu.Lock()
+	now = now.Add(10 * time.Millisecond)
+	mu.Unlock()
+	drv.cb.OnActivity(key, protocol.LiveActivity{Phase: "thinking", Label: "Thinking..."})
+
+	mu.Lock()
+	finalEvents := append([]protocol.SessionLiveUpdateEvent(nil), liveEvents...)
+	mu.Unlock()
+	if len(finalEvents) != 4 {
+		t.Fatalf("expected 4 total live_updates (initial thinking, heartbeat, tool, thinking), got %d", len(finalEvents))
+	}
+	if finalEvents[2].Activity == nil || finalEvents[2].Activity.Phase != "tool" || finalEvents[2].Activity.Label != "Reading files..." {
+		t.Fatalf("expected immediate tool transition event, got %+v", finalEvents[2].Activity)
+	}
+	if finalEvents[3].Activity == nil || finalEvents[3].Activity.Phase != "thinking" {
+		t.Fatalf("expected immediate return-to-thinking event, got %+v", finalEvents[3].Activity)
+	}
+}

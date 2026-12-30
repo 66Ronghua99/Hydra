@@ -1,6 +1,6 @@
 import type React from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { ContentMessage } from "@hydra/protocol";
+import type { ContentMessage, LiveSegment } from "@hydra/protocol";
 import { extractTurnJumpItems, type TurnJumpItem } from "../TurnJumpRail.js";
 import type { Locale } from "../../i18n/index.js";
 import type { OptimisticUserMessage } from "../../utils/optimisticMessages.js";
@@ -56,7 +56,7 @@ export interface UseSessionScrollNavigationParams {
   messageState: { key: string; list: ContentMessage[] };
   messages: ContentMessage[];
   visibleOptimisticUserMsgs: OptimisticUserMessage[];
-  displayTail: readonly unknown[];
+  displayTail: readonly Pick<LiveSegment, "segment_id" | "markdown">[];
   /** Optional visibility override (defaults to `useTabVisibility()`). */
   isVisible?: boolean;
 }
@@ -117,6 +117,7 @@ export function useSessionScrollNavigation({
   // Smart scroll tracking: instant jump on initial load, smooth follow only when near bottom.
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const initialScrolledKeyRef = useRef<string>("");
+  const lastAutoFollowSigRef = useRef<string>("");
   const isNearBottomRef = useRef<boolean>(true);
   const programmaticBottomScrollUntilRef = useRef<number>(0);
   const pendingOwnSendScrollRef = useRef<boolean>(false);
@@ -141,11 +142,17 @@ export function useSessionScrollNavigation({
         setShowJumpLatest((prev) => (prev ? false : prev));
         return;
       }
-      programmaticBottomScrollUntilRef.current = Date.now() + SMOOTH_SCROLL_LOCK_MS;
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
       if (userTriggered || isNearBottomRef.current) {
         isNearBottomRef.current = true;
         setShowJumpLatest((prev) => (prev ? false : prev));
       }
+      // Avoid restarting WebKit/WKWebView native smooth-scroll animation when already at bottom.
+      if (distanceFromBottom <= 1) {
+        programmaticBottomScrollUntilRef.current = 0;
+        return;
+      }
+      programmaticBottomScrollUntilRef.current = Date.now() + SMOOTH_SCROLL_LOCK_MS;
       el.scrollTo({ top: el.scrollHeight, behavior });
     },
     []
@@ -364,6 +371,7 @@ export function useSessionScrollNavigation({
     }
     userMsgRefs.current.clear();
     initialScrolledKeyRef.current = "";
+    lastAutoFollowSigRef.current = "";
     isNearBottomRef.current = true;
     programmaticBottomScrollUntilRef.current = 0;
     pendingOwnSendScrollRef.current = false;
@@ -427,6 +435,33 @@ export function useSessionScrollNavigation({
     }
   }, [effectiveVisible, scrollToBottom]);
 
+  // Keep sticky-bottom pinned when the scroll container shrinks vertically (e.g. when
+  // the bottom "Thinking..." / alert banner mounts), preventing false "Latest" button flashes.
+  useEffect(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const el = scrollContainerRef.current;
+    if (!el || typeof el.clientHeight !== "number") return;
+    let prevClientHeight = el.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const nextClientHeight = el.clientHeight;
+      const shrank = prevClientHeight > 0 && nextClientHeight > 0 && nextClientHeight < prevClientHeight;
+      prevClientHeight = nextClientHeight;
+      if (!shrank || !effectiveVisibleRef.current || !isNearBottomRef.current) return;
+      const distanceFromBottom = el.scrollHeight - el.scrollTop - nextClientHeight;
+      if (distanceFromBottom > 1) {
+        programmaticBottomScrollUntilRef.current = Math.max(
+          programmaticBottomScrollUntilRef.current,
+          Date.now() + 180
+        );
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+    };
+  }, [sessionKey]);
+
   // Auto-scroll to bottom on initial load (instant) and on new messages / streaming updates (if near bottom).
   useLayoutEffect(() => {
     if (!effectiveVisible) return;
@@ -438,17 +473,39 @@ export function useSessionScrollNavigation({
     ) {
       return;
     }
+    const lastMsg = messageState.list[messageState.list.length - 1];
+    const lastOpt = visibleOptimisticUserMsgs[visibleOptimisticUserMsgs.length - 1];
+    const tailSig =
+      displayTail.length > 0
+        ? displayTail.map((seg) => `${seg.segment_id}:${seg.markdown.length}`).join(",")
+        : "0";
+    const contentSig = [
+      sessionKey,
+      messageState.list.length,
+      lastMsg?.seq ?? 0,
+      lastMsg?.markdown.length ?? 0,
+      visibleOptimisticUserMsgs.length,
+      lastOpt?.id ?? "",
+      tailSig,
+    ].join("\0");
+
     if (initialScrolledKeyRef.current !== sessionKey) {
       initialScrolledKeyRef.current = sessionKey;
+      lastAutoFollowSigRef.current = contentSig;
       pendingOwnSendScrollRef.current = false;
       scrollToBottom("instant");
       return;
     }
     if (pendingOwnSendScrollRef.current) {
+      lastAutoFollowSigRef.current = contentSig;
       pendingOwnSendScrollRef.current = false;
       scrollToBottom("smooth", true);
       return;
     }
+    if (lastAutoFollowSigRef.current === contentSig) {
+      return;
+    }
+    lastAutoFollowSigRef.current = contentSig;
     if (isNearBottomRef.current) {
       // Coalesce high-frequency streaming auto-follow scrolls into one rAF to avoid
       // forcing synchronous `scrollHeight` layout reads on every single chunk commit.

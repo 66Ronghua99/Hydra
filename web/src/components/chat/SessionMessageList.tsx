@@ -39,11 +39,23 @@ function VirtualizedSessionMessages({
   isStickyFollowingBottom,
   renderItem,
 }: VirtualizedSessionMessagesProps) {
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
+  const getScrollElement = useCallback(() => scrollContainerRef.current, [scrollContainerRef]);
+  const estimateSize = useCallback(
+    (index: number) => estimateSessionMessageHeight(messagesRef.current[index]),
+    []
+  );
+  const getItemKey = useCallback(
+    (index: number) => messagesRef.current[index]?.seq ?? index,
+    []
+  );
+
   const virtualizer = useVirtualizer({
     count: messages.length,
-    getScrollElement: () => scrollContainerRef.current,
-    estimateSize: (index) => estimateSessionMessageHeight(messages[index]),
-    getItemKey: (index) => messages[index]?.seq ?? index,
+    getScrollElement,
+    estimateSize,
+    getItemKey,
     overscan: 8,
     gap: 20,
     initialRect: { width: 800, height: 700 },
@@ -340,6 +352,27 @@ function SessionMessageListInner({
   const unmountedRef = useRef(false);
   const sessionKeyRef = useRef(sessionKey);
   sessionKeyRef.current = sessionKey;
+  const userMsgRefCallbacksRef = useRef<Map<number, (el: HTMLDivElement | null) => void>>(
+    new Map()
+  );
+
+  const getUserMsgRefCallback = useCallback(
+    (seq: number) => {
+      let cb = userMsgRefCallbacksRef.current.get(seq);
+      if (!cb) {
+        cb = (el: HTMLDivElement | null) => {
+          if (el) {
+            userMsgRefs.current.set(seq, el);
+          } else {
+            userMsgRefs.current.delete(seq);
+          }
+        };
+        userMsgRefCallbacksRef.current.set(seq, cb);
+      }
+      return cb;
+    },
+    [userMsgRefs]
+  );
 
   const clearCopyTimer = useCallback(() => {
     if (copyTimerRef.current !== null) {
@@ -352,12 +385,19 @@ function SessionMessageListInner({
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
+      userMsgRefCallbacksRef.current.clear();
       clearCopyTimer();
     };
   }, [clearCopyTimer]);
 
+  const prevSessionKeyRef = useRef(sessionKey);
+
   useEffect(() => {
     setCopiedKey(null);
+    if (prevSessionKeyRef.current !== sessionKey) {
+      prevSessionKeyRef.current = sessionKey;
+      userMsgRefCallbacksRef.current.clear();
+    }
     clearCopyTimer();
   }, [clearCopyTimer, sessionKey]);
 
@@ -422,13 +462,7 @@ function SessionMessageListInner({
         <div
           key={m.seq}
           data-turn-seq={m.seq}
-          ref={(el) => {
-            if (el) {
-              userMsgRefs.current.set(m.seq, el);
-            } else {
-              userMsgRefs.current.delete(m.seq);
-            }
-          }}
+          ref={getUserMsgRefCallback(m.seq)}
           className="hydra-card-contain group flex justify-end"
         >
           <div

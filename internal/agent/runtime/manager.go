@@ -17,6 +17,7 @@ import (
 
 const (
 	defaultStreamThrottle       = 100 * time.Millisecond
+	defaultActivityThrottle     = 2 * time.Second
 	defaultSnapshotSyncInterval = 2 * time.Second
 	defaultIdleCheckPeriod      = 60 * time.Second
 	defaultCatalogCacheTTL      = 5 * time.Minute
@@ -83,6 +84,7 @@ type managedSession struct {
 	pending                    map[string]protocol.PendingInteraction
 	resolving                  map[string]bool
 	lastActiveAt               time.Time
+	lastActivityEmit           time.Time
 	lastStreamEmit             time.Time
 	lastSnapshotSync           time.Time
 	streamTimer                *time.Timer
@@ -111,6 +113,7 @@ func (ms *managedSession) startTurnLocked(turnID string, baseSeq int64) {
 	ms.stopTimersLocked()
 	ms.backgroundRunning = false
 	ms.streamDirty = false
+	ms.lastActivityEmit = time.Time{}
 	ms.unpersistedPartialSegments = nil
 	ms.lastOutcome = nil
 	ms.lastCompletedMarkdown = ""
@@ -144,6 +147,7 @@ type Manager struct {
 
 	nowFunc            func() time.Time
 	streamThrottle     time.Duration
+	activityThrottle   time.Duration
 	idleCheckPeriod    time.Duration
 	catalogCacheTTL    time.Duration
 	cancelGraceTimeout time.Duration
@@ -203,6 +207,7 @@ func NewManager(
 		callbacks:          cb,
 		nowFunc:            time.Now,
 		streamThrottle:     defaultStreamThrottle,
+		activityThrottle:   defaultActivityThrottle,
 		idleCheckPeriod:    defaultIdleCheckPeriod,
 		catalogCacheTTL:    defaultCatalogCacheTTL,
 		cancelGraceTimeout: defaultCancelGraceTimeout,

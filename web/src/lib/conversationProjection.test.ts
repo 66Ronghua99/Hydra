@@ -991,4 +991,27 @@ describe("conversationProjection", () => {
     );
     expect(applyOptimisticAbort(terminalBg)).toBe(terminalBg);
   });
+
+  it("selectDisplayTail returns referentially stable empty array across repeated thinking updates", () => {
+    const msgs: ContentMessage[] = [
+      { seq: 1, role: "user", markdown: "Explain this", timestamp: 1700000000, origin: "remote" },
+    ];
+    let state = createInitialLiveProjectionState("running");
+    const firstTail = selectDisplayTail(msgs, state);
+    expect(firstTail).toHaveLength(0);
+
+    for (let rev = 1; rev <= 10; rev += 1) {
+      state = applyLiveUpdateEvent(
+        state,
+        makeLiveUpdate({
+          live_revision: rev,
+          status: "running",
+          turn_id: "turn-think",
+          activity: { phase: "thinking", label: "Thinking...", updated_at: 1700000000 + rev },
+        })
+      );
+      const nextTail = selectDisplayTail(msgs, state);
+      expect(nextTail).toBe(firstTail);
+    }
+  });
 });
