@@ -36,7 +36,9 @@ use crate::companion_state::{
     SetPinnedHubUrlResult,
 };
 use crate::config::{update_config_fields, AgentConfigPatch, AgentConfigSummary};
-use crate::desktop_runtime::{DesktopBootstrapResult, DesktopRuntime, DesktopRuntimeState};
+use crate::desktop_runtime::{
+    validate_desktop_bootstrap_url, DesktopBootstrapResult, DesktopRuntime, DesktopRuntimeState,
+};
 use crate::enroll_parse::{parse_enroll_command_preview, ParsedEnrollCommand};
 use crate::hub_init::{initialize_embedded_hub_once, HubInitRequest, HubInitResponse};
 use crate::installer::{
@@ -426,15 +428,32 @@ async fn run_desktop_workbench_bootstrap(
     let mgr = Arc::clone(pm.inner());
     let rt = Arc::clone(runtime.inner());
     let emit_app = app.clone();
-    let res = tauri::async_runtime::spawn_blocking(move || {
+    let launch = tauri::async_runtime::spawn_blocking(move || {
         rt.bootstrap(&mgr, restart_managed_agent, |st| {
             let _ = emit_app.emit("hydra://desktop-phase", st);
         })
     })
     .await
     .map_err(|e| format!("Desktop workbench bootstrap task failed: {e}"))??;
+
+    let validated_guard = ZeroizeSecretGuard(validate_desktop_bootstrap_url(
+        launch.bootstrap_url.as_str(),
+        launch.response.gateway_port,
+    )?);
+    let parsed_url = Url::parse(validated_guard.as_str())
+        .map_err(|e| format!("Invalid desktop bootstrap URL: {e}"))?;
+    if !is_allowed_main_window_navigation(&parsed_url, Some(launch.response.gateway_port)) {
+        return Err("Blocked desktop bootstrap navigation to untrusted target".to_string());
+    }
+
     let _ = refresh_tray_menu_for_app(&app);
-    Ok(res)
+    window
+        .navigate(parsed_url)
+        .map_err(|e| format!("Failed to navigate main window to local desktop gateway: {e}"))?;
+
+    let mut response = launch.response;
+    response.navigated = true;
+    Ok(response)
 }
 
 #[tauri::command]
@@ -1267,5 +1286,29 @@ mod tests {
 
         let non_https = Url::parse("http://example.com/").unwrap();
         assert!(!is_safe_external_https_url(&non_https));
+
+        // IPC DesktopBootstrapResult must never serialize a launch token or bootstrap_url.
+        let ipc_res = DesktopBootstrapResult {
+            navigated: true,
+            gateway_url: "http://127.0.0.1:18443".to_string(),
+            gateway_port: 18443,
+            managed_agent: true,
+            external_agent_reused: false,
+            state: DesktopRuntimeState {
+                phase: "ready".to_string(),
+                ready: true,
+                gateway_port: Some(18443),
+                gateway_url: "http://127.0.0.1:18443".to_string(),
+                managed_agent: true,
+                external_agent_reused: false,
+                managed_gateway: true,
+                last_error: String::new(),
+                logs_dir: "/tmp/hydra/logs".to_string(),
+            },
+        };
+        let serialized = serde_json::to_string(&ipc_res).unwrap();
+        assert!(serialized.contains("\"navigated\":true"));
+        assert!(!serialized.contains("bootstrap_url"));
+        assert!(!serialized.contains("token"));
     }
 }

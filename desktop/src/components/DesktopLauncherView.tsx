@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from "react";
 import { detectDefaultLocale, getMessages, type Locale } from "../i18n";
 import {
   bootstrapDesktopWorkbench,
-  isValidDesktopBootstrapUrl,
   listenDesktopPhase,
   openCompanionToolsWindow,
   openLogsFolder,
@@ -57,15 +56,14 @@ export interface ExecuteDesktopBootstrapOptions {
   retry?: boolean;
   bootstrapFn?: () => Promise<DesktopBootstrapResult>;
   retryFn?: () => Promise<DesktopBootstrapResult>;
-  navigate: (url: string) => void;
-  invalidUrlError: string;
+  navigationFailedError: string;
   tracker?: DesktopBootstrapTracker;
-  isCancelled?: () => boolean;
 }
 
 /**
- * Runs or coalesces desktop runtime bootstrap (React 18 StrictMode safe), validates
- * the loopback bootstrap URL strictly before navigation, and navigates once ready.
+ * Runs or coalesces desktop runtime bootstrap (React 18 StrictMode safe).
+ * Native top-level navigation to the loopback bootstrap endpoint is performed
+ * directly in Tauri Rust so the one-time launch token never crosses IPC into JS.
  */
 export async function executeDesktopBootstrap(
   options: ExecuteDesktopBootstrapOptions
@@ -87,11 +85,8 @@ export async function executeDesktopBootstrap(
   }
 
   const result = await promise;
-  if (!isValidDesktopBootstrapUrl(result.bootstrap_url)) {
-    throw new Error(options.invalidUrlError);
-  }
-  if (!options.isCancelled?.()) {
-    options.navigate(result.bootstrap_url);
+  if (!result?.navigated) {
+    throw new Error(options.navigationFailedError);
   }
   return result;
 }
@@ -128,8 +123,8 @@ export function DesktopLauncherView({
   const [retrying, setRetrying] = useState(false);
 
   const msg = getMessages(locale);
-  const invalidUrlErrorRef = useRef(msg.launcher.invalidBootstrapUrlError);
-  invalidUrlErrorRef.current = msg.launcher.invalidBootstrapUrlError;
+  const navFailedErrorRef = useRef(msg.launcher.navigationFailedError);
+  navFailedErrorRef.current = msg.launcher.navigationFailedError;
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -166,11 +161,7 @@ export function DesktopLauncherView({
 
     void executeDesktopBootstrap({
       retry: false,
-      invalidUrlError: invalidUrlErrorRef.current,
-      isCancelled: () => cancelled,
-      navigate: (url) => {
-        window.location.replace(url);
-      },
+      navigationFailedError: navFailedErrorRef.current,
     })
       .then(() => {
         if (!cancelled) {
@@ -203,11 +194,7 @@ export function DesktopLauncherView({
     try {
       await executeDesktopBootstrap({
         retry: true,
-        invalidUrlError: invalidUrlErrorRef.current,
-        isCancelled: () => !mountedRef.current,
-        navigate: (url) => {
-          window.location.replace(url);
-        },
+        navigationFailedError: navFailedErrorRef.current,
       });
       if (mountedRef.current) {
         setPhase("ready");

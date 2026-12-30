@@ -524,8 +524,8 @@ export const zhCN: DesktopMessages = {
     errorTitle: "Hydra 启动未完成",
     errorHint:
       "可以点击重试重新启动本地引擎，打开日志目录排查原因，或打开高级系统工具。",
-    invalidBootstrapUrlError:
-      "已拦截非法的本地网关跳转地址，请检查日志后重试。",
+    navigationFailedError:
+      "本地桌面网关已启动，但跳转到工作台失败。请点击重试或打开日志目录排查。",
     retryBtn: "重试",
     retryingBtn: "正在重试...",
     openLogsBtn: "打开日志目录",
