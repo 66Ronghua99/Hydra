@@ -713,9 +713,7 @@ func collectLANOrLoopbackIPv4s() []net.IP {
 	// In explicit sandbox loopback testing, advertise 127.0.0.1 directly alongside any
 	// usable LAN IPv4 so single-host loopback peer listeners remain reachable.
 	out := []net.IP{net.IPv4(127, 0, 0, 1)}
-	for _, ip := range collectLANIPv4s() {
-		out = append(out, ip)
-	}
+	out = append(out, collectLANIPv4s()...)
 	return out
 }
 

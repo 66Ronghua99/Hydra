@@ -2079,6 +2079,7 @@ Restart=always
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn test_finder_minimal_path_defers_usr_bin_after_homebrew_and_local_bin() {
         let fake_home = PathBuf::from("/Users/testuser");
