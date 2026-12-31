@@ -4,12 +4,16 @@ on:
   pull_request:
     paths:
       - "apps/mobile/**"
+      - "cmd/mobilehub/**"
+      - "internal/hub/mobilebridge/**"
+      - "internal/hub/desktop/**"
       - "packages/protocol-ts/**"
       - "internal/agent/peer/**"
       - "internal/discovery/**"
       - "pnpm-workspace.yaml"
       - "pnpm-lock.yaml"
       - "scripts/build-mobile-android.sh"
+      - "scripts/build-mobile-go-libs.sh"
       - "scripts/run-android-emulator-live-tls.sh"
       - ".github/workflows/mobile-android.yml"
   push:
@@ -18,12 +22,16 @@ on:
       - dev
     paths:
       - "apps/mobile/**"
+      - "cmd/mobilehub/**"
+      - "internal/hub/mobilebridge/**"
+      - "internal/hub/desktop/**"
       - "packages/protocol-ts/**"
       - "internal/agent/peer/**"
       - "internal/discovery/**"
       - "pnpm-workspace.yaml"
       - "pnpm-lock.yaml"
       - "scripts/build-mobile-android.sh"
+      - "scripts/build-mobile-go-libs.sh"
       - "scripts/run-android-emulator-live-tls.sh"
       - ".github/workflows/mobile-android.yml"
   workflow_dispatch:
@@ -46,10 +54,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node & pnpm workspace
+      - name: Setup Go, Node & pnpm workspace
         uses: ./.github/actions/setup-workspace
         with:
-          setup-go: "false"
+          setup-go: "true"
           setup-node: "true"
           install-deps: "true"
 
@@ -68,6 +76,14 @@ jobs:
           pnpm --dir packages/protocol-ts test
           pnpm --dir apps/mobile typecheck
           pnpm --dir apps/mobile test
+
+      - name: Build Web UI & cross-compile pure-Go Android JNI libraries
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: |
+          set -euo pipefail
+          pnpm --dir web build
+          bash scripts/build-mobile-go-libs.sh --abis arm64-v8a,x86_64
 
       - name: Generate native Android project via Expo prebuild
         env:
@@ -122,7 +138,7 @@ jobs:
           java-version: "17"
           cache: gradle
 
-      - name: Build real Go agent-server & prebuild native Android project
+      - name: Build real Go agent-server, x86_64 mobile engine .so & prebuild native Android project
         env:
           HYDRA_NO_SERVICE_CTL: "1"
           CI: "1"
@@ -130,6 +146,7 @@ jobs:
           set -euo pipefail
           mkdir -p bin
           go build -o bin/agent-server ./cmd/agent-server
+          bash scripts/build-mobile-go-libs.sh --abis x86_64 --skip-web-sync
           pnpm --dir apps/mobile run prebuild:android
           chmod +x apps/mobile/android/gradlew
 

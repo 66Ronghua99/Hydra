@@ -7,66 +7,72 @@ import {
   Text,
   View,
 } from "react-native";
-import { CameraView, useCameraPermissions, type BarcodeScanningResult } from "expo-camera";
-import { useMobileLocale } from "../features/settings/MobileLocaleContext";
-import { theme } from "../theme";
+import {
+  CameraView,
+  useCameraPermissions,
+  type BarcodeScanningResult,
+} from "expo-camera";
 
 export interface QrScannerModalProps {
   visible: boolean;
-  onClose: () => void;
-  onScannedUri: (rawUri: string) => Promise<void>;
+  onCancel: () => void;
+  onScanned: (rawValue: string) => void;
 }
 
-export function QrScannerModal({ visible, onClose, onScannedUri }: QrScannerModalProps) {
-  const { t } = useMobileLocale();
+export function QrScannerModal({
+  visible,
+  onCancel,
+  onScanned,
+}: QrScannerModalProps) {
   const [permission, requestPermission] = useCameraPermissions();
-  const [pairing, setPairing] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [scanningPaused, setScanningPaused] = useState(false);
   const scanLockedRef = useRef(false);
 
   useEffect(() => {
     if (visible) {
       scanLockedRef.current = false;
-      setPairing(false);
-      setErrorMsg(null);
+      setScanningPaused(false);
     }
   }, [visible]);
 
-  const handleBarcodeScanned = async (result: BarcodeScanningResult) => {
-    if (scanLockedRef.current || pairing) return;
+  const handleBarcodeScanned = (result: BarcodeScanningResult) => {
+    if (scanLockedRef.current || scanningPaused) return;
     const raw = (result.data ?? "").trim();
     if (!raw) return;
     scanLockedRef.current = true;
-    setPairing(true);
-    setErrorMsg(null);
-    try {
-      await onScannedUri(raw);
-      onClose();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : t("qrScanner.failed"));
-      setPairing(false);
-    }
+    setScanningPaused(true);
+    onScanned(raw);
   };
 
   return (
-    <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
+    <Modal
+      visible={visible}
+      animationType="slide"
+      presentationStyle="fullScreen"
+      onRequestClose={onCancel}
+    >
       <View style={styles.root}>
         <View style={styles.header}>
-          <Text style={styles.title}>{t("qrScanner.title")}</Text>
-          <Pressable onPress={onClose} style={styles.closeBtn}>
-            <Text style={styles.closeText}>{t("qrScanner.close")}</Text>
+          <Text style={styles.title}>Scan Pairing QR</Text>
+          <Pressable onPress={onCancel} style={styles.closeBtn}>
+            <Text style={styles.closeText}>Cancel</Text>
           </Pressable>
         </View>
 
         {!permission ? (
           <View style={styles.center}>
-            <ActivityIndicator color={theme.accent} />
+            <ActivityIndicator color="#7c8aff" />
           </View>
         ) : !permission.granted ? (
           <View style={styles.center}>
-            <Text style={styles.helperText}>{t("qrScanner.cameraReason")}</Text>
-            <Pressable onPress={() => void requestPermission()} style={styles.primaryBtn}>
-              <Text style={styles.primaryBtnText}>{t("qrScanner.allowCamera")}</Text>
+            <Text style={styles.helperText}>
+              Camera access is needed to scan a Hydra pairing QR code.
+            </Text>
+            <Pressable
+              onPress={() => void requestPermission()}
+              style={styles.primaryBtn}
+            >
+              <Text style={styles.primaryBtnText}>Allow Camera</Text>
             </Pressable>
           </View>
         ) : (
@@ -75,31 +81,15 @@ export function QrScannerModal({ visible, onClose, onScannedUri }: QrScannerModa
               style={StyleSheet.absoluteFill}
               facing="back"
               barcodeScannerSettings={{ barcodeTypes: ["qr"] }}
-              onBarcodeScanned={pairing ? undefined : (res) => void handleBarcodeScanned(res)}
+              onBarcodeScanned={
+                scanningPaused ? undefined : (res) => handleBarcodeScanned(res)
+              }
             />
             <View style={styles.overlay}>
               <View style={styles.reticle} />
-              <Text style={styles.hint}>{t("qrScanner.hint")}</Text>
-              {pairing && (
-                <View style={styles.statusBanner}>
-                  <ActivityIndicator color={theme.accent} size="small" />
-                  <Text style={styles.statusText}>{t("qrScanner.pairing")}</Text>
-                </View>
-              )}
-              {errorMsg && (
-                <View style={styles.errorCard}>
-                  <Text style={styles.errorText}>{errorMsg}</Text>
-                  <Pressable
-                    onPress={() => {
-                      scanLockedRef.current = false;
-                      setErrorMsg(null);
-                    }}
-                    style={styles.retryBtn}
-                  >
-                    <Text style={styles.retryText}>{t("qrScanner.scanAgain")}</Text>
-                  </Pressable>
-                </View>
-              )}
+              <Text style={styles.hint}>
+                Point camera at the QR code shown on Hydra Desktop or CLI
+              </Text>
             </View>
           </View>
         )}
@@ -111,7 +101,7 @@ export function QrScannerModal({ visible, onClose, onScannedUri }: QrScannerModa
 const styles = StyleSheet.create({
   root: {
     flex: 1,
-    backgroundColor: theme.bg,
+    backgroundColor: "#090a0d",
   },
   header: {
     flexDirection: "row",
@@ -120,12 +110,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingVertical: 14,
     borderBottomWidth: 1,
-    borderBottomColor: theme.border,
+    borderBottomColor: "rgba(255,255,255,0.1)",
   },
   title: {
     fontSize: 17,
     fontWeight: "700",
-    color: theme.text,
+    color: "#f4f4f6",
   },
   closeBtn: {
     minHeight: 36,
@@ -135,7 +125,7 @@ const styles = StyleSheet.create({
   closeText: {
     fontSize: 14,
     fontWeight: "600",
-    color: theme.accent,
+    color: "#a5b4fc",
   },
   center: {
     flex: 1,
@@ -147,20 +137,20 @@ const styles = StyleSheet.create({
   helperText: {
     fontSize: 14,
     lineHeight: 20,
-    color: theme.textSecondary,
+    color: "#a1a1aa",
     textAlign: "center",
   },
   primaryBtn: {
     minHeight: 44,
     paddingHorizontal: 20,
     borderRadius: 12,
-    backgroundColor: theme.accent,
+    backgroundColor: "#7c8aff",
     justifyContent: "center",
   },
   primaryBtnText: {
     fontSize: 14,
     fontWeight: "700",
-    color: theme.bg,
+    color: "#090a0d",
   },
   cameraWrap: {
     flex: 1,
@@ -171,61 +161,21 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     padding: 24,
-    backgroundColor: "rgba(11, 15, 23, 0.35)",
+    backgroundColor: "rgba(9, 10, 13, 0.35)",
   },
   reticle: {
     width: 240,
     height: 240,
     borderRadius: 20,
     borderWidth: 3,
-    borderColor: theme.accent,
+    borderColor: "#7c8aff",
     backgroundColor: "transparent",
   },
   hint: {
     marginTop: 20,
     fontSize: 13,
     fontWeight: "600",
-    color: theme.text,
+    color: "#f4f4f6",
     textAlign: "center",
-  },
-  statusBanner: {
-    marginTop: 16,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    backgroundColor: theme.surface,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderRadius: 12,
-  },
-  statusText: {
-    fontSize: 13,
-    color: theme.text,
-  },
-  errorCard: {
-    marginTop: 16,
-    width: "100%",
-    backgroundColor: theme.surface,
-    borderWidth: 1,
-    borderColor: theme.danger,
-    borderRadius: 12,
-    padding: 12,
-    gap: 10,
-  },
-  errorText: {
-    fontSize: 13,
-    color: theme.danger,
-  },
-  retryBtn: {
-    alignSelf: "flex-end",
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 8,
-    backgroundColor: theme.accentBg,
-  },
-  retryText: {
-    fontSize: 12,
-    fontWeight: "700",
-    color: theme.accent,
   },
 });

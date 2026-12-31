@@ -466,3 +466,116 @@ func TestMobileEngineConcurrentPauseResumeStopNoBrowseLeakAndZeroizesSecrets(t *
 		}
 	}
 }
+
+func TestMobileEngineRemoteFleetUpdateVerifierUsesControllerPubKey(t *testing.T) {
+	dataDir := t.TempDir()
+	eng, err := Start(dataDir, "", nil)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		if err := eng.Stop(); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+	}()
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookiejar.New: %v", err)
+	}
+	client := &http.Client{Jar: jar}
+	defer client.CloseIdleConnections()
+
+	bootPayload, _ := json.Marshal(map[string]string{"token": eng.BootstrapToken()})
+	bootReq, _ := http.NewRequest(http.MethodPost, eng.BaseURL()+"/api/desktop/bootstrap", bytes.NewReader(bootPayload))
+	bootReq.Header.Set("Content-Type", "application/json")
+	bootReq.Header.Set("Origin", eng.BaseURL())
+	bootReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	bootResp, err := client.Do(bootReq)
+	if err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, bootResp.Body)
+	_ = bootResp.Body.Close()
+	if bootResp.StatusCode != http.StatusOK {
+		t.Fatalf("bootstrap expected 200, got %d", bootResp.StatusCode)
+	}
+
+	// Sign a real self_update envelope with the mobile controller's Ed25519 key via /api/desktop/sign.
+	signPayload := map[string]any{
+		"machine_id": "m_remote_target",
+		"action":     protocol.ActionSelfUpdate,
+		"payload": protocol.SelfUpdateRequest{
+			Channel:  "release",
+			Version:  "v0.2.0",
+			AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-linux-amd64.tar.gz",
+			SHA256:   strings.Repeat("a", 64),
+		},
+	}
+	signBytes, _ := json.Marshal(signPayload)
+	signReq, _ := http.NewRequest(http.MethodPost, eng.BaseURL()+"/api/desktop/sign", bytes.NewReader(signBytes))
+	signReq.Header.Set("Content-Type", "application/json")
+	signReq.Header.Set("Origin", eng.BaseURL())
+	signReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	signResp, err := client.Do(signReq)
+	if err != nil {
+		t.Fatalf("POST /api/desktop/sign: %v", err)
+	}
+	var signed struct {
+		Envelope protocol.SignedWriteEnvelope `json:"envelope"`
+	}
+	if err := json.NewDecoder(signResp.Body).Decode(&signed); err != nil {
+		_ = signResp.Body.Close()
+		t.Fatalf("decode sign response: %v", err)
+	}
+	_ = signResp.Body.Close()
+
+	// 1. Forged signature must be rejected with ERR_INVALID_SIGNATURE (NOT ERR_UNAUTHORIZED).
+	forged := signed.Envelope
+	forged.OwnerSig = base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x11}, ed25519.SignatureSize))
+	forgedBody, _ := json.Marshal(protocol.FleetUpdateRequest{
+		Channel: "release",
+		Version: "v0.2.0",
+		MachineCommands: []protocol.FleetMachineCommand{
+			{MachineID: "m_remote_target", Command: forged},
+		},
+	})
+	forgedReq, _ := http.NewRequest(http.MethodPost, eng.BaseURL()+"/api/system/fleet-update", bytes.NewReader(forgedBody))
+	forgedReq.Header.Set("Content-Type", "application/json")
+	forgedReq.Header.Set("Origin", eng.BaseURL())
+	forgedReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	forgedResp, err := client.Do(forgedReq)
+	if err != nil {
+		t.Fatalf("POST /api/system/fleet-update (forged): %v", err)
+	}
+	forgedRespBytes, _ := io.ReadAll(forgedResp.Body)
+	_ = forgedResp.Body.Close()
+	if forgedResp.StatusCode != http.StatusForbidden || !strings.Contains(string(forgedRespBytes), string(protocol.ErrInvalidSignature)) {
+		t.Fatalf("forged fleet update expected 403 ERR_INVALID_SIGNATURE, got status=%d body=%s", forgedResp.StatusCode, string(forgedRespBytes))
+	}
+
+	// 2. Valid mobile controller Ed25519 signature passes OwnerWriteVerifier even with empty MemStore.
+	validBody, _ := json.Marshal(protocol.FleetUpdateRequest{
+		Channel: "release",
+		Version: "v0.2.0",
+		MachineCommands: []protocol.FleetMachineCommand{
+			{MachineID: "m_remote_target", Command: signed.Envelope},
+		},
+	})
+	validReq, _ := http.NewRequest(http.MethodPost, eng.BaseURL()+"/api/system/fleet-update", bytes.NewReader(validBody))
+	validReq.Header.Set("Content-Type", "application/json")
+	validReq.Header.Set("Origin", eng.BaseURL())
+	validReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	validResp, err := client.Do(validReq)
+	if err != nil {
+		t.Fatalf("POST /api/system/fleet-update (valid): %v", err)
+	}
+	validRespBytes, _ := io.ReadAll(validResp.Body)
+	_ = validResp.Body.Close()
+	if validResp.StatusCode != http.StatusAccepted && validResp.StatusCode != http.StatusOK {
+		t.Fatalf("valid mobile controller fleet update expected 200/202, got status=%d body=%s", validResp.StatusCode, string(validRespBytes))
+	}
+	if !strings.Contains(string(validRespBytes), "rollout_") {
+		t.Fatalf("expected rollout_id in fleet update response, got %s", string(validRespBytes))
+	}
+}

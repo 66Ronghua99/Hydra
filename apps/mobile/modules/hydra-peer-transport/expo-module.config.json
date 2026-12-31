@@ -2,7 +2,8 @@
   "platforms": ["android"],
   "android": {
     "modules": [
-      "io.hydra.peertransport.HydraPeerTransportModule"
+      "io.hydra.peertransport.HydraPeerTransportModule",
+      "io.hydra.peertransport.HydraMobileEngineModule"
     ]
   }
 }

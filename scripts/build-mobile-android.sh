@@ -135,6 +135,15 @@ if [[ -z "${SOURCE_APK}" ]]; then
     echo "ERROR: ${ANDROID_DIR}/gradlew not found; run 'pnpm --dir apps/mobile run prebuild:android' first" >&2
     exit 1
   fi
+  if [[ ! -f "${ROOT_DIR}/internal/hub/webui/dist/index.html" ]]; then
+    echo "Building Web UI dist before packaging Hydra Android APK..." >&2
+    pnpm --dir "${ROOT_DIR}/web" build
+  fi
+  if [[ ! -f "${ROOT_DIR}/apps/mobile/modules/hydra-peer-transport/android/src/main/jniLibs/arm64-v8a/libhydra_mobile_hub.so" ]] || \
+     [[ ! -f "${ROOT_DIR}/apps/mobile/modules/hydra-peer-transport/android/src/main/assets/hydra-web/manifest.sha256" ]]; then
+    echo "Building Go mobile-local JNI libraries & syncing shared Web assets..." >&2
+    bash "${ROOT_DIR}/scripts/build-mobile-go-libs.sh"
+  fi
   (
     cd "${ANDROID_DIR}"
     ./gradlew assembleRelease --no-daemon

@@ -16,8 +16,14 @@ trap cleanup EXIT
 
 PEER_PORT="${HYDRA_EMU_PEER_PORT:-17331}"
 
-# Pre-compile the Android library & androidTest APKs before requesting a pairing code
-# so cold Gradle builds never exhaust the pairing code TTL.
+# Ensure x86_64 libhydra_mobile_hub.so is built for the KVM Android emulator before Gradle builds.
+EMU_SO="${ROOT_DIR}/apps/mobile/modules/hydra-peer-transport/android/src/main/jniLibs/x86_64/libhydra_mobile_hub.so"
+if [ ! -s "${EMU_SO}" ]; then
+  bash "${ROOT_DIR}/scripts/build-mobile-go-libs.sh" --abis x86_64 --skip-web-sync
+fi
+
+# Pre-compile the Android library & androidTest APKs before requesting pairing codes
+# so cold Gradle builds never exhaust pairing code TTLs.
 cd "${ROOT_DIR}/apps/mobile/android"
 chmod +x gradlew
 ./gradlew :hydra-peer-transport:assembleDebugAndroidTest --no-daemon
@@ -50,19 +56,39 @@ if [ ! -S "${SOCK}" ]; then
 fi
 
 STATUS_JSON="$(curl -fsS --unix-socket "${SOCK}" http://localhost/admin/status)"
-PAIR_JSON="$(curl -fsS --unix-socket "${SOCK}" -X POST -H 'Content-Type: application/json' -d '{"ttl_seconds":1800}' http://localhost/admin/pairing-code)"
-
 MACHINE_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["machine_id"])' <<<"${STATUS_JSON}")"
 MACHINE_PUBKEY="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["machine_pubkey"])' <<<"${STATUS_JSON}")"
-PAIR_CODE="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["code"])' <<<"${PAIR_JSON}")"
 
-if [ -z "${MACHINE_ID}" ] || [ -z "${MACHINE_PUBKEY}" ] || [ -z "${PAIR_CODE}" ]; then
+mint_pairing_code() {
+  local pair_json code
+  pair_json="$(curl -fsS --unix-socket "${SOCK}" -X POST -H 'Content-Type: application/json' -d '{"ttl_seconds":1800}' http://localhost/admin/pairing-code)"
+  code="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["code"])' <<<"${pair_json}")"
+  if [ -z "${code}" ]; then
+    echo "Failed to mint pairing code from ${SOCK}" >&2
+    exit 1
+  fi
+  printf '%s' "${code}"
+}
+
+if [ -z "${MACHINE_ID}" ] || [ -z "${MACHINE_PUBKEY}" ]; then
   echo "Failed to extract live agent-server peer metadata" >&2
   exit 1
 fi
 
+# 1. Conscrypt TLS 1.3 SPKI Pinning + wrong-pubkey fail-closed + pinned WSS test.
+PAIR_CODE_TLS="$(mint_pairing_code)"
 ./gradlew :hydra-peer-transport:connectedDebugAndroidTest --no-daemon \
+  "-Pandroid.testInstrumentationRunnerArguments.class=io.hydra.peertransport.LiveGoPeerTlsInstrumentedTest" \
   "-Pandroid.testInstrumentationRunnerArguments.hydraPeerAddr=10.0.2.2:${PEER_PORT}" \
   "-Pandroid.testInstrumentationRunnerArguments.hydraExpectedPubKey=${MACHINE_PUBKEY}" \
   "-Pandroid.testInstrumentationRunnerArguments.hydraMachineId=${MACHINE_ID}" \
-  "-Pandroid.testInstrumentationRunnerArguments.hydraPairingCode=${PAIR_CODE}"
+  "-Pandroid.testInstrumentationRunnerArguments.hydraPairingCode=${PAIR_CODE_TLS}"
+
+# 2. Full in-process Go libhydra_mobile_hub.so engine <-> live Go agent-server pairing + signed write RPC test.
+PAIR_CODE_ENGINE="$(mint_pairing_code)"
+./gradlew :hydra-peer-transport:connectedDebugAndroidTest --no-daemon \
+  "-Pandroid.testInstrumentationRunnerArguments.class=io.hydra.peertransport.LiveMobileEngineInstrumentedTest" \
+  "-Pandroid.testInstrumentationRunnerArguments.hydraPeerAddr=10.0.2.2:${PEER_PORT}" \
+  "-Pandroid.testInstrumentationRunnerArguments.hydraExpectedPubKey=${MACHINE_PUBKEY}" \
+  "-Pandroid.testInstrumentationRunnerArguments.hydraMachineId=${MACHINE_ID}" \
+  "-Pandroid.testInstrumentationRunnerArguments.hydraPairingCode=${PAIR_CODE_ENGINE}"

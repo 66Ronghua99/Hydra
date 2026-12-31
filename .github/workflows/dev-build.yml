@@ -848,10 +848,10 @@ jobs:
         with:
           ref: ${{ needs.changes.outputs.commit_sha }}
 
-      - name: Setup Node & pnpm workspace
+      - name: Setup Go, Node & pnpm workspace
         uses: ./.github/actions/setup-workspace
         with:
-          setup-go: "false"
+          setup-go: "true"
           setup-node: "true"
           install-deps: "true"
 
@@ -870,6 +870,14 @@ jobs:
           pnpm --dir packages/protocol-ts test
           pnpm --dir apps/mobile typecheck
           pnpm --dir apps/mobile test
+
+      - name: Build Web UI & cross-compile pure-Go Android JNI libraries
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: |
+          set -euo pipefail
+          pnpm --dir web build
+          bash scripts/build-mobile-go-libs.sh --abis arm64-v8a,x86_64
 
       - name: Generate native Android project via Expo prebuild
         env:

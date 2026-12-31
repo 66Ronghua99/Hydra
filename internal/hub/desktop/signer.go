@@ -58,8 +58,8 @@ func (h *Handler) handleSign(w http.ResponseWriter, r *http.Request) {
 	}
 
 	issuedAt := h.now()
-	if h.peerMgr != nil {
-		if offset := h.peerMgr.PeerClockOffset(machineID); offset != 0 {
+	if peerMgr, _, _ := h.getPeerServices(); peerMgr != nil {
+		if offset := peerMgr.PeerClockOffset(machineID); offset != 0 {
 			issuedAt = issuedAt.Add(offset)
 		}
 	}
