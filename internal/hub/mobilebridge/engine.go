@@ -56,7 +56,12 @@ type Engine struct {
 
 	serveDone chan struct{}
 
-	mu         sync.Mutex
+	// opMu serializes Pause/Resume/Stop state transitions together with their
+	// external side effects (peerMgr lifecycle, router/handler swaps, MDNSBridge
+	// StartBrowse/StopBrowse) so concurrent calls cannot invert ordering or leak
+	// a browse session after Stop. Decoupled from mdnsCache.mu (zero deadlock).
+	opMu       sync.Mutex
+	mu         sync.RWMutex
 	peerMgr    *peerclient.Manager
 	peerCancel context.CancelFunc
 	paused     bool
@@ -306,11 +311,15 @@ func (e *Engine) Port() int {
 }
 
 // BootstrapToken returns the one-time 32-byte launch token for the WebView host.
+// Returns empty once Stop has cleared sensitive in-memory secrets.
 func (e *Engine) BootstrapToken() string {
 	if e == nil {
 		return ""
 	}
-	return e.bootstrapToken
+	e.mu.RLock()
+	tok := e.bootstrapToken
+	e.mu.RUnlock()
+	return tok
 }
 
 // BaseURL returns the exact loopback origin (http://127.0.0.1:<port>).
@@ -361,9 +370,10 @@ func (e *Engine) Pause() error {
 	if e == nil {
 		return nil
 	}
-	e.mu.Lock()
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+
 	if e.stopped || e.paused {
-		e.mu.Unlock()
 		return nil
 	}
 	e.paused = true
@@ -372,7 +382,6 @@ func (e *Engine) Pause() error {
 	e.peerMgr = nil
 	e.peerCancel = nil
 	bridge := e.mdnsBridge
-	e.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
@@ -392,45 +401,44 @@ func (e *Engine) Resume() error {
 	if e == nil {
 		return nil
 	}
-	e.mu.Lock()
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+
 	if e.stopped {
-		e.mu.Unlock()
 		return fmt.Errorf("mobile engine is stopped")
 	}
 	if !e.paused {
-		e.mu.Unlock()
 		return nil
 	}
 	peerMgr, err := newMobilePeerManager(e.dataDir, e.identity, e.router)
 	if err != nil {
-		e.mu.Unlock()
 		return fmt.Errorf("recreate peer manager: %w", err)
 	}
 	peerCtx, peerCancel := context.WithCancel(context.Background())
 	e.peerMgr = peerMgr
 	e.peerCancel = peerCancel
 	e.paused = false
-	bridge := e.mdnsBridge
-	e.mu.Unlock()
 
 	e.router.SetPeerDirectory(peerMgr)
 	e.desktopHandler.SetPeerServices(peerMgr, e.discEngine, nil)
 	peerMgr.Start(peerCtx)
-	if bridge != nil {
-		bridge.StartBrowse()
+	if e.mdnsBridge != nil {
+		e.mdnsBridge.StartBrowse()
 	}
 	return nil
 }
 
 // Stop deterministically shuts down peer workers, mDNS browsing, the loopback
-// HTTP server, and any static asset root handle with zero goroutine leaks.
+// HTTP server, and any static asset root handle with zero goroutine leaks,
+// and wipes in-memory secret key and bootstrap token material before returning.
 func (e *Engine) Stop() error {
 	if e == nil {
 		return nil
 	}
-	e.mu.Lock()
+	e.opMu.Lock()
+	defer e.opMu.Unlock()
+
 	if e.stopped {
-		e.mu.Unlock()
 		return nil
 	}
 	e.stopped = true
@@ -443,7 +451,6 @@ func (e *Engine) Stop() error {
 	srv := e.server
 	staticRoot := e.staticRoot
 	e.staticRoot = nil
-	e.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
@@ -474,6 +481,16 @@ func (e *Engine) Stop() error {
 			<-e.serveDone
 		}
 	}
+
+	// Zeroize in-memory secret material strictly after all HTTP handlers and
+	// peer workers have exited.
+	if e.identity != nil && len(e.identity.PrivateKey) > 0 {
+		clear(e.identity.PrivateKey)
+	}
+	e.mu.Lock()
+	e.bootstrapToken = ""
+	e.mu.Unlock()
+
 	if staticRoot != nil {
 		if err := staticRoot.Close(); err != nil && firstErr == nil {
 			firstErr = err

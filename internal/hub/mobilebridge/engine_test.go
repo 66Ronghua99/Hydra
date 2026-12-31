@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -237,13 +238,16 @@ func TestMobileEngineLifecycleBootstrapAuthAndSecurity(t *testing.T) {
 		t.Fatalf("signed envelope failed Ed25519 verification")
 	}
 
-	// 10. InjectMDNSPeer & RemoveMDNSPeer update the cache cleanly.
-	if err := eng.InjectMDNSPeer("m_lan_1", "Mac Studio", "192.168.1.42", 7331); err != nil {
+	// 10. InjectMDNSPeer & RemoveMDNSPeer update the cache cleanly and strip control chars.
+	if err := eng.InjectMDNSPeer("m_lan_1\r\n", "Mac\x00Studio\x7f", "192.168.1.42", 7331); err != nil {
 		t.Fatalf("InjectMDNSPeer: %v", err)
 	}
 	entries, avail, err := eng.mdnsCache.browse(t.Context(), 0)
-	if err != nil || !avail || len(entries) != 1 || entries[0].MachineID != "m_lan_1" || entries[0].Addresses[0] != "192.168.1.42:7331" {
+	if err != nil || !avail || len(entries) != 1 || entries[0].MachineID != "m_lan_1" || entries[0].Name != "MacStudio" || entries[0].Addresses[0] != "192.168.1.42:7331" {
 		t.Fatalf("unexpected injected mDNS cache: entries=%+v avail=%v err=%v", entries, avail, err)
+	}
+	if err := eng.InjectMDNSPeer("\x00\r\n\x1f\x7f", "Ignored", "192.168.1.42", 7331); err == nil {
+		t.Fatalf("expected control-char-only machine_id to fail")
 	}
 	eng.RemoveMDNSPeer("m_lan_1")
 	if entries, _, _ := eng.mdnsCache.browse(t.Context(), 0); len(entries) != 0 {
@@ -359,5 +363,106 @@ func TestStartWithSeedDoesNotWritePlaintextKeyAndServesCustomWebDist(t *testing.
 
 	if eng2.ControllerID() != id1 || eng2.ControllerPubKey() != pub1 {
 		t.Fatalf("seeded identity not deterministic: (%q,%q) vs (%q,%q)", eng2.ControllerID(), eng2.ControllerPubKey(), id1, pub1)
+	}
+}
+
+type orderedMDNSBridge struct {
+	mu           sync.Mutex
+	browsing     bool
+	stopRecorded bool
+	startAfter   int
+}
+
+func (b *orderedMDNSBridge) StartBrowse() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stopRecorded {
+		b.startAfter++
+	}
+	b.browsing = true
+}
+
+func (b *orderedMDNSBridge) StopBrowse() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.browsing = false
+}
+
+func TestMobileEngineConcurrentPauseResumeStopNoBrowseLeakAndZeroizesSecrets(t *testing.T) {
+	dataDir := t.TempDir()
+	bridge := &orderedMDNSBridge{}
+
+	eng, err := Start(dataDir, "", bridge)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	startCh := make(chan struct{})
+
+	// Concurrent Pause / Resume / InjectMDNSPeer / BootstrapToken stress.
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			<-startCh
+			for iter := 0; iter < 15; iter++ {
+				if (worker+iter)%2 == 0 {
+					_ = eng.Pause()
+				} else {
+					_ = eng.Resume()
+				}
+				_ = eng.InjectMDNSPeer("m_concurrent", "Node", "192.168.1.99", 7331)
+				_ = eng.BootstrapToken()
+			}
+		}(i)
+	}
+
+	// Concurrent Stop callers racing with Pause/Resume workers.
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			if err := eng.Stop(); err != nil {
+				t.Errorf("concurrent Stop: %v", err)
+			}
+		}()
+	}
+
+	close(startCh)
+	wg.Wait()
+
+	// Final Stop is idempotent and guarantees browsing is off; record watermark.
+	if err := eng.Stop(); err != nil {
+		t.Fatalf("final Stop: %v", err)
+	}
+	bridge.mu.Lock()
+	bridge.stopRecorded = true
+	stillBrowsing := bridge.browsing
+	bridge.mu.Unlock()
+	if stillBrowsing {
+		t.Fatalf("MDNSBridge remained browsing after Stop completed")
+	}
+
+	// Any Resume after Stop must fail and MUST NOT invoke StartBrowse().
+	if err := eng.Resume(); err == nil {
+		t.Fatalf("Resume after Stop expected error")
+	}
+	bridge.mu.Lock()
+	leakedStarts := bridge.startAfter
+	bridge.mu.Unlock()
+	if leakedStarts != 0 {
+		t.Fatalf("expected 0 StartBrowse calls after Stop, got %d", leakedStarts)
+	}
+
+	// Verify in-memory secret material is zeroized after Stop.
+	if tok := eng.BootstrapToken(); tok != "" {
+		t.Fatalf("expected BootstrapToken cleared after Stop, got %q", tok)
+	}
+	for i, b := range eng.identity.PrivateKey {
+		if b != 0 {
+			t.Fatalf("expected PrivateKey zeroized after Stop, byte[%d]=0x%02x", i, b)
+		}
 	}
 }

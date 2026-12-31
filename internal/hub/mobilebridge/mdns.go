@@ -40,7 +40,7 @@ func newMDNSPeerCache() *mdnsPeerCache {
 }
 
 func (c *mdnsPeerCache) upsert(machineID, name, addressesCSV string, port int) error {
-	id := strings.TrimSpace(machineID)
+	id := strings.TrimSpace(stripControlChars(machineID))
 	if id == "" || len(id) > maxInjectedFieldLen {
 		return fmt.Errorf("machine_id is required and must be <= %d bytes", maxInjectedFieldLen)
 	}
@@ -80,7 +80,7 @@ func (c *mdnsPeerCache) upsert(machineID, name, addressesCSV string, port int) e
 		return fmt.Errorf("at least one valid peer address is required")
 	}
 
-	cleanName := strings.TrimSpace(name)
+	cleanName := strings.TrimSpace(stripControlChars(name))
 	if len(cleanName) > maxInjectedFieldLen {
 		cleanName = cleanName[:maxInjectedFieldLen]
 	}
@@ -130,4 +130,20 @@ func hasExplicitPort(raw string) bool {
 		return true
 	}
 	return false
+}
+
+func stripControlChars(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if ch < 0x20 || ch == 0x7f {
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
 }
