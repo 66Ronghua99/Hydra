@@ -230,6 +230,58 @@ export function getFileBasename(filePath: string): string {
   return segments.length > 0 ? segments[segments.length - 1] : "download";
 }
 
+export function isSymlinkFileContent(
+  file: FileContentResponse | null | undefined
+): boolean {
+  return Boolean(
+    file &&
+      typeof file === "object" &&
+      (file as FileContentResponse & { is_symlink?: unknown }).is_symlink === true
+  );
+}
+
+export function canDownloadLoadedFile(
+  activeFile: FileContentResponse | null | undefined,
+  activeErr?: string
+): boolean {
+  return Boolean(activeFile && !activeErr);
+}
+
+/**
+ * Recognizes the backend's non-sensitive binary preview rejection messages
+ * (e.g. `.zip`, `.docx`, `.xlsx`, `.mp3`, `.wav`) so the viewer can offer
+ * safe attachment download (`?download=1`), while strictly returning false for
+ * any 403 / `ERR_PATH_FORBIDDEN` / secret / unauthorized / missing-file error.
+ */
+export function isUnsupportedBinaryReadError(errMsg: string | null | undefined): boolean {
+  if (!errMsg) return false;
+  const lower = errMsg.toLowerCase();
+  if (
+    lower.includes("err_path_forbidden") ||
+    lower.includes("err_unauthorized") ||
+    lower.includes("err_not_found") ||
+    lower.includes("forbidden") ||
+    lower.includes("secret") ||
+    lower.includes("unauthorized") ||
+    lower.includes("403")
+  ) {
+    return false;
+  }
+  return (
+    lower.includes("binary files are not supported") ||
+    lower.includes("err_unsupported_media") ||
+    lower.includes("unsupported binary")
+  );
+}
+
+export function buildRawFileDownloadUrl(
+  machineId: string,
+  projectPath: string,
+  filePath: string
+): string {
+  return `/api/machines/${encodeURIComponent(machineId)}/files/raw?project_path=${encodeURIComponent(projectPath)}&path=${encodeURIComponent(filePath)}&download=1`;
+}
+
 export interface HydraMobileBridge {
   downloadUrl?: (url: string, filename: string) => void | boolean;
 }
@@ -237,6 +289,21 @@ export interface HydraMobileBridge {
 type HydraMobileBridgeWindow = Window & {
   __HYDRA_MOBILE_BRIDGE__?: HydraMobileBridge;
 };
+
+function clickSyntheticDownloadAnchor(href: string, filename: string): void {
+  if (typeof document === "undefined") return;
+  const anchor = document.createElement("a");
+  anchor.href = href;
+  anchor.download = filename;
+  anchor.rel = "noopener noreferrer";
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+  try {
+    anchor.click();
+  } finally {
+    anchor.remove();
+  }
+}
 
 export function triggerBlobDownload(blobUrl: string, filePath: string): void {
   const filename = getFileBasename(filePath);
@@ -249,16 +316,62 @@ export function triggerBlobDownload(blobUrl: string, filePath: string): void {
       }
     }
   }
-  if (typeof document === "undefined") return;
-  const anchor = document.createElement("a");
-  anchor.href = blobUrl;
-  anchor.download = filename;
-  anchor.rel = "noopener noreferrer";
-  anchor.style.display = "none";
-  document.body.appendChild(anchor);
-  try {
-    anchor.click();
-  } finally {
-    anchor.remove();
+  clickSyntheticDownloadAnchor(blobUrl, filename);
+}
+
+/**
+ * Downloads any non-sensitive file via the Hub's safe attachment endpoint
+ * (`GET /api/machines/{id}/files/raw?project_path=...&path=...&download=1`).
+ *
+ * - Inside native mobile wrappers (Android WebView), delegates directly to
+ *   `window.__HYDRA_MOBILE_BRIDGE__.downloadUrl(url, filename)` so the host can
+ *   stream to Downloads / FileProvider without in-memory Blob limits.
+ * - In standard browsers, fetches with `credentials: "same-origin"` and
+ *   `X-Hydra-Fetch: 1` (required by Hub's `ValidateRawFileFetch` non-navigation
+ *   guard), then saves the resulting Blob via a synthetic `<a download>`.
+ */
+export async function triggerRawFileDownload(
+  machineId: string,
+  projectPath: string,
+  filePath: string,
+  filename?: string
+): Promise<boolean> {
+  const safeName = filename?.trim() || getFileBasename(filePath);
+  const url = buildRawFileDownloadUrl(machineId, projectPath, filePath);
+
+  if (typeof window !== "undefined") {
+    const bridge = (window as HydraMobileBridgeWindow).__HYDRA_MOBILE_BRIDGE__;
+    if (typeof bridge?.downloadUrl === "function") {
+      const handled = bridge.downloadUrl(url, safeName);
+      if (handled !== false) {
+        return true;
+      }
+    }
   }
+
+  if (typeof fetch !== "function" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+    return false;
+  }
+
+  const resp = await fetch(url, {
+    method: "GET",
+    credentials: "same-origin",
+    cache: "no-store",
+    headers: { "X-Hydra-Fetch": "1" },
+  });
+  if (!resp.ok) {
+    return false;
+  }
+  const blob = await resp.blob();
+  const blobUrl = URL.createObjectURL(blob);
+  try {
+    clickSyntheticDownloadAnchor(blobUrl, safeName);
+  } finally {
+    if (typeof setTimeout === "function") {
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+    } else {
+      URL.revokeObjectURL(blobUrl);
+    }
+  }
+  return true;
 }

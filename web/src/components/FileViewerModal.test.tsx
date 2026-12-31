@@ -56,12 +56,17 @@ vi.mock("../hooks/useFileTreeCrud.js", () => ({
 }));
 
 import { FileViewerModal } from "./FileViewerModal.js";
+import { FileViewerContent } from "./FileViewerContent.js";
 import { SessionChatModals } from "./chat/SessionChatModals.js";
 
 const TEST_BIG_KEY = buildFileTargetKey("m1", "/Users/dev/repo-a", "src/big.ts");
+const TEST_ZIP_KEY = buildFileTargetKey("m1", "/Users/dev/repo-a", "dist/report.zip");
+const TEST_SYMLINK_KEY = buildFileTargetKey("m1", "/Users/dev/repo-a", "docs/link.md");
 
 afterEach(() => {
   fileBlobCache.evictFile(TEST_BIG_KEY);
+  fileBlobCache.evictFile(TEST_ZIP_KEY);
+  fileBlobCache.evictFile(TEST_SYMLINK_KEY);
   mockTreeCrud.openDialog.mockClear();
 });
 
@@ -377,5 +382,156 @@ describe("FileViewerModal mobile enhancements (virtualization, subdir create, at
 
     expect(html).toContain('data-testid="file-viewer-modal"');
     expect(html).toContain('data-testid="modal-file-attach-btn"');
+  });
+
+  it("shows Download button for non-sensitive unsupported binaries and text files, never for 403 forbidden errors", () => {
+    const client = { rpc: vi.fn(async () => ({ payload: { entries: [] } })) } as unknown as HydraClient;
+    const vault = { isUnlocked: () => true } as unknown as WriteSigner;
+    const machine = makeMachine();
+
+    // Non-sensitive .zip binary -> unsupported binary card with Download File button
+    fileBlobCache.setFile(TEST_ZIP_KEY, {
+      machineId: "m1",
+      data: {
+        path: "dist/report.zip",
+        content: "",
+        encoding: "base64",
+        mime_type: "application/zip",
+        truncated: false,
+        size: 8192,
+      },
+    });
+
+    const zipContentHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <FileViewerContent
+          client={client}
+          vault={vault}
+          machine={machine}
+          machineId="m1"
+          projectPath="/Users/dev/repo-a"
+          filePath="dist/report.zip"
+          onOpenFileLink={() => {}}
+        />
+      </I18nProvider>
+    );
+    expect(zipContentHtml).toContain('data-testid="file-unsupported-binary-card"');
+    expect(zipContentHtml).toContain('data-testid="file-download-btn"');
+    expect(zipContentHtml).toContain("Download File");
+
+    const zipModalHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="zh-CN">
+        <FileViewerModal
+          client={client}
+          vault={vault}
+          machine={machine}
+          machineId="m1"
+          projectPath="/Users/dev/repo-a"
+          initialPath="dist/report.zip"
+          onClose={() => {}}
+        />
+      </I18nProvider>
+    );
+    expect(zipModalHtml).toContain('data-testid="file-unsupported-binary-card"');
+    expect(zipModalHtml).toContain('data-testid="file-download-btn"');
+    expect(zipModalHtml).toContain("下载文件");
+
+    // Text/code file -> lightweight toolbar Download button
+    fileBlobCache.setFile(TEST_BIG_KEY, {
+      machineId: "m1",
+      data: {
+        path: "src/big.ts",
+        content: "export const ok = true;\n",
+        encoding: "utf-8",
+        mime_type: "text/plain",
+        truncated: false,
+        size: 24,
+      },
+    });
+    const textContentHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <FileViewerContent
+          client={client}
+          vault={vault}
+          machine={machine}
+          machineId="m1"
+          projectPath="/Users/dev/repo-a"
+          filePath="src/big.ts"
+          onOpenFileLink={() => {}}
+        />
+      </I18nProvider>
+    );
+    expect(textContentHtml).toContain('data-testid="file-download-btn"');
+
+    // 403 / ERR_PATH_FORBIDDEN error banner -> MUST NEVER render download button
+    const forbiddenHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <FileViewerErrorBanner
+          client={client}
+          vault={vault}
+          machine={machine}
+          machineId="m1"
+          projectPath="/Users/dev/repo-a"
+          filePath=".env"
+          error="ERR_PATH_FORBIDDEN: secret file .env is blocked"
+          onAllowedRootAdded={() => {}}
+        />
+      </I18nProvider>
+    );
+    expect(forbiddenHtml).not.toContain('data-testid="file-download-btn"');
+  });
+
+  it("displays Symlink (read-only) badge and disables Edit button when file_read returns is_symlink: true", () => {
+    const client = { rpc: vi.fn(async () => ({ payload: { entries: [] } })) } as unknown as HydraClient;
+    const vault = { isUnlocked: () => true } as unknown as WriteSigner;
+    const machine = makeMachine({ mode: "control", online: true });
+
+    fileBlobCache.setFile(TEST_SYMLINK_KEY, {
+      machineId: "m1",
+      data: {
+        path: "docs/link.md",
+        content: "# Linked Doc\n",
+        encoding: "utf-8",
+        mime_type: "text/markdown",
+        truncated: false,
+        size: 13,
+        is_symlink: true,
+      } as unknown as import("@hydra/protocol").FileContentResponse,
+    });
+
+    const contentHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <FileViewerContent
+          client={client}
+          vault={vault}
+          machine={machine}
+          machineId="m1"
+          projectPath="/Users/dev/repo-a"
+          filePath="docs/link.md"
+          onOpenFileLink={() => {}}
+        />
+      </I18nProvider>
+    );
+    expect(contentHtml).toContain('data-testid="file-symlink-badge"');
+    expect(contentHtml).toContain("Symlink (read-only)");
+    expect(contentHtml).toMatch(/data-testid="file-mode-edit"[^>]*disabled=""/);
+    expect(contentHtml).toContain("symbolic link and cannot be overwritten");
+
+    const modalHtml = renderToStaticMarkup(
+      <I18nProvider initialLocale="zh-CN">
+        <FileViewerModal
+          client={client}
+          vault={vault}
+          machine={machine}
+          machineId="m1"
+          projectPath="/Users/dev/repo-a"
+          initialPath="docs/link.md"
+          onClose={() => {}}
+        />
+      </I18nProvider>
+    );
+    expect(modalHtml).toContain('data-testid="file-symlink-badge"');
+    expect(modalHtml).toContain("符号链接（只读）");
+    expect(modalHtml).toMatch(/data-testid="modal-file-mode-edit"[^>]*disabled=""/);
   });
 });
