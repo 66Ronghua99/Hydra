@@ -6,6 +6,9 @@ import {
   observeElementRect,
 } from "@tanstack/react-virtual";
 import {
+  hasVirtualItemsIntersectingViewport,
+  isVirtualizerViewportBlank,
+  measureContainerScrollMargin,
   measureVisibleElement,
   restoreZeroedScrollTop,
   syncVirtualizerViewport,
@@ -234,6 +237,129 @@ describe("measureVisibleElement", () => {
         borderBoxSize: [{ blockSize: 275, inlineSize: 760 }],
       } as unknown as ResizeObserverEntry;
       expect(measureVisibleElement(fakeRow, visibleEntry, virtualizer)).toBe(275);
+    } finally {
+      unmount?.();
+    }
+  });
+});
+
+describe("blank-viewport self-healing, cancelScroll & scrollMargin helpers", () => {
+  it("detects blank viewport when rendered virtualItems do not intersect live scrollTop and cancels in-flight scroll on recovery", () => {
+    const count = 80;
+    const itemHeight = 120;
+    const gap = 12;
+    const estimatedTotal = count * itemHeight + (count - 1) * gap;
+    const el = makeFakeScrollElement({
+      clientWidth: 800,
+      clientHeight: 600,
+      scrollHeight: estimatedTotal,
+      scrollTop: 0,
+    });
+
+    const onChange = vi.fn();
+    const virtualizer = new Virtualizer<HTMLDivElement, Element>({
+      count,
+      getScrollElement: () => el,
+      estimateSize: () => itemHeight,
+      getItemKey: (i) => i,
+      overscan: 4,
+      gap,
+      scrollMargin: 48,
+      initialRect: { width: 800, height: 600 },
+      initialOffset: () => el.scrollTop,
+      observeElementRect,
+      observeElementOffset,
+      scrollToFn: elementScroll,
+      onChange,
+    });
+    const unmount = virtualizer._didMount();
+    virtualizer._willUpdate();
+
+    try {
+      expect(isVirtualizerViewportBlank(virtualizer, el, count)).toBe(false);
+      expect(
+        hasVirtualItemsIntersectingViewport(virtualizer.getVirtualItems(), el.scrollTop, 600)
+      ).toBe(true);
+
+      // Jump scrollTop far into the middle while virtualizer still holds top items [0..9]
+      // and has an active in-flight scrollState (simulating mid-jump desync).
+      const cancelSpy = vi.spyOn(virtualizer, "cancelScroll");
+      el.scrollTop = 6400;
+      expect(isVirtualizerViewportBlank(virtualizer, el, count)).toBe(true);
+
+      onChange.mockClear();
+      const healed = syncVirtualizerViewport(virtualizer, el, count);
+      expect(healed).toBe(true);
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(onChange).toHaveBeenCalledTimes(1);
+      expect(isVirtualizerViewportBlank(virtualizer, el, count)).toBe(false);
+      expect(
+        hasVirtualItemsIntersectingViewport(virtualizer.getVirtualItems(), el.scrollTop, 600)
+      ).toBe(true);
+    } finally {
+      unmount?.();
+    }
+  });
+
+  it("computes scrollMargin relative to scroll container across arbitrary scrollTop", () => {
+    const scrollEl = {
+      clientHeight: 600,
+      clientTop: 0,
+      scrollTop: 2500,
+      getBoundingClientRect: () => ({ top: 100 }),
+    } as unknown as HTMLDivElement;
+    // List starts 60px below scroll container top (16px padding + 32px Load Older bar + 12px gap).
+    // At scrollTop=2500, listRect.top = 100 + 60 - 2500 = -2340.
+    const listEl = {
+      getBoundingClientRect: () => ({ top: -2340 }),
+    } as unknown as HTMLElement;
+
+    expect(measureContainerScrollMargin(listEl, scrollEl)).toBe(60);
+    expect(measureContainerScrollMargin(null, scrollEl)).toBe(0);
+    expect(
+      measureContainerScrollMargin(listEl, { ...scrollEl, clientHeight: 0 } as HTMLDivElement)
+    ).toBe(0);
+  });
+
+  it("clears stale itemSizeCache when scroll container width changes during desktop resize/maximize", () => {
+    const count = 40;
+    const el = makeFakeScrollElement({
+      clientWidth: 960,
+      clientHeight: 700,
+      scrollHeight: 6000,
+      scrollTop: 1200,
+    });
+    const onChange = vi.fn();
+    const virtualizer = new Virtualizer<HTMLDivElement, Element>({
+      count,
+      getScrollElement: () => el,
+      estimateSize: () => 120,
+      getItemKey: (i) => i,
+      overscan: 4,
+      gap: 12,
+      initialRect: { width: 960, height: 700 },
+      initialOffset: () => el.scrollTop,
+      observeElementRect,
+      observeElementOffset,
+      scrollToFn: elementScroll,
+      onChange,
+    });
+    const unmount = virtualizer._didMount();
+    virtualizer._willUpdate();
+
+    try {
+      // Seed cached heights recorded at narrow 960px width.
+      virtualizer.itemSizeCache.set(10, 480);
+      virtualizer.itemSizeCache.set(11, 520);
+      expect(virtualizer.itemSizeCache.size).toBe(2);
+
+      // Maximize container width to 1440px -> syncVirtualizerViewport detects widthChanged
+      // and calls measure({ keepMeasured: false }) to flush stale cached heights.
+      (el as unknown as { clientWidth: number }).clientWidth = 1440;
+      const changed = syncVirtualizerViewport(virtualizer, el, count);
+      expect(changed).toBe(true);
+      expect(virtualizer.scrollRect?.width).toBe(1440);
+      expect(virtualizer.itemSizeCache.size).toBe(0);
     } finally {
       unmount?.();
     }

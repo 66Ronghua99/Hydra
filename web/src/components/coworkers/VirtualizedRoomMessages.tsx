@@ -2,12 +2,17 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import type { WorkroomMessage } from "@hydra/protocol";
 import {
+  cancelVirtualizerScroll,
   measureVisibleElement,
   syncVirtualizerViewport,
+  useMeasuredScrollMargin,
   useVirtualizerScrollSync,
 } from "../../lib/useVirtualizerScrollSync.js";
+import { renderVirtualizedNormalFlowList } from "../../lib/virtualizedListLayout.js";
 import type { RoomFeedVirtualizerBridge } from "./useRoomFeedScrollNavigation.js";
 import { isRosterSystemNoticeMessage } from "./workGroupHelpers.js";
+
+const ROOM_MESSAGE_GAP_PX = 12;
 
 function estimateRoomMessageHeight(msg: WorkroomMessage | undefined): number {
   if (!msg) return 110;
@@ -28,6 +33,7 @@ export interface VirtualizedRoomMessagesProps {
   timelineRef: React.MutableRefObject<HTMLDivElement | null>;
   virtualizerBridgeRef: React.MutableRefObject<RoomFeedVirtualizerBridge | null>;
   onVirtualSizeChange: () => void;
+  isProgrammaticScrolling?: () => boolean;
   renderCard: (msg: WorkroomMessage) => React.ReactNode;
 }
 
@@ -36,10 +42,12 @@ export function VirtualizedRoomMessages({
   timelineRef,
   virtualizerBridgeRef,
   onVirtualSizeChange,
+  isProgrammaticScrolling,
   renderCard,
 }: VirtualizedRoomMessagesProps) {
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  const listContainerRef = useRef<HTMLDivElement | null>(null);
   const getScrollElement = useCallback(() => timelineRef.current, [timelineRef]);
   const getInitialOffset = useCallback(
     () => timelineRef.current?.scrollTop ?? 0,
@@ -54,6 +62,12 @@ export function VirtualizedRoomMessages({
     []
   );
 
+  const scrollMargin = useMeasuredScrollMargin(
+    listContainerRef,
+    getScrollElement,
+    messages.length
+  );
+
   const virtualizer = useVirtualizer({
     count: messages.length,
     getScrollElement,
@@ -62,7 +76,9 @@ export function VirtualizedRoomMessages({
     getItemKey,
     measureElement: measureVisibleElement,
     overscan: 8,
-    gap: 12,
+    gap: ROOM_MESSAGE_GAP_PX,
+    scrollMargin,
+    scrollPaddingStart: 16,
     initialRect: { width: 800, height: 700 },
   });
 
@@ -72,10 +88,15 @@ export function VirtualizedRoomMessages({
     count: messages.length,
   });
 
-  // Compensate scrollTop when above-viewport cards expand/collapse (e.g., CodeBlock,
-  // context_refresh summary, KaTeX/Mermaid/image async layout).
+  // Compensate scrollTop only for cards strictly ABOVE the visible viewport
+  // (`item.end <= scrollOffset`) while reading scrolled-up history. Skipping
+  // fold-spanning cards (`item.start < scrollOffset < item.end`) avoids yanking
+  // the user's current reading position when a partially visible card resizes at
+  // its bottom edge, and `isProgrammaticScrolling()` ensures jumps/sticky-bottom
+  // never fight item measurements.
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
-    return item.start < (instance.scrollOffset ?? 0);
+    if (isProgrammaticScrolling?.()) return false;
+    return item.end <= (instance.scrollOffset ?? 0);
   };
 
   virtualizerBridgeRef.current = {
@@ -116,6 +137,12 @@ export function VirtualizedRoomMessages({
     scrollToIndex: (index, opts) => {
       virtualizer.scrollToIndex(index, opts);
     },
+    scrollToEnd: (opts) => {
+      virtualizer.scrollToEnd(opts);
+    },
+    cancelScroll: () => {
+      cancelVirtualizerScroll(virtualizer);
+    },
     measure: () => {
       virtualizer.measure();
     },
@@ -136,35 +163,15 @@ export function VirtualizedRoomMessages({
     syncVirtualizerViewport(virtualizer, getScrollElement(), messagesRef.current.length);
   }, [totalSize, onVirtualSizeChange, virtualizer, getScrollElement]);
 
-  return (
-    <div
-      style={{
-        height: `${totalSize}px`,
-        width: "100%",
-        position: "relative",
-        flexShrink: 0,
-      }}
-    >
-      {virtualItems.map((vItem) => {
-        const msg = messages[vItem.index];
-        if (!msg) return null;
-        return (
-          <div
-            key={vItem.key}
-            data-index={vItem.index}
-            ref={virtualizer.measureElement}
-            style={{
-              position: "absolute",
-              top: 0,
-              left: 0,
-              width: "100%",
-              transform: `translateY(${vItem.start}px)`,
-            }}
-          >
-            {renderCard(msg)}
-          </div>
-        );
-      })}
-    </div>
-  );
+  return renderVirtualizedNormalFlowList({
+    listContainerRef,
+    virtualizer,
+    virtualItems,
+    totalSize,
+    gapPx: ROOM_MESSAGE_GAP_PX,
+    renderRow: (vItem) => {
+      const msg = messages[vItem.index];
+      return msg ? renderCard(msg) : null;
+    },
+  });
 }

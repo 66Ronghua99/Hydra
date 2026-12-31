@@ -11,12 +11,17 @@ import {
   type LiveProjectionState,
 } from "../../lib/conversationProjection.js";
 import {
+  cancelVirtualizerScroll,
   measureVisibleElement,
   syncVirtualizerViewport,
+  useMeasuredScrollMargin,
   useVirtualizerScrollSync,
 } from "../../lib/useVirtualizerScrollSync.js";
+import { renderVirtualizedNormalFlowList } from "../../lib/virtualizedListLayout.js";
 import type { SessionMessageVirtualizerBridge } from "./useSessionScrollNavigation.js";
 import { useTranslation } from "../../i18n/index.js";
+
+const SESSION_MESSAGE_GAP_PX = 20;
 
 function estimateSessionMessageHeight(m: ContentMessage | undefined): number {
   if (!m) return 96;
@@ -46,6 +51,7 @@ function VirtualizedSessionMessages({
 }: VirtualizedSessionMessagesProps) {
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+  const listContainerRef = useRef<HTMLDivElement | null>(null);
   const getScrollElement = useCallback(() => scrollContainerRef.current, [scrollContainerRef]);
   const getInitialOffset = useCallback(
     () => scrollContainerRef.current?.scrollTop ?? 0,
@@ -60,6 +66,12 @@ function VirtualizedSessionMessages({
     []
   );
 
+  const scrollMargin = useMeasuredScrollMargin(
+    listContainerRef,
+    getScrollElement,
+    messages.length
+  );
+
   const virtualizer = useVirtualizer({
     count: messages.length,
     getScrollElement,
@@ -68,7 +80,9 @@ function VirtualizedSessionMessages({
     getItemKey,
     measureElement: measureVisibleElement,
     overscan: 8,
-    gap: 20,
+    gap: SESSION_MESSAGE_GAP_PX,
+    scrollMargin,
+    scrollPaddingStart: 16,
     initialRect: { width: 800, height: 700 },
   });
 
@@ -78,13 +92,12 @@ function VirtualizedSessionMessages({
     count: messages.length,
   });
 
-  // Preserve viewport stability when items above the current scroll offset expand/collapse
-  // while reading scrolled-up history. Never adjust scrollTop backwards while sticky-following
-  // the bottom, otherwise measuring newly arrived replies cancels smooth scroll and falsely
-  // trips scroll-away ("Latest" pill).
+  // Preserve viewport stability when items strictly above the visible viewport
+  // (`item.end <= scrollOffset`) expand/collapse while reading scrolled-up history.
+  // Never adjust for fold-spanning items or while sticky-following / jumping.
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
     if (isStickyFollowingBottom?.()) return false;
-    return item.start < (instance.scrollOffset ?? 0);
+    return item.end <= (instance.scrollOffset ?? 0);
   };
 
   if (virtualizerBridgeRef) {
@@ -110,6 +123,12 @@ function VirtualizedSessionMessages({
       scrollToIndex: (index, opts) => {
         virtualizer.scrollToIndex(index, opts);
       },
+      scrollToEnd: (opts) => {
+        virtualizer.scrollToEnd(opts);
+      },
+      cancelScroll: () => {
+        cancelVirtualizerScroll(virtualizer);
+      },
       measure: () => {
         virtualizer.measure();
       },
@@ -133,37 +152,17 @@ function VirtualizedSessionMessages({
     syncVirtualizerViewport(virtualizer, getScrollElement(), messagesRef.current.length);
   }, [totalSize, onVirtualSizeChange, virtualizer, getScrollElement]);
 
-  return (
-    <div
-      style={{
-        height: `${totalSize}px`,
-        width: "100%",
-        position: "relative",
-        flexShrink: 0,
-      }}
-    >
-      {virtualItems.map((vItem) => {
-        const m = messages[vItem.index];
-        if (!m) return null;
-        return (
-          <div
-            key={vItem.key}
-            data-index={vItem.index}
-            ref={virtualizer.measureElement}
-            style={{
-              position: "absolute",
-              top: 0,
-              left: 0,
-              width: "100%",
-              transform: `translateY(${vItem.start}px)`,
-            }}
-          >
-            {renderItem(m, vItem.index)}
-          </div>
-        );
-      })}
-    </div>
-  );
+  return renderVirtualizedNormalFlowList({
+    listContainerRef,
+    virtualizer,
+    virtualItems,
+    totalSize,
+    gapPx: SESSION_MESSAGE_GAP_PX,
+    renderRow: (vItem) => {
+      const m = messages[vItem.index];
+      return m ? renderItem(m, vItem.index) : null;
+    },
+  });
 }
 
 export interface OptimisticUserMessageBubbleProps {
@@ -628,6 +627,7 @@ function SessionMessageListInner({
         onScroll={onScroll}
         onWheel={onUserScrollInterrupt}
         onTouchMove={onUserScrollInterrupt}
+        style={{ overflowAnchor: "none" }}
         className={`h-full overflow-y-auto px-3 py-4 md:px-6 md:py-6 ${
           turnJumpItems.length >= 2 ? "pr-8 md:pr-10" : ""
         }`}

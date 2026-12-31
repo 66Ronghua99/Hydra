@@ -504,4 +504,73 @@ describe("useRoomFeedScrollNavigation virtualized align-start jump & settle", ()
       raf.restore();
     }
   });
+
+  it("scrollToBottom('smooth', true) under virtualization cancels active jumps, uses scrollToEnd('auto'), converges via rAF, and suppresses item-size adjustment", () => {
+    const raf = installFakeRaf();
+    try {
+      const messages = Array.from({ length: 40 }, (_, i) =>
+        makeMsg(i + 1, { room_id: "rm-latest", recipients: i === 5 ? ["@owner"] : ["dev"] })
+      );
+      const scrollToSpy = vi.fn();
+      const fakeTimeline = {
+        scrollHeight: 8000,
+        clientHeight: 600,
+        scrollTop: 500,
+        scrollTo: scrollToSpy,
+        contains: () => true,
+        getBoundingClientRect: () => ({ top: 0, bottom: 600, height: 600 }),
+      };
+
+      const cancelScroll = vi.fn();
+      const scrollToEnd = vi.fn();
+      const syncScrollOffset = vi.fn();
+      const bridge: RoomFeedVirtualizerBridge = {
+        getVisibleIndexRange: () => ({ startIndex: 3, endIndex: 8 }),
+        getFirstVisibleAnchor: () => ({ msgId: 4, offsetInItem: 0 }),
+        scrollToIndex: vi.fn(),
+        scrollToEnd,
+        cancelScroll,
+        measure: vi.fn(),
+        syncScrollOffset,
+      };
+
+      const nav = renderHook({
+        roomId: "rm-latest",
+        messages,
+        loadingMore: false,
+        isVisible: true,
+      });
+      nav.timelineRef.current = fakeTimeline as unknown as HTMLDivElement;
+      nav.virtualizerBridgeRef.current = bridge;
+
+      // Simulate user scrolled near top, then clicking `↓ Latest` (`scrollToBottom("smooth", true)`).
+      fakeTimeline.scrollTop = 500;
+      nav.handleUserScrollInterrupt({ deltaX: 0, deltaY: -120 } as React.WheelEvent<HTMLDivElement>);
+      expect(nav.isProgrammaticScrolling()).toBe(false);
+
+      cancelScroll.mockClear();
+      scrollToEnd.mockClear();
+      syncScrollOffset.mockClear();
+      scrollToSpy.mockClear();
+
+      nav.scrollToBottom("smooth", true);
+
+      // Must NOT invoke raw browser smooth scroll when virtualized; must cancel prior scroll,
+      // invoke deterministic scrollToEnd({ behavior: "auto" }), set scrollTop to scrollHeight,
+      // and keep isProgrammaticScrolling() === true so size compensation never fights it.
+      expect(scrollToSpy).not.toHaveBeenCalled();
+      expect(cancelScroll).toHaveBeenCalled();
+      expect(scrollToEnd).toHaveBeenCalledWith({ behavior: "auto" });
+      expect(fakeTimeline.scrollTop).toBe(8000);
+      expect(syncScrollOffset).toHaveBeenCalledWith({ cancelInFlightScroll: true });
+      expect(nav.isProgrammaticScrolling()).toBe(true);
+
+      // Tail cards expand from estimated 8000px to measured 10400px before rAF settle pass.
+      fakeTimeline.scrollHeight = 10400;
+      raf.flushNext();
+      expect(fakeTimeline.scrollTop).toBe(10400);
+    } finally {
+      raf.restore();
+    }
+  });
 });
