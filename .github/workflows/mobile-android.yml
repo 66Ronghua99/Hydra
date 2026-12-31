@@ -5,6 +5,8 @@ on:
     paths:
       - "apps/mobile/**"
       - "packages/protocol-ts/**"
+      - "internal/agent/peer/**"
+      - "internal/discovery/**"
       - "pnpm-workspace.yaml"
       - "pnpm-lock.yaml"
       - "scripts/build-mobile-android.sh"
@@ -16,6 +18,8 @@ on:
     paths:
       - "apps/mobile/**"
       - "packages/protocol-ts/**"
+      - "internal/agent/peer/**"
+      - "internal/discovery/**"
       - "pnpm-workspace.yaml"
       - "pnpm-lock.yaml"
       - "scripts/build-mobile-android.sh"
@@ -91,3 +95,114 @@ jobs:
           path: dist/mobile/
           if-no-files-found: error
           retention-days: 14
+
+  android-emulator-live-tls:
+    name: Android Emulator Live TLS 1.3 ↔ Go agent-server
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go, Node & pnpm workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          setup-go: "true"
+          setup-node: "true"
+          install-deps: "true"
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Build real Go agent-server & prebuild native Android project
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          CI: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          go build -o bin/agent-server ./cmd/agent-server
+          pnpm --dir apps/mobile run prebuild:android
+          chmod +x apps/mobile/android/gradlew
+
+      - name: Enable KVM for hardware-accelerated Android Emulator
+        run: |
+          set -euo pipefail
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+          fi
+
+      - name: Run live Android Emulator Conscrypt TLS 1.3 ↔ Go agent-server instrumented tests
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            TMP_AGENT_DIR="$(mktemp -d /tmp/hydra-emu-agent.XXXXXX)"
+            AGENT_PID=""
+            cleanup() {
+              if [ -n "${AGENT_PID}" ] && kill -0 "${AGENT_PID}" 2>/dev/null; then
+                kill "${AGENT_PID}" 2>/dev/null || true
+                wait "${AGENT_PID}" 2>/dev/null || true
+              fi
+              rm -rf "${TMP_AGENT_DIR}"
+            }
+            trap cleanup EXIT
+
+            HYDRA_NO_SERVICE_CTL=1 ./bin/agent-server serve \
+              --config-dir "${TMP_AGENT_DIR}" \
+              --peer-enabled \
+              --peer-listen 127.0.0.1:17331 \
+              --peer-discoverable=true \
+              >"${TMP_AGENT_DIR}/agent-server.log" 2>&1 &
+            AGENT_PID="$!"
+
+            SOCK="${TMP_AGENT_DIR}/peer-admin.sock"
+            for _ in $(seq 1 60); do
+              if [ -S "${SOCK}" ]; then
+                break
+              fi
+              if ! kill -0 "${AGENT_PID}" 2>/dev/null; then
+                echo "agent-server exited prematurely:" >&2
+                cat "${TMP_AGENT_DIR}/agent-server.log" >&2
+                exit 1
+              fi
+              sleep 0.25
+            done
+            if [ ! -S "${SOCK}" ]; then
+              echo "Timed out waiting for ${SOCK}:" >&2
+              cat "${TMP_AGENT_DIR}/agent-server.log" >&2
+              exit 1
+            fi
+
+            STATUS_JSON="$(curl -fsS --unix-socket "${SOCK}" http://localhost/admin/status)"
+            PAIR_JSON="$(curl -fsS --unix-socket "${SOCK}" -X POST -H 'Content-Type: application/json' -d '{"ttl_seconds":300}' http://localhost/admin/pairing-code)"
+
+            MACHINE_ID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["machine_id"])' <<<"${STATUS_JSON}")"
+            MACHINE_PUBKEY="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["machine_pubkey"])' <<<"${STATUS_JSON}")"
+            PAIR_CODE="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["code"])' <<<"${PAIR_JSON}")"
+
+            if [ -z "${MACHINE_ID}" ] || [ -z "${MACHINE_PUBKEY}" ] || [ -z "${PAIR_CODE}" ]; then
+              echo "Failed to extract live agent-server peer metadata" >&2
+              exit 1
+            fi
+
+            cd apps/mobile/android
+            ./gradlew :hydra-peer-transport:connectedDebugAndroidTest --no-daemon \
+              "-Pandroid.testInstrumentationRunnerArguments.hydraPeerAddr=10.0.2.2:17331" \
+              "-Pandroid.testInstrumentationRunnerArguments.hydraExpectedPubKey=${MACHINE_PUBKEY}" \
+              "-Pandroid.testInstrumentationRunnerArguments.hydraMachineId=${MACHINE_ID}" \
+              "-Pandroid.testInstrumentationRunnerArguments.hydraPairingCode=${PAIR_CODE}"

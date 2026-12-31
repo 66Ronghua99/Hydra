@@ -4,7 +4,11 @@ import android.annotation.SuppressLint
 import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
 import okhttp3.TlsVersion
+import org.bouncycastle.asn1.ASN1ObjectIdentifier
+import org.bouncycastle.asn1.ASN1OctetString
+import org.bouncycastle.asn1.ASN1Sequence
 import org.bouncycastle.asn1.x509.Certificate
+import org.bouncycastle.asn1.x509.Extension
 import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
 import org.bouncycastle.util.encoders.Base64
@@ -13,6 +17,7 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
+import java.security.interfaces.ECPublicKey
 import java.util.Date
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
@@ -22,20 +27,34 @@ import javax.net.ssl.TrustManager
 import javax.net.ssl.X509ExtendedTrustManager
 
 /**
- * Pure Ed25519 SPKI peer certificate verifier matching Go `internal/discovery/tls.go`.
+ * Pure Ed25519 peer identity certificate verifier matching Go `internal/discovery/tls.go`.
  *
  * Security invariant:
- * - Pins the persistent 32-byte Ed25519 `machine_pubkey` inside SubjectPublicKeyInfo (RFC 8410),
- *   NEVER the ephemeral leaf certificate DER hash (agent-server regenerates its self-signed
- *   certificate in memory on every restart).
- * - Enforces certificate validity window (`checkValidity`), RFC 8410 Ed25519 SPKI structure,
- *   Ed25519 signature algorithm OID (`1.3.101.112`), cryptographic self-signature verification,
- *   and constant-time 32-byte public key comparison.
+ * - Pins the persistent 32-byte Ed25519 `machine_pubkey`, NEVER the ephemeral leaf certificate
+ *   DER hash (agent-server regenerates its self-signed certificates in memory on every restart).
+ * - Accepts strictly two authenticated leaf certificate formats:
+ *   1. Native RFC 8410 Ed25519 self-signed certificate.
+ *   2. Ephemeral ECDSA P-256 (`SHA256withECDSA`) self-signed certificate carrying a non-critical
+ *      `HydraPeerIdentityBinding` extension (`OID 1.3.6.1.4.1.61345.1.1`, 129 bytes) signed by
+ *      the node's persistent Ed25519 `machine.key` over `"hydra-peer-tls-binding-v1|" || pubkey || SHA256(SPKI)`.
+ *      This enables native TLS 1.3 on Android BoringSSL/Conscrypt without advertising Ed25519
+ *      in ClientHello signature_algorithms while preserving identical Ed25519 identity pinning.
  */
 object Ed25519CertVerifier {
   const val ED25519_PUBKEY_BYTES = 32
   const val ED25519_SIGNATURE_BYTES = 64
   const val ED25519_OID = "1.3.101.112"
+
+  const val ECDSA_WITH_SHA256_OID = "1.2.840.10045.4.3.2"
+  const val EC_PUBLIC_KEY_OID = "1.2.840.10045.2.1"
+  const val SECP256R1_OID = "1.2.840.10045.3.1.7"
+
+  const val HYDRA_IDENTITY_BINDING_OID = "1.3.6.1.4.1.61345.1.1"
+  const val HYDRA_IDENTITY_BINDING_VERSION: Byte = 0x01
+  const val HYDRA_IDENTITY_BINDING_BYTES = 1 + ED25519_PUBKEY_BYTES + 32 + ED25519_SIGNATURE_BYTES
+
+  private val HYDRA_IDENTITY_BINDING_DOMAIN: ByteArray =
+    "hydra-peer-tls-binding-v1|".toByteArray(Charsets.US_ASCII)
 
   // Fixed 12-byte RFC 8410 DER prefix for Ed25519 SubjectPublicKeyInfo:
   // SEQUENCE (42) { SEQUENCE (5) { OID 1.3.101.112 }, BIT STRING (33, 0 unused bits) }
@@ -69,27 +88,37 @@ object Ed25519CertVerifier {
     val outerSigAlg = bcCert.signatureAlgorithm
       ?: throw CertificateException("peer TLS certificate missing outer signature algorithm")
     val sigAlgOid = outerSigAlg.algorithm?.id
-    if (sigAlgOid != ED25519_OID) {
-      throw CertificateException(
-        "peer TLS certificate signature algorithm is not Ed25519 (got $sigAlgOid)"
-      )
-    }
     if (outerSigAlg.parameters != null) {
-      throw CertificateException("peer TLS certificate Ed25519 outer signature algorithm must omit parameters")
+      throw CertificateException(
+        "peer TLS certificate outer signature algorithm ($sigAlgOid) must omit parameters"
+      )
     }
 
     val innerSigAlg = bcCert.tbsCertificate?.signature
       ?: throw CertificateException("peer TLS certificate missing TBSCertificate signature algorithm")
     val innerSigAlgOid = innerSigAlg.algorithm?.id
-    if (innerSigAlgOid != ED25519_OID) {
+    if (innerSigAlgOid != sigAlgOid) {
       throw CertificateException(
-        "peer TLS certificate TBSCertificate signature algorithm is not Ed25519 (got $innerSigAlgOid)"
+        "peer TLS certificate TBSCertificate signature algorithm ($innerSigAlgOid) disagrees with outer ($sigAlgOid)"
       )
     }
     if (innerSigAlg.parameters != null) {
-      throw CertificateException("peer TLS certificate Ed25519 TBSCertificate signature algorithm must omit parameters")
+      throw CertificateException(
+        "peer TLS certificate TBSCertificate signature algorithm ($innerSigAlgOid) must omit parameters"
+      )
     }
 
+    return when (sigAlgOid) {
+      ED25519_OID -> verifyNativeEd25519Leaf(leaf, bcCert)
+      ECDSA_WITH_SHA256_OID -> verifyBoundEcdsaP256Leaf(leaf, bcCert)
+      else -> throw CertificateException(
+        "peer TLS certificate signature algorithm is neither Ed25519 nor ECDSA-SHA256 (got $sigAlgOid)"
+      )
+    }
+  }
+
+  @Throws(CertificateException::class)
+  private fun verifyNativeEd25519Leaf(leaf: X509Certificate, bcCert: Certificate): ByteArray {
     val spkiDer = try {
       bcCert.subjectPublicKeyInfo.getEncoded("DER")
     } catch (e: Exception) {
@@ -135,6 +164,123 @@ object Ed25519CertVerifier {
     }
 
     return rawPubKey
+  }
+
+  @Throws(CertificateException::class)
+  private fun verifyBoundEcdsaP256Leaf(leaf: X509Certificate, bcCert: Certificate): ByteArray {
+    val spki = bcCert.subjectPublicKeyInfo
+      ?: throw CertificateException("peer ECDSA TLS certificate missing SubjectPublicKeyInfo")
+    val keyAlgOid = spki.algorithm?.algorithm?.id
+    if (keyAlgOid != EC_PUBLIC_KEY_OID) {
+      throw CertificateException("peer ECDSA TLS certificate public key algorithm is not id-ecPublicKey (got $keyAlgOid)")
+    }
+    val curveOid = (spki.algorithm?.parameters as? ASN1ObjectIdentifier)?.id
+    if (curveOid != SECP256R1_OID) {
+      throw CertificateException("peer ECDSA TLS certificate must use P-256 curve (got $curveOid)")
+    }
+
+    val spkiDer = try {
+      spki.getEncoded("DER")
+    } catch (e: Exception) {
+      throw CertificateException("failed to encode peer ECDSA SubjectPublicKeyInfo", e)
+    }
+
+    val leafPubKey = leaf.publicKey
+    if (leafPubKey !is ECPublicKey) {
+      throw CertificateException("peer ECDSA TLS certificate publicKey is not an ECPublicKey")
+    }
+    val jcaSpki = leafPubKey.encoded
+    if (jcaSpki == null || !MessageDigest.isEqual(jcaSpki, spkiDer)) {
+      throw CertificateException("peer ECDSA TLS certificate SPKI mismatch between JCA and DER")
+    }
+
+    val sigBitString = bcCert.signature
+      ?: throw CertificateException("peer ECDSA TLS certificate missing signature")
+    if (sigBitString.padBits != 0) {
+      throw CertificateException("peer ECDSA TLS certificate signature has non-zero padding bits")
+    }
+
+    try {
+      leaf.verify(leafPubKey)
+    } catch (e: Exception) {
+      throw CertificateException("peer ECDSA TLS certificate self-signature invalid", e)
+    }
+
+    val extSeq = bcCert.tbsCertificate?.extensions?.toASN1Primitive() as? ASN1Sequence
+      ?: throw CertificateException("peer ECDSA TLS certificate missing X.509 extensions")
+    var matchedExt: Extension? = null
+    var matchCount = 0
+    for (i in 0 until extSeq.size()) {
+      val ext = try {
+        Extension.getInstance(extSeq.getObjectAt(i))
+      } catch (e: Exception) {
+        throw CertificateException("failed to parse peer X.509 extension", e)
+      }
+      if (ext.extnId?.id == HYDRA_IDENTITY_BINDING_OID) {
+        matchedExt = ext
+        matchCount++
+      }
+    }
+    if (matchCount == 0 || matchedExt == null) {
+      throw CertificateException("peer ECDSA TLS certificate missing Hydra Ed25519 identity binding extension")
+    }
+    if (matchCount > 1) {
+      throw CertificateException("peer ECDSA TLS certificate contains duplicate Hydra identity binding extensions")
+    }
+    if (matchedExt.isCritical) {
+      throw CertificateException("peer Hydra identity binding extension must not be critical")
+    }
+
+    // X509Certificate.getExtensionValue returns DER-encoded OCTET STRING wrapping the extension value.
+    val rawExtDer = leaf.getExtensionValue(HYDRA_IDENTITY_BINDING_OID)
+      ?: throw CertificateException("peer ECDSA TLS certificate missing Hydra identity binding extension value")
+    val bindingBytes = try {
+      ASN1OctetString.getInstance(rawExtDer).octets
+    } catch (e: Exception) {
+      throw CertificateException("failed to unwrap Hydra identity binding OCTET STRING", e)
+    }
+    if (!MessageDigest.isEqual(bindingBytes, matchedExt.extnValue.octets)) {
+      throw CertificateException("peer Hydra identity binding extension bytes mismatch between JCA and DER")
+    }
+
+    if (bindingBytes.size != HYDRA_IDENTITY_BINDING_BYTES) {
+      throw CertificateException(
+        "invalid Hydra identity binding payload length: ${bindingBytes.size} (expected $HYDRA_IDENTITY_BINDING_BYTES)"
+      )
+    }
+    if (bindingBytes[0] != HYDRA_IDENTITY_BINDING_VERSION) {
+      throw CertificateException(
+        "unsupported Hydra identity binding version: 0x${(bindingBytes[0].toInt() and 0xff).toString(16)}"
+      )
+    }
+
+    val edPubKey = bindingBytes.copyOfRange(1, 33)
+    val extSpkiSha256 = bindingBytes.copyOfRange(33, 65)
+    val edSig = bindingBytes.copyOfRange(65, 129)
+
+    val actualSpkiSha256 = MessageDigest.getInstance("SHA-256").digest(spkiDer)
+    if (!MessageDigest.isEqual(extSpkiSha256, actualSpkiSha256)) {
+      throw CertificateException("peer ECDSA TLS certificate SPKI hash mismatch in Hydra identity binding")
+    }
+
+    val signingPayload = ByteArray(HYDRA_IDENTITY_BINDING_DOMAIN.size + ED25519_PUBKEY_BYTES + 32)
+    System.arraycopy(HYDRA_IDENTITY_BINDING_DOMAIN, 0, signingPayload, 0, HYDRA_IDENTITY_BINDING_DOMAIN.size)
+    System.arraycopy(edPubKey, 0, signingPayload, HYDRA_IDENTITY_BINDING_DOMAIN.size, ED25519_PUBKEY_BYTES)
+    System.arraycopy(extSpkiSha256, 0, signingPayload, HYDRA_IDENTITY_BINDING_DOMAIN.size + ED25519_PUBKEY_BYTES, 32)
+
+    val validBinding = try {
+      val signer = Ed25519Signer()
+      signer.init(false, Ed25519PublicKeyParameters(edPubKey, 0))
+      signer.update(signingPayload, 0, signingPayload.size)
+      signer.verifySignature(edSig)
+    } catch (e: Exception) {
+      throw CertificateException("peer Hydra Ed25519 identity binding verification error", e)
+    }
+    if (!validBinding) {
+      throw CertificateException("peer Hydra Ed25519 identity binding signature invalid")
+    }
+
+    return edPubKey
   }
 
   @Throws(CertificateException::class)
@@ -191,8 +337,9 @@ object Ed25519CertVerifier {
 }
 
 /**
- * Custom X509ExtendedTrustManager replacing CA verification with Ed25519 SPKI
- * self-signature verification and optional constant-time public key pinning.
+ * Custom X509ExtendedTrustManager replacing CA verification with Ed25519 identity
+ * verification (native Ed25519 or Hydra-bound ECDSA P-256) and optional constant-time
+ * public key pinning.
  */
 @SuppressLint("CustomX509TrustManager")
 class Ed25519PeerTrustManager(
@@ -265,7 +412,7 @@ object PinnedOkHttpFactory {
     sslContext.init(null, arrayOf<TrustManager>(trustManager), SecureRandom())
 
     // Defense-in-depth HostnameVerifier: enforces negotiated TLSv1.3 and re-verifies the
-    // Ed25519 peer leaf certificate on the active SSLSession (self-signed peer certs have no CA SAN).
+    // peer leaf certificate on the active SSLSession (self-signed peer certs have no CA SAN).
     val verifier = HostnameVerifier { _, session ->
       if (session.protocol != "TLSv1.3") {
         return@HostnameVerifier false
