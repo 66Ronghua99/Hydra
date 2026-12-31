@@ -254,11 +254,14 @@ export function DesktopWorkbench({
     centerAreaRef,
     draggingSplit,
     dragTab,
+    dragGhost,
     dropIndicator,
     startTabDrag,
     endTabDrag,
     updateDropIndicator,
     isTabDragEvent,
+    handleTabPointerDown,
+    shouldSuppressTabClick,
     handleSashPointerDown,
     handleSashPointerMove,
     endSashDrag,
@@ -676,6 +679,8 @@ export function DesktopWorkbench({
                       onUpdateDropIndicator={updateDropIndicator}
                       onDropTab={tabs.handleDropTab}
                       onEndTabDrag={endTabDrag}
+                      onTabPointerDown={handleTabPointerDown}
+                      shouldSuppressTabClick={shouldSuppressTabClick}
                       onSelectTab={tabs.handleSelectTab}
                       onCloseTab={tabs.handleCloseTab}
                       onSplitRight={tabs.handleSplitRight}
@@ -765,6 +770,19 @@ export function DesktopWorkbench({
           />
         )}
       </div>
+
+      {dragGhost && (
+        <div
+          data-testid="workbench-tab-drag-ghost"
+          aria-hidden="true"
+          style={{
+            transform: `translate3d(${dragGhost.x + 12}px, ${dragGhost.y + 12}px, 0)`,
+          }}
+          className="pointer-events-none fixed left-0 top-0 z-50 max-w-[220px] truncate rounded-lg border border-accent-line bg-elevated/95 px-2.5 py-1 text-[11.5px] font-medium text-fg shadow-lg backdrop-blur-sm"
+        >
+          {dragGhost.label}
+        </div>
+      )}
 
       <ConfirmActionModal
         open={Boolean(tabs.pendingCloseDirtyTab)}

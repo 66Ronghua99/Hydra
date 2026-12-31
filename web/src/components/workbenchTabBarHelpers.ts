@@ -19,6 +19,27 @@ export function resolvePaneLabel(paneId: PaneId, locale: Locale = "en"): string 
 export const TAB_DRAG_MIME = "application/x-hydra-tab";
 export const TAB_OVERFLOW_EPSILON = 1;
 
+export function parseTabDragData(
+  dataTransfer: Pick<DataTransfer, "getData"> | null | undefined
+): { paneId: PaneId; tabId: string } | null {
+  if (!dataTransfer || typeof dataTransfer.getData !== "function") return null;
+  try {
+    const raw = dataTransfer.getData(TAB_DRAG_MIME);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { paneId?: unknown; tabId?: unknown };
+    if (
+      (parsed.paneId === "primary" || parsed.paneId === "secondary") &&
+      typeof parsed.tabId === "string" &&
+      parsed.tabId.length > 0
+    ) {
+      return { paneId: parsed.paneId, tabId: parsed.tabId };
+    }
+  } catch {
+    // Ignore malformed or restricted drag payload.
+  }
+  return null;
+}
+
 export interface TabOverflowState {
   hasOverflow: boolean;
   canScrollLeft: boolean;

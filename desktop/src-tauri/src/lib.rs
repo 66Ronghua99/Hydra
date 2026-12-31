@@ -927,4 +927,24 @@ mod tests {
         assert!(!serialized.contains("bootstrap_url"));
         assert!(!serialized.contains("token"));
     }
+
+    #[test]
+    fn test_main_window_disables_tauri_native_drag_drop_for_html5_dnd() {
+        let cfg: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+            .expect("parse desktop/src-tauri/tauri.conf.json");
+        let windows = cfg
+            .get("app")
+            .and_then(|v| v.get("windows"))
+            .and_then(|v| v.as_array())
+            .expect("app.windows array in tauri.conf.json");
+        let main_win = windows
+            .iter()
+            .find(|w| w.get("label").and_then(|v| v.as_str()) == Some("main"))
+            .expect("main window config in tauri.conf.json");
+        assert_eq!(
+            main_win.get("dragDropEnabled").and_then(|v| v.as_bool()),
+            Some(false),
+            "main window must set dragDropEnabled=false so WKWebView/WebView2 delivers HTML5 drag events (workbench tab drag & composer image drop)"
+        );
+    }
 }
