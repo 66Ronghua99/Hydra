@@ -46,8 +46,8 @@ func TestFileServiceSecurityAndRead(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(proj, "subdir"), 0o755); err != nil {
 		t.Fatalf("mkdir subdir: %v", err)
 	}
-	if err := os.MkdirAll(filepath.Join(proj, "credentials"), 0o755); err != nil {
-		t.Fatalf("mkdir credentials: %v", err)
+	if err := os.MkdirAll(filepath.Join(proj, ".aws"), 0o755); err != nil {
+		t.Fatalf("mkdir .aws: %v", err)
 	}
 
 	// Regular valid files
@@ -70,8 +70,8 @@ func TestFileServiceSecurityAndRead(t *testing.T) {
 			t.Fatalf("write %s: %v", name, err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(proj, "credentials", "token.txt"), []byte("tok"), 0o600); err != nil {
-		t.Fatalf("write credentials/token.txt: %v", err)
+	if err := os.WriteFile(filepath.Join(proj, ".aws", "credentials"), []byte("tok"), 0o600); err != nil {
+		t.Fatalf("write .aws/credentials: %v", err)
 	}
 
 	// Binary files (leading NUL, late NUL past 8 KiB, invalid UTF-8)
@@ -129,7 +129,7 @@ func TestFileServiceSecurityAndRead(t *testing.T) {
 	}
 
 	// Symlink inside project pointing to secret-named directory
-	if err := os.Symlink(filepath.Join(proj, "credentials"), filepath.Join(proj, "safe_dir_link")); err != nil {
+	if err := os.Symlink(filepath.Join(proj, ".aws"), filepath.Join(proj, "safe_dir_link")); err != nil {
 		t.Fatalf("symlink safe_dir_link: %v", err)
 	}
 
@@ -180,11 +180,11 @@ func TestFileServiceSecurityAndRead(t *testing.T) {
 	}
 
 	// 8. File inside secret-named directory (direct and via symlink) blocked
-	if _, rpcErr := svc.ReadFile(proj, "credentials/token.txt"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
-		t.Fatalf("expected credentials/token.txt blocked with ERR_PATH_FORBIDDEN, got %v", rpcErr)
+	if _, rpcErr := svc.ReadFile(proj, ".aws/credentials"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected .aws/credentials blocked with ERR_PATH_FORBIDDEN, got %v", rpcErr)
 	}
-	if _, rpcErr := svc.ReadFile(proj, "safe_dir_link/token.txt"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
-		t.Fatalf("expected safe_dir_link/token.txt blocked with ERR_PATH_FORBIDDEN, got %v", rpcErr)
+	if _, rpcErr := svc.ReadFile(proj, "safe_dir_link/credentials"); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected safe_dir_link/credentials blocked with ERR_PATH_FORBIDDEN, got %v", rpcErr)
 	}
 
 	// 9. Binary & invalid UTF-8 files rejected
@@ -251,9 +251,9 @@ func TestFileServiceSecurityAndRead(t *testing.T) {
 		projPath string
 		file     string
 	}{
-		{"credentials subdir", filepath.Join(proj, "credentials"), "token.txt"},
+		{".aws subdir", filepath.Join(proj, ".aws"), "credentials"},
 		{"envdir root child", envDir, "public.txt"},
-		{"symlink to credentials", filepath.Join(proj, "safe_dir_link"), "token.txt"},
+		{"symlink to .aws", filepath.Join(proj, "safe_dir_link"), "credentials"},
 		{"secret-named symlink to benign project", envLink, "README.md"},
 	}
 	for _, tc := range secretProjectPaths {
@@ -270,7 +270,7 @@ func TestListTreeSortingIgnoredSecretsAndSymlinks(t *testing.T) {
 	root := t.TempDir()
 	proj := filepath.Join(root, "repo")
 	outside := t.TempDir()
-	for _, dir := range []string{"beta", "Alpha", ".git", "node_modules", "credentials"} {
+	for _, dir := range []string{"beta", "Alpha", ".git", "node_modules", ".aws"} {
 		if err := os.MkdirAll(filepath.Join(proj, dir), 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", dir, err)
 		}
@@ -286,8 +286,8 @@ func TestListTreeSortingIgnoredSecretsAndSymlinks(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(proj, ".env.local"), []byte("K=V"), 0o600); err != nil {
 		t.Fatalf("write .env.local: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(proj, "credentials", "secret.txt"), []byte("tok"), 0o600); err != nil {
-		t.Fatalf("write credentials/secret.txt: %v", err)
+	if err := os.WriteFile(filepath.Join(proj, ".aws", "credentials"), []byte("tok"), 0o600); err != nil {
+		t.Fatalf("write .aws/credentials: %v", err)
 	}
 
 	// Symlinks inside tree
@@ -295,7 +295,7 @@ func TestListTreeSortingIgnoredSecretsAndSymlinks(t *testing.T) {
 	_ = os.WriteFile(outsideFile, []byte("outside"), 0o600)
 	_ = os.Symlink(outsideFile, filepath.Join(proj, "escape.txt"))
 	_ = os.Symlink(filepath.Join(proj, ".env.local"), filepath.Join(proj, "sneaky.txt"))
-	_ = os.Symlink(filepath.Join(proj, "credentials"), filepath.Join(proj, "sneaky_dir"))
+	_ = os.Symlink(filepath.Join(proj, ".aws"), filepath.Join(proj, "sneaky_dir"))
 	_ = os.Symlink(filepath.Join(proj, "README.md"), filepath.Join(proj, "readme_link.md"))
 	_ = os.Symlink(filepath.Join(proj, "beta"), filepath.Join(proj, "beta_link"))
 	_ = os.Symlink(filepath.Join(proj, "does_not_exist"), filepath.Join(proj, "dangling_link"))
@@ -337,7 +337,7 @@ func TestListTreeSortingIgnoredSecretsAndSymlinks(t *testing.T) {
 	if !namesSet[".git"] || !namesSet["node_modules"] {
 		t.Fatalf("expected .git and node_modules when includeIgnored=true, got %+v", entriesAll)
 	}
-	for _, forbidden := range []string{".env.local", "credentials", "escape.txt", "sneaky.txt", "sneaky_dir", "dangling_link"} {
+	for _, forbidden := range []string{".env.local", ".aws", "escape.txt", "sneaky.txt", "sneaky_dir", "dangling_link"} {
 		if namesSet[forbidden] {
 			t.Fatalf("expected %q hidden even when includeIgnored=true", forbidden)
 		}
@@ -349,7 +349,7 @@ func TestListTreeSortingIgnoredSecretsAndSymlinks(t *testing.T) {
 	}
 
 	// ListTree on a secret directory returns ErrPathForbidden
-	if _, rpcErr := svc.ListTree(proj, "credentials", false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+	if _, rpcErr := svc.ListTree(proj, ".aws", false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
 		t.Fatalf("expected ListTree on secret dir to return ERR_PATH_FORBIDDEN, got %v", rpcErr)
 	}
 	if _, rpcErr := svc.ListTree(proj, "sneaky_dir", false); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
@@ -418,8 +418,8 @@ func TestGitDiffAndTruncation(t *testing.T) {
 		t.Fatalf("unexpected UnifiedDiff: %q", diff.UnifiedDiff)
 	}
 
-	// Giant diff exceeding MaxGitDiffBytes is truncated cleanly
-	bigChange := strings.Repeat("line of diff content 0123456789abcdef\n", 20000)
+	// Giant diff exceeding MaxGitDiffBytes (2 MiB) is truncated cleanly
+	bigChange := strings.Repeat("line of diff content 0123456789abcdef\n", 70000)
 	if err := os.WriteFile(filepath.Join(proj, "README.md"), []byte(bigChange), 0o644); err != nil {
 		t.Fatalf("write huge diff: %v", err)
 	}
@@ -427,7 +427,7 @@ func TestGitDiffAndTruncation(t *testing.T) {
 	if rpcErr != nil {
 		t.Fatalf("GitDiff huge: %v", rpcErr)
 	}
-	if !strings.Contains(hugeDiff.UnifiedDiff, "... [diff truncated at 512 KiB] ...") {
+	if !strings.Contains(hugeDiff.UnifiedDiff, "... [diff truncated at 2 MiB] ...") {
 		t.Fatalf("expected truncation notice in huge diff, len=%d", len(hugeDiff.UnifiedDiff))
 	}
 	if len(hugeDiff.UnifiedDiff) > MaxGitDiffBytes+64 {
@@ -446,8 +446,8 @@ func TestGitDiffSecurityBoundaries(t *testing.T) {
 	root := t.TempDir()
 	proj := filepath.Join(root, "repo")
 	sub := filepath.Join(proj, "sub")
-	if err := os.MkdirAll(filepath.Join(proj, "credentials"), 0o755); err != nil {
-		t.Fatalf("mkdir credentials: %v", err)
+	if err := os.MkdirAll(filepath.Join(proj, ".aws"), 0o755); err != nil {
+		t.Fatalf("mkdir .aws: %v", err)
 	}
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatalf("mkdir sub: %v", err)
@@ -474,8 +474,8 @@ func TestGitDiffSecurityBoundaries(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(proj, "sub", "server.key"), []byte("PRIVATE-KEY-OLD\n"), 0o600); err != nil {
 		t.Fatalf("write server.key: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(proj, "credentials", "tok.txt"), []byte("CRED-OLD\n"), 0o600); err != nil {
-		t.Fatalf("write credentials/tok.txt: %v", err)
+	if err := os.WriteFile(filepath.Join(proj, ".aws", "credentials"), []byte("CRED-OLD\n"), 0o600); err != nil {
+		t.Fatalf("write .aws/credentials: %v", err)
 	}
 	runGit(proj, "add", ".")
 	runGit(proj, "commit", "-m", "init")
@@ -490,8 +490,8 @@ func TestGitDiffSecurityBoundaries(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(proj, "sub", "server.key"), []byte("PRIVATE-KEY-NEW\n"), 0o600); err != nil {
 		t.Fatalf("modify server.key: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(proj, "credentials", "tok.txt"), []byte("CRED-NEW\n"), 0o600); err != nil {
-		t.Fatalf("modify credentials/tok.txt: %v", err)
+	if err := os.WriteFile(filepath.Join(proj, ".aws", "credentials"), []byte("CRED-NEW\n"), 0o600); err != nil {
+		t.Fatalf("modify .aws/credentials: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(proj, ".env.local"), []byte("UNTRACKED_SECRET=1\n"), 0o600); err != nil {
 		t.Fatalf("write .env.local: %v", err)
@@ -526,9 +526,14 @@ func TestGitDiffSecurityBoundaries(t *testing.T) {
 		t.Fatalf("expected malicious diff.external NOT to execute, but %s exists", sentinel)
 	}
 
-	// 2. GitDiff on subdirectory refuses to walk up to parent .git above project_path
-	if _, rpcErr := svc.GitDiff(context.Background(), sub); rpcErr == nil || (rpcErr.Code != protocol.ErrBadRequest && rpcErr.Code != protocol.ErrPathForbidden) {
-		t.Fatalf("expected GitDiff on sub to refuse parent .git, got %v", rpcErr)
+	// 2. GitDiff on monorepo subdirectory succeeds when repo root is inside allowed_roots,
+	//    and strictly scopes results to the subdirectory without leaking root-level app.txt.
+	subDiff, subErr := svc.GitDiff(context.Background(), sub)
+	if subErr != nil {
+		t.Fatalf("expected GitDiff on allowed monorepo subdir to succeed, got %v", subErr)
+	}
+	if strings.Contains(subDiff.StatusShort, "app.txt") || strings.Contains(subDiff.UnifiedDiff, "app.txt") {
+		t.Fatalf("expected subdir GitDiff scoped to sub without leaking root app.txt, got %+v", subDiff)
 	}
 
 	// 3. GitDiff on a parent repo outside allowed_roots when allowed_roots only includes sub
@@ -538,8 +543,8 @@ func TestGitDiffSecurityBoundaries(t *testing.T) {
 	}
 
 	// 4. GitDiff on secret directory as project_path returns ErrPathForbidden
-	if _, rpcErr := svc.GitDiff(context.Background(), filepath.Join(proj, "credentials")); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
-		t.Fatalf("expected GitDiff on credentials dir blocked with ERR_PATH_FORBIDDEN, got %v", rpcErr)
+	if _, rpcErr := svc.GitDiff(context.Background(), filepath.Join(proj, ".aws")); rpcErr == nil || rpcErr.Code != protocol.ErrPathForbidden {
+		t.Fatalf("expected GitDiff on .aws dir blocked with ERR_PATH_FORBIDDEN, got %v", rpcErr)
 	}
 }
 
@@ -554,7 +559,7 @@ func TestListDirsSecurityAndMetadata(t *testing.T) {
 		".ssh",
 		".hydra",
 		".actrl",
-		"credentials",
+		".aws",
 		".envdir",
 	} {
 		if err := os.MkdirAll(filepath.Join(root, sub), 0o755); err != nil {
@@ -609,7 +614,7 @@ func TestListDirsSecurityAndMetadata(t *testing.T) {
 		t.Fatalf("unexpected IsGitRepo flags: %+v", resp.Entries)
 	}
 
-	// 2. showHidden=true reveals .hidden-dir, but STILL excludes .ssh, .actrl, .envdir, credentials, escape-link, ssh-link.
+	// 2. showHidden=true reveals .hidden-dir, but STILL excludes .ssh, .actrl, .envdir, .aws, escape-link, ssh-link.
 	respHidden, rpcErr := svc.ListDirs(root, true)
 	if rpcErr != nil {
 		t.Fatalf("ListDirs showHidden=true: %v", rpcErr)
@@ -621,7 +626,7 @@ func TestListDirsSecurityAndMetadata(t *testing.T) {
 	if !names[".hidden-dir"] {
 		t.Fatalf("expected .hidden-dir visible when showHidden=true, got %+v", respHidden.Entries)
 	}
-	for _, forbidden := range []string{".ssh", ".hydra", ".actrl", ".envdir", "credentials", "escape-link", "ssh-link", "dangling-link", "plain.txt"} {
+	for _, forbidden := range []string{".ssh", ".hydra", ".actrl", ".envdir", ".aws", "escape-link", "ssh-link", "dangling-link", "plain.txt"} {
 		if names[forbidden] {
 			t.Fatalf("expected %q excluded from ListDirs, got %+v", forbidden, respHidden.Entries)
 		}
@@ -642,7 +647,7 @@ func TestListDirsSecurityAndMetadata(t *testing.T) {
 		filepath.Join(root, ".ssh"),
 		filepath.Join(root, ".hydra"),
 		filepath.Join(root, ".actrl"),
-		filepath.Join(root, "credentials"),
+		filepath.Join(root, ".aws"),
 		filepath.Join(root, ".envdir"),
 		filepath.Join(root, "escape-link"),
 		filepath.Join(root, "ssh-link"),
@@ -805,23 +810,23 @@ func TestSearchFilesRankingAndSecurity(t *testing.T) {
 		"node_modules/pkg",
 		".git/objects",
 		".ssh",
-		"credentials",
+		".aws",
 	} {
 		if err := os.MkdirAll(filepath.Join(proj, d), 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
 	filesToWrite := map[string]string{
-		"README.md":                      "hello",
-		"src/app.ts":                     "export const a = 1;",
-		"src/components/AppBar.tsx":      "export const AppBar = () => null;",
-		"docs/app-guide.md":              "guide",
-		".env":                           "SECRET=1",
-		"src/server.key":                 "KEY",
-		".ssh/id_rsa":                    "SSH",
-		"credentials/tok.json":           "{}",
-		"node_modules/pkg/app.ts":        "ignored",
-		".git/objects/app":               "ignored",
+		"README.md":                 "hello",
+		"src/app.ts":                "export const a = 1;",
+		"src/components/AppBar.tsx": "export const AppBar = () => null;",
+		"docs/app-guide.md":         "guide",
+		".env":                      "SECRET=1",
+		"src/server.key":            "KEY",
+		".ssh/id_rsa":               "SSH",
+		".aws/credentials":          "{}",
+		"node_modules/pkg/app.ts":   "ignored",
+		".git/objects/app":          "ignored",
 	}
 	for rel, body := range filesToWrite {
 		if err := os.WriteFile(filepath.Join(proj, rel), []byte(body), 0o644); err != nil {
@@ -882,7 +887,7 @@ func TestSearchFilesExactSuffixRankingAndSubdirSecrets(t *testing.T) {
 	dirs := []string{
 		"episodes/ep01",
 		"episodes/ep02",
-		"episodes/credentials",
+		"episodes/.aws",
 		"episodes/.ssh",
 		"x/ep01",
 	}
@@ -903,7 +908,7 @@ func TestSearchFilesExactSuffixRankingAndSubdirSecrets(t *testing.T) {
 		"episodes/ep01/.env.local",
 		"episodes/ep01/server.key",
 		"episodes/ep01/credentials.yaml",
-		"episodes/credentials/token.yaml",
+		"episodes/.aws/credentials",
 		"episodes/.ssh/id_rsa",
 	} {
 		if err := os.WriteFile(filepath.Join(proj, rel), []byte("body:"+rel), 0o644); err != nil {
@@ -1418,8 +1423,9 @@ func TestReadFileSafeBinaryMediaAndSVG(t *testing.T) {
 		}
 	}
 
-	// 4. Exact 10 MiB allowlisted binary succeeds, while > 10 MiB returns ERR_BAD_REQUEST without truncation.
-	exactPNG := make([]byte, MaxBinaryFileReadBytes)
+	// 4. Exact 10 MiB allowlisted binary succeeds in ReadFile inline base64 mode,
+	//    while > 10 MiB returns ERR_BAD_REQUEST without truncation (chunked HYB1 raw supports up to 64 MiB).
+	exactPNG := make([]byte, MaxInlineBinaryReadBytes)
 	copy(exactPNG, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
 	if err := os.WriteFile(filepath.Join(proj, "exact_10m.png"), exactPNG, 0o644); err != nil {
 		t.Fatalf("write exact_10m.png: %v", err)
@@ -1428,14 +1434,14 @@ func TestReadFileSafeBinaryMediaAndSVG(t *testing.T) {
 	if rpcErr != nil {
 		t.Fatalf("ReadFile(exact_10m.png) failed: %v", rpcErr)
 	}
-	if exactRes.Encoding != "base64" || exactRes.MIMEType != "image/png" || exactRes.Truncated || exactRes.Size != MaxBinaryFileReadBytes {
+	if exactRes.Encoding != "base64" || exactRes.MIMEType != "image/png" || exactRes.Truncated || exactRes.Size != MaxInlineBinaryReadBytes {
 		t.Fatalf("unexpected exact 10 MiB response: encoding=%q mime=%q truncated=%v size=%d", exactRes.Encoding, exactRes.MIMEType, exactRes.Truncated, exactRes.Size)
 	}
-	if len(exactRes.Content) != base64.StdEncoding.EncodedLen(MaxBinaryFileReadBytes) {
-		t.Fatalf("unexpected exact 10 MiB base64 length: got %d, want %d", len(exactRes.Content), base64.StdEncoding.EncodedLen(MaxBinaryFileReadBytes))
+	if len(exactRes.Content) != base64.StdEncoding.EncodedLen(MaxInlineBinaryReadBytes) {
+		t.Fatalf("unexpected exact 10 MiB base64 length: got %d, want %d", len(exactRes.Content), base64.StdEncoding.EncodedLen(MaxInlineBinaryReadBytes))
 	}
 
-	oversizedPNG := make([]byte, MaxBinaryFileReadBytes+1)
+	oversizedPNG := make([]byte, MaxInlineBinaryReadBytes+1)
 	copy(oversizedPNG, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
 	if err := os.WriteFile(filepath.Join(proj, "huge.png"), oversizedPNG, 0o644); err != nil {
 		t.Fatalf("write huge.png: %v", err)

@@ -274,11 +274,15 @@ func TestDefaultSecretDenyGlobs(t *testing.T) {
 	for _, want := range []string{
 		".env*", "*.pem", "*.key", "*.p12", "*.pfx",
 		"id_rsa*", "id_ed25519*",
-		".npmrc", ".netrc", "credentials", "credentials.json",
+		".npmrc", ".netrc", ".git-credentials",
+		"credentials.json", "credentials.yaml", "credentials.yml", "credentials.toml", "*credentials*.json",
 	} {
 		if !globSet[want] {
 			t.Fatalf("DefaultSecretDenyGlobs() missing %q (got %v)", want, globs)
 		}
+	}
+	if globSet["credentials"] {
+		t.Fatalf("DefaultSecretDenyGlobs() should not contain overly broad bare \"credentials\" segment")
 	}
 
 	mustMatch := []string{
@@ -297,8 +301,12 @@ func TestDefaultSecretDenyGlobs(t *testing.T) {
 		"cert.pfx",
 		".npmrc",
 		".netrc",
-		"credentials",
+		".git-credentials",
 		"credentials.json",
+		"credentials.yaml",
+		"credentials.yml",
+		"credentials.toml",
+		"gcp-credentials-prod.json",
 	}
 	for _, name := range mustMatch {
 		matched := false
@@ -314,6 +322,22 @@ func TestDefaultSecretDenyGlobs(t *testing.T) {
 		}
 		if !matched {
 			t.Fatalf("expected secret filename %q to match DefaultSecretDenyGlobs() %v", name, globs)
+		}
+	}
+
+	pol := fspolicy.New(fspolicy.Options{SecretDenyGlobs: globs})
+	if pol.IsSecretPath("src/credentials/oauth.ts") {
+		t.Fatalf("expected benign code path src/credentials/oauth.ts to be allowed")
+	}
+	for _, blocked := range []string{
+		".aws/credentials",
+		"nested/.aws/credentials",
+		"credentials.json",
+		"config/credentials.toml",
+		".git-credentials",
+	} {
+		if !pol.IsSecretPath(blocked) {
+			t.Fatalf("expected real credential path %q to remain blocked", blocked)
 		}
 	}
 }

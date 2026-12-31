@@ -237,7 +237,7 @@ func (s *Service) OpenVideoRange(
 	projectPath, reqPath string,
 	req protocol.FileStreamRangeRequest,
 ) (*OpenedVideoRange, *protocol.RPCError) {
-	f, finfo, rel, rpcErr := s.openValidatedFile(projectPath, reqPath)
+	f, finfo, rel, _, rpcErr := s.openValidatedFile(projectPath, reqPath)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}

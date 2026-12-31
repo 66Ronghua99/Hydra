@@ -8,9 +8,12 @@ import (
 )
 
 const (
-	// MaxBinaryFileReadBytes caps allowlisted binary media previews at 10 MiB.
-	// Base64 encoding expands 10 MiB to ~13.3 MiB, fitting under Hub's 16 MiB frame limit.
-	MaxBinaryFileReadBytes = 10 << 20 // 10 MiB
+	// MaxBinaryFileReadBytes caps chunked HYB1 raw binary media/download transfers at 64 MiB.
+	MaxBinaryFileReadBytes = 64 << 20 // 64 MiB
+
+	// MaxInlineBinaryReadBytes caps legacy base64-in-JSON ReadFile previews at 10 MiB
+	// so Base64 expansion (~13.3 MiB) stays under Hub's 16 MiB text WebSocket frame limit.
+	MaxInlineBinaryReadBytes = 10 << 20 // 10 MiB
 
 	mediaMagicProbeBytes = 512
 )

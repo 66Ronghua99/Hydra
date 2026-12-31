@@ -37,7 +37,7 @@ func (tc *TunnelClient) handleFileReadRawRPC(rpcCtx, connCtx context.Context, ac
 		return
 	}
 
-	res, rpcErr := tc.files.ReadMediaRaw(p.ProjectPath, p.Path, p.IfNoneMatch)
+	res, rpcErr := tc.files.ReadFileRaw(p.ProjectPath, p.Path, p.IfNoneMatch, p.Download)
 	if rpcCtx.Err() != nil || connCtx.Err() != nil {
 		return
 	}
@@ -74,6 +74,7 @@ func (tc *TunnelClient) handleFileReadRawRPC(rpcCtx, connCtx context.Context, ac
 			MIMEType: res.MIMEType,
 			Size:     res.Size,
 			ETag:     res.ETag,
+			Download: p.Download,
 		}, res.Data)
 		if err != nil {
 			sendError(&protocol.RPCError{Code: protocol.ErrInternal, Message: err.Error()})
@@ -101,6 +102,7 @@ func (tc *TunnelClient) handleFileReadRawRPC(rpcCtx, connCtx context.Context, ac
 			ETag:        res.ETag,
 			ChunkIndex:  i,
 			TotalChunks: totalChunks,
+			Download:    p.Download,
 		}, res.Data[start:end])
 		if err != nil {
 			if i == 0 {

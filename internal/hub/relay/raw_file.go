@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -105,11 +106,15 @@ func (rt *Router) handleRawFile(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), rt.effectiveRawFileTimeout())
 	defer cancel()
 
+	downloadRaw := strings.TrimSpace(q.Get("download"))
+	download := downloadRaw == "1" || strings.EqualFold(downloadRaw, "true")
+
 	rt.streamRawFile(ctx, w, mc, protocol.FileReadRawRequest{
 		ProjectPath: projectPath,
 		Path:        filePath,
 		IfNoneMatch: ifNoneMatch,
 		Chunked:     true,
+		Download:    download,
 	})
 }
 
@@ -195,14 +200,21 @@ func (rt *Router) streamRawFile(ctx context.Context, w http.ResponseWriter, mc *
 		return
 	}
 	if first.textFrame != nil {
-		rt.writeRawFileTextReply(w, first.textFrame)
+		rt.writeRawFileTextReply(w, first.textFrame, req.Download)
 		return
+	}
+
+	isAllowedMIME := func(mime string) bool {
+		if req.Download {
+			return protocol.IsAllowedRawDownloadMIME(mime)
+		}
+		return protocol.IsAllowedRawBinaryMIME(mime)
 	}
 
 	hdr := first.header
 	if hdr.TotalChunks == 0 {
 		// Legacy single-frame HYB1 response (old Agent or <= 128 KiB payload).
-		if !protocol.IsAllowedRawBinaryMIME(hdr.MIMEType) ||
+		if !isAllowedMIME(hdr.MIMEType) ||
 			len(first.body) > protocol.MaxRawFilePayloadBytes ||
 			int64(len(first.body)) != hdr.Size ||
 			hasRawControlChars(hdr.ETag) ||
@@ -210,7 +222,7 @@ func (rt *Router) streamRawFile(ctx context.Context, w http.ResponseWriter, mc *
 			writeRawFileError(w, http.StatusBadGateway, protocol.ErrInternal, "invalid binary media response from agent")
 			return
 		}
-		writeRawFileOKHeaders(w.Header(), hdr)
+		writeRawFileOKHeaders(w.Header(), hdr, req.Download)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(first.body)
 		return
@@ -220,7 +232,7 @@ func (rt *Router) streamRawFile(ctx context.Context, w http.ResponseWriter, mc *
 	if hdr.ChunkIndex != 0 ||
 		hdr.TotalChunks < 1 || hdr.TotalChunks > protocol.MaxRawFileChunks ||
 		hdr.Size <= 0 || hdr.Size > protocol.MaxRawFilePayloadBytes ||
-		!protocol.IsAllowedRawBinaryMIME(hdr.MIMEType) ||
+		!isAllowedMIME(hdr.MIMEType) ||
 		hasRawControlChars(hdr.ETag) || hasRawControlChars(hdr.Path) ||
 		len(first.body) == 0 || int64(len(first.body)) > hdr.Size ||
 		(hdr.TotalChunks == 1 && int64(len(first.body)) != hdr.Size) {
@@ -228,7 +240,7 @@ func (rt *Router) streamRawFile(ctx context.Context, w http.ResponseWriter, mc *
 		return
 	}
 
-	writeRawFileOKHeaders(w.Header(), hdr)
+	writeRawFileOKHeaders(w.Header(), hdr, req.Download)
 	w.WriteHeader(http.StatusOK)
 
 	flusher, _ := w.(http.Flusher)
@@ -268,8 +280,14 @@ func (rt *Router) streamRawFile(ctx context.Context, w http.ResponseWriter, mc *
 	}
 }
 
-func writeRawFileOKHeaders(h http.Header, hdr protocol.RawFileFrameHeader) {
+func writeRawFileOKHeaders(h http.Header, hdr protocol.RawFileFrameHeader, download bool) {
 	setRawFileDefenseHeaders(h)
+	if download && hdr.Path != "" {
+		if base := sanitizeAttachmentFilename(path.Base(strings.ReplaceAll(hdr.Path, "\\", "/"))); base != "" {
+			asciiName := asciiAttachmentFallback(base)
+			h.Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"; filename*=UTF-8''%s`, asciiName, url.PathEscape(base)))
+		}
+	}
 	h.Set("Content-Type", hdr.MIMEType)
 	h.Set("Content-Length", strconv.FormatInt(hdr.Size, 10))
 	if hdr.ETag != "" {
@@ -281,7 +299,41 @@ func writeRawFileOKHeaders(h http.Header, hdr protocol.RawFileFrameHeader) {
 	h.Set("X-Hydra-File-Size", strconv.FormatInt(hdr.Size, 10))
 }
 
-func (rt *Router) writeRawFileTextReply(w http.ResponseWriter, frame *protocol.WireFrame) {
+func asciiAttachmentFallback(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= 0x20 && r <= 0x7e {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	if out == "" || strings.Trim(out, "_.") == "" {
+		return "download"
+	}
+	return out
+}
+
+func sanitizeAttachmentFilename(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f || r == '"' || r == '\\' || r == '/' || r == ';' {
+			continue
+		}
+		b.WriteRune(r)
+		if b.Len() >= 180 {
+			break
+		}
+	}
+	s := strings.TrimSpace(b.String())
+	if s == "" || s == "." || s == ".." {
+		return ""
+	}
+	return s
+}
+
+func (rt *Router) writeRawFileTextReply(w http.ResponseWriter, frame *protocol.WireFrame, download bool) {
 	if frame.Error != nil {
 		msg := strings.TrimSpace(frame.Error.Message)
 		switch frame.Error.Code {
@@ -296,7 +348,7 @@ func (rt *Router) writeRawFileTextReply(w http.ResponseWriter, frame *protocol.W
 			writeRawFileError(w, http.StatusUnsupportedMediaType, protocol.ErrUnsupportedMedia, "file is not an allowlisted binary media")
 			return
 		case protocol.ErrPayloadTooLarge:
-			writeRawFileError(w, http.StatusRequestEntityTooLarge, protocol.ErrPayloadTooLarge, "binary preview exceeds 10 MiB limit")
+			writeRawFileError(w, http.StatusRequestEntityTooLarge, protocol.ErrPayloadTooLarge, "raw file exceeds 64 MiB limit")
 			return
 		case protocol.ErrPathForbidden:
 			writeRawFileError(w, http.StatusForbidden, protocol.ErrPathForbidden, "file access forbidden")
@@ -314,9 +366,18 @@ func (rt *Router) writeRawFileTextReply(w http.ResponseWriter, frame *protocol.W
 	}
 
 	var nm protocol.FileReadRawNotModified
-	if err := json.Unmarshal(frame.Payload, &nm); err != nil ||
-		!nm.NotModified ||
-		!protocol.IsAllowedRawBinaryMIME(nm.MIMEType) ||
+	if err := json.Unmarshal(frame.Payload, &nm); err != nil {
+		writeRawFileError(w, http.StatusBadGateway, protocol.ErrInternal, "invalid 304 response from agent")
+		return
+	}
+	var mimeOK bool
+	if download {
+		mimeOK = protocol.IsAllowedRawDownloadMIME(nm.MIMEType)
+	} else {
+		mimeOK = protocol.IsAllowedRawBinaryMIME(nm.MIMEType)
+	}
+	if !nm.NotModified ||
+		!mimeOK ||
 		strings.TrimSpace(nm.ETag) == "" ||
 		hasRawControlChars(nm.ETag) {
 		writeRawFileError(w, http.StatusBadGateway, protocol.ErrInternal, "invalid 304 response from agent")

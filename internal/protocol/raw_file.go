@@ -15,8 +15,8 @@ const (
 	// MaxRawFileHeaderBytes caps the JSON metadata header inside an HYB1 frame.
 	MaxRawFileHeaderBytes = 16 << 10 // 16 KiB
 
-	// MaxRawFilePayloadBytes caps raw binary media payloads at 10 MiB.
-	MaxRawFilePayloadBytes = 10 << 20 // 10 MiB
+	// MaxRawFilePayloadBytes caps chunked HYB1 raw file transfers at 64 MiB.
+	MaxRawFilePayloadBytes = 64 << 20 // 64 MiB
 
 	// RawFileChunkSize is the per-frame payload chunk size (128 KiB) used when
 	// streaming large binary media over chunked HYB1 frames so concurrent RPCs
@@ -24,7 +24,7 @@ const (
 	RawFileChunkSize = 128 << 10 // 128 KiB
 
 	// MaxRawFileChunks caps the maximum number of chunks allowed in a single
-	// chunked HYB1 transfer.
+	// chunked HYB1 transfer (64 MiB / 128 KiB = 512 chunks).
 	MaxRawFileChunks = 1024
 
 	// MaxIfNoneMatchBytes caps incoming If-None-Match headers.
@@ -38,6 +38,7 @@ type FileReadRawRequest struct {
 	Path        string `json:"path"`
 	IfNoneMatch string `json:"if_none_match,omitempty"`
 	Chunked     bool   `json:"chunked,omitempty"`
+	Download    bool   `json:"download,omitempty"`
 }
 
 // FileReadRawNotModified is returned from Agent to Hub as a small text RPC response
@@ -59,10 +60,11 @@ type RawFileFrameHeader struct {
 	ETag        string `json:"etag"`
 	ChunkIndex  int    `json:"chunk_index,omitempty"`
 	TotalChunks int    `json:"total_chunks,omitempty"`
+	Download    bool   `json:"download,omitempty"`
 }
 
 // IsAllowedRawBinaryMIME returns true iff mimeType is one of the 8 exact canonical
-// safe binary media MIME types permitted over GET /api/machines/{id}/files/raw.
+// safe binary media MIME types permitted for inline preview over GET /api/machines/{id}/files/raw.
 // image/svg+xml, text/*, HTML, and unknown binary types are strictly excluded.
 func IsAllowedRawBinaryMIME(mimeType string) bool {
 	switch mimeType {
@@ -78,6 +80,14 @@ func IsAllowedRawBinaryMIME(mimeType string) bool {
 	default:
 		return false
 	}
+}
+
+// IsAllowedRawDownloadMIME returns true iff mimeType is permitted for explicit
+// attachment downloads (`download=1`, forced Content-Disposition: attachment + nosniff).
+// Active web document MIME types (HTML/SVG/JS) are never emitted; non-previewable
+// files always use application/octet-stream.
+func IsAllowedRawDownloadMIME(mimeType string) bool {
+	return IsAllowedRawBinaryMIME(mimeType) || mimeType == "application/octet-stream"
 }
 
 func validateRawFileFrameBounds(hdr RawFileFrameHeader, bodyLen int) error {
@@ -123,7 +133,11 @@ func EncodeRawFileFrame(hdr RawFileFrameHeader, body []byte) ([]byte, error) {
 	if strings.TrimSpace(hdr.ID) == "" {
 		return nil, fmt.Errorf("raw file frame id is required")
 	}
-	if !IsAllowedRawBinaryMIME(hdr.MIMEType) {
+	if hdr.Download {
+		if !IsAllowedRawDownloadMIME(hdr.MIMEType) {
+			return nil, fmt.Errorf("disallowed raw download mime type %q", hdr.MIMEType)
+		}
+	} else if !IsAllowedRawBinaryMIME(hdr.MIMEType) {
 		return nil, fmt.Errorf("disallowed raw binary mime type %q", hdr.MIMEType)
 	}
 	if err := validateRawFileFrameBounds(hdr, len(body)); err != nil {

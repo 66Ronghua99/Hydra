@@ -222,6 +222,7 @@ func (m *Manager) dialAndAuthPeerWS(
 		_ = conn.CloseNow()
 		return nil, protocol.PeerAuthOK{}, fmt.Errorf("read peer challenge: %w", err)
 	}
+	chalObservedAt := m.now()
 	var chalFrame protocol.WireFrame
 	if err := json.Unmarshal(rawChal, &chalFrame); err != nil || chalFrame.Type != protocol.FrameTypeAuthChallenge {
 		_ = conn.CloseNow()
@@ -281,6 +282,7 @@ func (m *Manager) dialAndAuthPeerWS(
 		_ = conn.CloseNow()
 		return nil, protocol.PeerAuthOK{}, errors.New("peer auth_ok machine_id mismatch")
 	}
+	m.recordPeerClockOffset(okPayload.MachineID, chal.Timestamp, chalObservedAt)
 	return conn, okPayload, nil
 }
 
