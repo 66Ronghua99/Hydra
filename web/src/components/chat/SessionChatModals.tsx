@@ -32,6 +32,7 @@ export interface SessionChatModalsProps {
   rewindBusy: boolean;
   rewindErr: string;
   onRequestUnlock: () => void;
+  onAttachToChat?: (filePath: string, startLine?: number, endLine?: number) => void;
   onCloseFileModal: () => void;
   onSelectFileLinkCandidate: (candidate: FileLinkCandidate, link: ParsedFileLink) => void;
   onCloseFileLinkCandidates: () => void;
@@ -53,6 +54,7 @@ export function SessionChatModals({
   rewindBusy,
   rewindErr,
   onRequestUnlock,
+  onAttachToChat,
   onCloseFileModal,
   onSelectFileLinkCandidate,
   onCloseFileLinkCandidates,
@@ -81,6 +83,7 @@ export function SessionChatModals({
           isExternal={isExternalModalPath}
           highlightStart={"startLine" in fileModal ? fileModal.startLine : undefined}
           highlightEnd={"endLine" in fileModal ? fileModal.endLine : undefined}
+          onAttachToChat={onAttachToChat}
           onRequestUnlock={onRequestUnlock}
           onClose={onCloseFileModal}
         />

@@ -56,6 +56,7 @@ vi.mock("../hooks/useFileTreeCrud.js", () => ({
 }));
 
 import { FileViewerModal } from "./FileViewerModal.js";
+import { SessionChatModals } from "./chat/SessionChatModals.js";
 
 const TEST_BIG_KEY = buildFileTargetKey("m1", "/Users/dev/repo-a", "src/big.ts");
 
@@ -329,5 +330,52 @@ describe("FileViewerModal mobile enhancements (virtualization, subdir create, at
     );
     expect(pdHtml).toContain('data-testid="project-detail-files-btn"');
     expect(pdHtml).toContain('data-testid="project-detail-diff-btn"');
+  });
+
+  it("wires onAttachToChat through SessionChatModals to FileViewerModal for native session file modals", () => {
+    const client = { rpc: vi.fn(async () => ({ payload: { entries: [] } })) } as unknown as HydraClient;
+    const vault = { isUnlocked: () => true } as unknown as WriteSigner;
+    const machine = makeMachine();
+    const session = makeSession({ project_path: "/Users/dev/repo-a" });
+    fileBlobCache.setFile(TEST_BIG_KEY, {
+      machineId: "m1",
+      data: {
+        path: "src/big.ts",
+        content: "export const ok = true;\n",
+        encoding: "utf-8",
+        mime_type: "text/plain",
+        truncated: false,
+        size: 24,
+      },
+    });
+
+    const html = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <SessionChatModals
+          client={client}
+          vault={vault}
+          machine={machine}
+          session={session}
+          messages={[]}
+          fileModal={{ path: "src/big.ts", startLine: 1, endLine: 1 }}
+          fileLinkCandidates={null}
+          showDiff={false}
+          rewindTarget={null}
+          rewindBusy={false}
+          rewindErr=""
+          onRequestUnlock={() => {}}
+          onAttachToChat={() => {}}
+          onCloseFileModal={() => {}}
+          onSelectFileLinkCandidate={() => {}}
+          onCloseFileLinkCandidates={() => {}}
+          onCloseDiff={() => {}}
+          onCloseRewind={() => {}}
+          onConfirmRewind={() => {}}
+        />
+      </I18nProvider>
+    );
+
+    expect(html).toContain('data-testid="file-viewer-modal"');
+    expect(html).toContain('data-testid="modal-file-attach-btn"');
   });
 });

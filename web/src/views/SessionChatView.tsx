@@ -133,6 +133,9 @@ function SessionChatViewInner({
   const abortStateRef = useRef<AbortState>(IDLE_ABORT_STATE);
   const [err, setErr] = useState("");
   const [showDiff, setShowDiff] = useState(false);
+  const [localPendingFile, setLocalPendingFile] =
+    useState<ExternalFileAttachmentRequest | null>(null);
+  const localFileAttachSeqRef = useRef(0);
   const activeSessionKeyRef = useRef<string>(sessionKey);
   activeSessionKeyRef.current = sessionKey;
   const isTabVisibleRef = useRef<boolean>(isTabVisible);
@@ -459,6 +462,34 @@ function SessionChatViewInner({
     onBack: cb.handleCloseRewindModal,
   });
 
+  const handleAttachFromFileModal = useCallback(
+    (filePath: string, startLine?: number, endLine?: number) => {
+      setLocalPendingFile({
+        id: -(++localFileAttachSeqRef.current),
+        path: filePath,
+        startLine,
+        endLine,
+      });
+      setFileModal(null);
+    },
+    [setFileModal]
+  );
+
+  const handleConsumeEffectiveExternalFile = useCallback(
+    (consumedId?: number) => {
+      if (consumedId !== undefined && consumedId < 0) {
+        setLocalPendingFile((prev) => (prev && prev.id === consumedId ? null : prev));
+        return;
+      }
+      onConsumeExternalFile?.(consumedId);
+    },
+    [onConsumeExternalFile]
+  );
+
+  useEffect(() => {
+    setLocalPendingFile(null);
+  }, [sessionKey]);
+
   // Memoize minimal projection slice for SessionMessageList so high-frequency live_update
   // frames during `thinking` (which only bump liveRevision/activity) never bypass React.memo.
   const messageListProjection = useMemo(
@@ -603,8 +634,8 @@ function SessionChatViewInner({
         composerPlaceholder={composerPlaceholder}
         hasCustomSendPrompt={Boolean(onCustomSendPrompt)}
         customSendAllowsAttachments={act.customSendAllowsAttachments}
-        pendingExternalFile={pendingExternalFile}
-        onConsumeExternalFile={onConsumeExternalFile}
+        pendingExternalFile={localPendingFile ?? pendingExternalFile}
+        onConsumeExternalFile={handleConsumeEffectiveExternalFile}
         onExecuteControlSlashCommand={onCustomSendPrompt ? undefined : executeControlSlashCommand}
         bridgeRef={composerBridgeRef}
         inputRef={composerInputRef}
@@ -640,6 +671,9 @@ function SessionChatViewInner({
         rewindBusy={act.rewindBusy}
         rewindErr={act.rewindErr}
         onRequestUnlock={onRequestUnlock}
+        onAttachToChat={
+          supportsFileContext && !attachmentsDisabled ? handleAttachFromFileModal : undefined
+        }
         onCloseFileModal={() => setFileModal(null)}
         onSelectFileLinkCandidate={handleSelectFileLinkCandidate}
         onCloseFileLinkCandidates={() => setFileLinkCandidates(null)}
