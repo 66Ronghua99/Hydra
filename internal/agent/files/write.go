@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	MaxFileWriteBytes         = 1 << 20 // 1 MiB
+	MaxFileWriteBytes         = 4 << 20 // 4 MiB
 	maxRecursiveDeleteEntries = 5000
 	maxRecursiveDeleteDepth   = 64
 )
@@ -258,7 +258,7 @@ func (s *Service) WriteFile(req protocol.FileWriteRequest) (*protocol.FileWriteR
 		return nil, &protocol.RPCError{Code: protocol.ErrInternal, Message: readErr.Error()}
 	}
 	if len(curBytes) > MaxFileReadBytes {
-		return nil, &protocol.RPCError{Code: protocol.ErrPayloadTooLarge, Message: "existing file exceeds 1 MiB editable limit"}
+		return nil, &protocol.RPCError{Code: protocol.ErrPayloadTooLarge, Message: "existing file exceeds 4 MiB editable limit"}
 	}
 	if bytes.IndexByte(curBytes, 0) >= 0 || !utf8.Valid(curBytes) {
 		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "cannot overwrite binary file via text editor"}
@@ -406,44 +406,6 @@ func (s *Service) CreateFile(req protocol.FileCreateRequest) (*protocol.FileCrea
 		SHA256:     contentSHA,
 		SizeBytes:  int64(len(rawBytes)),
 		ModifiedAt: modTime,
-	}, nil
-}
-
-// Mkdir creates a single new directory under an existing, validated, non-symlink parent.
-// Existing paths return ERR_CONFLICT.
-func (s *Service) Mkdir(req protocol.FileMkdirRequest) (*protocol.FileMkdirResponse, *protocol.RPCError) {
-	projReal, rpcErr := s.resolveWritableProject(req.ProjectPath, req.WorkroomID)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	cleanRel, rpcErr := s.validateRelativeWritePath(projReal, req.Path)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	if wgErr := s.checkWorkroomTargetWritable(projReal, cleanRel, req.WorkroomID, false); wgErr != nil {
-		return nil, wgErr
-	}
-
-	dirRel := filepath.Dir(cleanRel)
-	base := filepath.Base(cleanRel)
-	dirRoot, rpcErr := openDirRootStepByStep(projReal, dirRel)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	defer dirRoot.Close()
-
-	if _, err := dirRoot.Lstat(base); err == nil {
-		return nil, &protocol.RPCError{Code: protocol.ErrConflict, Message: "directory or file already exists"}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, mapRootFSErr(err, "directory or file already exists")
-	}
-
-	if err := dirRoot.Mkdir(base, 0o755); err != nil {
-		return nil, mapRootFSErr(err, "directory already exists")
-	}
-
-	return &protocol.FileMkdirResponse{
-		Path: filepath.ToSlash(cleanRel),
 	}, nil
 }
 

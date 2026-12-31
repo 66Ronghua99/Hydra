@@ -356,11 +356,16 @@ func buildServeRuntime(opts *serveOptions, st *store.Store, getenv func(string) 
 		HealthURL:     deriveLocalHealthURL(opts.Addr, opts.TLSCert != ""),
 		NetworkConfig: netCfg,
 	})
+	var ownerPubKeyStore hubupdater.OwnerPubKeyStore
+	if opts.DesktopLocal && desktopIdentity != nil {
+		ownerPubKeyStore = hubupdater.StaticOwnerPubKeyStore(desktopIdentity.PublicKeyB64)
+	}
 	rolloutCoord := hubupdater.NewCoordinator(hubupdater.CoordinatorOptions{
-		Repo:       opts.UpdateRepo,
-		Store:      st,
-		Router:     router,
-		HubUpdater: hubSelfUpdater,
+		Repo:             opts.UpdateRepo,
+		Store:            st,
+		OwnerPubKeyStore: ownerPubKeyStore,
+		Router:           router,
+		HubUpdater:       hubSelfUpdater,
 	})
 	router.SetOnMachineConnected(rolloutCoord.OnMachineConnected)
 	manifestSvc := hubupdater.NewManifestService(hubupdater.ManifestOptions{

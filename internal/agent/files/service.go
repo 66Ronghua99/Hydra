@@ -15,11 +15,11 @@ import (
 )
 
 const (
-	MaxFileReadBytes          = 1 << 20 // 1 MiB
+	MaxFileReadBytes          = 4 << 20 // 4 MiB
 	DefaultContextEmbedBytes  = 64 << 10
-	MaxGitDiffBytes           = 512 << 10
+	MaxGitDiffBytes           = 2 << 20 // 2 MiB
 	MaxDirListEntries         = 500
-	MaxSearchInspectedEntries = 5000
+	MaxSearchInspectedEntries = 20000
 	DefaultSearchLimit        = 30
 	MaxSearchLimit            = 50
 

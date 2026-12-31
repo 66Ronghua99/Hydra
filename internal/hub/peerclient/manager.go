@@ -54,8 +54,10 @@ type ManagerOptions struct {
 	LocalAdmin            *LocalAdminClient
 	LocalPeerAddrOverride string
 	DialTimeout           time.Duration
+	HappyEyeballsStagger  time.Duration
 	InitialBackoff        time.Duration
 	MaxBackoff            time.Duration
+	Now                   func() time.Time
 }
 
 type peerRuntimeState struct {
@@ -74,23 +76,26 @@ type peerWorker struct {
 // agent-server (zero-code auto-auth) and all paired remote peers (multi-address
 // failover + exponential backoff reconnect), mounting them into relay.Router.
 type Manager struct {
-	store          *Store
-	identity       ControllerIdentity
-	router         *relay.Router
-	localAdmin     *LocalAdminClient
-	localAddrOver  string
-	dialTimeout    time.Duration
-	initialBackoff time.Duration
-	maxBackoff     time.Duration
+	store                *Store
+	identity             ControllerIdentity
+	router               *relay.Router
+	localAdmin           *LocalAdminClient
+	localAddrOver        string
+	dialTimeout          time.Duration
+	happyEyeballsStagger time.Duration
+	initialBackoff       time.Duration
+	maxBackoff           time.Duration
+	nowFn                func() time.Time
 
-	mu        sync.RWMutex
-	started   bool
-	closed    bool
-	rootCtx   context.Context
-	rootStop  context.CancelFunc
-	localPeer *KnownPeerRecord
-	states    map[string]*peerRuntimeState
-	workers   map[string]*peerWorker
+	mu           sync.RWMutex
+	started      bool
+	closed       bool
+	rootCtx      context.Context
+	rootStop     context.CancelFunc
+	localPeer    *KnownPeerRecord
+	states       map[string]*peerRuntimeState
+	workers      map[string]*peerWorker
+	clockOffsets map[string]time.Duration
 
 	wg        sync.WaitGroup
 	closeOnce sync.Once
@@ -123,17 +128,24 @@ func NewManager(opts ManagerOptions) (*Manager, error) {
 	if maxBackoff <= 0 {
 		maxBackoff = defaultMaxBackoff
 	}
+	stagger := opts.HappyEyeballsStagger
+	if stagger <= 0 {
+		stagger = defaultHappyEyeballsStagger
+	}
 	return &Manager{
-		store:          st,
-		identity:       opts.Identity,
-		router:         opts.Router,
-		localAdmin:     opts.LocalAdmin,
-		localAddrOver:  strings.TrimSpace(opts.LocalPeerAddrOverride),
-		dialTimeout:    dialTO,
-		initialBackoff: initBackoff,
-		maxBackoff:     maxBackoff,
-		states:         make(map[string]*peerRuntimeState),
-		workers:        make(map[string]*peerWorker),
+		store:                st,
+		identity:             opts.Identity,
+		router:               opts.Router,
+		localAdmin:           opts.LocalAdmin,
+		localAddrOver:        strings.TrimSpace(opts.LocalPeerAddrOverride),
+		dialTimeout:          dialTO,
+		happyEyeballsStagger: stagger,
+		initialBackoff:       initBackoff,
+		maxBackoff:           maxBackoff,
+		nowFn:                opts.Now,
+		states:               make(map[string]*peerRuntimeState),
+		workers:              make(map[string]*peerWorker),
+		clockOffsets:         make(map[string]time.Duration),
 	}, nil
 }
 
@@ -228,6 +240,7 @@ func (m *Manager) RemovePeer(machineID string) error {
 
 	m.mu.Lock()
 	delete(m.states, id)
+	delete(m.clockOffsets, id)
 	m.mu.Unlock()
 
 	removed, err := m.store.Remove(id)
@@ -466,14 +479,8 @@ func (m *Manager) runRemotePeerLoop(ctx context.Context, machineID string) {
 		}
 		candidates := orderCandidateAddresses(rec.Addresses, lastAddr, preferFailover)
 		connected := false
-		for _, addr := range candidates {
-			if ctx.Err() != nil {
-				return
-			}
-			conn, okPayload, err := m.dialAndAuthPeerWS(ctx, addr, machineID, expectedPub)
-			if err != nil {
-				continue
-			}
+		conn, okPayload, addr, dialErr := m.dialPeerHappyEyeballs(ctx, candidates, machineID, expectedPub)
+		if dialErr == nil && conn != nil {
 			connected = true
 			lastAddr = addr
 			backoff = m.initialBackoff
@@ -501,7 +508,6 @@ func (m *Manager) runRemotePeerLoop(ctx context.Context, machineID string) {
 			}
 			m.setPeerOffline(machineID)
 			m.broadcastPeersUpdated()
-			break
 		}
 
 		if ctx.Err() != nil {

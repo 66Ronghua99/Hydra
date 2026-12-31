@@ -57,11 +57,18 @@ func (h *Handler) handleSign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	issuedAt := h.now()
+	if h.peerMgr != nil {
+		if offset := h.peerMgr.PeerClockOffset(machineID); offset != 0 {
+			issuedAt = issuedAt.Add(offset)
+		}
+	}
+
 	env := protocol.SignedWriteEnvelope{
 		ReqID:     uuid.NewString(),
 		MachineID: machineID,
 		Action:    action,
-		IssuedAt:  h.now().Unix(),
+		IssuedAt:  issuedAt.Unix(),
 		Nonce:     hex.EncodeToString(nonceRaw),
 		Payload:   payload,
 	}

@@ -25,7 +25,7 @@ var defaultSecretDenyGlobs = []string{
 	".netrc",
 	".pgpass",
 	".my.cnf",
-	"credentials",
+	".aws/credentials",
 	"credentials.json",
 	"credentials.toml",
 	"credentials.yaml",
@@ -352,11 +352,115 @@ func compileSecretMatcher(globs []string, caseInsensitive bool) *compiledSecretM
 	return m
 }
 
+var benignEnvTemplateNames = map[string]bool{
+	".env.example":  true,
+	".env.sample":   true,
+	".env.template": true,
+	".env.dist":     true,
+	".env.schema":   true,
+}
+
+var defaultBenignAgentRelSubpaths = []string{
+	".gemini/antigravity-cli/brain",
+	".claude/plans",
+	".hydra/worktrees",
+	".hydra/logs",
+}
+
+// IsBenignEnvTemplate reports whether name is one of the harmless environment
+// template files (.env.example, .env.sample, .env.template, .env.dist, .env.schema).
+func IsBenignEnvTemplate(name string) bool {
+	return benignEnvTemplateNames[strings.ToLower(strings.TrimSpace(name))]
+}
+
+func isSensitiveRelInsideBenignAgentSubpath(rel string, p *Policy) bool {
+	norm := filepath.ToSlash(filepath.Clean(rel))
+	if norm == "" || norm == "." {
+		return false
+	}
+	lowerNorm := strings.ToLower(norm)
+	for _, sub := range defaultDeniedSubpathList {
+		if lowerNorm == sub ||
+			strings.HasPrefix(lowerNorm, sub+"/") ||
+			strings.HasSuffix(lowerNorm, "/"+sub) ||
+			strings.Contains(lowerNorm, "/"+sub+"/") {
+			return true
+		}
+	}
+	segs := strings.Split(norm, "/")
+	for i, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		lowerSeg := strings.ToLower(seg)
+		if IsSensitiveDirName(lowerSeg) {
+			return true
+		}
+		if lowerSeg == ".git" && i+1 < len(segs) {
+			nextSeg := strings.ToLower(segs[i+1])
+			if nextSeg == "hooks" || nextSeg == "config" {
+				return true
+			}
+		}
+		if lowerSeg == "auth.json" ||
+			lowerSeg == "oauth_creds.json" ||
+			lowerSeg == "peers_trusted.json" ||
+			lowerSeg == "machine.key" ||
+			strings.HasSuffix(lowerSeg, ".db") ||
+			strings.HasSuffix(lowerSeg, ".db-wal") ||
+			strings.HasSuffix(lowerSeg, ".db-shm") ||
+			strings.HasSuffix(lowerSeg, ".sqlite") ||
+			strings.HasSuffix(lowerSeg, ".sqlite3") {
+			return true
+		}
+	}
+	if p != nil && (p.IsSecretPath(norm) || p.IsSecretPath(lowerNorm)) {
+		return true
+	}
+	return false
+}
+
+func buildBenignAgentSubpaths(homeDir string, caseInsensitive bool) []string {
+	if strings.TrimSpace(homeDir) == "" {
+		return nil
+	}
+	out := make([]string, 0, len(defaultBenignAgentRelSubpaths)*2)
+	seen := make(map[string]struct{}, len(defaultBenignAgentRelSubpaths)*2)
+	appendUnique := func(p string) {
+		p = filepath.Clean(p)
+		if p == "" || p == "." || filepath.Dir(p) == p {
+			return
+		}
+		k := pathKey(p, caseInsensitive)
+		if _, dup := seen[k]; dup {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, p)
+	}
+	for _, rel := range defaultBenignAgentRelSubpaths {
+		raw := filepath.Join(homeDir, filepath.FromSlash(rel))
+		abs, err := filepath.Abs(raw)
+		if err != nil {
+			continue
+		}
+		abs = filepath.Clean(abs)
+		appendUnique(abs)
+		if resolved, err := resolveRootPath(abs); err == nil {
+			appendUnique(resolved)
+		}
+	}
+	return out
+}
+
 func (m *compiledSecretMatcher) matchSegmentNormalized(seg string) bool {
 	if _, ok := m.exact[seg]; ok {
 		return true
 	}
 	for _, pre := range m.prefixes {
+		if pre == ".env" && IsBenignEnvTemplate(seg) {
+			continue
+		}
 		if strings.HasPrefix(seg, pre) {
 			return true
 		}

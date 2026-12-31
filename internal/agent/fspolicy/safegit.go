@@ -437,6 +437,47 @@ func (p *Policy) SafeGitCommandWithinManagedRoot(ctx context.Context, repoRoot s
 	return safeGitCommand(ctx, repoRoot, allowedRoot, p, extraEnv, args...)
 }
 
+// SafeGitCommandInSubdir validates <repoRoot>/.git against p while executing git
+// with cmd.Dir set to workDir (a verified subdirectory of repoRoot) and
+// GIT_CEILING_DIRECTORIES pinned to filepath.Dir(realRepo).
+func (p *Policy) SafeGitCommandInSubdir(ctx context.Context, repoRoot, workDir, managedRoot string, extraEnv []string, args ...string) (*exec.Cmd, error) {
+	if p == nil {
+		return nil, fmt.Errorf("fspolicy is required")
+	}
+	allowedRoot := strings.TrimSpace(managedRoot)
+	if allowedRoot == "" {
+		allowedRoot = p.WorktreeDir()
+	}
+	realRepo, err := validateGitDir(repoRoot, allowedRoot, p)
+	if err != nil {
+		return nil, err
+	}
+	if err := fssec.ValidateHostPathSyntax(strings.TrimSpace(workDir)); err != nil {
+		return nil, fmt.Errorf("unsafe workDir: %w", err)
+	}
+	absWork, err := filepath.Abs(strings.TrimSpace(workDir))
+	if err != nil {
+		return nil, fmt.Errorf("resolve workDir: %w", err)
+	}
+	realWork, err := filepath.EvalSymlinks(filepath.Clean(absWork))
+	if err != nil {
+		return nil, fmt.Errorf("eval workDir symlinks: %w", err)
+	}
+	realWork = filepath.Clean(realWork)
+	if !isSameOrUnder(realWork, realRepo, p.caseInsensitive) {
+		return nil, fmt.Errorf("workDir %s escapes git repo %s", realWork, realRepo)
+	}
+	if p.isHardDeniedForWorktreeTarget(realWork, allowedRoot) {
+		return nil, fmt.Errorf("rejected host hard-denied workDir: %s", realWork)
+	}
+	cmd, err := safeGitCommand(ctx, realRepo, allowedRoot, p, extraEnv, args...)
+	if err != nil {
+		return nil, err
+	}
+	cmd.Dir = realWork
+	return cmd, nil
+}
+
 // validateUntrustedGitPathTarget performs zero-syscall validation on untrusted
 // paths read from .git (gitdir:), commondir, or linked-worktree gitdir files
 // BEFORE any EvalSymlinks/Stat call so malicious repositories cannot trigger

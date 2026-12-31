@@ -71,9 +71,9 @@ func (s *Service) ListTree(projectPath, relDir string, includeIgnored bool) ([]p
 		if relPrefix != "" {
 			entryRel = relPrefix + name
 		}
-		// Always block secret names and multi-segment secret paths (e.g. .git/config)
-		// even when includeIgnored=true.
-		if policy.IsSecretPath(entryRel) {
+		// Always block secret names, sensitive directories (.aws/.ssh/.hydra), and
+		// multi-segment secret paths (e.g. .git/config) even when includeIgnored=true.
+		if policy.IsSecretName(name) || policy.IsSecretPath(entryRel) {
 			continue
 		}
 

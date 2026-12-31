@@ -4,16 +4,26 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
+	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
 func (s *Service) GitDiff(ctx context.Context, projectPath string) (*protocol.GitDiffResponse, *protocol.RPCError) {
+	return s.GitDiffPath(ctx, projectPath, "")
+}
+
+// GitDiffPath runs git status/diff for projectPath (supporting both repository
+// roots and monorepo subdirectories whose git toplevel remains inside allowed_roots),
+// optionally scoped to a single validated relative file or directory path.
+func (s *Service) GitDiffPath(ctx context.Context, projectPath, relPath string) (*protocol.GitDiffResponse, *protocol.RPCError) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -22,7 +32,21 @@ func (s *Service) GitDiff(ctx context.Context, projectPath string) (*protocol.Gi
 		return nil, rpcErr
 	}
 
-	topOut, _, rpcErr := s.runGitBounded(ctx, projReal, 4096, "rev-parse", "--show-toplevel")
+	targetScope := "."
+	if trimmedPath := strings.TrimSpace(relPath); trimmedPath != "" {
+		cleanScope, scopeErr := s.validateGitDiffTargetPath(projReal, trimmedPath)
+		if scopeErr != nil {
+			return nil, scopeErr
+		}
+		targetScope = cleanScope
+	}
+
+	candidateRepoRoot, hasRepoRoot := s.findAllowedGitRepoRoot(projReal)
+	if !hasRepoRoot {
+		return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "not a git repo"}
+	}
+
+	topOut, _, rpcErr := s.runGitBoundedInSubdir(ctx, candidateRepoRoot, projReal, 4096, "rev-parse", "--show-toplevel")
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -35,11 +59,15 @@ func (s *Service) GitDiff(ctx context.Context, projectPath string) (*protocol.Gi
 		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "git repository root invalid"}
 	}
 	topReal = filepath.Clean(topReal)
-	if topReal != projReal || !s.isPathAllowed(topReal) {
-		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "git repository escapes project directory"}
+	if !fspolicy.IsSameOrUnder(projReal, topReal) || !s.isPathAllowed(topReal) {
+		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "git repository escapes allowed roots"}
+	}
+	if topReal != candidateRepoRoot {
+		return nil, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "git repository root mismatch"}
 	}
 
-	statusOut, statusTrunc, rpcErr := s.runGitBounded(ctx, projReal, MaxGitDiffBytes, "-c", "core.quotePath=false", "status", "--short")
+	statusArgs := []string{"-c", "core.quotePath=false", "status", "--short", "--", targetScope}
+	statusOut, statusTrunc, rpcErr := s.runGitBoundedInSubdir(ctx, topReal, projReal, MaxGitDiffBytes, statusArgs...)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -54,8 +82,8 @@ func (s *Service) GitDiff(ctx context.Context, projectPath string) (*protocol.Gi
 	filteredStatus := s.filterGitStatusLines(string(statusOut))
 
 	excludes := s.gitExcludePathspecs()
-	statArgs := append([]string{"diff", "--no-ext-diff", "--no-textconv", "--stat", "--", "."}, excludes...)
-	statOut, statTrunc, rpcErr := s.runGitBounded(ctx, projReal, MaxGitDiffBytes, statArgs...)
+	statArgs := append([]string{"diff", "--no-ext-diff", "--no-textconv", "--stat", "--", targetScope}, excludes...)
+	statOut, statTrunc, rpcErr := s.runGitBoundedInSubdir(ctx, topReal, projReal, MaxGitDiffBytes, statArgs...)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -63,13 +91,13 @@ func (s *Service) GitDiff(ctx context.Context, projectPath string) (*protocol.Gi
 		statOut = trimIncompleteTrailingUTF8(statOut)
 	}
 
-	diffArgs := append([]string{"diff", "--no-ext-diff", "--no-textconv", "--", "."}, excludes...)
-	diffOut, diffTrunc, rpcErr := s.runGitBounded(ctx, projReal, MaxGitDiffBytes, diffArgs...)
+	diffArgs := append([]string{"diff", "--no-ext-diff", "--no-textconv", "--", targetScope}, excludes...)
+	diffOut, diffTrunc, rpcErr := s.runGitBoundedInSubdir(ctx, topReal, projReal, MaxGitDiffBytes, diffArgs...)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 	if diffTrunc {
-		diffOut = append(trimIncompleteTrailingUTF8(diffOut), []byte("\n... [diff truncated at 512 KiB] ...")...)
+		diffOut = append(trimIncompleteTrailingUTF8(diffOut), []byte("\n... [diff truncated at 2 MiB] ...")...)
 	}
 
 	return &protocol.GitDiffResponse{
@@ -77,6 +105,99 @@ func (s *Service) GitDiff(ctx context.Context, projectPath string) (*protocol.Gi
 		DiffStat:    string(statOut),
 		UnifiedDiff: string(diffOut),
 	}, nil
+}
+
+// findAllowedGitRepoRoot walks upward from projReal to find the nearest ancestor
+// containing a `.git` entry that stays strictly inside allowed_roots (or the
+// verified workroom root) and is not hard-denied or secret.
+func (s *Service) findAllowedGitRepoRoot(projReal string) (string, bool) {
+	policy := s.activePolicy()
+	if policy == nil {
+		return "", false
+	}
+	cur := filepath.Clean(projReal)
+	workroomRoot, isWorkroomProj := s.resolveWorkroomRoot(projReal)
+	for {
+		if !s.isPathAllowed(cur) {
+			return "", false
+		}
+		if isWorkroomProj && !fspolicy.IsSameOrUnder(cur, workroomRoot) {
+			return "", false
+		}
+		if _, err := os.Lstat(filepath.Join(cur, ".git")); err == nil {
+			if matchedRoot, ok := s.matchingAllowedRoot(cur); ok {
+				if !policy.HasSecretProjectPath(cur, cur, matchedRoot) {
+					return cur, true
+				}
+			}
+			return "", false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		cur = parent
+	}
+}
+
+func (s *Service) validateGitDiffTargetPath(projReal, rawPath string) (string, *protocol.RPCError) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || trimmed == "." {
+		return ".", nil
+	}
+	if strings.ContainsAny(trimmed, "\x00\r\n") {
+		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe diff target path"}
+	}
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "\\") {
+		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "diff path must be relative to project"}
+	}
+	if strings.HasPrefix(trimmed, ":") {
+		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "git pathspec magic is not allowed"}
+	}
+	if runtime.GOOS == "windows" {
+		if strings.ContainsRune(trimmed, ':') || fssec.ValidateWindowsRelPathSyntax(trimmed) != nil {
+			return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe diff target path"}
+		}
+	} else if err := fssec.ValidateHostPathSyntax(trimmed); err != nil || strings.ContainsRune(trimmed, '\\') {
+		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "unsafe diff target path"}
+	}
+
+	slash := filepath.ToSlash(trimmed)
+	for _, seg := range strings.Split(slash, "/") {
+		if seg == ".." {
+			return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "diff path escapes project directory"}
+		}
+		if strings.EqualFold(seg, ".git") {
+			return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "diffing .git directory is blocked"}
+		}
+	}
+	cleanRel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(slash)))
+	if cleanRel == "" || cleanRel == "." {
+		return ".", nil
+	}
+	if cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, ":") {
+		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "diff path escapes project directory"}
+	}
+
+	policy := s.activePolicy()
+	if policy.HasSecretSegment(cleanRel) {
+		return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "diffing secret paths is blocked"}
+	}
+
+	// If the path currently exists on disk (not a deleted tracked file), also verify
+	// symlink resolution cannot escape projReal or resolve to a secret target.
+	candidate := filepath.Join(projReal, filepath.FromSlash(cleanRel))
+	if _, lerr := os.Lstat(candidate); lerr == nil {
+		_, realTarget, rpcErr := s.resolveSafePath(projReal, cleanRel)
+		if rpcErr != nil {
+			return "", rpcErr
+		}
+		workroomRoot, _ := s.resolveWorkroomRoot(projReal)
+		if policy.IsSecretTarget(projReal, projReal, cleanRel, realTarget, workroomRoot) {
+			return "", &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: "diffing secret paths is blocked"}
+		}
+	}
+	return cleanRel, nil
 }
 
 func (s *Service) gitExcludePathspecs() []string {
@@ -186,15 +307,20 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (s *Service) runGitBounded(ctx context.Context, dir string, maxBytes int, args ...string) ([]byte, bool, *protocol.RPCError) {
+func (s *Service) runGitBoundedInSubdir(ctx context.Context, repoRoot, workDir string, maxBytes int, args ...string) ([]byte, bool, *protocol.RPCError) {
 	var (
 		cmd *exec.Cmd
 		err error
 	)
-	if workroomRoot, ok := s.resolveWorkroomRoot(dir); ok {
-		cmd, err = s.activePolicy().SafeGitCommandWithinManagedRoot(ctx, dir, workroomRoot, nil, args...)
+	workroomRoot, _ := s.resolveWorkroomRoot(workDir)
+	if repoRoot == workDir {
+		if workroomRoot != "" {
+			cmd, err = s.activePolicy().SafeGitCommandWithinManagedRoot(ctx, repoRoot, workroomRoot, nil, args...)
+		} else {
+			cmd, err = s.activePolicy().SafeGitCommand(ctx, repoRoot, nil, args...)
+		}
 	} else {
-		cmd, err = s.activePolicy().SafeGitCommand(ctx, dir, nil, args...)
+		cmd, err = s.activePolicy().SafeGitCommandInSubdir(ctx, repoRoot, workDir, workroomRoot, nil, args...)
 	}
 	if err != nil {
 		return nil, false, &protocol.RPCError{Code: protocol.ErrPathForbidden, Message: fmt.Sprintf("git repository rejected: %v", err)}

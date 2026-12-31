@@ -1,20 +1,87 @@
 package files
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/fspolicy"
 	"github.com/66Ronghua99/Hydra/internal/fssec"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
-// SearchFiles searches non-secret, non-ignored project files by relative path/basename
-// using *os.Root step-by-step directory confinement (zero TOCTOU, deterministic lexical order).
-// Symlinks are never entered via OpenRoot; symlinked regular files are validated strictly
-// through resolveSafePath and fspolicy.IsSecretTarget.
+const (
+	maxGitSearchListBytes = 16 << 20 // 16 MiB cap on git ls-files stdout
+	gitSearchTimeout      = 5 * time.Second
+)
+
+// searchPrunedDirs lists heavy build/cache/environment directories skipped by
+// default during heuristic file search unless the user's query explicitly names them.
+var searchPrunedDirs = map[string]bool{
+	"__pycache__":   true,
+	".venv":         true,
+	"venv":          true,
+	"node_modules":  true,
+	".next":         true,
+	".nuxt":         true,
+	"dist":          true,
+	"build":         true,
+	"target":        true,
+	".gradle":       true,
+	".pytest_cache": true,
+	".mypy_cache":   true,
+	".ruff_cache":   true,
+	".tox":          true,
+	".cache":        true,
+	"deriveddata":   true,
+	"pods":          true,
+	"coverage":      true,
+	".turbo":        true,
+}
+
+func shouldPruneSearchDir(name, normQuery string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == ".git" {
+		return true
+	}
+	if !searchPrunedDirs[lower] {
+		return false
+	}
+	if normQuery != "" && strings.Contains(normQuery, lower) {
+		return false
+	}
+	return true
+}
+
+func pathHasPrunedSearchDir(relSlash, normQuery string) bool {
+	segs := strings.Split(relSlash, "/")
+	if len(segs) <= 1 {
+		return false
+	}
+	for _, seg := range segs[:len(segs)-1] {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if shouldPruneSearchDir(seg, normQuery) {
+			return true
+		}
+	}
+	return false
+}
+
+type scoredSearchEntry struct {
+	entry protocol.FileTreeEntry
+	score int
+}
+
+// SearchFiles searches non-secret, non-ignored project files by relative path/basename.
+// For Git repositories it prefers `git ls-files --cached --others --exclude-standard`
+// (fast & .gitignore-aware) and smoothly falls back to a heuristic pruned *os.Root
+// walk for non-Git directories or when git execution fails.
 func (s *Service) SearchFiles(projectPath, query string, limit int) (*protocol.FileSearchResponse, *protocol.RPCError) {
 	projReal, _, rpcErr := s.resolveSafePath(projectPath, ".")
 	if rpcErr != nil {
@@ -31,20 +98,20 @@ func (s *Service) SearchFiles(projectPath, query string, limit int) (*protocol.F
 		limit = MaxSearchLimit
 	}
 
+	q := normalizeSearchQuery(query)
+	terms := normalizeSearchTerms(strings.Fields(strings.ToLower(strings.TrimSpace(query))))
+
+	if resp, ok := s.searchFilesViaGit(projReal, workroomRoot, isWorkroomProj, policy, q, terms, limit); ok {
+		return resp, nil
+	}
+
 	projRoot, rpcErr := openDirRootStepByStep(projReal, ".")
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 	defer projRoot.Close()
 
-	q := normalizeSearchQuery(query)
-	terms := normalizeSearchTerms(strings.Fields(strings.ToLower(strings.TrimSpace(query))))
-
-	type scoredEntry struct {
-		entry protocol.FileTreeEntry
-		score int
-	}
-	var matches []scoredEntry
+	var matches []scoredSearchEntry
 	inspected := 0
 	truncated := false
 
@@ -89,7 +156,7 @@ func (s *Service) SearchFiles(projectPath, query string, limit int) (*protocol.F
 			isSymlink := fssec.IsReparseOrSymlink(info)
 
 			if !isSymlink && info.IsDir() {
-				if isDefaultIgnoredDir(name) || policy.IsSecretName(name) || fspolicy.IsSensitiveDirName(name) || policy.HasSecretSegment(entryRel) {
+				if shouldPruneSearchDir(name, q) || policy.IsSecretName(name) || fspolicy.IsSensitiveDirName(name) || policy.HasSecretSegment(entryRel) {
 					continue
 				}
 				if checkChildHardDeny {
@@ -117,41 +184,16 @@ func (s *Service) SearchFiles(projectPath, query string, limit int) (*protocol.F
 				continue
 			}
 
-			var size int64
-			if isSymlink {
-				_, targetReal, safeErr := s.resolveSafePath(projReal, entryAbs)
-				if safeErr != nil {
-					continue
-				}
-				if policy.IsSecretTarget(projReal, projReal, entryAbs, targetReal, workroomRoot) {
-					continue
-				}
-				tinfo, statErr := os.Stat(targetReal)
-				if statErr != nil || tinfo.IsDir() || !tinfo.Mode().IsRegular() {
-					continue
-				}
-				size = tinfo.Size()
-			} else {
-				if !info.Mode().IsRegular() {
-					continue
-				}
-				if checkChildHardDeny {
-					if isWorkroomProj {
-						if policy.IsHostHardDeniedCanonicalWithinManagedRoot(entryAbs, workroomRoot) {
-							continue
-						}
-					} else if policy.IsHostHardDeniedCanonical(entryAbs) {
-						continue
-					}
-				}
-				size = info.Size()
+			size, okSize := s.resolveSearchFileSize(projReal, entryAbs, info, isSymlink, checkChildHardDeny, isWorkroomProj, workroomRoot, policy)
+			if !okSize {
+				continue
 			}
 
 			score, ok := scoreFileMatch(name, entryRel, q, terms)
 			if !ok {
 				continue
 			}
-			matches = append(matches, scoredEntry{
+			matches = append(matches, scoredSearchEntry{
 				entry: protocol.FileTreeEntry{
 					Name:  name,
 					Path:  entryRel,
@@ -164,7 +206,141 @@ func (s *Service) SearchFiles(projectPath, query string, limit int) (*protocol.F
 	}
 
 	walkRoot(projRoot, "", projReal, 0)
+	return finalizeSearchResponse(matches, limit, truncated), nil
+}
 
+func (s *Service) searchFilesViaGit(
+	projReal string,
+	workroomRoot string,
+	isWorkroomProj bool,
+	policy *fspolicy.Policy,
+	q string,
+	terms []string,
+	limit int,
+) (*protocol.FileSearchResponse, bool) {
+	topReal, ok := s.findAllowedGitRepoRoot(projReal)
+	if !ok {
+		return nil, false
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), gitSearchTimeout)
+	defer cancel()
+
+	out, listTrunc, rpcErr := s.runGitBoundedInSubdir(
+		ctx,
+		topReal,
+		projReal,
+		maxGitSearchListBytes,
+		"-c", "core.quotePath=false",
+		"ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ".",
+	)
+	if rpcErr != nil {
+		return nil, false
+	}
+
+	rawItems := bytes.Split(out, []byte{0})
+	if listTrunc && len(rawItems) > 0 {
+		// Drop potentially truncated trailing entry.
+		rawItems = rawItems[:len(rawItems)-1]
+	}
+
+	var matches []scoredSearchEntry
+	inspected := 0
+	truncated := listTrunc
+	checkChildHardDeny := policy.HasRelevantChildHardDeny(projReal, workroomRoot)
+
+	for _, raw := range rawItems {
+		if len(raw) == 0 {
+			continue
+		}
+		inspected++
+		if inspected > MaxSearchInspectedEntries {
+			truncated = true
+			break
+		}
+		entryRel := strings.TrimPrefix(filepath.ToSlash(string(raw)), "./")
+		if entryRel == "" || entryRel == "." || strings.HasPrefix(entryRel, "../") || strings.Contains(entryRel, "/../") {
+			continue
+		}
+		if pathHasPrunedSearchDir(entryRel, q) {
+			continue
+		}
+		name := filepath.Base(entryRel)
+		if policy.IsSecretName(name) || policy.HasSecretSegment(entryRel) {
+			continue
+		}
+		score, matched := scoreFileMatch(name, entryRel, q, terms)
+		if !matched {
+			continue
+		}
+
+		entryAbs := filepath.Join(projReal, filepath.FromSlash(entryRel))
+		if !fspolicy.IsSameOrUnder(entryAbs, projReal) {
+			continue
+		}
+		info, lerr := os.Lstat(entryAbs)
+		if lerr != nil {
+			continue
+		}
+		size, okSize := s.resolveSearchFileSize(projReal, entryAbs, info, fssec.IsReparseOrSymlink(info), checkChildHardDeny, isWorkroomProj, workroomRoot, policy)
+		if !okSize {
+			continue
+		}
+
+		matches = append(matches, scoredSearchEntry{
+			entry: protocol.FileTreeEntry{
+				Name:  name,
+				Path:  entryRel,
+				IsDir: false,
+				Size:  size,
+			},
+			score: score,
+		})
+	}
+
+	return finalizeSearchResponse(matches, limit, truncated), true
+}
+
+func (s *Service) resolveSearchFileSize(
+	projReal string,
+	entryAbs string,
+	info os.FileInfo,
+	isSymlink bool,
+	checkChildHardDeny bool,
+	isWorkroomProj bool,
+	workroomRoot string,
+	policy *fspolicy.Policy,
+) (int64, bool) {
+	if isSymlink {
+		_, targetReal, safeErr := s.resolveSafePath(projReal, entryAbs)
+		if safeErr != nil {
+			return 0, false
+		}
+		if policy.IsSecretTarget(projReal, projReal, entryAbs, targetReal, workroomRoot) {
+			return 0, false
+		}
+		tinfo, statErr := os.Stat(targetReal)
+		if statErr != nil || tinfo.IsDir() || !tinfo.Mode().IsRegular() {
+			return 0, false
+		}
+		return tinfo.Size(), true
+	}
+	if !info.Mode().IsRegular() {
+		return 0, false
+	}
+	if checkChildHardDeny {
+		if isWorkroomProj {
+			if policy.IsHostHardDeniedCanonicalWithinManagedRoot(entryAbs, workroomRoot) {
+				return 0, false
+			}
+		} else if policy.IsHostHardDeniedCanonical(entryAbs) {
+			return 0, false
+		}
+	}
+	return info.Size(), true
+}
+
+func finalizeSearchResponse(matches []scoredSearchEntry, limit int, truncated bool) *protocol.FileSearchResponse {
 	sort.Slice(matches, func(i, j int) bool {
 		if matches[i].score != matches[j].score {
 			return matches[i].score < matches[j].score
@@ -190,7 +366,7 @@ func (s *Service) SearchFiles(projectPath, query string, limit int) (*protocol.F
 	return &protocol.FileSearchResponse{
 		Entries:   out,
 		Truncated: truncated,
-	}, nil
+	}
 }
 
 func normalizeSearchQuery(query string) string {

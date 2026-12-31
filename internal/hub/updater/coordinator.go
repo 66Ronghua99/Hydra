@@ -186,6 +186,7 @@ func (v *OwnerWriteVerifier) pruneLocked(nowUnix int64) {
 type CoordinatorOptions struct {
 	Repo                    string
 	Store                   Store
+	OwnerPubKeyStore        OwnerPubKeyStore
 	Router                  MachineRouter
 	HubUpdater              HubApplier
 	AllowedAssetURLPrefixes []string
@@ -265,7 +266,7 @@ func NewCoordinator(opts CoordinatorOptions) *Coordinator {
 		store:                 opts.Store,
 		router:                opts.Router,
 		hubUpdater:            opts.HubUpdater,
-		verifier:              NewOwnerWriteVerifier(opts.Store),
+		verifier:              NewOwnerWriteVerifier(resolveOwnerPubKeyStore(opts.OwnerPubKeyStore, opts.Store)),
 		allowedAssetPrefixes:  prefixes,
 		allowInsecureTestHTTP: allowInsecureHTTP,
 		perMachineTimeout:     perMachineTimeout,
@@ -275,8 +276,7 @@ func NewCoordinator(opts CoordinatorOptions) *Coordinator {
 	}
 }
 
-// Verifier returns the Coordinator's replay-protected OwnerWriteVerifier so sibling
-// Hub handlers can share a single Ed25519 replay cache.
+// Verifier returns the Coordinator's replay-protected OwnerWriteVerifier.
 func (c *Coordinator) Verifier() *OwnerWriteVerifier {
 	if c == nil {
 		return nil

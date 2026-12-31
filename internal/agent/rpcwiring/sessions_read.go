@@ -312,7 +312,7 @@ func (d *Dispatcher) registerSessionReadHandlers(r client.ReadRegistrar) {
 	client.RegisterTypedRead(r, protocol.ActionFileRead, fileReadTimeout, func(_ context.Context, p struct {
 		ProjectPath string `json:"project_path"`
 		Path        string `json:"path"`
-	}) (*protocol.FileContentResponse, *protocol.RPCError) {
+	}) (any, *protocol.RPCError) {
 		projectPath := strings.TrimSpace(p.ProjectPath)
 		if projectPath == "" || strings.TrimSpace(p.Path) == "" {
 			return nil, &protocol.RPCError{Code: protocol.ErrBadRequest, Message: "project_path and path are required"}
@@ -320,7 +320,20 @@ func (d *Dispatcher) registerSessionReadHandlers(r client.ReadRegistrar) {
 		if rpcErr := d.requireFilesService(); rpcErr != nil {
 			return nil, rpcErr
 		}
-		return d.files.ReadFile(projectPath, p.Path)
+		resp, isSymlink, rpcErr := d.files.ReadFileWithMeta(projectPath, p.Path)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		if !isSymlink {
+			return resp, nil
+		}
+		return struct {
+			*protocol.FileContentResponse
+			IsSymlink bool `json:"is_symlink,omitempty"`
+		}{
+			FileContentResponse: resp,
+			IsSymlink:           true,
+		}, nil
 	})
 
 	client.RegisterTypedRead(r, protocol.ActionFileSearch, 0, func(_ context.Context, p struct {
@@ -350,6 +363,7 @@ func (d *Dispatcher) registerSessionReadHandlers(r client.ReadRegistrar) {
 
 	client.RegisterTypedRead(r, protocol.ActionGitDiff, 0, func(ctx context.Context, p struct {
 		ProjectPath string `json:"project_path"`
+		Path        string `json:"path"`
 	}) (*protocol.GitDiffResponse, *protocol.RPCError) {
 		projectPath, rpcErr := requireField(p.ProjectPath, "project_path")
 		if rpcErr != nil {
@@ -358,7 +372,7 @@ func (d *Dispatcher) registerSessionReadHandlers(r client.ReadRegistrar) {
 		if rpcErr := d.requireFilesService(); rpcErr != nil {
 			return nil, rpcErr
 		}
-		return d.files.GitDiff(ctx, projectPath)
+		return d.files.GitDiffPath(ctx, projectPath, p.Path)
 	})
 
 	client.RegisterTypedRead(r, protocol.ActionCheckpointDiff, 0, func(ctx context.Context, p struct {

@@ -26,6 +26,7 @@ type Policy struct {
 	hardDenyPaths          []string
 	systemHardDenyPaths    []string
 	worktreeExemptPrefixes []string
+	benignAgentSubpaths    []string
 	worktreeDir            string
 	homeResolved           bool
 	caseInsensitive        bool
@@ -72,6 +73,7 @@ func New(opts Options) *Policy {
 	homeResolved := homeDir != ""
 
 	hardDeny, sysHardDeny, wtExempt := buildHardDenyPaths(homeDir, caseInsensitive)
+	benignAgentSubpaths := buildBenignAgentSubpaths(homeDir, caseInsensitive)
 
 	var wtDir string
 	if rawWT := strings.TrimSpace(opts.WorktreeDir); rawWT != "" {
@@ -89,6 +91,7 @@ func New(opts Options) *Policy {
 		hardDenyPaths:          hardDeny,
 		systemHardDenyPaths:    sysHardDeny,
 		worktreeExemptPrefixes: wtExempt,
+		benignAgentSubpaths:    benignAgentSubpaths,
 		worktreeDir:            wtDir,
 		homeResolved:           homeResolved,
 		caseInsensitive:        caseInsensitive,
@@ -187,7 +190,33 @@ func (p *Policy) IsHostHardDenied(target string) bool {
 	return false
 }
 
+func (p *Policy) matchBenignAgentSubpath(cleanAbs string) (string, bool) {
+	if p == nil || !p.homeResolved || len(p.benignAgentSubpaths) == 0 {
+		return "", false
+	}
+	best := ""
+	for _, prefix := range p.benignAgentSubpaths {
+		if isSameOrUnder(cleanAbs, prefix, p.caseInsensitive) && len(prefix) > len(best) {
+			best = prefix
+		}
+	}
+	if best == "" {
+		return "", false
+	}
+	rel, ok := relUnderRoot(best, cleanAbs, p.caseInsensitive)
+	if !ok {
+		return "", false
+	}
+	if rel != "." && isSensitiveRelInsideBenignAgentSubpath(rel, p) {
+		return "", false
+	}
+	return best, true
+}
+
 func (p *Policy) matchesHardDeny(cleanAbs string) bool {
+	if _, ok := p.matchBenignAgentSubpath(cleanAbs); ok {
+		return false
+	}
 	for _, deny := range p.hardDenyPaths {
 		if isSameOrUnder(cleanAbs, deny, p.caseInsensitive) {
 			return true
@@ -360,9 +389,62 @@ func (p *Policy) HasSecretSegment(relPath string) bool {
 // HasSecretProjectPath checks whether any path segment between matchedRoot and
 // either the resolved project path (projReal) or requested project path (absProj)
 // matches secret globs or sensitive directories.
+func (p *Policy) isBenignAgentSubpathIngressAllowed(rawPath, benignRoot string) bool {
+	if p == nil || strings.TrimSpace(rawPath) == "" || strings.TrimSpace(benignRoot) == "" {
+		return false
+	}
+	cleanPath := filepath.Clean(rawPath)
+	cleanRoot := filepath.Clean(benignRoot)
+	resolvedRoot, overflowRoot := resolvePathWithHopCap(cleanRoot, maxSymlinkHops)
+	if overflowRoot || resolvedRoot == "" || IsFilesystemRoot(resolvedRoot) || p.isSystemHardDenied(resolvedRoot) {
+		return false
+	}
+	resolvedPath, overflowPath := resolvePathWithHopCap(cleanPath, maxSymlinkHops)
+	if overflowPath || resolvedPath == "" {
+		return false
+	}
+	rel, ok := relUnderRoot(resolvedRoot, resolvedPath, p.caseInsensitive)
+	if !ok {
+		return false
+	}
+	if rel != "." && isSensitiveRelInsideBenignAgentSubpath(rel, p) {
+		return false
+	}
+	basePrefix := cleanPath
+	if rel != "." {
+		relSuffix := string(filepath.Separator) + rel
+		if !hasPathSuffix(cleanPath, relSuffix, p.caseInsensitive) {
+			return false
+		}
+		basePrefix = cleanPath[:len(cleanPath)-len(relSuffix)]
+		if basePrefix == "" {
+			return false
+		}
+	}
+	resolvedPrefix, overflowPrefix := resolvePathWithHopCap(basePrefix, maxSymlinkHops)
+	if overflowPrefix || pathKey(resolvedPrefix, p.caseInsensitive) != pathKey(resolvedRoot, p.caseInsensitive) {
+		return false
+	}
+	if info, err := os.Lstat(basePrefix); err != nil || fssec.IsReparseOrSymlink(info) {
+		return false
+	}
+	return prefixSensitiveSegmentsMatch(basePrefix, resolvedRoot) &&
+		p.prefixSecretSegmentsMatch(basePrefix, resolvedRoot) &&
+		prefixDeniedSubpathsMatch(basePrefix, resolvedRoot)
+}
+
 func (p *Policy) HasSecretProjectPath(absProj, projReal, matchedRoot string) bool {
 	if p == nil {
 		return true
+	}
+	if benignRoot, ok := p.matchBenignAgentSubpath(projReal); ok {
+		if p.isBenignAgentSubpathIngressAllowed(absProj, benignRoot) {
+			rel, relOK := relUnderRoot(benignRoot, projReal, p.caseInsensitive)
+			if !relOK {
+				return true
+			}
+			return rel != "." && isSensitiveRelInsideBenignAgentSubpath(rel, p)
+		}
 	}
 	relReal, err := filepath.Rel(matchedRoot, projReal)
 	if err != nil || p.HasSecretSegment(relReal) {
@@ -410,6 +492,24 @@ func (p *Policy) IsSecretTarget(projectPath, projReal, reqPath, realTarget, mana
 		}
 	} else if p.IsSecretFile(realTarget, projReal) {
 		return true
+	}
+	if benignRoot, ok := p.matchBenignAgentSubpath(realTarget); ok {
+		var candidateReq string
+		switch {
+		case reqPath == "" || reqPath == ".":
+			candidateReq = projReal
+		case filepath.IsAbs(reqPath):
+			candidateReq = filepath.Clean(reqPath)
+		default:
+			candidateReq = filepath.Clean(filepath.Join(projReal, reqPath))
+		}
+		if p.isBenignAgentSubpathIngressAllowed(candidateReq, benignRoot) {
+			rel, relOK := relUnderRoot(benignRoot, realTarget, p.caseInsensitive)
+			if !relOK {
+				return true
+			}
+			return rel != "." && isSensitiveRelInsideBenignAgentSubpath(rel, p)
+		}
 	}
 	relReal, err := filepath.Rel(projReal, realTarget)
 	if err != nil {
@@ -518,6 +618,16 @@ func (p *Policy) isSecretFile(absPath, root, managedRoot string) bool {
 			}
 		} else if p.matchesHardDeny(cand) {
 			return true
+		}
+		if benignRoot, ok := p.matchBenignAgentSubpath(cand); ok {
+			rel, relOK := relUnderRoot(benignRoot, cand, p.caseInsensitive)
+			if !relOK {
+				return true
+			}
+			if rel != "." && isSensitiveRelInsideBenignAgentSubpath(rel, p) {
+				return true
+			}
+			return false
 		}
 		underRoot := false
 		if cleanRoot != "" {
