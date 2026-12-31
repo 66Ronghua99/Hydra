@@ -283,12 +283,39 @@ export function buildRawFileDownloadUrl(
 }
 
 export interface HydraMobileBridge {
-  downloadUrl?: (url: string, filename: string) => void | boolean;
+  downloadUrl?: (
+    url: string,
+    filename: string
+  ) => void | boolean | Promise<void | boolean>;
 }
 
 type HydraMobileBridgeWindow = Window & {
   __HYDRA_MOBILE_BRIDGE__?: HydraMobileBridge;
 };
+
+const MAX_DOWNLOAD_FILENAME_LENGTH = 180;
+
+/**
+ * Sanitizes a raw file path or caller-supplied filename down to a safe, single-segment
+ * basename suitable for native OS download bridges and `<a download>`.
+ */
+export function sanitizeDownloadFilename(raw: string): string {
+  const normalized = (raw ?? "").replace(/\\/g, "/");
+  const segments = normalized.split("/").filter(Boolean);
+  const base = segments.length > 0 ? segments[segments.length - 1]! : "";
+  const cleaned = base
+    .replace(/[\u0000-\u001f\u007f]/g, "")
+    .replace(/[/\\:"*?<>|]/g, "_")
+    .trim();
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    return "download";
+  }
+  const truncated = Array.from(cleaned).slice(0, MAX_DOWNLOAD_FILENAME_LENGTH).join("").trim();
+  if (!truncated || truncated === "." || truncated === "..") {
+    return "download";
+  }
+  return truncated;
+}
 
 function clickSyntheticDownloadAnchor(href: string, filename: string): void {
   if (typeof document === "undefined") return;
@@ -306,13 +333,17 @@ function clickSyntheticDownloadAnchor(href: string, filename: string): void {
 }
 
 export function triggerBlobDownload(blobUrl: string, filePath: string): void {
-  const filename = getFileBasename(filePath);
+  const filename = sanitizeDownloadFilename(filePath);
   if (typeof window !== "undefined") {
     const bridge = (window as HydraMobileBridgeWindow).__HYDRA_MOBILE_BRIDGE__;
     if (typeof bridge?.downloadUrl === "function") {
-      const handled = bridge.downloadUrl(blobUrl, filename);
-      if (handled !== false) {
-        return;
+      try {
+        const handled = bridge.downloadUrl(blobUrl, filename);
+        if (handled !== false) {
+          return;
+        }
+      } catch {
+        // Fall back cleanly to browser <a download> if the native bridge throws.
       }
     }
   }
@@ -336,15 +367,19 @@ export async function triggerRawFileDownload(
   filePath: string,
   filename?: string
 ): Promise<boolean> {
-  const safeName = filename?.trim() || getFileBasename(filePath);
+  const safeName = sanitizeDownloadFilename(filename?.trim() || filePath);
   const url = buildRawFileDownloadUrl(machineId, projectPath, filePath);
 
   if (typeof window !== "undefined") {
     const bridge = (window as HydraMobileBridgeWindow).__HYDRA_MOBILE_BRIDGE__;
     if (typeof bridge?.downloadUrl === "function") {
-      const handled = bridge.downloadUrl(url, safeName);
-      if (handled !== false) {
-        return true;
+      try {
+        const handled = await bridge.downloadUrl(url, safeName);
+        if (handled !== false) {
+          return true;
+        }
+      } catch {
+        // Fall back cleanly to same-origin fetch when native bridge throws or rejects.
       }
     }
   }
@@ -359,7 +394,7 @@ export async function triggerRawFileDownload(
     cache: "no-store",
     headers: { "X-Hydra-Fetch": "1" },
   });
-  if (!resp.ok) {
+  if (resp.status !== 200) {
     return false;
   }
   const blob = await resp.blob();

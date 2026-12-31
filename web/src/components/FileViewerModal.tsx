@@ -539,7 +539,7 @@ export function FileViewerModal({
               {!loadingFile &&
                 isPreviewableText &&
                 activeFile &&
-                (!canShowEditorControls || (!isMarkdown && !isEditing)) && (
+                (!canShowEditorControls || (!isMarkdown && !effectiveIsEditing)) && (
                   <button
                     type="button"
                     onClick={() => setPreviewMode((p) => !p)}
@@ -706,7 +706,7 @@ export function FileViewerModal({
         <main
           ref={mainScrollRef}
           className={`flex-1 min-h-0 bg-canvas flex flex-col ${
-            isVideoCandidate || showMediaPreview || isEditing
+            isVideoCandidate || showMediaPreview || effectiveIsEditing
               ? "overflow-hidden"
               : "overflow-auto p-3 md:p-5"
           }`}

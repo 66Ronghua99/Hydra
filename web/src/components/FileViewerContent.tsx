@@ -278,7 +278,7 @@ export function FileViewerContent({
             />
           )}
 
-          {isPreviewableText && activeFile && (!canShowEditorControls || (!isMarkdown && !isEditing)) && (
+          {isPreviewableText && activeFile && (!canShowEditorControls || (!isMarkdown && !effectiveIsEditing)) && (
             <button
               type="button"
               onClick={() => setPreviewMode((p) => !p)}
@@ -397,7 +397,7 @@ export function FileViewerContent({
       <div
         ref={scrollContainerRef}
         className={`flex-1 min-h-0 ${
-          isVideoCandidate || showMediaPreview || isEditing
+          isVideoCandidate || showMediaPreview || effectiveIsEditing
             ? "flex flex-col overflow-hidden"
             : "overflow-auto"
         }`}
