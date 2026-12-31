@@ -55,6 +55,7 @@
         "modules/hydra-peer-transport/*.ts"
       ],
       "ignoreDependencies": [
+        "@babel/runtime",
         "expo-modules-autolinking"
       ]
     }
