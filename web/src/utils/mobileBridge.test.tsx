@@ -198,6 +198,52 @@ describe("pairPeerFromQrUri failover and anti-MITM pinning", () => {
     expect(removeSpy).toHaveBeenCalledWith("m_mac_studio");
   });
 
+  it("fails closed when returned peer omits machine_pubkey and rolls back persisted peer", async () => {
+    const client = new HydraClient("http://127.0.0.1:18443");
+    vi.spyOn(client, "pairPeer").mockResolvedValue({
+      peer: makeKnownPeer({ machine_pubkey: "" }),
+    });
+    const removeSpy = vi.spyOn(client, "removePeer").mockResolvedValue({ ok: true });
+
+    await expect(pairPeerFromQrUri(client, makeSampleQrUri())).rejects.toMatchObject({
+      name: "QrPairingError",
+      kind: "pubkey_mismatch",
+    });
+    expect(removeSpy).toHaveBeenCalledWith("m_mac_studio");
+  });
+
+  it("fails closed when returned peer has mismatched machine_id and rolls back that peer", async () => {
+    const client = new HydraClient("http://127.0.0.1:18443");
+    vi.spyOn(client, "pairPeer").mockResolvedValue({
+      peer: makeKnownPeer({ machine_id: "m_impostor_node" }),
+    });
+    const removeSpy = vi.spyOn(client, "removePeer").mockResolvedValue({ ok: true });
+
+    await expect(pairPeerFromQrUri(client, makeSampleQrUri())).rejects.toMatchObject({
+      name: "QrPairingError",
+      kind: "pubkey_mismatch",
+    });
+    expect(removeSpy).toHaveBeenCalledWith("m_impostor_node");
+  });
+
+  it("still rolls back mismatched peer when AbortSignal fires while pairPeer is in flight", async () => {
+    const client = new HydraClient("http://127.0.0.1:18443");
+    const controller = new AbortController();
+    vi.spyOn(client, "pairPeer").mockImplementation(async () => {
+      controller.abort();
+      return { peer: makeKnownPeer({ machine_pubkey: OTHER_PUBKEY_B64 }) };
+    });
+    const removeSpy = vi.spyOn(client, "removePeer").mockResolvedValue({ ok: true });
+
+    await expect(
+      pairPeerFromQrUri(client, makeSampleQrUri(), { signal: controller.signal })
+    ).rejects.toMatchObject({
+      name: "QrPairingError",
+      kind: "pubkey_mismatch",
+    });
+    expect(removeSpy).toHaveBeenCalledWith("m_mac_studio");
+  });
+
   it("rejects malformed QR URIs before issuing any network request", async () => {
     const client = new HydraClient("http://127.0.0.1:18443");
     const pairSpy = vi.spyOn(client, "pairPeer");

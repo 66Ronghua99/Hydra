@@ -263,23 +263,20 @@ export function MobileAppShell({
       onOpenAddMachine();
       return;
     }
-    if (onboardingQrBusyRef.current || onboardingQrScanning) return;
+    if (onboardingQrBusyRef.current) return;
+    onboardingQrBusyRef.current = true;
     setOnboardingQrErr("");
     setOnboardingQrScanning(true);
-    let scanned: string | null = null;
+    let controller: AbortController | null = null;
     try {
-      scanned = await requestNativeQRScan();
-    } finally {
+      const scanned = await requestNativeQRScan();
       if (mountedRef.current) {
         setOnboardingQrScanning(false);
       }
-    }
-    if (!mountedRef.current || !scanned) return;
+      if (!mountedRef.current || !scanned) return;
 
-    onboardingQrBusyRef.current = true;
-    const controller = new AbortController();
-    onboardingQrAbortRef.current = controller;
-    try {
+      controller = new AbortController();
+      onboardingQrAbortRef.current = controller;
       const result = await pairPeerFromQrUri(client, scanned, {
         signal: controller.signal,
         onAttempt: (progress) => {
@@ -312,11 +309,12 @@ export function MobileAppShell({
         }
       }
     } finally {
-      if (onboardingQrAbortRef.current === controller) {
+      if (controller && onboardingQrAbortRef.current === controller) {
         onboardingQrAbortRef.current = null;
       }
       onboardingQrBusyRef.current = false;
       if (mountedRef.current) {
+        setOnboardingQrScanning(false);
         setOnboardingQrProgress(null);
       }
     }

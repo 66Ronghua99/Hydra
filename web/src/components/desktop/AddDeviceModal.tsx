@@ -169,10 +169,8 @@ export function AddDeviceModal({
     return mapPeerErrorToMessage(err, tRef.current);
   }, []);
 
-  const runQrPairing = useCallback(
+  const executeQrPairingLocked = useCallback(
     async (rawUri: string, targetErrorSetter: (msg: string) => void) => {
-      if (qrBusyRef.current) return;
-      qrBusyRef.current = true;
       cancelActiveProbe();
       targetErrorSetter("");
       setQrErr("");
@@ -201,7 +199,6 @@ export function AddDeviceModal({
         if (qrAbortRef.current === controller) {
           qrAbortRef.current = null;
         }
-        qrBusyRef.current = false;
         if (mountedRef.current) {
           setQrProgress(null);
         }
@@ -210,21 +207,39 @@ export function AddDeviceModal({
     [cancelActiveProbe, client, mapQrPairingError, onClose, onPaired]
   );
 
+  const runQrPairing = useCallback(
+    async (rawUri: string, targetErrorSetter: (msg: string) => void) => {
+      if (qrBusyRef.current || pairing) return;
+      qrBusyRef.current = true;
+      try {
+        await executeQrPairingLocked(rawUri, targetErrorSetter);
+      } finally {
+        qrBusyRef.current = false;
+      }
+    },
+    [executeQrPairingLocked, pairing]
+  );
+
   const handleNativeQrScan = async () => {
-    if (qrBusyRef.current || qrScanning || pairing) return;
+    if (qrBusyRef.current || pairing) return;
+    qrBusyRef.current = true;
     setQrErr("");
     setManualErr("");
     setQrScanning(true);
-    let scanned: string | null = null;
     try {
-      scanned = await requestNativeQRScan();
-    } finally {
+      const scanned = await requestNativeQRScan();
       if (mountedRef.current) {
         setQrScanning(false);
       }
+      if (!mountedRef.current || !scanned) return;
+      await executeQrPairingLocked(scanned, setQrErr);
+    } finally {
+      qrBusyRef.current = false;
+      if (mountedRef.current) {
+        setQrScanning(false);
+        setQrProgress(null);
+      }
     }
-    if (!mountedRef.current || !scanned) return;
-    await runQrPairing(scanned, setQrErr);
   };
 
   const handleSelectTab = (nextTab: "discover" | "manual") => {

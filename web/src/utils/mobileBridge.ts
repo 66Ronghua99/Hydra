@@ -242,15 +242,14 @@ export async function pairPeerFromQrUri(
         expected_pubkey: payload.machine_pubkey,
       };
       const res = await client.pairPeer(req);
-      if (opts?.signal?.aborted) {
-        throw createAbortError();
-      }
 
       const returnedPubKey = (res.peer.machine_pubkey ?? "").trim();
       const returnedMachineId = (res.peer.machine_id ?? "").trim();
       if (
-        (returnedPubKey && returnedPubKey !== payload.machine_pubkey) ||
-        (returnedMachineId && returnedMachineId !== payload.machine_id)
+        !returnedPubKey ||
+        returnedPubKey !== payload.machine_pubkey ||
+        !returnedMachineId ||
+        returnedMachineId !== payload.machine_id
       ) {
         if (returnedMachineId) {
           await client.removePeer(returnedMachineId).catch(() => {});
@@ -259,6 +258,10 @@ export async function pairPeerFromQrUri(
           "pubkey_mismatch",
           "Target device identity did not match the scanned QR code"
         );
+      }
+
+      if (opts?.signal?.aborted) {
+        throw createAbortError();
       }
 
       return {
