@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,8 +28,30 @@ const MIN_VISIBLE_HEIGHT: f64 = 120.0;
 const TITLEBAR_BAND_HEIGHT: f64 = 48.0;
 const TITLEBAR_TOP_TOLERANCE: f64 = 8.0;
 const MIN_RECORDABLE_LOGICAL_DIM: f64 = 100.0;
+const WIN32_MINIMIZED_COORD_THRESHOLD: i32 = -30_000;
 const DEBOUNCE_SAVE_DELAY: Duration = Duration::from_millis(300);
 const RESTORE_SETTLE_WINDOW: Duration = Duration::from_millis(400);
+
+#[cfg(target_os = "macos")]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    unix,
+    not(target_os = "macos"),
+    not(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "aarch64",
+            target_arch = "arm"
+        )
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -252,14 +274,38 @@ pub fn compute_restore_plan(
     })
 }
 
-/// Safely reads and validates `window-state.json`. Missing or malformed files degrade
-/// cleanly to `None` so startup never crashes.
+/// Safely reads and validates `window-state.json`. Missing, symlinked, or malformed files
+/// degrade cleanly to `None` so startup never crashes.
 pub fn read_window_state(path: &Path) -> Option<WindowState> {
+    if let Some(parent) = path.parent() {
+        let pmeta = fs::symlink_metadata(parent).ok()?;
+        if is_reparse_or_symlink(&pmeta) || !pmeta.is_dir() {
+            return None;
+        }
+    }
     let meta = fs::symlink_metadata(path).ok()?;
     if is_reparse_or_symlink(&meta) || !meta.is_file() || meta.len() > MAX_WINDOW_STATE_BYTES {
         return None;
     }
-    let file = File::open(path).ok()?;
+
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        if UNIX_O_NOFOLLOW != 0 {
+            opts.custom_flags(UNIX_O_NOFOLLOW);
+        }
+        opts.open(path).ok()?
+    };
+    #[cfg(not(unix))]
+    let file = fs::OpenOptions::new().read(true).open(path).ok()?;
+
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() || fmeta.len() > MAX_WINDOW_STATE_BYTES {
+        return None;
+    }
+
     let mut raw_bytes = Vec::new();
     file.take(MAX_WINDOW_STATE_BYTES + 1)
         .read_to_end(&mut raw_bytes)
@@ -329,6 +375,16 @@ pub fn write_window_state(path: &Path, state: WindowState) -> Result<(), String>
         f
     };
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("Set 0600 permissions on temp window state file: {e}"));
+        }
+    }
+
     if let Err(e) = file
         .write_all(serialized.as_bytes())
         .and_then(|()| file.write_all(b"\n"))
@@ -355,12 +411,6 @@ pub fn write_window_state(path: &Path, state: WindowState) -> Result<(), String>
         format!("Atomically replace '{}': {e}", path.display())
     })?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-
     Ok(())
 }
 
@@ -369,6 +419,7 @@ struct TrackerInner {
     state: WindowState,
     dirty: bool,
     generation: u64,
+    persisted_generation: u64,
     debounce_running: bool,
     tracking_enabled: bool,
     suppress_until: Option<Instant>,
@@ -379,6 +430,7 @@ struct TrackerInner {
 pub struct WindowStateTracker {
     path: Option<PathBuf>,
     debounce_delay: Duration,
+    io_mu: Mutex<()>,
     inner: Mutex<TrackerInner>,
 }
 
@@ -396,10 +448,12 @@ impl WindowStateTracker {
         Arc::new(Self {
             path,
             debounce_delay,
+            io_mu: Mutex::new(()),
             inner: Mutex::new(TrackerInner {
                 state: initial,
                 dirty: false,
                 generation: 0,
+                persisted_generation: 0,
                 debounce_running: false,
                 tracking_enabled: false,
                 suppress_until: None,
@@ -529,7 +583,12 @@ impl WindowStateTracker {
         is_minimized: bool,
         is_fullscreen: bool,
     ) {
-        if is_minimized || is_maximized || is_fullscreen {
+        if is_minimized
+            || is_maximized
+            || is_fullscreen
+            || phys_x <= WIN32_MINIMIZED_COORD_THRESHOLD
+            || phys_y <= WIN32_MINIMIZED_COORD_THRESHOLD
+        {
             return;
         }
         let Some((x, y)) = physical_position_to_logical(phys_x, phys_y, scale_factor) else {
@@ -557,6 +616,24 @@ impl WindowStateTracker {
         }
     }
 
+    fn persist_snapshot(&self, path: &Path, gen: u64, state: WindowState) {
+        let _io_guard = self.io_mu.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if gen < guard.persisted_generation
+                || (gen == guard.persisted_generation && guard.persisted_generation > 0)
+            {
+                return;
+            }
+        }
+        if write_window_state(path, state).is_ok() {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if gen > guard.persisted_generation {
+                guard.persisted_generation = gen;
+            }
+        }
+    }
+
     /// Synchronously flushes any pending window geometry to disk (safe on window close or app exit).
     pub fn flush_now(&self) {
         let Some(ref path) = self.path else {
@@ -568,9 +645,9 @@ impl WindowStateTracker {
                 return;
             }
             guard.dirty = false;
-            guard.state
+            (guard.generation, guard.state)
         };
-        let _ = write_window_state(path, to_write);
+        self.persist_snapshot(path, to_write.0, to_write.1);
     }
 
     /// Flushes and prevents further debounced writes during process shutdown.
@@ -584,7 +661,7 @@ impl WindowStateTracker {
 
     fn spawn_debounce_writer(self: &Arc<Self>) {
         let tracker = Arc::clone(self);
-        let _ = thread::Builder::new()
+        let spawn_res = thread::Builder::new()
             .name("hydra-window-state-save".to_string())
             .spawn(move || loop {
                 let start_gen = {
@@ -607,13 +684,17 @@ impl WindowStateTracker {
                         return;
                     }
                     guard.dirty = false;
-                    guard.state
+                    (guard.generation, guard.state)
                 };
                 if let Some(ref path) = tracker.path {
-                    let _ = write_window_state(path, next_write);
+                    tracker.persist_snapshot(path, next_write.0, next_write.1);
                 }
                 return;
             });
+        if spawn_res.is_err() {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.debounce_running = false;
+        }
     }
 }
 
@@ -940,5 +1021,66 @@ mod tests {
         assert_eq!(loaded.width, 1350.0);
         assert_eq!(loaded.height, 880.0);
         assert!(!loaded.maximized);
+    }
+
+    #[test]
+    fn test_on_moved_unconditionally_drops_win32_minimized_sentinel_even_when_is_minimized_false() {
+        let dir = TestTempDir::new("win32-sentinel");
+        let path = window_state_path(dir.path());
+        let tracker = WindowStateTracker::new_with_path(Some(path.clone()), Duration::from_millis(50));
+        {
+            let mut guard = tracker.inner.lock().unwrap();
+            guard.tracking_enabled = true;
+        }
+
+        tracker.on_resized(1400, 900, 1.0, false, false, false);
+        tracker.on_moved(120, 80, 1.0, false, false, false);
+        // Win32 can deliver (-32000, -32000) before is_minimized() flips to true.
+        tracker.on_moved(-32000, -32000, 1.0, false, false, false);
+        tracker.on_moved(-30001, 50, 1.0, false, false, false);
+        tracker.on_moved(50, -30001, 1.0, false, false, false);
+
+        tracker.shutdown_and_flush();
+        let loaded = read_window_state(&path).expect("flushed state");
+        assert_eq!(loaded.x, Some(120.0));
+        assert_eq!(loaded.y, Some(80.0));
+    }
+
+    #[test]
+    fn test_persist_snapshot_rejects_stale_generation_and_read_rejects_symlink_parent() {
+        let dir = TestTempDir::new("gen-order");
+        let path = window_state_path(dir.path());
+        let tracker = WindowStateTracker::new_with_path(Some(path.clone()), Duration::from_millis(50));
+
+        let newer = WindowState {
+            width: 1600.0,
+            height: 1000.0,
+            x: Some(200.0),
+            y: Some(120.0),
+            maximized: false,
+        };
+        let older = WindowState {
+            width: 1000.0,
+            height: 700.0,
+            x: Some(10.0),
+            y: Some(10.0),
+            maximized: false,
+        };
+
+        // Newer flush commits generation 5 first; a lagging debounce thread with generation 3 must NOT overwrite it.
+        tracker.persist_snapshot(&path, 5, newer);
+        tracker.persist_snapshot(&path, 3, older);
+        assert_eq!(read_window_state(&path), Some(newer));
+
+        #[cfg(unix)]
+        {
+            let real_dir = dir.path().join("real-desktop");
+            fs::create_dir_all(&real_dir).unwrap();
+            let real_file = real_dir.join(WINDOW_STATE_FILE_NAME);
+            fs::write(&real_file, r#"{"width":1400,"height":900,"maximized":false}"#).unwrap();
+            let link_parent = dir.path().join("symlink-desktop");
+            std::os::unix::fs::symlink(&real_dir, &link_parent).unwrap();
+            assert_eq!(read_window_state(&link_parent.join(WINDOW_STATE_FILE_NAME)), None);
+        }
     }
 }
