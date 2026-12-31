@@ -508,11 +508,6 @@ jobs:
             gh release upload dev-latest dist/dev/*.tar.gz dist/dev/uninstall.sh --clobber
             gh release upload dev-latest dist/dev/checksums.txt dist/dev/manifest.json --clobber
 
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -f dev-latest HEAD
-            git push origin refs/tags/dev-latest --force
-
             gh release edit dev-latest \
               --prerelease \
               --title "Hydra Dev Build (${VERSION})" \

@@ -604,16 +604,17 @@ func TestGitHubWorkflowsYAMLAndGuards(t *testing.T) {
 	pubScript := pubDevRun.String()
 	uploadBinariesIdx := strings.Index(pubScript, "gh release upload dev-latest dist/dev/*.tar.gz dist/dev/uninstall.sh --clobber")
 	uploadMetaIdx := strings.Index(pubScript, "gh release upload dev-latest dist/dev/checksums.txt dist/dev/manifest.json --clobber")
-	gitTagIdx := strings.Index(pubScript, "git tag -f dev-latest")
-	gitPushTagIdx := strings.Index(pubScript, "git push origin refs/tags/dev-latest --force")
 	releaseEditIdx := strings.Index(pubScript, "gh release edit dev-latest")
-	if uploadBinariesIdx < 0 || uploadMetaIdx < 0 || gitTagIdx < 0 || gitPushTagIdx < 0 || releaseEditIdx < 0 {
-		t.Fatalf("dev-build.yml publish-dev missing expected two-phase upload/tag/edit commands (indices: binaries=%d metadata=%d tag=%d push=%d edit=%d)",
-			uploadBinariesIdx, uploadMetaIdx, gitTagIdx, gitPushTagIdx, releaseEditIdx)
+	if uploadBinariesIdx < 0 || uploadMetaIdx < 0 || releaseEditIdx < 0 {
+		t.Fatalf("dev-build.yml publish-dev missing expected two-phase upload/edit commands (indices: binaries=%d metadata=%d edit=%d)",
+			uploadBinariesIdx, uploadMetaIdx, releaseEditIdx)
 	}
-	if !(uploadBinariesIdx < uploadMetaIdx && uploadMetaIdx < gitTagIdx && gitTagIdx < gitPushTagIdx && gitPushTagIdx < releaseEditIdx) {
-		t.Fatalf("dev-build.yml publish-dev must upload tarballs/uninstall.sh first, then checksums.txt/manifest.json, then move dev-latest tag and edit release metadata (indices: binaries=%d metadata=%d tag=%d push=%d edit=%d)",
-			uploadBinariesIdx, uploadMetaIdx, gitTagIdx, gitPushTagIdx, releaseEditIdx)
+	if !(uploadBinariesIdx < uploadMetaIdx && uploadMetaIdx < releaseEditIdx) {
+		t.Fatalf("dev-build.yml publish-dev must upload tarballs/uninstall.sh first, then checksums.txt/manifest.json, then edit release metadata (indices: binaries=%d metadata=%d edit=%d)",
+			uploadBinariesIdx, uploadMetaIdx, releaseEditIdx)
+	}
+	if strings.Contains(pubScript, "git push origin refs/tags/dev-latest") || strings.Contains(pubScript, "git tag -f dev-latest") {
+		t.Fatalf("dev-build.yml publish-dev must NOT force-push git tag dev-latest (fails when commits touch .github/workflows/)")
 	}
 
 	// 3. release.yml

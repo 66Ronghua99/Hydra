@@ -282,6 +282,9 @@ assert "INPUT_MOBILE_ANDROID: ${{ inputs.mobile_android || 'auto' }}" in raw, (
 assert "group: dev-build" in raw and "cancel-in-progress: false" in raw, (
     "dev-build.yml missing concurrency guard"
 )
+assert "git push origin refs/tags/dev-latest" not in raw, (
+    "dev-build.yml must NOT force-push git tag dev-latest (fails when commits touch .github/workflows/)"
+)
 
 if shutil.which("ruby"):
     doc = json.loads(
