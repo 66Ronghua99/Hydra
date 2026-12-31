@@ -320,4 +320,48 @@ describe("blank-viewport self-healing, cancelScroll & scrollMargin helpers", () 
       measureContainerScrollMargin(listEl, { ...scrollEl, clientHeight: 0 } as HTMLDivElement)
     ).toBe(0);
   });
+
+  it("clears stale itemSizeCache when scroll container width changes during desktop resize/maximize", () => {
+    const count = 40;
+    const el = makeFakeScrollElement({
+      clientWidth: 960,
+      clientHeight: 700,
+      scrollHeight: 6000,
+      scrollTop: 1200,
+    });
+    const onChange = vi.fn();
+    const virtualizer = new Virtualizer<HTMLDivElement, Element>({
+      count,
+      getScrollElement: () => el,
+      estimateSize: () => 120,
+      getItemKey: (i) => i,
+      overscan: 4,
+      gap: 12,
+      initialRect: { width: 960, height: 700 },
+      initialOffset: () => el.scrollTop,
+      observeElementRect,
+      observeElementOffset,
+      scrollToFn: elementScroll,
+      onChange,
+    });
+    const unmount = virtualizer._didMount();
+    virtualizer._willUpdate();
+
+    try {
+      // Seed cached heights recorded at narrow 960px width.
+      virtualizer.itemSizeCache.set(10, 480);
+      virtualizer.itemSizeCache.set(11, 520);
+      expect(virtualizer.itemSizeCache.size).toBe(2);
+
+      // Maximize container width to 1440px -> syncVirtualizerViewport detects widthChanged
+      // and calls measure({ keepMeasured: false }) to flush stale cached heights.
+      (el as unknown as { clientWidth: number }).clientWidth = 1440;
+      const changed = syncVirtualizerViewport(virtualizer, el, count);
+      expect(changed).toBe(true);
+      expect(virtualizer.scrollRect?.width).toBe(1440);
+      expect(virtualizer.itemSizeCache.size).toBe(0);
+    } finally {
+      unmount?.();
+    }
+  });
 });

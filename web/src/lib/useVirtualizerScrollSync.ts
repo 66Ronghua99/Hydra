@@ -382,18 +382,41 @@ export function useVirtualizerScrollSync({
     };
   }, [getScrollElement, virtualizer]);
 
-  // Recover automatically when the scroll container transitions from hidden
-  // (clientHeight === 0, e.g. display: none) to visible (clientHeight > 0),
-  // or if ResizeObserver fires while populated items rendered blank.
+  // Recover automatically when:
+  // 1. The scroll container transitions from hidden (`clientHeight === 0`, e.g. `display: none`)
+  //    to visible (`clientHeight > 0`),
+  // 2. The scroll container width changes (`|nextWidth - prevWidth| > 1`, e.g. desktop window
+  //    resize/maximize or sidebar toggle), which invalidates cached card heights as text reflows,
+  // 3. ResizeObserver fires while populated items rendered blank.
   useEffect(() => {
     if (typeof ResizeObserver === "undefined") return;
     const el = getScrollElement();
     if (!el) return;
     let prevHeight = Math.round(Number.isFinite(el.clientHeight) ? el.clientHeight : 0);
+    let prevWidth = Math.round(Number.isFinite(el.clientWidth) ? el.clientWidth : 0);
     const observer = new ResizeObserver(() => {
       const nextHeight = Math.round(Number.isFinite(el.clientHeight) ? el.clientHeight : 0);
+      const nextWidth = Math.round(Number.isFinite(el.clientWidth) ? el.clientWidth : 0);
       const becameVisible = prevHeight <= 0 && nextHeight > 0;
+      const widthChanged =
+        prevWidth > 0 && nextWidth > 0 && Math.abs(nextWidth - prevWidth) > 1;
       prevHeight = nextHeight;
+      if (nextWidth > 0) {
+        prevWidth = nextWidth;
+      }
+      if (widthChanged && nextHeight > 0 && countRef.current > 0) {
+        // Width reflow invalidates cached item heights across the whole list;
+        // clear itemSizeCache and re-measure all currently mounted rows via public APIs.
+        virtualizer.scrollRect = { width: nextWidth, height: nextHeight };
+        virtualizer.measure({ keepMeasured: false });
+        virtualizer.elementsCache.forEach((node) => {
+          if (node.isConnected) {
+            virtualizer.measureElement(node);
+          }
+        });
+        syncScrollOffset();
+        return;
+      }
       if (
         becameVisible ||
         (nextHeight > 0 && isVirtualizerViewportBlank(virtualizer, el, countRef.current))

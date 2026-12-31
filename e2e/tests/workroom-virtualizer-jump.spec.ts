@@ -290,6 +290,64 @@ async function assertViewportNotBlank(
   return settled;
 }
 
+async function assertNoCardOverlapInTimeline(
+  timeline: Locator,
+  label: string,
+): Promise<{ checkedCards: number; visibleCards: number }> {
+  await waitTwoAnimationFrames(timeline);
+  const res = await timeline.evaluate((el) => {
+    const cRect = el.getBoundingClientRect();
+    const cards = Array.from(el.querySelectorAll('article[data-testid^="workroom-message-"]'))
+      .map((card) => {
+        const r = card.getBoundingClientRect();
+        return {
+          id: card.getAttribute("data-workroom-msg-id") ?? "",
+          top: r.top,
+          bottom: r.bottom,
+          height: r.height,
+          width: r.width,
+        };
+      })
+      .filter((c) => c.width > 0 && c.height > 0)
+      .sort((a, b) => a.top - b.top);
+
+    const overlaps: Array<{ prevId: string; prevBottom: number; nextId: string; nextTop: number }> =
+      [];
+    for (let i = 1; i < cards.length; i++) {
+      const prev = cards[i - 1]!;
+      const next = cards[i]!;
+      if (prev.bottom > next.top + 1) {
+        overlaps.push({
+          prevId: prev.id,
+          prevBottom: Math.round(prev.bottom),
+          nextId: next.id,
+          nextTop: Math.round(next.top),
+        });
+      }
+    }
+
+    const visibleCards = cards.filter(
+      (c) => Math.min(cRect.bottom, c.bottom) - Math.max(cRect.top, c.top) >= Math.min(24, c.height * 0.5),
+    ).length;
+
+    return {
+      checkedCards: cards.length,
+      visibleCards,
+      overlaps,
+    };
+  });
+
+  expect(
+    res.visibleCards,
+    `${label}: viewport went blank after resize (checkedCards=${res.checkedCards})`,
+  ).toBeGreaterThanOrEqual(1);
+  expect(
+    res.overlaps,
+    `${label}: detected overlapping cards after resize: ${JSON.stringify(res.overlaps)}`,
+  ).toEqual([]);
+  return { checkedCards: res.checkedCards, visibleCards: res.visibleCards };
+}
+
 test.describe("Workroom Virtualizer Jump & Latest Blank-Paint Stress Regression", () => {
   test("never paints a blank viewport across 125 drastically variable-height messages during rapid @owner prev/next, Latest, and manual scroll + jump cycles", async ({
     page,
@@ -482,5 +540,36 @@ test.describe("Workroom Virtualizer Jump & Latest Blank-Paint Stress Regression"
 
     const audit = await stopFrameBlankAudit(timeline);
     expect(audit.blankFrames, `Detected blank frames: ${JSON.stringify(audit)}`).toBe(0);
+
+    // 5. Window resize / maximize overlap & blank-paint regression (#3497 / #3499):
+    //    Resize medium desktop (1080x720, >= 1024px workbench breakpoint) -> jump to mid-history
+    //    -> maximize (1680x960) -> shrink back (1080x720), verifying zero card overlap
+    //    (`prev.bottom <= next.top + 1`) and non-blank viewport after each resize.
+    await page.setViewportSize({ width: 1080, height: 720 });
+    await prevBtn.click();
+    await assertViewportNotBlank(timeline, "resize-baseline-1080x720");
+    await assertNoCardOverlapInTimeline(timeline, "resize-baseline-1080x720");
+
+    await page.setViewportSize({ width: 1680, height: 960 });
+    await assertViewportNotBlank(timeline, "resize-maximize-1680x960");
+    await assertNoCardOverlapInTimeline(timeline, "resize-maximize-1680x960");
+
+    // Also verify shrinking back (text wraps taller -> classic absolute-position overlap trigger)
+    await page.setViewportSize({ width: 1080, height: 720 });
+    await assertViewportNotBlank(timeline, "resize-shrink-1080x720");
+    await assertNoCardOverlapInTimeline(timeline, "resize-shrink-1080x720");
+
+    // Restore default viewport and verify Latest jump still converges cleanly after resizes.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    if (await jumpBottomBtn.isVisible().catch(() => false)) {
+      await jumpBottomBtn.click();
+    }
+    const afterResizeBottom = await assertViewportNotBlank(
+      timeline,
+      "post-resize-latest",
+      "MEGA_FILLER_124",
+    );
+    expect(afterResizeBottom.distanceFromBottom).toBeLessThanOrEqual(8);
+    await assertNoCardOverlapInTimeline(timeline, "post-resize-latest");
   });
 });

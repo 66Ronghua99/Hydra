@@ -372,4 +372,55 @@ describe("VirtualizedRoomMessages blank-paint regressions", () => {
     );
     expect(padPx).toBeGreaterThan(0);
   });
+
+  it("re-measures and keeps visible cards non-blank when ResizeObserver reports a desktop width resize (960 -> 1440)", () => {
+    const observers: Array<ResizeObserverCallback> = [];
+    class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        observers.push(cb);
+      }
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+    }
+    vi.stubGlobal("window", globalThis);
+    vi.stubGlobal("ResizeObserver", MockResizeObserver);
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+    const messages = makeRoomMessages(80);
+    const el = makeMockTimeline({ clientWidth: 960, clientHeight: 700, scrollTop: 3200 });
+    const timelineRef = { current: el as HTMLDivElement | null };
+    const virtualizerBridgeRef = { current: null as RoomFeedVirtualizerBridge | null };
+
+    const props: VirtualizedRoomMessagesProps = {
+      messages,
+      timelineRef,
+      virtualizerBridgeRef,
+      onVirtualSizeChange: vi.fn(),
+      renderCard: (msg) =>
+        React.createElement("article", { key: msg.id, "data-workroom-msg-id": msg.id }, msg.body_md),
+    };
+
+    renderVirtualizedRoom(props);
+
+    // Resize window from 960x700 to 1440x960 and fire ResizeObserver callbacks.
+    (el as unknown as { clientWidth: number }).clientWidth = 1440;
+    el.clientHeight = 960;
+    for (const cb of observers) {
+      cb([], {} as ResizeObserver);
+    }
+
+    const afterResizeTree = renderVirtualizedRoom(props);
+    const renderedIds = findElements(
+      afterResizeTree,
+      (node) => typeof node.props["data-workroom-msg-id"] === "number"
+    ).map((node) => node.props["data-workroom-msg-id"] as number);
+
+    expect(renderedIds.length).toBeGreaterThan(0);
+    expect(el.scrollTop).toBe(3200);
+  });
 });
