@@ -4,7 +4,9 @@ import org.bouncycastle.asn1.ASN1EncodableVector
 import org.bouncycastle.asn1.ASN1ObjectIdentifier
 import org.bouncycastle.asn1.DERBitString
 import org.bouncycastle.asn1.DERNull
+import org.bouncycastle.asn1.DEROctetString
 import org.bouncycastle.asn1.DERSequence
+import org.bouncycastle.asn1.DERTaggedObject
 import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.asn1.x509.AlgorithmIdentifier
 import org.bouncycastle.asn1.x509.Certificate
@@ -516,6 +518,103 @@ class Ed25519PeerTrustManagerTest {
     )
     assertThrows(CertificateException::class.java) {
       pinnedTm.checkServerTrusted(arrayOf(p384Cert), "ECDHE_ECDSA")
+    }
+
+    // 10. Duplicate Hydra identity binding extension OID in raw DER TBSCertificate -> rejected fail-closed.
+    val validBoundCert = createBoundEcdsaCert(ecKp1, validPayload1)
+    val validBcCert = Certificate.getInstance(validBoundCert.encoded)
+    val origTbsSeq = validBcCert.tbsCertificate.toASN1Primitive() as org.bouncycastle.asn1.ASN1Sequence
+    val singleExtDer = DERSequence(
+      ASN1EncodableVector().apply {
+        add(ASN1ObjectIdentifier(Ed25519CertVerifier.HYDRA_IDENTITY_BINDING_OID))
+        add(DEROctetString(validPayload1))
+      }
+    )
+    val dupExtsTagged = DERTaggedObject(
+      true,
+      3,
+      DERSequence(
+        ASN1EncodableVector().apply {
+          add(singleExtDer)
+          add(singleExtDer)
+        }
+      )
+    )
+    val dupTbsVec = ASN1EncodableVector()
+    for (i in 0 until origTbsSeq.size() - 1) {
+      dupTbsVec.add(origTbsSeq.getObjectAt(i))
+    }
+    dupTbsVec.add(dupExtsTagged)
+    val dupTbsDer = DERSequence(dupTbsVec).getEncoded("DER")
+    val ecSigner = java.security.Signature.getInstance("SHA256withECDSA", BouncyCastleProvider.PROVIDER_NAME)
+    ecSigner.initSign(ecKp1.private)
+    ecSigner.update(dupTbsDer)
+    val dupSig = ecSigner.sign()
+    val dupCertDer = DERSequence(
+      ASN1EncodableVector().apply {
+        add(org.bouncycastle.asn1.ASN1Primitive.fromByteArray(dupTbsDer))
+        add(validBcCert.signatureAlgorithm)
+        add(DERBitString(dupSig))
+      }
+    ).getEncoded("DER")
+    val dupCert = object : X509Certificate() {
+      override fun getEncoded(): ByteArray = dupCertDer
+      override fun verify(key: java.security.PublicKey?) = validBoundCert.verify(key)
+      override fun verify(key: java.security.PublicKey?, sigProvider: String?) = validBoundCert.verify(key, sigProvider)
+      override fun toString(): String = validBoundCert.toString()
+      override fun getPublicKey(): java.security.PublicKey = validBoundCert.publicKey
+      override fun hasUnsupportedCriticalExtension(): Boolean = false
+      override fun getCriticalExtensionOIDs(): MutableSet<String> = mutableSetOf()
+      override fun getNonCriticalExtensionOIDs(): MutableSet<String> = validBoundCert.nonCriticalExtensionOIDs
+      override fun getExtensionValue(oid: String?): ByteArray? = validBoundCert.getExtensionValue(oid)
+      override fun checkValidity() = validBoundCert.checkValidity()
+      override fun checkValidity(date: Date?) = validBoundCert.checkValidity(date)
+      override fun getVersion(): Int = validBoundCert.version
+      override fun getSerialNumber(): BigInteger = validBoundCert.serialNumber
+      override fun getIssuerDN(): java.security.Principal = validBoundCert.issuerDN
+      override fun getSubjectDN(): java.security.Principal = validBoundCert.subjectDN
+      override fun getNotBefore(): Date = validBoundCert.notBefore
+      override fun getNotAfter(): Date = validBoundCert.notAfter
+      override fun getTBSCertificate(): ByteArray = dupTbsDer
+      override fun getSignature(): ByteArray = dupSig
+      override fun getSigAlgName(): String = validBoundCert.sigAlgName
+      override fun getSigAlgOID(): String = validBoundCert.sigAlgOID
+      override fun getSigAlgParams(): ByteArray? = validBoundCert.sigAlgParams
+      override fun getIssuerUniqueID(): BooleanArray? = validBoundCert.issuerUniqueID
+      override fun getSubjectUniqueID(): BooleanArray? = validBoundCert.subjectUniqueID
+      override fun getKeyUsage(): BooleanArray? = validBoundCert.keyUsage
+      override fun getBasicConstraints(): Int = validBoundCert.basicConstraints
+    }
+    assertThrows(CertificateException::class.java) {
+      pinnedTm.checkServerTrusted(arrayOf(dupCert), "ECDHE_ECDSA")
+    }
+  }
+
+  @Test
+  fun androidX509TrustManagerExtensionsThreeArgCheckServerTrustedSignatureAndBehavior() {
+    // Verify exact reflection signature required by Android 10+ X509TrustManagerExtensions / OkHttp 4.
+    val method = Ed25519PeerTrustManager::class.java.getMethod(
+      "checkServerTrusted",
+      Array<X509Certificate>::class.java,
+      String::class.java,
+      String::class.java
+    )
+    assertEquals(List::class.java, method.returnType)
+
+    val edKp = generateEd25519KeyPair()
+    val expectedPub = rawEd25519PubKey(edKp)
+    val ecKp = generateEcKeyPair("secp256r1")
+    val boundCert = createBoundEcdsaCert(ecKp, buildBindingPayload(edKp, ecKp.public.encoded))
+
+    val tm = Ed25519PeerTrustManager(expectedPub)
+    val cleaned = tm.checkServerTrusted(arrayOf(boundCert), "ECDHE_ECDSA", "10.0.2.2")
+    assertEquals(listOf(boundCert), cleaned)
+
+    // Wrong key must still fail closed on the 3-arg overload.
+    val otherEdKp = generateEd25519KeyPair()
+    val wrongTm = Ed25519PeerTrustManager(rawEd25519PubKey(otherEdKp))
+    assertThrows(CertificateException::class.java) {
+      wrongTm.checkServerTrusted(arrayOf(boundCert), "ECDHE_ECDSA", "10.0.2.2")
     }
   }
 }

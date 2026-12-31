@@ -380,6 +380,25 @@ class Ed25519PeerTrustManager(
     verifyServerChain(chain)
   }
 
+  /**
+   * Required by Android 10+ `android.net.http.X509TrustManagerExtensions` reflection
+   * (`getMethod("checkServerTrusted", X509Certificate[].class, String.class, String.class)`),
+   * invoked by OkHttp 4's `AndroidCertificateChainCleaner` when materializing
+   * `Response.handshake.peerCertificates`. Without this method, OkHttp falls back to
+   * `BasicCertificateChainCleaner` with empty `acceptedIssuers`, throwing
+   * `SSLPeerUnverifiedException` and causing `Handshake.peerCertificates` to return empty.
+   */
+  @Suppress("unused")
+  @Throws(CertificateException::class)
+  fun checkServerTrusted(
+    chain: Array<X509Certificate>?,
+    authType: String?,
+    host: String?
+  ): List<X509Certificate> {
+    verifyServerChain(chain)
+    return chain!!.toList()
+  }
+
   override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
 
   private fun verifyServerChain(chain: Array<out X509Certificate>?) {
