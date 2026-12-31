@@ -73,6 +73,7 @@ export default defineConfig({
               "**/workroom-feed-nav.spec.ts",
               "**/workroom-virtualizer-jump.spec.ts",
               "**/p2p-resilience-stress.spec.ts",
+              "**/workbench-tab-drag.spec.ts",
             ],
           },
         ]

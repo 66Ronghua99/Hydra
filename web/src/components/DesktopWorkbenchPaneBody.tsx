@@ -6,7 +6,7 @@ import type {
   WorkbenchTab,
 } from "../workbench/types.js";
 import { TabVisibilityContext } from "../workbench/tabVisibilityContext.js";
-import type { TabDropIndicatorState } from "./WorkbenchPaneTabBar.js";
+import { parseTabDragData, type TabDropIndicatorState } from "./WorkbenchPaneTabBar.js";
 import { WorkbenchTabContent, type WorkbenchTabContentProps } from "./WorkbenchTabContent.js";
 
 export interface DesktopWorkbenchPaneBodyProps
@@ -50,6 +50,7 @@ export function DesktopWorkbenchPaneBody({
 }: DesktopWorkbenchPaneBodyProps) {
   return (
     <div
+      data-pane-body={pane.id}
       className="relative flex-1 min-h-0 overflow-hidden"
       onDragOver={(ev) => {
         if (!isTabDragEvent(ev) || isSplit || pane.tabs.length <= 1) return;
@@ -69,14 +70,15 @@ export function DesktopWorkbenchPaneBody({
         }
       }}
       onDrop={(ev) => {
-        if (!isTabDragEvent(ev) || !dragTab || isSplit || pane.tabs.length <= 1) return;
+        const sourceTab = dragTab ?? parseTabDragData(ev.dataTransfer);
+        if (!isTabDragEvent(ev) || !sourceTab || isSplit || pane.tabs.length <= 1) return;
         const rect = ev.currentTarget.getBoundingClientRect();
         if (ev.clientX >= rect.left + rect.width * 0.65) {
           ev.preventDefault();
           setWb((prev) =>
             reorderOrMoveWorkbenchTab(prev, {
-              fromPaneId: dragTab.paneId,
-              tabId: dragTab.tabId,
+              fromPaneId: sourceTab.paneId,
+              tabId: sourceTab.tabId,
               toPaneId: "secondary",
             })
           );

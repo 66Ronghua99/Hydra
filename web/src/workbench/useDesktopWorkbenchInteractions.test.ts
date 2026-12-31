@@ -236,15 +236,25 @@ describe("useDesktopWorkbenchInteractions", () => {
     expect(api.dragTab).toBeNull();
     expect(api.dropIndicator).toBeNull();
 
-    // Without an active dragTab, isTabDragEvent returns false even with matching MIME
+    // Without an active dragTab, isTabDragEvent returns false even with matching MIME or text/plain
     expect(
       api.isTabDragEvent({
         dataTransfer: { types: [TAB_DRAG_MIME] },
       } as unknown as React.DragEvent)
     ).toBe(false);
+    expect(
+      api.isTabDragEvent({
+        dataTransfer: { types: ["text/plain"] },
+      } as unknown as React.DragEvent)
+    ).toBe(false);
 
-    // Start drag & set drop indicator
+    // Start drag & verify synchronous dragTabRef recognition BEFORE React re-render
     api.startTabDrag("primary", "inbox");
+    expect(
+      api.isTabDragEvent({
+        dataTransfer: { types: [TAB_DRAG_MIME] },
+      } as unknown as React.DragEvent)
+    ).toBe(true);
     api.updateDropIndicator({ paneId: "secondary", index: 0, edge: "split-right" });
     api = renderHook(() => useDesktopWorkbenchInteractions(setWb));
 
@@ -255,9 +265,26 @@ describe("useDesktopWorkbenchInteractions", () => {
         dataTransfer: { types: [TAB_DRAG_MIME] },
       } as unknown as React.DragEvent)
     ).toBe(true);
+    // WebKit / WKWebView hiding custom MIME during dragover (empty or text/plain fallback)
+    expect(
+      api.isTabDragEvent({
+        dataTransfer: { types: [] },
+      } as unknown as React.DragEvent)
+    ).toBe(true);
     expect(
       api.isTabDragEvent({
         dataTransfer: { types: ["text/plain"] },
+      } as unknown as React.DragEvent)
+    ).toBe(true);
+    // OS file drops and unrelated custom MIME types are still rejected
+    expect(
+      api.isTabDragEvent({
+        dataTransfer: { types: ["Files"] },
+      } as unknown as React.DragEvent)
+    ).toBe(false);
+    expect(
+      api.isTabDragEvent({
+        dataTransfer: { types: ["application/x-other"] },
       } as unknown as React.DragEvent)
     ).toBe(false);
 
@@ -358,5 +385,123 @@ describe("useDesktopWorkbenchInteractions", () => {
     expect(wb.splitRatio).toBe(DEFAULT_SPLIT_RATIO);
     expect(primaryPaneEl.style.width).toBe(`${DEFAULT_SPLIT_RATIO * 100}%`);
     expect(secondaryPaneEl.style.width).toBe(`${(1 - DEFAULT_SPLIT_RATIO) * 100}%`);
+  });
+
+  it("handles pointer-based tab drag reorder, drag-to-split, and Escape cancellation reliably across engines", () => {
+    let wb: WorkbenchState = {
+      ...createInitialWorkbenchState(),
+      panes: [
+        {
+          id: "primary",
+          activeTabId: "inbox",
+          tabs: [
+            { id: "inbox", kind: "inbox", title: "Inbox" },
+            { id: "tasks", kind: "tasks", title: "Workflow" },
+            { id: "coworkers", kind: "coworkers", title: "Coworkers" },
+          ],
+        },
+      ],
+    };
+    const setWb: React.Dispatch<React.SetStateAction<WorkbenchState>> = (next) => {
+      wb = typeof next === "function" ? next(wb) : next;
+    };
+
+    const makeRect = (left: number, top: number, width: number, height: number) => ({
+      left,
+      top,
+      width,
+      height,
+      right: left + width,
+      bottom: top + height,
+    });
+
+    const tabEls = [
+      { getBoundingClientRect: () => makeRect(0, 0, 100, 36) },
+      { getBoundingClientRect: () => makeRect(100, 0, 100, 36) },
+      { getBoundingClientRect: () => makeRect(200, 0, 100, 36) },
+    ];
+    const tablistEl = {
+      getAttribute: (name: string) => (name === "data-pane-tablist" ? "primary" : null),
+      getBoundingClientRect: () => makeRect(0, 0, 600, 36),
+      querySelectorAll: () => tabEls,
+    };
+    const primarySectionEl = {
+      getAttribute: (name: string) => (name === "data-pane" ? "primary" : null),
+      querySelectorAll: () => tabEls,
+    };
+    const primaryBodyEl = {
+      getBoundingClientRect: () => makeRect(0, 36, 1000, 600),
+    };
+
+    let api = renderHook(() => useDesktopWorkbenchInteractions(setWb));
+    api.centerAreaRef.current = {
+      querySelectorAll: (selector: string) => {
+        if (selector === "section[data-pane]") return [primarySectionEl];
+        if (selector === '[role="tablist"][data-pane-tablist]') return [tablistEl];
+        return [];
+      },
+      querySelector: (selector: string) => {
+        if (selector === '[data-pane-body="primary"]') return primaryBodyEl;
+        return null;
+      },
+    } as unknown as HTMLDivElement;
+
+    // 1. Reorder: drag "inbox" (index 0) past right half of "coworkers" (index 2 -> x=280).
+    api.handleTabPointerDown(
+      { button: 0, pointerId: 1, clientX: 40, clientY: 18, target: null } as unknown as React.PointerEvent<HTMLElement>,
+      "primary",
+      "inbox",
+      "Inbox"
+    );
+    // Tiny movement (< 6px) must NOT activate drag.
+    fakeWindow.dispatch("pointermove", { pointerId: 1, clientX: 42, clientY: 18, preventDefault: vi.fn() });
+    api = renderHook(() => useDesktopWorkbenchInteractions(setWb));
+    expect(api.dragTab).toBeNull();
+
+    // Movement >= 6px activates drag and updates dropIndicator to index 3.
+    const moveEv = { pointerId: 1, clientX: 280, clientY: 18, preventDefault: vi.fn() };
+    fakeWindow.dispatch("pointermove", moveEv);
+    expect(moveEv.preventDefault).toHaveBeenCalledTimes(1);
+    api = renderHook(() => useDesktopWorkbenchInteractions(setWb));
+    expect(api.dragTab).toEqual({ paneId: "primary", tabId: "inbox" });
+    expect(api.dragGhost).toEqual({ label: "Inbox", x: 280, y: 18 });
+    expect(api.dropIndicator).toEqual({ paneId: "primary", index: 3 });
+
+    // Releasing commits reorder to wb state.
+    fakeWindow.dispatch("pointerup", { pointerId: 1, clientX: 280, clientY: 18 });
+    api = renderHook(() => useDesktopWorkbenchInteractions(setWb));
+    expect(api.dragTab).toBeNull();
+    expect(api.dragGhost).toBeNull();
+    expect(wb.panes[0]!.tabs.map((t) => t.id)).toEqual(["tasks", "coworkers", "inbox"]);
+
+    // 2. Escape cancels active drag without mutating wb state.
+    api.handleTabPointerDown(
+      { button: 0, pointerId: 2, clientX: 40, clientY: 18, target: null } as unknown as React.PointerEvent<HTMLElement>,
+      "primary",
+      "tasks",
+      "Workflow"
+    );
+    fakeWindow.dispatch("pointermove", { pointerId: 2, clientX: 850, clientY: 300, preventDefault: vi.fn() });
+    api = renderHook(() => useDesktopWorkbenchInteractions(setWb));
+    expect(api.dropIndicator).toEqual({ paneId: "secondary", index: 0, edge: "split-right" });
+
+    fakeWindow.dispatch("keydown", { key: "Escape", preventDefault: vi.fn() });
+    api = renderHook(() => useDesktopWorkbenchInteractions(setWb));
+    expect(api.dragTab).toBeNull();
+    expect(api.dropIndicator).toBeNull();
+    expect(wb.panes).toHaveLength(1);
+
+    // 3. Dragging onto primary pane body right 35% and releasing splits into secondary pane.
+    api.handleTabPointerDown(
+      { button: 0, pointerId: 3, clientX: 40, clientY: 18, target: null } as unknown as React.PointerEvent<HTMLElement>,
+      "primary",
+      "inbox",
+      "Inbox"
+    );
+    fakeWindow.dispatch("pointermove", { pointerId: 3, clientX: 850, clientY: 300, preventDefault: vi.fn() });
+    fakeWindow.dispatch("pointerup", { pointerId: 3, clientX: 850, clientY: 300 });
+    expect(wb.panes).toHaveLength(2);
+    expect(wb.panes[1]!.id).toBe("secondary");
+    expect(wb.panes[1]!.tabs.map((t) => t.id)).toEqual(["inbox"]);
   });
 });

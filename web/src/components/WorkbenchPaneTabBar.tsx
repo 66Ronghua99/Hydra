@@ -19,6 +19,7 @@ import {
   buildWorkbenchTabTooltipData,
   computeTabOverflowState,
   EMPTY_OVERFLOW,
+  parseTabDragData,
   resolvePaneLabel,
   resolveSectionTabMachineBadge,
   resolveTabDisplayTitle,
@@ -37,6 +38,7 @@ export {
   buildWorkbenchTabTooltipData,
   computeTabOverflowState,
   handleTabStripWheelEvent,
+  parseTabDragData,
   scrollActiveTabIntoView,
   scrollTabStripByDirection,
   TAB_DRAG_MIME,
@@ -68,6 +70,13 @@ export interface WorkbenchPaneTabBarProps {
     toIndex?: number;
   }) => void;
   onEndTabDrag: () => void;
+  onTabPointerDown?: (
+    ev: React.PointerEvent<HTMLElement>,
+    paneId: PaneId,
+    tabId: string,
+    label: string
+  ) => void;
+  shouldSuppressTabClick?: () => boolean;
   onSelectTab: (paneId: PaneId, tabId: string) => void;
   onCloseTab: (paneId: PaneId, tabId: string) => void;
   onSplitRight: (paneId: PaneId) => void;
@@ -95,6 +104,8 @@ function WorkbenchPaneTabBarInner({
   onUpdateDropIndicator,
   onDropTab,
   onEndTabDrag,
+  onTabPointerDown,
+  shouldSuppressTabClick,
   onSelectTab,
   onCloseTab,
   onSplitRight,
@@ -226,6 +237,7 @@ function WorkbenchPaneTabBarInner({
   return (
     <div
       role="tablist"
+      data-pane-tablist={pane.id}
       aria-label={t("workbench.paneTabsAria", { pane: resolvePaneLabel(pane.id, locale) })}
       onDragOver={(e) => {
         if (!isTabDragEvent(e)) return;
@@ -238,15 +250,16 @@ function WorkbenchPaneTabBarInner({
         if (!e.currentTarget.contains(e.relatedTarget as Node | null)) onUpdateDropIndicator(null);
       }}
       onDrop={(e) => {
-        if (!isTabDragEvent(e) || !dragTab) return;
+        const sourceTab = dragTab ?? parseTabDragData(e.dataTransfer);
+        if (!isTabDragEvent(e) || !sourceTab) return;
         e.preventDefault();
         const targetIndex =
           dropIndicator && dropIndicator.paneId === pane.id && !dropIndicator.edge
             ? dropIndicator.index
             : pane.tabs.length;
         onDropTab({
-          fromPaneId: dragTab.paneId,
-          tabId: dragTab.tabId,
+          fromPaneId: sourceTab.paneId,
+          tabId: sourceTab.tabId,
           toPaneId: pane.id,
           toIndex: targetIndex,
         });
@@ -317,15 +330,12 @@ function WorkbenchPaneTabBarInner({
                   role="tab"
                   aria-selected={isActiveTab}
                   data-tab-id={tab.id}
-                  draggable
+                  data-pane-id={pane.id}
+                  data-tab-index={tabIdx}
+                  draggable={false}
+                  onPointerDown={(ev) => onTabPointerDown?.(ev, pane.id, tab.id, displayTitle)}
                   onDragStart={(ev) => {
-                    setAllTabsOpen(false);
-                    ev.dataTransfer.effectAllowed = "move";
-                    ev.dataTransfer.setData(
-                      TAB_DRAG_MIME,
-                      JSON.stringify({ paneId: pane.id, tabId: tab.id })
-                    );
-                    onStartTabDrag(pane.id, tab.id);
+                    ev.preventDefault();
                   }}
                   onDragOver={(ev) => {
                     if (!isTabDragEvent(ev)) return;
@@ -338,22 +348,26 @@ function WorkbenchPaneTabBarInner({
                     onUpdateDropIndicator({ paneId: pane.id, index: insertIdx });
                   }}
                   onDrop={(ev) => {
-                    if (!isTabDragEvent(ev) || !dragTab) return;
+                    const sourceTab = dragTab ?? parseTabDragData(ev.dataTransfer);
+                    if (!isTabDragEvent(ev) || !sourceTab) return;
                     ev.preventDefault();
                     ev.stopPropagation();
                     const rect = ev.currentTarget.getBoundingClientRect();
                     const insertIdx =
                       ev.clientX < rect.left + rect.width / 2 ? tabIdx : tabIdx + 1;
                     onDropTab({
-                      fromPaneId: dragTab.paneId,
-                      tabId: dragTab.tabId,
+                      fromPaneId: sourceTab.paneId,
+                      tabId: sourceTab.tabId,
                       toPaneId: pane.id,
                       toIndex: insertIdx,
                     });
                     onEndTabDrag();
                   }}
                   onDragEnd={onEndTabDrag}
-                  onClick={() => onSelectTab(pane.id, tab.id)}
+                  onClick={() => {
+                    if (shouldSuppressTabClick?.()) return;
+                    onSelectTab(pane.id, tab.id);
+                  }}
                   className={`group relative h-full min-w-[88px] ${
                     machineBadge ? "max-w-[260px]" : "max-w-[200px]"
                   } shrink-0 flex items-center gap-1.5 px-2.5 border-r border-line-subtle cursor-grab active:cursor-grabbing transition text-[11.5px] ${
@@ -416,7 +430,10 @@ function WorkbenchPaneTabBarInner({
                       draggable={false}
                       aria-label={t("workbench.closeTab", { title: accessibleTitle })}
                       onMouseDown={(ev) => ev.preventDefault()}
-                      onDragStart={(ev) => ev.preventDefault()}
+                      onDragStart={(ev) => {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                      }}
                       onClick={(ev) => {
                         ev.stopPropagation();
                         onCloseTab(pane.id, tab.id);
@@ -512,6 +529,7 @@ function WorkbenchPaneTabBarInner({
           <Tooltip content={t("workbench.splitPaneRightDesc")} shortcut="⌘\" side="bottom">
             <button
               type="button"
+              data-split-right-drop={pane.id}
               onClick={() => onSplitRight(pane.id)}
               onDragOver={(ev) => {
                 if (!isTabDragEvent(ev) || isSplit || pane.tabs.length <= 1) return;
@@ -526,12 +544,13 @@ function WorkbenchPaneTabBarInner({
                   onUpdateDropIndicator(null);
               }}
               onDrop={(ev) => {
-                if (!isTabDragEvent(ev) || !dragTab || isSplit || pane.tabs.length <= 1) return;
+                const sourceTab = dragTab ?? parseTabDragData(ev.dataTransfer);
+                if (!isTabDragEvent(ev) || !sourceTab || isSplit || pane.tabs.length <= 1) return;
                 ev.preventDefault();
                 ev.stopPropagation();
                 onDropTab({
-                  fromPaneId: dragTab.paneId,
-                  tabId: dragTab.tabId,
+                  fromPaneId: sourceTab.paneId,
+                  tabId: sourceTab.tabId,
                   toPaneId: "secondary",
                 });
                 onEndTabDrag();

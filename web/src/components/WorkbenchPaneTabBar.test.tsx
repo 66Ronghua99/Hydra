@@ -360,10 +360,12 @@ describe("WorkbenchPaneTabBar & All Tabs overflow dropdown rendering and dismiss
     );
 
     expect(html).toContain('role="tablist"');
+    expect(html).toContain('data-pane-tablist="primary"');
     expect(html).toContain("min-w-0");
     expect(html).toContain("tab-strip-scrollbar");
     expect(html).not.toContain("no-scrollbar");
-    expect(html).toContain('draggable="true"');
+    expect(html).toContain('data-tab-id="inbox"');
+    expect(html).toContain("cursor-grab");
     expect(html).toContain('aria-label="Split pane right"');
     expect(html).toContain('aria-label="Toggle File Tree sidebar"');
     expect(html).toContain('data-testid="toggle-files-sidebar-btn"');
