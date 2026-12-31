@@ -169,11 +169,14 @@ func startPeerRuntime(
 	}
 
 	adminOpts := peer.AdminUDSOptions{
-		Server:    srv,
-		Store:     st,
-		Pairing:   pairing,
-		Guard:     g,
-		Transport: tc,
+		Server:                  srv,
+		Store:                   st,
+		Pairing:                 pairing,
+		Guard:                   g,
+		Transport:               tc,
+		TailscaleBin:            cfg.HubTransport.TailscaleBin,
+		TailscaleSocket:         cfg.HubTransport.TailscaleSocket,
+		RootlessTailscaleSocket: filepath.Join(configDir, "ts", "tailscaled.sock"),
 	}
 	if goruntime.GOOS == "windows" {
 		adminOpts.TokenFilePath = filepath.Join(configDir, peer.DefaultAdminTokenFileName)

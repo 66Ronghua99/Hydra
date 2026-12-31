@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/client"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/guard"
+	"github.com/66Ronghua99/Hydra/internal/agent/hubdial"
 	"github.com/66Ronghua99/Hydra/internal/agent/peer"
 	"github.com/66Ronghua99/Hydra/internal/crypto"
 	"github.com/66Ronghua99/Hydra/internal/discovery"
@@ -332,5 +334,100 @@ func TestLoadServeConfigSandboxDefaultsToLoopbackPeerListen(t *testing.T) {
 	}
 	if cfg2.PeerListen != "127.0.0.1:17331" {
 		t.Fatalf("expected explicit peer_listen=127.0.0.1:17331, got %q", cfg2.PeerListen)
+	}
+}
+
+func TestStartPeerRuntimeForwardsRootlessTailscaleConfigToAdminStatus(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("peer-admin.sock and POSIX tailscale stub require Unix")
+	}
+	t.Setenv("HYDRA_NO_SERVICE_CTL", "1")
+	rootDir, err := os.MkdirTemp("/tmp", "hpr-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(rootDir) })
+
+	tsDir := filepath.Join(rootDir, "ts")
+	if err := os.MkdirAll(tsDir, 0o700); err != nil {
+		t.Fatalf("mkdir tsDir: %v", err)
+	}
+	if err := os.Chmod(tsDir, 0o700); err != nil {
+		t.Fatalf("chmod tsDir: %v", err)
+	}
+	sockPath := filepath.Join(tsDir, "tailscaled.sock")
+	tsLn, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen fake tailscaled.sock: %v", err)
+	}
+	t.Cleanup(func() { _ = tsLn.Close() })
+
+	stubBin := filepath.Join(tsDir, "tailscale-stub")
+	script := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--socket=%s" ] && [ "$2" = "status" ] && [ "$3" = "--json" ]; then
+  printf '%%s\n' '{"BackendState":"Running","Self":{"HostName":"pro6000","DNSName":"user-sys-521ge-tnrt.tail7733c9.ts.net.","TailscaleIPs":["100.117.73.118"],"Online":true}}'
+  exit 0
+fi
+exit 1
+`, sockPath)
+	if err := os.WriteFile(stubBin, []byte(script), 0o700); err != nil {
+		t.Fatalf("write stubBin: %v", err)
+	}
+
+	_, priv, _ := crypto.GenerateEd25519Keypair()
+	cfg := &config.Config{
+		MachineID:   "m_rootless_peer",
+		MachineName: "pro6000-frp",
+		Mode:        config.ModeControl,
+		PeerEnabled: true,
+		PeerListen:  "127.0.0.1:0",
+		HubTransport: hubdial.TransportConfig{
+			Mode:            hubdial.ModeTailscaleUDS,
+			TailscaleSocket: sockPath,
+			TailscaleBin:    stubBin,
+		},
+	}
+	g, err := guard.New(cfg, filepath.Join(rootDir, "audit.jsonl"))
+	if err != nil {
+		t.Fatalf("guard.New: %v", err)
+	}
+	tc := client.NewTunnelClient(cfg, priv, g, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	pr, err := startPeerRuntime(ctx, rootDir, cfg, priv, g, tc, false)
+	if err != nil {
+		t.Fatalf("startPeerRuntime: %v", err)
+	}
+	t.Cleanup(pr.Close)
+
+	adminSock := filepath.Join(rootDir, peer.DefaultAdminSocketName)
+	udsHTTP := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(dctx, "unix", adminSock)
+			},
+		},
+	}
+	resp, err := udsHTTP.Get("http://unix/admin/status")
+	if err != nil {
+		t.Fatalf("GET /admin/status: %v", err)
+	}
+	defer resp.Body.Close()
+	var status protocol.PeerStatusResponse
+	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
+		t.Fatalf("decode /admin/status: %v", err)
+	}
+	if status.TailscaleDNS != "user-sys-521ge-tnrt.tail7733c9.ts.net" {
+		t.Fatalf("TailscaleDNS = %q, want user-sys-521ge-tnrt.tail7733c9.ts.net", status.TailscaleDNS)
+	}
+	if len(status.TailscaleIPs) != 1 || status.TailscaleIPs[0] != "100.117.73.118" {
+		t.Fatalf("TailscaleIPs = %v, want [100.117.73.118]", status.TailscaleIPs)
+	}
+	if len(status.LANAddresses) != 0 {
+		t.Fatalf("expected empty lan_addresses for loopback peer_listen, got %v", status.LANAddresses)
 	}
 }

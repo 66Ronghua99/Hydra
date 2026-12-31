@@ -236,6 +236,7 @@ describe("AddDeviceModal rendering & states", () => {
     );
     expect(manualHtml).toContain("100.64.0.12:7331");
     expect(manualHtml).toContain("7331");
+    expect(manualHtml).toContain('data-testid="manual-code-input"');
     expect(manualHtml).toContain("Find Device");
 
     const codeStepHtml = renderToStaticMarkup(

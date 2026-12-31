@@ -37,6 +37,7 @@ import {
   requestNativeQRScan,
   type QrPairProgress,
 } from "../../utils/mobileBridge.js";
+import { useUiModalStore } from "../../stores/uiModalStore.js";
 
 export interface AddDeviceModalProps {
   client: HydraClient;
@@ -63,7 +64,7 @@ export function AddDeviceModal({
   onPaired,
   onClose,
   initialDiscoverData = null,
-  initialTab = "discover",
+  initialTab,
   initialSelectedPeer = null,
 }: AddDeviceModalProps) {
   const { t } = useTranslation();
@@ -73,18 +74,22 @@ export function AddDeviceModal({
   const discoverGateRef = useRef(createAbortableLatestGate());
   const probeGateRef = useRef(createAbortableLatestGate());
   const qrAbortRef = useRef<AbortController | null>(null);
-  const qrBusyRef = useRef(false);
+  const pairBusyRef = useRef(false);
 
-  const [tab, setTab] = useState<"discover" | "manual">(initialTab);
+  const storeInitialTab = useUiModalStore((s) => s.addDeviceInitialTab);
+  const resolvedInitialTab = initialTab ?? storeInitialTab;
+
+  const [tab, setTab] = useState<"discover" | "manual">(resolvedInitialTab);
   const [discoverData, setDiscoverData] = useState<DiscoverPeersResponse | null>(
     initialDiscoverData
   );
   const [discoverLoading, setDiscoverLoading] = useState<boolean>(
-    initialDiscoverData === null && initialTab === "discover"
+    initialDiscoverData === null && resolvedInitialTab === "discover"
   );
   const [discoverErr, setDiscoverErr] = useState("");
 
   const [manualAddress, setManualAddress] = useState("");
+  const [manualCodeDigits, setManualCodeDigits] = useState("");
   const [probing, setProbing] = useState(false);
   const [manualErr, setManualErr] = useState("");
 
@@ -139,7 +144,7 @@ export function AddDeviceModal({
       probeGate.cancel();
       qrAbortRef.current?.abort();
       qrAbortRef.current = null;
-      qrBusyRef.current = false;
+      pairBusyRef.current = false;
     };
   }, []);
 
@@ -209,20 +214,20 @@ export function AddDeviceModal({
 
   const runQrPairing = useCallback(
     async (rawUri: string, targetErrorSetter: (msg: string) => void) => {
-      if (qrBusyRef.current || pairing) return;
-      qrBusyRef.current = true;
+      if (pairBusyRef.current) return;
+      pairBusyRef.current = true;
       try {
         await executeQrPairingLocked(rawUri, targetErrorSetter);
       } finally {
-        qrBusyRef.current = false;
+        pairBusyRef.current = false;
       }
     },
-    [executeQrPairingLocked, pairing]
+    [executeQrPairingLocked]
   );
 
   const handleNativeQrScan = async () => {
-    if (qrBusyRef.current || pairing) return;
-    qrBusyRef.current = true;
+    if (pairBusyRef.current) return;
+    pairBusyRef.current = true;
     setQrErr("");
     setManualErr("");
     setQrScanning(true);
@@ -234,7 +239,7 @@ export function AddDeviceModal({
       if (!mountedRef.current || !scanned) return;
       await executeQrPairingLocked(scanned, setQrErr);
     } finally {
-      qrBusyRef.current = false;
+      pairBusyRef.current = false;
       if (mountedRef.current) {
         setQrScanning(false);
         setQrProgress(null);
@@ -265,6 +270,39 @@ export function AddDeviceModal({
       await runQrPairing(addr, setManualErr);
       return;
     }
+    if (manualCodeDigits.length > 0 && manualCodeDigits.length !== 6) {
+      setManualErr(tRef.current("desktopDevices.errCodeIncomplete"));
+      return;
+    }
+    if (manualCodeDigits.length === 6) {
+      if (pairBusyRef.current) return;
+      pairBusyRef.current = true;
+      cancelActiveProbe();
+      setPairing(true);
+      setManualErr("");
+      try {
+        const res = await client.pairPeer({
+          address: addr,
+          addresses: [addr],
+          code: manualCodeDigits,
+        });
+        if (!mountedRef.current) return;
+        await onPaired(res.peer);
+        if (mountedRef.current) {
+          onClose();
+        }
+      } catch (err) {
+        if (mountedRef.current) {
+          setManualErr(mapPeerErrorToMessage(err, tRef.current));
+        }
+      } finally {
+        pairBusyRef.current = false;
+        if (mountedRef.current) {
+          setPairing(false);
+        }
+      }
+      return;
+    }
     const gate = probeGateRef.current;
     const { seq, signal } = gate.begin();
     setProbing(true);
@@ -285,12 +323,13 @@ export function AddDeviceModal({
 
   const handlePairSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedPeer || codeDigits.length !== 6 || pairing) return;
+    if (!selectedPeer || codeDigits.length !== 6 || pairBusyRef.current) return;
     const primaryAddr = selectedAddress || selectedPeer.addresses[0] || manualAddress.trim();
     if (!primaryAddr) {
       setPairErr(tRef.current("desktopDevices.errInvalidAddress"));
       return;
     }
+    pairBusyRef.current = true;
     setPairing(true);
     setPairErr("");
     try {
@@ -300,6 +339,7 @@ export function AddDeviceModal({
           selectedPeer.addresses.length > 0 ? selectedPeer.addresses : [primaryAddr],
         code: codeDigits,
       });
+      if (!mountedRef.current) return;
       await onPaired(res.peer);
       if (mountedRef.current) {
         onClose();
@@ -309,6 +349,7 @@ export function AddDeviceModal({
         setPairErr(mapPeerErrorToMessage(err, tRef.current));
       }
     } finally {
+      pairBusyRef.current = false;
       if (mountedRef.current) {
         setPairing(false);
       }
@@ -750,6 +791,34 @@ export function AddDeviceModal({
                 </p>
               </div>
 
+              {!isHydraPairingUriInput(manualAddress) && (
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="hydra-manual-code-input"
+                    className="block text-xs font-medium text-fg-secondary"
+                  >
+                    {t("desktopDevices.manualCodeLabel")}
+                  </label>
+                  <input
+                    id="hydra-manual-code-input"
+                    data-testid="manual-code-input"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    placeholder={t("desktopDevices.codeInputPlaceholder")}
+                    value={formatPairingCodeDisplay(manualCodeDigits)}
+                    onChange={(e) => {
+                      setManualCodeDigits(sanitizePairingCodeInput(e.target.value));
+                      if (manualErr) setManualErr("");
+                    }}
+                    className="w-full rounded-lg border border-line bg-input px-3 py-2 text-center font-mono text-lg font-semibold tracking-[0.24em] text-fg placeholder:text-fg-faint focus:border-accent-line focus:outline-none"
+                  />
+                  <p className="text-[11px] text-fg-muted leading-relaxed">
+                    {t("desktopDevices.manualCodeHint")}
+                  </p>
+                </div>
+              )}
+
               {manualErr && (
                 <div
                   role="alert"
@@ -768,13 +837,15 @@ export function AddDeviceModal({
                   disabled={probing || isBusyPairing || manualAddress.trim().length === 0}
                   className="h-8 inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-4 text-xs font-semibold text-accent-fg transition"
                 >
-                  {(probing || qrProgress !== null) && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {(probing || pairing || qrProgress !== null) && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  )}
                   <span>
-                    {qrProgress
+                    {pairing || qrProgress
                       ? t("desktopDevices.pairing")
                       : probing
                         ? t("desktopDevices.probing")
-                        : isHydraPairingUriInput(manualAddress)
+                        : isHydraPairingUriInput(manualAddress) || manualCodeDigits.length === 6
                           ? t("desktopDevices.pairConfirm")
                           : t("desktopDevices.probeButton")}
                   </span>

@@ -513,16 +513,34 @@ export function MobileAppShell({
                       : t("desktopDevices.mobileOnboardingScanQr")}
                   </span>
                 </button>
-                <button
-                  type="button"
-                  data-testid="mobile-onboarding-discover-btn"
-                  disabled={onboardingQrScanning || onboardingQrProgress !== null}
-                  onClick={onOpenAddMachine}
-                  className="w-full h-10 inline-flex items-center justify-center gap-2 rounded-xl border border-line bg-canvas hover:bg-hover disabled:opacity-50 px-4 text-xs font-medium text-fg transition"
-                >
-                  <Radar className="h-4 w-4 text-fg-secondary" aria-hidden="true" />
-                  <span>{t("desktopDevices.mobileOnboardingDiscover")}</span>
-                </button>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    data-testid="mobile-onboarding-manual-btn"
+                    disabled={onboardingQrScanning || onboardingQrProgress !== null}
+                    onClick={() => {
+                      useUiModalStore.getState().setAddDeviceInitialTab("manual");
+                      onOpenAddMachine();
+                    }}
+                    className="h-10 inline-flex items-center justify-center gap-1.5 rounded-xl border border-line bg-canvas hover:bg-hover disabled:opacity-50 px-3 text-xs font-medium text-fg transition"
+                  >
+                    <KeyRound className="h-3.5 w-3.5 text-fg-secondary shrink-0" aria-hidden="true" />
+                    <span className="truncate">{t("desktopDevices.mobileOnboardingManual")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="mobile-onboarding-discover-btn"
+                    disabled={onboardingQrScanning || onboardingQrProgress !== null}
+                    onClick={() => {
+                      useUiModalStore.getState().setAddDeviceInitialTab("discover");
+                      onOpenAddMachine();
+                    }}
+                    className="h-10 inline-flex items-center justify-center gap-1.5 rounded-xl border border-line bg-canvas hover:bg-hover disabled:opacity-50 px-3 text-xs font-medium text-fg transition"
+                  >
+                    <Radar className="h-3.5 w-3.5 text-fg-secondary shrink-0" aria-hidden="true" />
+                    <span className="truncate">{t("desktopDevices.mobileOnboardingDiscover")}</span>
+                  </button>
+                </div>
               </div>
             </section>
           </div>
