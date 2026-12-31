@@ -10,6 +10,10 @@ import {
 } from "@hydra/protocol";
 import { AddDeviceModal } from "./AddDeviceModal.js";
 import { MobileAppShell } from "../MobileAppShell.js";
+import {
+  MobileZeroMachineOnboarding,
+  type MobileZeroMachineOnboardingProps,
+} from "../mobile/MobileZeroMachineOnboarding.js";
 import { useAuthVaultStore } from "../../stores/authVaultStore.js";
 import { useUiModalStore } from "../../stores/uiModalStore.js";
 
@@ -486,7 +490,17 @@ describe("AddDeviceModal manual one-step address + 6-digit code pairing", () => 
       })
     );
 
-    const manualBtn = findByTestId(shellTree, "mobile-onboarding-manual-btn")!;
+    const onboardingEl = findElement(
+      shellTree,
+      (el) => el.type === MobileZeroMachineOnboarding
+    )!;
+    expect(onboardingEl).not.toBeNull();
+    unmountHarness();
+
+    const onboardingTree = renderWithHooks(() =>
+      MobileZeroMachineOnboarding(onboardingEl.props as unknown as MobileZeroMachineOnboardingProps)
+    );
+    const manualBtn = findByTestId(onboardingTree, "mobile-onboarding-manual-btn")!;
     expect(manualBtn).not.toBeNull();
     (manualBtn.props.onClick as () => void)();
 

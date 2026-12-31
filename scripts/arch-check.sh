@@ -40,7 +40,6 @@ FANOUT_RATCHET = {
     "web/src/components/DesktopWorkbench.tsx": 20,
     "web/src/components/chat/SessionChatComposerDock.tsx": 20,
     "web/src/views/TasksView.tsx": 20,
-    "web/src/components/MobileAppShell.tsx": 18,
     "web/src/App.tsx": 17,
     "web/src/components/coworkers/CoworkersModalsHost.tsx": 17,
     "web/src/views/CoworkersView.tsx": 17,
