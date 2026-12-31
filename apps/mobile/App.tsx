@@ -2,508 +2,396 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   ActivityIndicator,
   AppState,
+  BackHandler,
+  Linking,
   Pressable,
   StyleSheet,
   Text,
   View,
+  type AppStateStatus,
 } from "react-native";
 import { StatusBar } from "expo-status-bar";
+import * as SystemUI from "expo-system-ui";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import {
-  ActionDiscoverPeers,
-  type DiscoverPeersRPCResponse,
-  type SessionSummary,
-} from "@hydra/protocol/p2p";
-import { BottomTabBar } from "./src/components/BottomTabBar";
+  WebView,
+  type WebViewMessageEvent,
+  type WebViewNavigation,
+} from "react-native-webview";
 import {
-  createPeerBridgeFromManager,
-  FileExplorerModal,
-  WorkroomsScreen,
-  type MobilePeerBridge,
-  type WorkroomDeepLinkTarget,
-} from "./src/features";
+  getHydraMobileEngine,
+  type HydraMobileEngineStartResult,
+} from "./modules/hydra-peer-transport";
+import { loadOrCreateControllerSeed } from "./src/security/controllerIdentity";
 import {
-  MobileLocaleProvider,
-  useMobileLocale,
-} from "./src/features/settings/MobileLocaleContext";
-import { InboxScreen } from "./src/screens/InboxScreen";
-import { MachinesScreen } from "./src/screens/MachinesScreen";
-import { SessionChatScreen } from "./src/screens/SessionChatScreen";
-import { SessionsScreen } from "./src/screens/SessionsScreen";
-import {
-  loadOrCreateControllerIdentity,
-  type MobileControllerIdentity,
-} from "./src/security/controllerIdentity";
-import { aggregateMobileInbox, type InboxItem } from "./src/state/inboxAggregator";
-import {
-  PeerConnectionManager,
-  type MobileAppState,
-} from "./src/state/peerConnectionManager";
-import {
-  createMonotonicRequestTracker,
-  type MonotonicRequestTracker,
-} from "./src/state/sessionChatState";
-import { PairedPeerStore } from "./src/storage/peerStore";
-import { theme } from "./src/theme";
-import {
-  createNativePeerWebSocketFactory,
-  type DisposablePeerWebSocketFactory,
-} from "./src/transport/nativePeerWebSocket";
-import { PeerPairingService } from "./src/transport/pairingService";
-import type {
-  MobileTabKey,
-  PairedPeerRecord,
-  PeerRuntimeSnapshot,
-} from "./src/types/peer";
+  DEFAULT_DARK_BG,
+  buildDispatchBackScript,
+  buildEngineOriginWhitelist,
+  buildMobileBridgeInitScript,
+  buildResolveBridgeCallScript,
+  isAllowedWebViewNavigationUrl,
+  isSameEngineOrigin,
+  parseWebBridgeMessage,
+} from "./src/bridge/mobileWebBridge";
+import { QrScannerModal } from "./src/components/QrScannerModal";
 
-interface FileExplorerTarget {
-  machineId: string;
-  projectPath: string;
-  title?: string;
+interface ShellTheme {
+  isDark: boolean;
+  backgroundColor: string;
 }
 
-export default function App() {
-  return (
-    <MobileLocaleProvider>
-      <AppInner />
-    </MobileLocaleProvider>
+function HydraMobileShell() {
+  const webViewRef = useRef<WebView | null>(null);
+  const canGoBackRef = useRef(false);
+  const appStateRef = useRef<AppStateStatus>(AppState.currentState);
+  const pendingQrIdRef = useRef<string | null>(null);
+  const pendingBackTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
+    new Map()
   );
-}
+  const backSeqRef = useRef(0);
 
-function AppInner() {
-  const { t } = useMobileLocale();
-  const [activeTab, setActiveTab] = useState<MobileTabKey>("machines");
-  const [identity, setIdentity] = useState<MobileControllerIdentity | null>(null);
-  const [peers, setPeers] = useState<PairedPeerRecord[]>([]);
-  const [snapshots, setSnapshots] = useState<Record<string, PeerRuntimeSnapshot>>({});
+  const [engineInfo, setEngineInfo] = useState<HydraMobileEngineStartResult | null>(
+    null
+  );
   const [bootError, setBootError] = useState<string | null>(null);
-  const [activeSession, setActiveSession] = useState<SessionSummary | null>(null);
-  const [pendingWorkroomTarget, setPendingWorkroomTarget] =
-    useState<WorkroomDeepLinkTarget | null>(null);
-  const [fileExplorerTarget, setFileExplorerTarget] =
-    useState<FileExplorerTarget | null>(null);
+  const [bootAttempt, setBootAttempt] = useState(0);
+  const [qrModalVisible, setQrModalVisible] = useState(false);
+  const [shellTheme, setShellTheme] = useState<ShellTheme>({
+    isDark: true,
+    backgroundColor: DEFAULT_DARK_BG,
+  });
 
-  const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
-  const [inboxLoading, setInboxLoading] = useState(false);
-  const [inboxRefreshing, setInboxRefreshing] = useState(false);
-
-  const peerStoreRef = useRef<PairedPeerStore | null>(null);
-  if (!peerStoreRef.current) {
-    peerStoreRef.current = new PairedPeerStore();
-  }
-  const pairingServiceRef = useRef<PeerPairingService | null>(null);
-  if (!pairingServiceRef.current) {
-    pairingServiceRef.current = new PeerPairingService();
-  }
-  const connMgrRef = useRef<PeerConnectionManager | null>(null);
-  const peerBridgeRef = useRef<MobilePeerBridge | null>(null);
-  const workroomNavNonceRef = useRef(0);
-  const mountedRef = useRef(true);
-  const hasLoadedInboxRef = useRef(false);
-  const peersRef = useRef<PairedPeerRecord[]>(peers);
-  peersRef.current = peers;
-  const snapshotsRef = useRef<Record<string, PeerRuntimeSnapshot>>(snapshots);
-  snapshotsRef.current = snapshots;
-  const inboxTrackerRef = useRef<MonotonicRequestTracker | null>(null);
-  if (!inboxTrackerRef.current) {
-    inboxTrackerRef.current = createMonotonicRequestTracker();
-  }
+  const injectedBridgeScript = useMemo(() => buildMobileBridgeInitScript(), []);
 
   useEffect(() => {
-    mountedRef.current = true;
-    let cancelled = false;
-    let activeWsFactory: DisposablePeerWebSocketFactory | null = null;
-    let activeIdentity: MobileControllerIdentity | null = null;
+    void SystemUI.setBackgroundColorAsync(shellTheme.backgroundColor).catch(() => {});
+  }, [shellTheme.backgroundColor]);
 
-    (async () => {
+  // Boot the in-process Go mobile-local P2P engine with hardware Keystore Ed25519 seed.
+  useEffect(() => {
+    let cancelled = false;
+    setBootError(null);
+    setEngineInfo(null);
+
+    const boot = async () => {
       try {
-        const [id, savedPeers] = await Promise.all([
-          loadOrCreateControllerIdentity(),
-          peerStoreRef.current!.list(),
-        ]);
-        if (cancelled) {
-          void id.signer.lock();
-          return;
+        const nativeEngine = getHydraMobileEngine();
+        if (!nativeEngine) {
+          throw new Error(
+            "HydraMobileEngine native module is unavailable in this runtime."
+          );
         }
-        activeIdentity = id;
-        const wsFactory = createNativePeerWebSocketFactory();
-        activeWsFactory = wsFactory;
-        const mgr = new PeerConnectionManager(id, wsFactory);
-        connMgrRef.current = mgr;
-        peerBridgeRef.current = createPeerBridgeFromManager(
-          mgr,
-          () => peersRef.current
-        );
-        mgr.attachAppState({
-          currentState: AppState.currentState as MobileAppState,
-          addEventListener: (_type, listener) =>
-            AppState.addEventListener("change", (next) =>
-              listener(next as MobileAppState)
-            ),
-        });
-        mgr.subscribe((nextSnaps) => {
-          if (!cancelled) setSnapshots(nextSnaps);
-        });
-        mgr.syncPeers(savedPeers);
-        setIdentity(id);
-        setPeers(savedPeers);
-        if (savedPeers.length > 0) {
-          setActiveTab("sessions");
+        const { seedHex, controllerName } = await loadOrCreateControllerSeed();
+        const started = await nativeEngine.startEngine(seedHex, controllerName);
+        if (!cancelled) {
+          setEngineInfo(started);
         }
       } catch (err) {
         if (!cancelled) {
           setBootError(
-            err instanceof Error ? err.message : t("app.initErrorFallback")
+            err instanceof Error ? err.message : "Failed to start Hydra engine."
           );
         }
       }
-    })();
+    };
 
+    void boot();
     return () => {
-      mountedRef.current = false;
       cancelled = true;
-      connMgrRef.current?.dispose();
-      connMgrRef.current = null;
-      peerBridgeRef.current = null;
-      activeWsFactory?.dispose();
-      activeWsFactory = null;
-      void activeIdentity?.signer.lock();
-      activeIdentity = null;
     };
-  }, []);
+  }, [bootAttempt]);
 
-  const onlinePeerIdsKey = useMemo(
-    () =>
-      Object.values(snapshots)
-        .filter((s) => s.connectionState === "connected")
-        .map((s) => s.machineId)
-        .sort()
-        .join(","),
-    [snapshots]
-  );
-
-  const onlinePeerCount = useMemo(
-    () =>
-      Object.values(snapshots).filter((s) => s.connectionState === "connected")
-        .length,
-    [snapshots]
-  );
-
-  const refreshInbox = useCallback(async (manual = false) => {
-    const mgr = connMgrRef.current;
-    if (!mgr) return;
-    const token = inboxTrackerRef.current!.next();
-    if (manual) {
-      setInboxRefreshing(true);
-    } else if (!hasLoadedInboxRef.current) {
-      setInboxLoading(true);
-    }
-    try {
-      const res = await aggregateMobileInbox(
-        mgr,
-        peersRef.current,
-        snapshotsRef.current
-      );
-      if (mountedRef.current && inboxTrackerRef.current!.isCurrent(token)) {
-        hasLoadedInboxRef.current = true;
-        setInboxItems(res.items);
-      }
-    } finally {
-      if (mountedRef.current && inboxTrackerRef.current!.isCurrent(token)) {
-        setInboxLoading(false);
-        setInboxRefreshing(false);
-      }
-    }
-  }, []);
-
+  // Sync React Native foreground/background lifecycle with Go engine Pause/Resume.
   useEffect(() => {
-    if (!identity) return;
-    void refreshInbox(false);
-  }, [identity, onlinePeerIdsKey, peers.length, refreshInbox]);
+    if (!engineInfo) return;
+    const sub = AppState.addEventListener("change", (nextState) => {
+      const prev = appStateRef.current;
+      appStateRef.current = nextState;
+      const nativeEngine = getHydraMobileEngine();
+      if (!nativeEngine) return;
 
-  useEffect(() => {
-    const mgr = connMgrRef.current;
-    if (!identity || !mgr) return;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const schedule = () => {
-      if (timer !== null) return;
-      timer = setTimeout(() => {
-        timer = null;
-        void refreshInbox(false);
-      }, 450);
-    };
-
-    const unsub = mgr.subscribeEvents(({ frame }) => {
-      if (frame.type !== "event" || !frame.action) return;
-      if (
-        frame.action === "session.interaction_requested" ||
-        frame.action === "session.interaction_resolved" ||
-        frame.action === "task.ask" ||
-        frame.action === "task.updated" ||
-        frame.action === "workroom.needs_attention" ||
-        frame.action === "workroom.updated"
-      ) {
-        schedule();
+      if (prev === "active" && nextState === "background") {
+        void nativeEngine.pauseEngine().catch(() => {});
+      } else if (prev !== "active" && nextState === "active") {
+        void nativeEngine.resumeEngine().catch(() => {});
       }
     });
+    return () => sub.remove();
+  }, [engineInfo]);
 
+  // Clear pending back-button timers on unmount.
+  useEffect(() => {
     return () => {
-      if (timer !== null) clearTimeout(timer);
-      unsub();
-    };
-  }, [identity, refreshInbox]);
-
-  const handlePairWithQr = async (rawUri: string) => {
-    if (!identity) throw new Error(t("app.identityNotReady"));
-    const paired = await pairingServiceRef.current!.pairWithQrUri(rawUri, identity);
-    const updated = await peerStoreRef.current!.upsert(paired);
-    setPeers(updated);
-    connMgrRef.current?.syncPeers(updated);
-  };
-
-  const handlePairManually = async (address: string, code: string) => {
-    if (!identity) throw new Error(t("app.identityNotReady"));
-    const paired = await pairingServiceRef.current!.pairManually(address, code, identity);
-    const updated = await peerStoreRef.current!.upsert(paired);
-    setPeers(updated);
-    connMgrRef.current?.syncPeers(updated);
-  };
-
-  const handleDiscoverPeersFromHost = useCallback(
-    async (
-      machineId: string,
-      refresh: boolean
-    ): Promise<DiscoverPeersRPCResponse> => {
-      const currentMgr = connMgrRef.current;
-      if (!currentMgr) {
-        return {
-          peers: [],
-          tailscale_available: false,
-          lan_available: false,
-          scanned_at: 0,
-        };
+      for (const timer of pendingBackTimersRef.current.values()) {
+        clearTimeout(timer);
       }
-      return currentMgr.rpc<DiscoverPeersRPCResponse>(
-        machineId,
-        ActionDiscoverPeers,
-        { refresh }
-      );
-    },
-    []
-  );
-
-  const handleOpenWorkroomFromInbox = useCallback(
-    (machineId: string, roomId: string) => {
-      workroomNavNonceRef.current += 1;
-      setActiveSession(null);
-      setPendingWorkroomTarget({
-        machineId,
-        roomId,
-        nonce: workroomNavNonceRef.current,
-      });
-      setActiveTab("workrooms");
-    },
-    []
-  );
-
-  const handleConsumeWorkroomTarget = useCallback(() => {
-    setPendingWorkroomTarget(null);
+      pendingBackTimersRef.current.clear();
+    };
   }, []);
 
-  const handleOpenFiles = useCallback(
-    (machineId: string, projectPath: string, title?: string) => {
-      const cleanPath = projectPath.trim();
-      if (!machineId || !cleanPath) return;
-      setFileExplorerTarget({
-        machineId,
-        projectPath: cleanPath,
-        title,
-      });
+  // Route Android hardware Back button into WebView modal/drawer back stack first.
+  useEffect(() => {
+    if (!engineInfo) return;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (qrModalVisible) {
+        const reqId = pendingQrIdRef.current;
+        pendingQrIdRef.current = null;
+        setQrModalVisible(false);
+        if (reqId) {
+          webViewRef.current?.injectJavaScript(
+            buildResolveBridgeCallScript(reqId, true, null)
+          );
+        }
+        return true;
+      }
+      const wv = webViewRef.current;
+      if (!wv) return false;
+
+      const id = `back_${++backSeqRef.current}`;
+      const timer = setTimeout(() => {
+        pendingBackTimersRef.current.delete(id);
+        if (canGoBackRef.current) {
+          webViewRef.current?.goBack();
+        } else {
+          BackHandler.exitApp();
+        }
+      }, 150);
+      pendingBackTimersRef.current.set(id, timer);
+      wv.injectJavaScript(buildDispatchBackScript(id));
+      return true;
+    });
+    return () => sub.remove();
+  }, [engineInfo, qrModalVisible]);
+
+  const handleWebViewMessage = useCallback(
+    (event: WebViewMessageEvent) => {
+      if (!engineInfo || !isSameEngineOrigin(event.nativeEvent.url, engineInfo.baseUrl)) {
+        return;
+      }
+      const msg = parseWebBridgeMessage(event.nativeEvent.data);
+      if (!msg) return;
+
+      switch (msg.type) {
+        case "sync_theme": {
+          setShellTheme({
+            isDark: msg.isDark,
+            backgroundColor: msg.backgroundColor,
+          });
+          return;
+        }
+        case "scan_qr": {
+          if (pendingQrIdRef.current) {
+            webViewRef.current?.injectJavaScript(
+              buildResolveBridgeCallScript(pendingQrIdRef.current, true, null)
+            );
+          }
+          pendingQrIdRef.current = msg.id;
+          setQrModalVisible(true);
+          return;
+        }
+        case "download_url": {
+          const nativeEngine = getHydraMobileEngine();
+          if (!nativeEngine) {
+            webViewRef.current?.injectJavaScript(
+              buildResolveBridgeCallScript(
+                msg.id,
+                false,
+                "HydraMobileEngine native downloader unavailable"
+              )
+            );
+            return;
+          }
+          void nativeEngine
+            .downloadUrl(msg.url, msg.filename)
+            .then((ok) => {
+              webViewRef.current?.injectJavaScript(
+                buildResolveBridgeCallScript(msg.id, true, Boolean(ok))
+              );
+            })
+            .catch((err) => {
+              const errMsg = err instanceof Error ? err.message : "Download failed";
+              webViewRef.current?.injectJavaScript(
+                buildResolveBridgeCallScript(msg.id, false, errMsg)
+              );
+            });
+          return;
+        }
+        case "back_result": {
+          const timer = pendingBackTimersRef.current.get(msg.id);
+          if (timer) {
+            clearTimeout(timer);
+            pendingBackTimersRef.current.delete(msg.id);
+          }
+          if (!msg.handled) {
+            if (canGoBackRef.current) {
+              webViewRef.current?.goBack();
+            } else {
+              BackHandler.exitApp();
+            }
+          }
+          return;
+        }
+      }
     },
-    []
+    [engineInfo]
   );
 
-  const handleUnpairPeer = async (machineId: string) => {
-    connMgrRef.current?.disconnectPeer(machineId);
-    const updated = await peerStoreRef.current!.remove(machineId);
-    setPeers(updated);
-    if (activeSession?.machine_id === machineId) {
-      setActiveSession(null);
+  const handleQrCancel = useCallback(() => {
+    const reqId = pendingQrIdRef.current;
+    pendingQrIdRef.current = null;
+    setQrModalVisible(false);
+    if (reqId) {
+      webViewRef.current?.injectJavaScript(
+        buildResolveBridgeCallScript(reqId, true, null)
+      );
     }
-    if (pendingWorkroomTarget?.machineId === machineId) {
-      setPendingWorkroomTarget(null);
-    }
-    if (fileExplorerTarget?.machineId === machineId) {
-      setFileExplorerTarget(null);
-    }
-  };
+  }, []);
 
-  const peerNameById = useMemo(
-    () => new Map(peers.map((p) => [p.machine_id, p.name || p.machine_id])),
-    [peers]
+  const handleQrScanned = useCallback((rawValue: string) => {
+    const reqId = pendingQrIdRef.current;
+    pendingQrIdRef.current = null;
+    setQrModalVisible(false);
+    if (reqId) {
+      webViewRef.current?.injectJavaScript(
+        buildResolveBridgeCallScript(reqId, true, rawValue)
+      );
+    }
+  }, []);
+
+  const handleShouldStartLoad = useCallback(
+    (request: WebViewNavigation): boolean => {
+      if (!engineInfo) return false;
+      const decision = isAllowedWebViewNavigationUrl(
+        request.url,
+        engineInfo.baseUrl
+      );
+      if (decision === "allow") {
+        return true;
+      }
+      if (decision === "external") {
+        void Linking.openURL(request.url).catch(() => {});
+      }
+      return false;
+    },
+    [engineInfo]
   );
 
-  const mgr = connMgrRef.current;
-  const peerBridge = peerBridgeRef.current;
+  const bootstrapUrl = engineInfo
+    ? `${engineInfo.baseUrl}/api/desktop/bootstrap?token=${encodeURIComponent(
+        engineInfo.bootstrapToken
+      )}`
+    : null;
 
   return (
+    <SafeAreaView
+      style={[styles.safeRoot, { backgroundColor: shellTheme.backgroundColor }]}
+      edges={["top", "bottom", "left", "right"]}
+    >
+      <StatusBar
+        style={shellTheme.isDark ? "light" : "dark"}
+        backgroundColor={shellTheme.backgroundColor}
+      />
+
+      {bootError ? (
+        <View style={styles.center}>
+          <Text style={styles.errorTitle}>Unable to start Hydra Engine</Text>
+          <Text style={styles.errorText}>{bootError}</Text>
+          <Pressable
+            onPress={() => setBootAttempt((n) => n + 1)}
+            style={styles.retryBtn}
+          >
+            <Text style={styles.retryBtnText}>Retry</Text>
+          </Pressable>
+        </View>
+      ) : !bootstrapUrl || !engineInfo ? (
+        <View style={styles.center}>
+          <ActivityIndicator size="large" color="#7c8aff" />
+          <Text style={styles.loadingText}>Starting Hydra P2P Engine...</Text>
+        </View>
+      ) : (
+        <WebView
+          ref={webViewRef}
+          source={{ uri: bootstrapUrl }}
+          style={[styles.webview, { backgroundColor: shellTheme.backgroundColor }]}
+          originWhitelist={buildEngineOriginWhitelist(engineInfo.baseUrl)}
+          injectedJavaScriptBeforeContentLoaded={injectedBridgeScript}
+          onMessage={handleWebViewMessage}
+          onNavigationStateChange={(navState) => {
+            canGoBackRef.current = Boolean(navState.canGoBack);
+          }}
+          onShouldStartLoadWithRequest={handleShouldStartLoad}
+          javaScriptEnabled
+          domStorageEnabled
+          sharedCookiesEnabled
+          thirdPartyCookiesEnabled={false}
+          allowsFullscreenVideo
+          mediaPlaybackRequiresUserAction={false}
+          allowFileAccess={false}
+          setSupportMultipleWindows={false}
+          overScrollMode="never"
+        />
+      )}
+
+      <QrScannerModal
+        visible={qrModalVisible}
+        onCancel={handleQrCancel}
+        onScanned={handleQrScanned}
+      />
+    </SafeAreaView>
+  );
+}
+
+export default function App() {
+  return (
     <SafeAreaProvider>
-      <SafeAreaView style={styles.root} edges={["top", "bottom"]}>
-        <StatusBar style="light" />
-        {bootError ? (
-          <View style={styles.center}>
-            <Text style={styles.errorTitle}>{t("app.initFailed")}</Text>
-            <Text style={styles.errorDesc}>{bootError}</Text>
-          </View>
-        ) : !identity || !mgr || !peerBridge ? (
-          <View style={styles.center}>
-            <ActivityIndicator color={theme.accent} size="large" />
-            <Text style={styles.bootText}>{t("app.unlockingIdentity")}</Text>
-          </View>
-        ) : activeSession ? (
-          <SessionChatScreen
-            session={activeSession}
-            machineName={
-              peerNameById.get(activeSession.machine_id) ||
-              activeSession.machine_id
-            }
-            snapshot={snapshots[activeSession.machine_id]}
-            connMgr={mgr}
-            onBack={() => setActiveSession(null)}
-            headerActions={
-              activeSession.project_path ? (
-                <Pressable
-                  onPress={() =>
-                    handleOpenFiles(
-                      activeSession.machine_id,
-                      activeSession.project_path,
-                      activeSession.project_name || activeSession.title
-                    )
-                  }
-                  style={({ pressed }) => [
-                    styles.headerFilesBtn,
-                    pressed && styles.pressed,
-                  ]}
-                >
-                  <Text style={styles.headerFilesBtnText}>{t("app.files")}</Text>
-                </Pressable>
-              ) : undefined
-            }
-          />
-        ) : (
-          <>
-            <View style={styles.content}>
-              {activeTab === "machines" ? (
-                <MachinesScreen
-                  controllerId={identity.controllerId}
-                  peers={peers}
-                  snapshots={snapshots}
-                  onPairWithQr={handlePairWithQr}
-                  onPairManually={handlePairManually}
-                  onReconnectPeer={(id) => mgr.reconnectPeer(id)}
-                  onUnpairPeer={(id) => void handleUnpairPeer(id)}
-                  onDiscoverPeers={handleDiscoverPeersFromHost}
-                />
-              ) : activeTab === "sessions" ? (
-                <SessionsScreen
-                  peers={peers}
-                  snapshots={snapshots}
-                  connMgr={mgr}
-                  onSelectSession={(s) => setActiveSession(s)}
-                  onGoToMachines={() => setActiveTab("machines")}
-                />
-              ) : activeTab === "inbox" ? (
-                <InboxScreen
-                  items={inboxItems}
-                  loading={inboxLoading}
-                  refreshing={inboxRefreshing}
-                  onlinePeerCount={onlinePeerCount}
-                  pairedPeerCount={peers.length}
-                  connMgr={mgr}
-                  onRefresh={() => void refreshInbox(true)}
-                  onOpenSession={(s) => setActiveSession(s)}
-                  onOpenWorkroom={handleOpenWorkroomFromInbox}
-                  onGoToMachines={() => setActiveTab("machines")}
-                />
-              ) : (
-                <WorkroomsScreen
-                  bridge={peerBridge}
-                  initialTarget={pendingWorkroomTarget}
-                  onConsumeInitialTarget={handleConsumeWorkroomTarget}
-                  onOpenFiles={handleOpenFiles}
-                  onGoToMachines={() => setActiveTab("machines")}
-                />
-              )}
-            </View>
-            <BottomTabBar
-              activeTab={activeTab}
-              onlinePeerCount={onlinePeerCount}
-              pairedPeerCount={peers.length}
-              inboxCount={inboxItems.length}
-              onSelectTab={setActiveTab}
-            />
-          </>
-        )}
-        {peerBridge && fileExplorerTarget ? (
-          <FileExplorerModal
-            visible
-            bridge={peerBridge}
-            machineId={fileExplorerTarget.machineId}
-            projectPath={fileExplorerTarget.projectPath}
-            title={fileExplorerTarget.title}
-            onClose={() => setFileExplorerTarget(null)}
-          />
-        ) : null}
-      </SafeAreaView>
+      <HydraMobileShell />
     </SafeAreaProvider>
   );
 }
 
 const styles = StyleSheet.create({
-  root: {
-    flex: 1,
-    backgroundColor: theme.bg,
-  },
-  content: {
+  safeRoot: {
     flex: 1,
   },
-  headerFilesBtn: {
-    height: 38,
-    paddingHorizontal: 11,
-    borderRadius: 10,
-    backgroundColor: theme.surface,
-    borderWidth: 1,
-    borderColor: theme.border,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  headerFilesBtnText: {
-    fontSize: 12.5,
-    fontWeight: "700",
-    color: theme.text,
-  },
-  pressed: {
-    opacity: 0.78,
+  webview: {
+    flex: 1,
   },
   center: {
     flex: 1,
+    paddingHorizontal: 28,
     alignItems: "center",
     justifyContent: "center",
-    padding: 24,
-    gap: 12,
+    gap: 14,
   },
-  bootText: {
-    fontSize: 13,
-    color: theme.textSecondary,
+  loadingText: {
+    fontSize: 14,
+    fontWeight: "600",
+    color: "#a1a1aa",
   },
   errorTitle: {
     fontSize: 17,
     fontWeight: "700",
-    color: theme.danger,
-  },
-  errorDesc: {
-    fontSize: 13,
-    color: theme.textSecondary,
+    color: "#f4f4f6",
     textAlign: "center",
+  },
+  errorText: {
+    fontSize: 13,
+    lineHeight: 20,
+    color: "#fda4af",
+    textAlign: "center",
+  },
+  retryBtn: {
+    marginTop: 4,
+    minHeight: 42,
+    paddingHorizontal: 22,
+    borderRadius: 12,
+    backgroundColor: "#7c8aff",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  retryBtnText: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: "#090a0d",
   },
 });

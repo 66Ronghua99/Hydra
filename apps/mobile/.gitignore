@@ -1,0 +1,6 @@
+# Generated Expo native projects & Go/Web mobile build outputs
+/android/
+/ios/
+/.expo/
+/modules/hydra-peer-transport/android/src/main/jniLibs/
+/modules/hydra-peer-transport/android/src/main/assets/hydra-web/

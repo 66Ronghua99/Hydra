@@ -5,20 +5,20 @@
     "version": "0.1.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
-    "userInterfaceStyle": "dark",
+    "userInterfaceStyle": "automatic",
     "newArchEnabled": false,
     "scheme": "hydra",
     "splash": {
       "image": "./assets/splash-icon.png",
       "resizeMode": "contain",
-      "backgroundColor": "#0B0F17"
+      "backgroundColor": "#090a0d"
     },
     "android": {
       "package": "io.hydra.mobile",
       "versionCode": 1,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
-        "backgroundColor": "#0B0F17"
+        "backgroundColor": "#090a0d"
       },
       "permissions": [
         "android.permission.INTERNET",
@@ -29,6 +29,7 @@
       ]
     },
     "plugins": [
+      "./plugins/withHydraAndroidSecurity",
       [
         "expo-camera",
         {

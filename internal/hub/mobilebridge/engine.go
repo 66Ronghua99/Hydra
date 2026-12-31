@@ -203,13 +203,17 @@ func startInternal(
 	desktopHandler.SetPeerServices(peerMgr, discEngine, nil)
 
 	// Wire remote-agent update endpoints without touching host OS services.
+	// StaticOwnerPubKeyStore binds Fleet Update Ed25519 verification to this
+	// mobile controller's public key (MemStore has no Remote Web owner_auth row).
 	hubApplier := mobileNoopHubApplier{}
 	netCfg := updater.NetworkConfig{Mode: updater.NetworkModeDirect}
+	ownerPubKeyStore := hubupdater.StaticOwnerPubKeyStore(identity.PublicKeyB64)
 	rolloutCoord := hubupdater.NewCoordinator(hubupdater.CoordinatorOptions{
-		Repo:       updater.DefaultRepo,
-		Store:      memStore,
-		Router:     router,
-		HubUpdater: hubApplier,
+		Repo:             updater.DefaultRepo,
+		Store:            memStore,
+		OwnerPubKeyStore: ownerPubKeyStore,
+		Router:           router,
+		HubUpdater:       hubApplier,
 	})
 	router.SetOnMachineConnected(rolloutCoord.OnMachineConnected)
 	manifestSvc := hubupdater.NewManifestService(hubupdater.ManifestOptions{
@@ -225,6 +229,7 @@ func startInternal(
 		Store:                memStore,
 		Manifests:            manifestSvc,
 		Coordinator:          rolloutCoord,
+		Verifier:             rolloutCoord.Verifier(),
 		HubUpdater:           hubApplier,
 		InitialNetworkConfig: netCfg,
 		NetworkConfigSource:  "default",
