@@ -487,4 +487,46 @@ describe("createMobileBackStackEngine", () => {
     expect(env.cursor).toBe(1);
     expect(engine.getDebugState()).toMatchObject({ syncedDepth: 1, desiredDepth: 1 });
   });
+
+  it("bridges Android native back handler: consumes topmost layers in priority order and returns false at root", async () => {
+    const env = createFakeBrowserEnv({ autoFlushGo: true });
+    const engine = createMobileBackStackEngine(env.win);
+    engine.enable();
+
+    expect(typeof env.win.__HYDRA_MOBILE_BRIDGE_BACK__).toBe("function");
+    // Empty stack -> return false so Android exits / minimizes normally.
+    expect(env.win.__HYDRA_MOBILE_BRIDGE_BACK__?.()).toBe(false);
+
+    const closed: string[] = [];
+    engine.register("detail-view", MOBILE_BACK_PRIORITY.view, {
+      current: () => {
+        closed.push("detail-view");
+        engine.unregister("detail-view");
+      },
+    });
+    engine.register("action-sheet", MOBILE_BACK_PRIORITY.sheet, {
+      current: () => {
+        closed.push("action-sheet");
+        engine.unregister("action-sheet");
+      },
+    });
+    await flushMicrotasks();
+
+    // First Android back closes highest-priority sheet and returns true (consumed).
+    expect(env.win.__HYDRA_MOBILE_BRIDGE_BACK__?.()).toBe(true);
+    await flushMicrotasks();
+    expect(closed).toEqual(["action-sheet"]);
+
+    // Second Android back closes detail-view and returns true.
+    expect(env.win.__HYDRA_MOBILE_BRIDGE_BACK__?.()).toBe(true);
+    await flushMicrotasks();
+    expect(closed).toEqual(["action-sheet", "detail-view"]);
+
+    // Stack is now empty -> returns false to allow system exit.
+    expect(env.win.__HYDRA_MOBILE_BRIDGE_BACK__?.()).toBe(false);
+
+    // Disabling cleans up window.__HYDRA_MOBILE_BRIDGE_BACK__.
+    engine.disable();
+    expect(env.win.__HYDRA_MOBILE_BRIDGE_BACK__).toBeUndefined();
+  });
 });
