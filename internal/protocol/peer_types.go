@@ -2,6 +2,11 @@ package protocol
 
 import "fmt"
 
+// ActionDiscoverPeers is a read-only RPC allowing authenticated peer controllers
+// (such as mobile clients that cannot invoke local Tailscale CLIs directly) to
+// discover other reachable Hydra peers visible from this host.
+const ActionDiscoverPeers = "discover_peers"
+
 // PeerInfoResponse is returned by GET /peer/info when discoverable is enabled.
 // It intentionally exposes only basic node identity and pairing readiness—never
 // session lists, project paths, workspaces, or secrets.
@@ -118,4 +123,33 @@ type PeerStatusResponse struct {
 // by a controller during the /ws/peer mutual Ed25519 handshake.
 func PeerAuthChallengeMessage(machineID, controllerID, nonce string, ts int64) []byte {
 	return []byte(fmt.Sprintf("hydra-peer-ws-auth-v1|%s|%s|%s|%d", machineID, controllerID, nonce, ts))
+}
+
+// DiscoverPeersRPCRequest triggers read-only peer-assisted Tailscale/LAN
+// discovery from a trusted host (used by mobile clients that cannot invoke
+// local Tailscale CLI binaries directly).
+type DiscoverPeersRPCRequest struct {
+	Refresh bool `json:"refresh,omitempty"`
+}
+
+// DiscoveredPeerRPCEntry describes a single non-secret Hydra peer observed on
+// the host's Tailscale or LAN network. It never exposes pairing codes or secrets.
+type DiscoveredPeerRPCEntry struct {
+	MachineID     string   `json:"machine_id"`
+	Name          string   `json:"name"`
+	OS            string   `json:"os"`
+	Arch          string   `json:"arch,omitempty"`
+	Version       string   `json:"version,omitempty"`
+	MachinePubKey string   `json:"machine_pubkey,omitempty"`
+	Addresses     []string `json:"addresses"`
+	Sources       []string `json:"sources"`
+	Pairable      bool     `json:"pairable"`
+}
+
+// DiscoverPeersRPCResponse is returned by the strictly read-only discover_peers RPC.
+type DiscoverPeersRPCResponse struct {
+	Peers              []DiscoveredPeerRPCEntry `json:"peers"`
+	TailscaleAvailable bool                     `json:"tailscale_available"`
+	LANAvailable       bool                     `json:"lan_available"`
+	ScannedAt          int64                    `json:"scanned_at"`
 }

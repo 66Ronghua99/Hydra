@@ -12,7 +12,9 @@ import {
 } from "@hydra/protocol";
 import { AddDeviceModal } from "./AddDeviceModal.js";
 import { PairThisDeviceModal } from "./PairThisDeviceModal.js";
+import { PeerPairingQrCode, buildPeerPairingQrSvg } from "./PeerPairingQrCode.js";
 import { GlobalMachineSelector } from "../GlobalMachineSelector.js";
+import { SettingsModal } from "../SettingsModal.js";
 import { EN_MESSAGES } from "../../i18n/locales/en/index.js";
 import { ZH_CN_MESSAGES } from "../../i18n/locales/zh-CN/index.js";
 import {
@@ -341,7 +343,7 @@ describe("PairThisDeviceModal rendering & states", () => {
     expect(html).toContain("482 917");
     expect(html).toContain('data-testid="local-pairing-qr-panel"');
     expect(html).toContain('data-testid="local-pairing-qr-svg"');
-    expect(html).toContain("Scan with Hydra Mobile to connect directly");
+    expect(html).toContain("Scan with Hydra Android / Mobile to connect directly");
     expect(html).toContain("Cancel Code");
     expect(html).toContain('data-testid="controller-local-badge-ctrl_self"');
     expect(html).not.toContain('data-testid="revoke-controller-btn-ctrl_self"');
@@ -367,6 +369,95 @@ describe("PairThisDeviceModal rendering & states", () => {
     );
     expect(html).toContain('data-testid="local-agent-unavailable"');
     expect(html).toContain("Local agent is not connected yet");
+  });
+
+  it("renders QR SVG for real multi-address hosts (Tailscale DNS + IPv4 + IPv6 + LAN) and shows explicit error + retry on failure", () => {
+    const multiAddrHtml = renderToStaticMarkup(
+      <PeerPairingQrCode
+        code="482917"
+        machineId="m_self_multi"
+        machinePubKey="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        name="Cory-MacBook-Pro-Office-Primary-Workstation"
+        addresses={[
+          "0.0.0.0:7331",
+          "cory-macbook-pro.tail12345.ts.net:7331",
+          "100.64.0.10:7331",
+          "[fd7a:115c:a1e0::ab12:cd34]:7331",
+          "192.168.1.20:7331",
+          "10.0.0.42:7331",
+        ]}
+        onRetry={() => {}}
+      />
+    );
+    expect(multiAddrHtml).toContain('data-testid="local-pairing-qr-panel"');
+    expect(multiAddrHtml).toContain('data-testid="local-pairing-qr-svg"');
+    expect(multiAddrHtml).not.toContain('data-testid="local-pairing-qr-error"');
+
+    const built = buildPeerPairingQrSvg({
+      code: "482917",
+      machineId: "m_self_multi",
+      machinePubKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      name: "Mac",
+      addresses: [
+        "[fd7a:115c:a1e0::1]:7331",
+        "192.168.1.20:7331",
+        "100.64.0.10:7331",
+        "mac.tail.ts.net:7331",
+      ],
+    });
+    expect(built.ok).toBe(true);
+
+    // Must NEVER silently return null when addresses are empty or pubkey is invalid.
+    const noAddrHtml = renderToStaticMarkup(
+      <PeerPairingQrCode
+        code="482917"
+        machineId="m_self"
+        machinePubKey="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        name="Mac"
+        addresses={[]}
+        onRetry={() => {}}
+      />
+    );
+    expect(noAddrHtml).toContain('data-testid="local-pairing-qr-error"');
+    expect(noAddrHtml).toContain('data-testid="local-pairing-qr-retry-btn"');
+    expect(noAddrHtml).toContain("Could not render pairing QR code");
+
+    const badKeyHtml = renderToStaticMarkup(
+      <PeerPairingQrCode
+        code="482917"
+        machineId="m_self"
+        machinePubKey="not-valid-base64!!!"
+        name="Mac"
+        addresses={["192.168.1.20:7331"]}
+        onRetry={() => {}}
+      />
+    );
+    expect(badKeyHtml).toContain('data-testid="local-pairing-qr-error"');
+    expect(badKeyHtml).toContain('data-testid="local-pairing-qr-retry-btn"');
+  });
+});
+
+describe("SettingsModal desktop Pair Phone QR shortcut", () => {
+  it("shows Pair Phone QR button exclusively in desktop_local mode", () => {
+    const baseProps = {
+      client: mockClient,
+      machines: [],
+      activeMachine: null,
+      sessions: [],
+      onToggleMode: () => {},
+      onRequestUnlock: () => {},
+      onClose: () => {},
+    };
+    const desktopHtml = renderToStaticMarkup(
+      <SettingsModal {...baseProps} isDesktopLocal={true} />
+    );
+    expect(desktopHtml).toContain('data-testid="settings-pair-phone-qr-btn"');
+    expect(desktopHtml).toContain("Pair Phone (Show QR Code)");
+
+    const remoteHtml = renderToStaticMarkup(
+      <SettingsModal {...baseProps} isDesktopLocal={false} />
+    );
+    expect(remoteHtml).not.toContain('data-testid="settings-pair-phone-qr-btn"');
   });
 });
 
@@ -410,6 +501,7 @@ describe("GlobalMachineSelector desktop_local vs remote_web isolation & peers.up
     expect(desktopHtml).not.toContain('data-testid="remove-peer-btn-m_local_1"');
     expect(desktopHtml).toContain('data-testid="remove-peer-btn-m_remote_1"');
     expect(desktopHtml).toContain('data-testid="header-pair-this-device-btn"');
+    expect(desktopHtml).toContain("Pair &amp; QR");
     expect(desktopHtml).toContain('data-testid="menu-pair-this-device-btn"');
     expect(desktopHtml).toContain('data-testid="menu-add-device-btn"');
 

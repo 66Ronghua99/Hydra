@@ -14,6 +14,7 @@ import {
   type MobileInteractionAnswer,
   type SingleFlightLock,
 } from "../state/inboxAggregator";
+import { useMobileLocale } from "../features/settings/MobileLocaleContext";
 import { theme } from "../theme";
 
 export interface InteractionCardProps {
@@ -65,6 +66,7 @@ export function InteractionCard({
   readonly = false,
   onRespond,
 }: InteractionCardProps) {
+  const { t } = useMobileLocale();
   const [selectedByQ, setSelectedByQ] = useState<Record<string, string[]>>({});
   const [customByQ, setCustomByQ] = useState<Record<string, string>>({});
   const [expanded, setExpanded] = useState(false);
@@ -99,7 +101,9 @@ export function InteractionCard({
       await flightRef.current!.run(() => onRespond(answer));
     } catch (err) {
       if (mountedRef.current) {
-        setErrorMsg(err instanceof Error ? err.message : "Failed to send response.");
+        setErrorMsg(
+          err instanceof Error ? err.message : t("interaction.sendFailed")
+        );
       }
     } finally {
       if (mountedRef.current) {
@@ -139,9 +143,9 @@ export function InteractionCard({
     return (
       <View style={styles.card}>
         <View style={styles.headerRow}>
-          <Text style={styles.badgeQuestion}>QUESTION</Text>
+          <Text style={styles.badgeQuestion}>{t("interaction.questionBadge")}</Text>
           <Text style={styles.title} numberOfLines={2}>
-            {interaction.title || "Agent needs your input"}
+            {interaction.title || t("interaction.questionFallback")}
           </Text>
         </View>
 
@@ -182,7 +186,7 @@ export function InteractionCard({
                     onChangeText={(txt) =>
                       setCustomByQ((prev) => ({ ...prev, [q.id]: txt }))
                     }
-                    placeholder="Or type a custom answer..."
+                    placeholder={t("interaction.customPlaceholder")}
                     placeholderTextColor={theme.textMuted}
                     style={styles.input}
                   />
@@ -194,7 +198,7 @@ export function InteractionCard({
 
         {errorMsg ? <Text style={styles.errorText}>{errorMsg}</Text> : null}
         {readonly ? (
-          <Text style={styles.readonlyNote}>Read-only host: responses disabled.</Text>
+          <Text style={styles.readonlyNote}>{t("interaction.readonlyQuestion")}</Text>
         ) : null}
 
         <View style={styles.actionRow}>
@@ -208,7 +212,7 @@ export function InteractionCard({
             }
             style={[styles.cancelBtn, disabled && styles.disabled]}
           >
-            <Text style={styles.cancelBtnText}>Cancel</Text>
+            <Text style={styles.cancelBtnText}>{t("interaction.cancel")}</Text>
           </Pressable>
           <Pressable
             disabled={disabled || !canSubmit}
@@ -227,7 +231,7 @@ export function InteractionCard({
             {submitting ? (
               <ActivityIndicator color={theme.bg} size="small" />
             ) : (
-              <Text style={styles.submitBtnText}>Submit</Text>
+              <Text style={styles.submitBtnText}>{t("interaction.submit")}</Text>
             )}
           </Pressable>
         </View>
@@ -239,8 +243,18 @@ export function InteractionCard({
     interaction.options && interaction.options.length > 0
       ? interaction.options
       : [
-          { id: "allow_once", label: "Approve", scope: "once", style: "primary" },
-          { id: "reject", label: "Reject", scope: "reject", style: "danger" },
+          {
+            id: "allow_once",
+            label: t("interaction.approve"),
+            scope: "once",
+            style: "primary",
+          },
+          {
+            id: "reject",
+            label: t("interaction.reject"),
+            scope: "reject",
+            style: "danger",
+          },
         ];
 
   const detailText =
@@ -253,9 +267,9 @@ export function InteractionCard({
   return (
     <View style={styles.card}>
       <View style={styles.headerRow}>
-        <Text style={styles.badgeApproval}>APPROVAL</Text>
+        <Text style={styles.badgeApproval}>{t("interaction.approvalBadge")}</Text>
         <Text style={styles.title} numberOfLines={2}>
-          {interaction.title || "Action approval required"}
+          {interaction.title || t("interaction.approvalFallback")}
         </Text>
       </View>
 
@@ -284,19 +298,27 @@ export function InteractionCard({
       {isLong ? (
         <Pressable onPress={() => setExpanded((v) => !v)} style={styles.toggleBtn}>
           <Text style={styles.toggleText}>
-            {expanded ? "Hide details" : "Show full details"}
+            {expanded
+              ? t("interaction.hideDetails")
+              : t("interaction.showDetails")}
           </Text>
         </Pressable>
       ) : null}
 
       {errorMsg ? <Text style={styles.errorText}>{errorMsg}</Text> : null}
       {readonly ? (
-        <Text style={styles.readonlyNote}>Read-only host: approvals disabled.</Text>
+        <Text style={styles.readonlyNote}>{t("interaction.readonlyApproval")}</Text>
       ) : null}
 
       <View style={styles.approvalGrid}>
         {options.map((opt) => {
           const tone = optionTone(opt);
+          const scopeLabel =
+            tone.badge === "SESSION"
+              ? t("interaction.scopeSession")
+              : tone.badge === "ONCE"
+                ? t("interaction.scopeOnce")
+                : null;
           return (
             <Pressable
               key={opt.id}
@@ -317,9 +339,9 @@ export function InteractionCard({
               <Text style={[styles.approvalBtnText, { color: tone.text }]}>
                 {opt.label}
               </Text>
-              {tone.badge ? (
+              {scopeLabel ? (
                 <Text style={[styles.scopeBadge, { color: tone.text }]}>
-                  {tone.badge}
+                  {scopeLabel}
                 </Text>
               ) : null}
             </Pressable>

@@ -30,6 +30,7 @@ import {
   type MonotonicRequestTracker,
 } from "../state/sessionChatState";
 import { formatAgentLabel } from "../state/sessionsUtils";
+import { useMobileLocale } from "../features/settings/MobileLocaleContext";
 import { theme } from "../theme";
 import type { PairedPeerRecord, PeerRuntimeSnapshot } from "../types/peer";
 
@@ -54,6 +55,7 @@ export function NewSessionModal({
   onClose,
   onCreated,
 }: NewSessionModalProps) {
+  const { t } = useMobileLocale();
   const onlinePeers = useMemo(
     () =>
       peers.filter((p) => snapshots[p.machine_id]?.connectionState === "connected"),
@@ -208,7 +210,7 @@ export function NewSessionModal({
     } catch (err) {
       if (mountedRef.current) {
         setErrorMsg(
-          err instanceof Error ? err.message : "Failed to create session."
+          err instanceof Error ? err.message : t("newSession.failed")
         );
       }
     } finally {
@@ -231,9 +233,9 @@ export function NewSessionModal({
       >
         <View style={styles.sheet}>
           <View style={styles.header}>
-            <Text style={styles.title}>New Session</Text>
+            <Text style={styles.title}>{t("newSession.title")}</Text>
             <Pressable onPress={onClose} style={styles.closeBtn}>
-              <Text style={styles.closeText}>Close</Text>
+              <Text style={styles.closeText}>{t("newSession.close")}</Text>
             </Pressable>
           </View>
 
@@ -242,12 +244,10 @@ export function NewSessionModal({
             contentContainerStyle={styles.body}
           >
             {onlinePeers.length === 0 ? (
-              <Text style={styles.errorText}>
-                No paired machines are online. Connect a machine first.
-              </Text>
+              <Text style={styles.errorText}>{t("newSession.noOnline")}</Text>
             ) : (
               <>
-                <Text style={styles.label}>Host</Text>
+                <Text style={styles.label}>{t("newSession.host")}</Text>
                 <View style={styles.chipWrap}>
                   {onlinePeers.map((p) => {
                     const active = p.machine_id === machineId;
@@ -268,7 +268,7 @@ export function NewSessionModal({
                           ]}
                         >
                           {p.name}
-                          {ro ? " (RO)" : ""}
+                          {ro ? t("newSession.roSuffix") : ""}
                         </Text>
                       </Pressable>
                     );
@@ -278,12 +278,12 @@ export function NewSessionModal({
                 {isReadonly ? (
                   <View style={styles.readonlyBanner}>
                     <Text style={styles.readonlyText}>
-                      This host is in read-only mode. Creating new sessions is blocked.
+                      {t("newSession.readonlyBanner")}
                     </Text>
                   </View>
                 ) : null}
 
-                <Text style={styles.label}>CLI Agent</Text>
+                <Text style={styles.label}>{t("newSession.cliAgent")}</Text>
                 <View style={styles.chipWrap}>
                   {agents.map((ag) => {
                     const active = ag === selectedAgent;
@@ -306,12 +306,12 @@ export function NewSessionModal({
                   })}
                 </View>
 
-                <Text style={styles.label}>Project Directory</Text>
+                <Text style={styles.label}>{t("newSession.projectDir")}</Text>
                 <TextInput
                   editable={!isReadonly && !submitting}
                   value={projectPath}
                   onChangeText={setProjectPath}
-                  placeholder="/path/to/project"
+                  placeholder={t("newSession.projectDirPlaceholder")}
                   placeholderTextColor={theme.textMuted}
                   autoCapitalize="none"
                   autoCorrect={false}
@@ -339,12 +339,12 @@ export function NewSessionModal({
                   </View>
                 ) : null}
 
-                <Text style={styles.label}>Initial Prompt</Text>
+                <Text style={styles.label}>{t("newSession.initialPrompt")}</Text>
                 <TextInput
                   editable={!isReadonly && !submitting}
                   value={prompt}
                   onChangeText={setPrompt}
-                  placeholder="Describe what you want the agent to do..."
+                  placeholder={t("newSession.promptPlaceholder")}
                   placeholderTextColor={theme.textMuted}
                   multiline
                   numberOfLines={4}
@@ -367,8 +367,13 @@ export function NewSessionModal({
                   {submitting ? (
                     <ActivityIndicator color={theme.bg} size="small" />
                   ) : (
-                    <Text style={styles.submitText}>
-                      Start Session (Signed)
+                    <Text
+                      style={[
+                        styles.submitText,
+                        !canCreate && styles.submitTextDisabled,
+                      ]}
+                    >
+                      {t("newSession.submit")}
                     </Text>
                   )}
                 </Pressable>
@@ -507,11 +512,16 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   submitDisabled: {
-    opacity: 0.45,
+    backgroundColor: theme.surfaceElevated,
+    borderWidth: 1,
+    borderColor: theme.border,
   },
   submitText: {
     fontSize: 14,
     fontWeight: "800",
     color: theme.bg,
+  },
+  submitTextDisabled: {
+    color: theme.textSecondary,
   },
 });

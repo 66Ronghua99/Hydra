@@ -15,6 +15,7 @@ import {
   validateMobileHumanFormValues,
   type SingleFlightLock,
 } from "../state/inboxAggregator";
+import { useMobileLocale } from "../features/settings/MobileLocaleContext";
 import { theme } from "../theme";
 
 export interface HumanFormCardProps {
@@ -28,6 +29,7 @@ export function HumanFormCard({
   readonly = false,
   onResolve,
 }: HumanFormCardProps) {
+  const { t } = useMobileLocale();
   const parsed = useMemo(() => parseMobileHumanFormContext(ask.context), [ask.context]);
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
   const [note, setNote] = useState("");
@@ -67,7 +69,7 @@ export function HumanFormCard({
     } catch (err) {
       if (mountedRef.current) {
         setValidationError(
-          err instanceof Error ? err.message : "Failed to submit form."
+          err instanceof Error ? err.message : t("humanForm.failed")
         );
       }
     } finally {
@@ -214,7 +216,7 @@ export function HumanFormCard({
                     }}
                     placeholder={
                       schema.type === "string[]"
-                        ? "Comma-separated values"
+                        ? t("humanForm.commaPlaceholder")
                         : schema.default !== undefined
                           ? String(schema.default)
                           : schema.type
@@ -233,7 +235,7 @@ export function HumanFormCard({
         editable={!disabled}
         value={note}
         onChangeText={setNote}
-        placeholder="Optional note..."
+        placeholder={t("humanForm.notePlaceholder")}
         placeholderTextColor={theme.textMuted}
         style={styles.input}
       />
@@ -245,7 +247,7 @@ export function HumanFormCard({
       ) : null}
 
       {readonly ? (
-        <Text style={styles.readonlyNote}>Read-only host: form submission disabled.</Text>
+        <Text style={styles.readonlyNote}>{t("humanForm.readonlyNote")}</Text>
       ) : null}
 
       <View style={styles.actionsRow}>
@@ -280,7 +282,9 @@ export function HumanFormCard({
                     isPrimary && styles.branchBtnTextPrimary,
                   ]}
                 >
-                  {isFinish ? "Submit & Finish" : `Submit → ${emitType}`}
+                  {isFinish
+                    ? t("humanForm.submitFinish")
+                    : t("humanForm.submitBranch", { target: emitType })}
                 </Text>
               )}
             </Pressable>
@@ -292,7 +296,7 @@ export function HumanFormCard({
           onPress={handleCancel}
           style={[styles.cancelBtn, disabled && styles.disabled]}
         >
-          <Text style={styles.cancelBtnText}>Cancel</Text>
+          <Text style={styles.cancelBtnText}>{t("humanForm.cancel")}</Text>
         </Pressable>
       </View>
     </View>

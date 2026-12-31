@@ -14,6 +14,8 @@ import {
   PermissionModeWorkspaceWrite,
   type ModelOption,
 } from "@hydra/protocol/p2p";
+import { useMobileLocale } from "../features/settings/MobileLocaleContext";
+import type { MobileMessageKey } from "../features/settings/mobileI18n";
 import { theme } from "../theme";
 
 export interface SessionConfigModalProps {
@@ -29,11 +31,14 @@ export interface SessionConfigModalProps {
   onApplyPatch: (patch: { permission_mode?: string; model?: string }) => void;
 }
 
-const PERMISSION_MODES: ReadonlyArray<{ id: string; label: string }> = [
-  { id: PermissionModeReadOnly, label: "Read-only" },
-  { id: PermissionModeDefault, label: "Default" },
-  { id: PermissionModeWorkspaceWrite, label: "Workspace" },
-  { id: PermissionModeFullAccess, label: "Full Access" },
+const PERMISSION_MODES: ReadonlyArray<{
+  id: string;
+  labelKey: MobileMessageKey;
+}> = [
+  { id: PermissionModeReadOnly, labelKey: "sessionConfig.permReadonly" },
+  { id: PermissionModeDefault, labelKey: "sessionConfig.permDefault" },
+  { id: PermissionModeWorkspaceWrite, labelKey: "sessionConfig.permWorkspace" },
+  { id: PermissionModeFullAccess, labelKey: "sessionConfig.permFullAccess" },
 ];
 
 export function SessionConfigModal({
@@ -48,6 +53,7 @@ export function SessionConfigModal({
   onClose,
   onApplyPatch,
 }: SessionConfigModalProps) {
+  const { t } = useMobileLocale();
   return (
     <Modal
       visible={visible}
@@ -58,13 +64,15 @@ export function SessionConfigModal({
       <View style={styles.backdrop}>
         <View style={styles.sheet}>
           <View style={styles.header}>
-            <Text style={styles.title}>Session Config</Text>
+            <Text style={styles.title}>{t("sessionConfig.title")}</Text>
             <Pressable onPress={onClose}>
-              <Text style={styles.close}>Done</Text>
+              <Text style={styles.close}>{t("sessionConfig.done")}</Text>
             </Pressable>
           </View>
           <ScrollView contentContainerStyle={styles.body}>
-            <Text style={styles.sectionLabel}>Permission Mode</Text>
+            <Text style={styles.sectionLabel}>
+              {t("sessionConfig.permissionMode")}
+            </Text>
             <View style={styles.pillWrap}>
               {PERMISSION_MODES.map((pm) => {
                 const lockedFull =
@@ -87,7 +95,7 @@ export function SessionConfigModal({
                         selected && styles.pillTextActive,
                       ]}
                     >
-                      {pm.label}
+                      {t(pm.labelKey)}
                     </Text>
                   </Pressable>
                 );
@@ -96,7 +104,7 @@ export function SessionConfigModal({
 
             {availableModels.length > 0 ? (
               <>
-                <Text style={styles.sectionLabel}>Model</Text>
+                <Text style={styles.sectionLabel}>{t("sessionConfig.model")}</Text>
                 <View style={styles.pillWrap}>
                   {availableModels.map((m) => {
                     const selected = currentModel === m.id;

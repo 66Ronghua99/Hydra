@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   Plus,
+  QrCode,
   Radio,
   Server,
   Settings,
@@ -249,13 +250,13 @@ export function GlobalMachineSelector({
         data-testid="header-pair-this-device-btn"
         onClick={openPairThisDevice}
         aria-label={t("desktopDevices.pairThisDevice")}
-        className={`shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border border-line bg-surface text-fg-muted hover:bg-elevated hover:text-fg text-[11px] font-medium transition ${
-          compact ? "h-7 w-7 sm:h-8 sm:w-8" : "h-7 px-2"
+        className={`shrink-0 inline-flex items-center justify-center gap-1 rounded-lg border border-accent-line/60 bg-accent-subtle/60 text-accent-text hover:bg-accent-subtle hover:text-fg text-[11px] font-medium transition ${
+          compact ? "h-7 w-7 sm:h-8 sm:w-8" : "h-7 px-2.5"
         }`}
       >
-        <Radio className="h-3.5 w-3.5" />
+        <QrCode className="h-3.5 w-3.5 shrink-0" />
         {!compact && (
-          <span className="hidden xl:inline">{t("desktopDevices.pairThisDeviceShort")}</span>
+          <span className="hidden sm:inline">{t("desktopDevices.pairThisDeviceShort")}</span>
         )}
       </button>
     </Tooltip>

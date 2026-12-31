@@ -9,7 +9,11 @@ import {
 } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
-import type { SessionSummary } from "@hydra/protocol/p2p";
+import {
+  ActionDiscoverPeers,
+  type DiscoverPeersRPCResponse,
+  type SessionSummary,
+} from "@hydra/protocol/p2p";
 import { BottomTabBar } from "./src/components/BottomTabBar";
 import {
   createPeerBridgeFromManager,
@@ -18,6 +22,10 @@ import {
   type MobilePeerBridge,
   type WorkroomDeepLinkTarget,
 } from "./src/features";
+import {
+  MobileLocaleProvider,
+  useMobileLocale,
+} from "./src/features/settings/MobileLocaleContext";
 import { InboxScreen } from "./src/screens/InboxScreen";
 import { MachinesScreen } from "./src/screens/MachinesScreen";
 import { SessionChatScreen } from "./src/screens/SessionChatScreen";
@@ -55,6 +63,15 @@ interface FileExplorerTarget {
 }
 
 export default function App() {
+  return (
+    <MobileLocaleProvider>
+      <AppInner />
+    </MobileLocaleProvider>
+  );
+}
+
+function AppInner() {
+  const { t } = useMobileLocale();
   const [activeTab, setActiveTab] = useState<MobileTabKey>("machines");
   const [identity, setIdentity] = useState<MobileControllerIdentity | null>(null);
   const [peers, setPeers] = useState<PairedPeerRecord[]>([]);
@@ -136,9 +153,7 @@ export default function App() {
       } catch (err) {
         if (!cancelled) {
           setBootError(
-            err instanceof Error
-              ? err.message
-              : "Failed to initialize Hydra key store."
+            err instanceof Error ? err.message : t("app.initErrorFallback")
           );
         }
       }
@@ -239,7 +254,7 @@ export default function App() {
   }, [identity, refreshInbox]);
 
   const handlePairWithQr = async (rawUri: string) => {
-    if (!identity) throw new Error("Controller identity not ready.");
+    if (!identity) throw new Error(t("app.identityNotReady"));
     const paired = await pairingServiceRef.current!.pairWithQrUri(rawUri, identity);
     const updated = await peerStoreRef.current!.upsert(paired);
     setPeers(updated);
@@ -247,12 +262,35 @@ export default function App() {
   };
 
   const handlePairManually = async (address: string, code: string) => {
-    if (!identity) throw new Error("Controller identity not ready.");
+    if (!identity) throw new Error(t("app.identityNotReady"));
     const paired = await pairingServiceRef.current!.pairManually(address, code, identity);
     const updated = await peerStoreRef.current!.upsert(paired);
     setPeers(updated);
     connMgrRef.current?.syncPeers(updated);
   };
+
+  const handleDiscoverPeersFromHost = useCallback(
+    async (
+      machineId: string,
+      refresh: boolean
+    ): Promise<DiscoverPeersRPCResponse> => {
+      const currentMgr = connMgrRef.current;
+      if (!currentMgr) {
+        return {
+          peers: [],
+          tailscale_available: false,
+          lan_available: false,
+          scanned_at: 0,
+        };
+      }
+      return currentMgr.rpc<DiscoverPeersRPCResponse>(
+        machineId,
+        ActionDiscoverPeers,
+        { refresh }
+      );
+    },
+    []
+  );
 
   const handleOpenWorkroomFromInbox = useCallback(
     (machineId: string, roomId: string) => {
@@ -314,13 +352,13 @@ export default function App() {
         <StatusBar style="light" />
         {bootError ? (
           <View style={styles.center}>
-            <Text style={styles.errorTitle}>Initialization Failed</Text>
+            <Text style={styles.errorTitle}>{t("app.initFailed")}</Text>
             <Text style={styles.errorDesc}>{bootError}</Text>
           </View>
         ) : !identity || !mgr || !peerBridge ? (
           <View style={styles.center}>
             <ActivityIndicator color={theme.accent} size="large" />
-            <Text style={styles.bootText}>Unlocking device identity...</Text>
+            <Text style={styles.bootText}>{t("app.unlockingIdentity")}</Text>
           </View>
         ) : activeSession ? (
           <SessionChatScreen
@@ -347,7 +385,7 @@ export default function App() {
                     pressed && styles.pressed,
                   ]}
                 >
-                  <Text style={styles.headerFilesBtnText}>Files</Text>
+                  <Text style={styles.headerFilesBtnText}>{t("app.files")}</Text>
                 </Pressable>
               ) : undefined
             }
@@ -364,6 +402,7 @@ export default function App() {
                   onPairManually={handlePairManually}
                   onReconnectPeer={(id) => mgr.reconnectPeer(id)}
                   onUnpairPeer={(id) => void handleUnpairPeer(id)}
+                  onDiscoverPeers={handleDiscoverPeersFromHost}
                 />
               ) : activeTab === "sessions" ? (
                 <SessionsScreen

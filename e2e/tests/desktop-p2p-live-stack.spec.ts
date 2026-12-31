@@ -177,10 +177,17 @@ test.describe("Phase 5A: Zero-Stub Live Multi-Node P2P Full-Stack E2E", () => {
       await expect(discToggle).toHaveAttribute("aria-checked", "true");
       expect((await probeLoopbackPeerInfo(nodeA.peerPort)).status).toBe(200);
 
-      // Generate real 6-digit pairing code on Node A and cancel it cleanly.
-      await page.getByTestId("local-pairing-generate-btn").click();
+      // Opening PairThisDeviceModal auto-generates a real 6-digit pairing code + QR SVG immediately.
       await expect(page.getByTestId("local-pairing-code-value")).toContainText(/\d{3}\s\d{3}/);
       await expect(page.getByTestId("local-pairing-code-countdown")).toContainText(/\d{2}:\d{2}/);
+      await expect(page.getByTestId("local-pairing-qr-svg")).toBeVisible();
+
+      // Cancel returns to idle Generate button (no auto-regenerate loop), and manual re-generate works.
+      await page.getByTestId("local-pairing-cancel-btn").click();
+      await expect(page.getByTestId("local-pairing-generate-btn")).toBeVisible();
+      await page.getByTestId("local-pairing-generate-btn").click();
+      await expect(page.getByTestId("local-pairing-code-value")).toContainText(/\d{3}\s\d{3}/);
+      await expect(page.getByTestId("local-pairing-qr-svg")).toBeVisible();
       await page.getByTestId("local-pairing-cancel-btn").click();
       await expect(page.getByTestId("local-pairing-generate-btn")).toBeVisible();
 

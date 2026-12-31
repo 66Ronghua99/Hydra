@@ -1,5 +1,7 @@
 import React from "react";
 import { Alert, Pressable, StyleSheet, Text, View } from "react-native";
+import { useMobileLocale } from "../features/settings/MobileLocaleContext";
+import type { MobileMessageKey } from "../features/settings/mobileI18n";
 import { theme } from "../theme";
 import type { PairedPeerRecord, PeerRuntimeSnapshot } from "../types/peer";
 
@@ -10,34 +12,39 @@ export interface PeerCardProps {
   onUnpair: (machineId: string) => void;
 }
 
-function statusMeta(state: PeerRuntimeSnapshot["connectionState"] | undefined) {
+function statusMeta(state: PeerRuntimeSnapshot["connectionState"] | undefined): {
+  labelKey: MobileMessageKey;
+  color: string;
+  bg: string;
+} {
   switch (state) {
     case "connected":
-      return { label: "Online", color: theme.success, bg: theme.successBg };
+      return { labelKey: "peerCard.online", color: theme.success, bg: theme.successBg };
     case "connecting":
     case "authenticating":
-      return { label: "Connecting", color: theme.warning, bg: theme.warningBg };
+      return { labelKey: "peerCard.connecting", color: theme.warning, bg: theme.warningBg };
     case "reconnecting":
-      return { label: "Reconnecting", color: theme.warning, bg: theme.warningBg };
+      return { labelKey: "peerCard.reconnecting", color: theme.warning, bg: theme.warningBg };
     default:
-      return { label: "Offline", color: theme.textMuted, bg: theme.surfaceElevated };
+      return { labelKey: "peerCard.offline", color: theme.textMuted, bg: theme.surfaceElevated };
   }
 }
 
-function channelLabel(kind: PeerRuntimeSnapshot["channelKind"]): string {
+function channelLabelKey(kind: PeerRuntimeSnapshot["channelKind"]): MobileMessageKey {
   switch (kind) {
     case "lan":
-      return "LAN";
+      return "peerCard.channelLan";
     case "tailscale":
-      return "Tailscale";
+      return "peerCard.channelTailscale";
     case "direct":
-      return "Direct";
+      return "peerCard.channelDirect";
     default:
-      return "Idle";
+      return "peerCard.channelIdle";
   }
 }
 
 export function PeerCard({ peer, snapshot, onReconnect, onUnpair }: PeerCardProps) {
+  const { t } = useMobileLocale();
   const meta = statusMeta(snapshot?.connectionState);
   const activeAddress = snapshot?.activeAddress ?? peer.addresses[0] ?? "";
   const version = snapshot?.version || peer.version || "";
@@ -45,12 +52,12 @@ export function PeerCard({ peer, snapshot, onReconnect, onUnpair }: PeerCardProp
 
   const confirmUnpair = () => {
     Alert.alert(
-      "Unpair machine?",
-      `Remove "${peer.name}" from this device? You will need a new pairing code or QR code to reconnect.`,
+      t("peerCard.unpairTitle"),
+      t("peerCard.unpairDesc", { name: peer.name }),
       [
-        { text: "Cancel", style: "cancel" },
+        { text: t("peerCard.cancel"), style: "cancel" },
         {
-          text: "Unpair",
+          text: t("peerCard.unpair"),
           style: "destructive",
           onPress: () => onUnpair(peer.machine_id),
         },
@@ -72,13 +79,17 @@ export function PeerCard({ peer, snapshot, onReconnect, onUnpair }: PeerCardProp
         </View>
         <View style={[styles.statusPill, { backgroundColor: meta.bg }]}>
           <View style={[styles.statusDot, { backgroundColor: meta.color }]} />
-          <Text style={[styles.statusText, { color: meta.color }]}>{meta.label}</Text>
+          <Text style={[styles.statusText, { color: meta.color }]}>
+            {t(meta.labelKey)}
+          </Text>
         </View>
       </View>
 
       <View style={styles.metaRow}>
         <View style={styles.channelBadge}>
-          <Text style={styles.channelText}>{channelLabel(snapshot?.channelKind ?? null)}</Text>
+          <Text style={styles.channelText}>
+            {t(channelLabelKey(snapshot?.channelKind ?? null))}
+          </Text>
         </View>
         <Text style={styles.address} numberOfLines={1}>
           {activeAddress}
@@ -90,13 +101,13 @@ export function PeerCard({ peer, snapshot, onReconnect, onUnpair }: PeerCardProp
           onPress={() => onReconnect(peer.machine_id)}
           style={({ pressed }) => [styles.actionBtn, pressed && styles.pressed]}
         >
-          <Text style={styles.actionText}>Reconnect</Text>
+          <Text style={styles.actionText}>{t("peerCard.reconnect")}</Text>
         </Pressable>
         <Pressable
           onPress={confirmUnpair}
           style={({ pressed }) => [styles.dangerBtn, pressed && styles.pressed]}
         >
-          <Text style={styles.dangerText}>Unpair</Text>
+          <Text style={styles.dangerText}>{t("peerCard.unpair")}</Text>
         </Pressable>
       </View>
     </View>

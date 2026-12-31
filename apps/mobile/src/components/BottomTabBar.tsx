@@ -1,5 +1,7 @@
 import React from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
+import { useMobileLocale } from "../features/settings/MobileLocaleContext";
+import type { MobileMessageKey } from "../features/settings/mobileI18n";
 import { theme } from "../theme";
 import type { MobileTabKey } from "../types/peer";
 
@@ -11,11 +13,15 @@ export interface BottomTabBarProps {
   onSelectTab: (tab: MobileTabKey) => void;
 }
 
-const TABS: ReadonlyArray<{ key: MobileTabKey; label: string; glyph: string }> = [
-  { key: "inbox", label: "Inbox", glyph: "📥" },
-  { key: "sessions", label: "Sessions", glyph: "💬" },
-  { key: "workrooms", label: "Workrooms", glyph: "🧩" },
-  { key: "machines", label: "Machines", glyph: "🖥️" },
+const TABS: ReadonlyArray<{
+  key: MobileTabKey;
+  labelKey: MobileMessageKey;
+  glyph: string;
+}> = [
+  { key: "inbox", labelKey: "tabs.inbox", glyph: "📥" },
+  { key: "sessions", labelKey: "tabs.sessions", glyph: "💬" },
+  { key: "workrooms", labelKey: "tabs.workrooms", glyph: "🧩" },
+  { key: "machines", labelKey: "tabs.machines", glyph: "🖥️" },
 ];
 
 export function BottomTabBar({
@@ -25,6 +31,7 @@ export function BottomTabBar({
   inboxCount = 0,
   onSelectTab,
 }: BottomTabBarProps) {
+  const { t } = useMobileLocale();
   return (
     <View style={styles.container} accessibilityRole="tablist">
       {TABS.map((tab) => {
@@ -65,7 +72,9 @@ export function BottomTabBar({
                 </View>
               )}
             </View>
-            <Text style={[styles.label, active && styles.labelActive]}>{tab.label}</Text>
+            <Text style={[styles.label, active && styles.labelActive]}>
+              {t(tab.labelKey)}
+            </Text>
           </Pressable>
         );
       })}

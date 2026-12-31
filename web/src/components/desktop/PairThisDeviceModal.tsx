@@ -44,6 +44,9 @@ export function PairThisDeviceModal({
   const mountedRef = useRef(true);
   const statusGateRef = useRef(createAbortableLatestGate());
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoGenerateAttemptedRef = useRef<boolean>(
+    Boolean(initialStatus?.pairing?.active)
+  );
 
   const [status, setStatus] = useState<LocalPeerStatusResponse | null>(initialStatus);
   const [loading, setLoading] = useState<boolean>(initialStatus === null);
@@ -155,7 +158,7 @@ export function PairThisDeviceModal({
     }
   };
 
-  const handleGenerateCode = async () => {
+  const handleGenerateCode = useCallback(async () => {
     if (generatingCode) return;
     setGeneratingCode(true);
     setErrMsg("");
@@ -175,7 +178,26 @@ export function PairThisDeviceModal({
         setGeneratingCode(false);
       }
     }
-  };
+  }, [client, generatingCode]);
+
+  useEffect(() => {
+    if (
+      loading ||
+      generatingCode ||
+      cancellingCode ||
+      autoGenerateAttemptedRef.current ||
+      !status ||
+      !status.available
+    ) {
+      return;
+    }
+    if (status.pairing?.active && computeRemainingSeconds(status.pairing) > 0 && status.pairing.code) {
+      autoGenerateAttemptedRef.current = true;
+      return;
+    }
+    autoGenerateAttemptedRef.current = true;
+    void handleGenerateCode();
+  }, [status, loading, generatingCode, cancellingCode, handleGenerateCode]);
 
   const handleCancelCode = async () => {
     if (cancellingCode) return;
@@ -444,6 +466,13 @@ export function PairThisDeviceModal({
                         machinePubKey={status.machine_pubkey}
                         name={status.name}
                         addresses={status.addresses}
+                        onRetry={() => {
+                          if (!status.machine_pubkey || status.addresses.length === 0) {
+                            void loadStatus();
+                          } else {
+                            void handleGenerateCode();
+                          }
+                        }}
                       />
                       <div className="flex items-center justify-center gap-2 pt-1">
                         <button

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -15,6 +16,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/secrets"
 	"github.com/66Ronghua99/Hydra/internal/agent/skillsmgr"
 	"github.com/66Ronghua99/Hydra/internal/agent/sysconfig"
+	"github.com/66Ronghua99/Hydra/internal/discovery"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/66Ronghua99/Hydra/internal/updater"
 )
@@ -104,6 +106,43 @@ func (d *Dispatcher) registerMachineReadHandlers(r client.ReadRegistrar) {
 			return nil, rpcErr
 		}
 		return mgr.DiscoverCLIBinaries(req)
+	})
+
+	r.RegisterRead(protocol.ActionDiscoverPeers, peerDiscoverTimeout, func(ctx context.Context, raw json.RawMessage) (any, *protocol.RPCError) {
+		req, rpcErr := client.DecodePayload[protocol.DiscoverPeersRPCRequest](protocol.ActionDiscoverPeers, raw, true)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		d.mu.RLock()
+		discoverFn := d.peerDiscovery
+		d.mu.RUnlock()
+		if discoverFn != nil {
+			resp := discoverFn(ctx, req.Refresh)
+			if resp.Peers == nil {
+				resp.Peers = []protocol.DiscoveredPeerRPCEntry{}
+			}
+			return resp, nil
+		}
+		// Never touch host network/Tailscale inside automated sandboxes without an injected provider.
+		if strings.TrimSpace(os.Getenv("HYDRA_NO_SERVICE_CTL")) == "1" {
+			return protocol.DiscoverPeersRPCResponse{
+				Peers:              []protocol.DiscoveredPeerRPCEntry{},
+				TailscaleAvailable: false,
+				LANAvailable:       false,
+				ScannedAt:          time.Now().Unix(),
+			}, nil
+		}
+		selfID := ""
+		if d.cfg != nil {
+			selfID = strings.TrimSpace(d.cfg.MachineID)
+		}
+		d.mu.Lock()
+		if d.defaultPeerDiscoveryEng == nil {
+			d.defaultPeerDiscoveryEng = discovery.NewEngine()
+		}
+		eng := d.defaultPeerDiscoveryEng
+		d.mu.Unlock()
+		return DiscoverPeersForRPC(ctx, eng, selfID, req.Refresh), nil
 	})
 
 	r.RegisterRead(protocol.ActionGetMachineCLIStatus, 0, func(_ context.Context, raw json.RawMessage) (any, *protocol.RPCError) {
@@ -595,4 +634,50 @@ func sanitizeAPIKeyAuditField(raw string) string {
 		return cleaned[:64]
 	}
 	return cleaned
+}
+
+// DiscoverPeersForRPC runs the bounded Tailscale/LAN discovery engine and maps
+// results to the strictly read-only, non-secret DiscoverPeersRPCResponse,
+// excluding the querying host itself.
+func DiscoverPeersForRPC(
+	ctx context.Context,
+	eng *discovery.Engine,
+	selfMachineID string,
+	refresh bool,
+) protocol.DiscoverPeersRPCResponse {
+	if eng == nil {
+		return protocol.DiscoverPeersRPCResponse{
+			Peers:     []protocol.DiscoveredPeerRPCEntry{},
+			ScannedAt: time.Now().Unix(),
+		}
+	}
+	res := eng.Discover(ctx, discovery.DiscoverOptions{
+		Refresh:       refresh,
+		SelfMachineID: strings.TrimSpace(selfMachineID),
+	})
+	entries := make([]protocol.DiscoveredPeerRPCEntry, 0, len(res.Peers))
+	for _, p := range res.Peers {
+		if p.IsSelf || strings.TrimSpace(p.MachineID) == "" || len(p.Addresses) == 0 {
+			continue
+		}
+		addrs := append([]string(nil), p.Addresses...)
+		sources := append([]string(nil), p.Sources...)
+		entries = append(entries, protocol.DiscoveredPeerRPCEntry{
+			MachineID:     p.MachineID,
+			Name:          p.Name,
+			OS:            p.OS,
+			Arch:          p.Arch,
+			Version:       p.Version,
+			MachinePubKey: p.MachinePubKey,
+			Addresses:     addrs,
+			Sources:       sources,
+			Pairable:      p.Pairable,
+		})
+	}
+	return protocol.DiscoverPeersRPCResponse{
+		Peers:              entries,
+		TailscaleAvailable: res.TailscaleAvailable,
+		LANAvailable:       res.LANAvailable,
+		ScannedAt:          res.ScannedAt,
+	}
 }

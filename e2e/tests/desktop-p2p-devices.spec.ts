@@ -238,6 +238,7 @@ async function installFrozenP2PRouteStubs(page: Page, state: MockP2PState): Prom
         available: true,
         machine_id: "m_local",
         name: "MacBook-Local",
+        machine_pubkey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
         peer_listen: "0.0.0.0:7331",
         discoverable: state.discoverable,
         addresses: ["100.64.0.10:7331", "192.168.1.20:7331"],
@@ -453,9 +454,15 @@ test.describe("Phase 3: Desktop P2P Device Management UI E2E", () => {
       await discToggle.click();
       await expect(discToggle).toHaveAttribute("aria-checked", "false");
 
-      await page.getByTestId("local-pairing-generate-btn").click();
+      // Opening modal auto-generates a 6-digit code & renders QR SVG immediately.
       await expect(page.getByTestId("local-pairing-code-value")).toContainText("739 204");
       await expect(page.getByTestId("local-pairing-code-countdown")).toContainText(/\d{2}:\d{2}/);
+      await expect(page.getByTestId("local-pairing-qr-svg")).toBeVisible();
+      await page.getByTestId("local-pairing-cancel-btn").click();
+      await expect(page.getByTestId("local-pairing-generate-btn")).toBeVisible();
+      await page.getByTestId("local-pairing-generate-btn").click();
+      await expect(page.getByTestId("local-pairing-code-value")).toContainText("739 204");
+      await expect(page.getByTestId("local-pairing-qr-svg")).toBeVisible();
       await page.getByTestId("local-pairing-cancel-btn").click();
       await expect(page.getByTestId("local-pairing-generate-btn")).toBeVisible();
 
@@ -473,7 +480,7 @@ test.describe("Phase 3: Desktop P2P Device Management UI E2E", () => {
       await expect(page.getByTestId("pair-this-device-modal")).toHaveCount(0);
       await page.getByTestId("header-locale-toggle").click();
       await page.getByTestId("header-pair-this-device-btn").click();
-      await expect(page.getByTestId("pair-this-device-modal")).toContainText("允许其他设备连接本机");
+      await expect(page.getByTestId("pair-this-device-modal")).toContainText("配对手机或其他设备到本机");
       await expect(page.getByTestId("pair-this-device-modal")).not.toContainText("desktopDevices.");
 
       const desktopOverflow = await page.evaluate(

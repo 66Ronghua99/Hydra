@@ -9,6 +9,7 @@ import {
 } from "react-native";
 import { theme } from "../../theme";
 import type { MobilePeerBridge } from "../peerBridge";
+import { useMobileLocale } from "../settings/MobileLocaleContext";
 import { WorkroomChatScreen } from "./WorkroomChatScreen";
 import {
   getPrimaryWorkspacePath,
@@ -41,6 +42,7 @@ export function WorkroomsScreen({
   onOpenFiles,
   onGoToMachines,
 }: WorkroomsScreenProps) {
+  const { t } = useMobileLocale();
   const storeRef = useRef<MobileWorkroomStore | null>(null);
   const lastConsumedNonceRef = useRef<number>(0);
   const [storeState, setStoreState] = useState<MobileWorkroomStoreState>(() => ({
@@ -143,10 +145,12 @@ export function WorkroomsScreen({
     <View style={styles.root}>
       <View style={styles.topBar}>
         <View style={styles.topTitleWrap}>
-          <Text style={styles.heading}>Workrooms</Text>
+          <Text style={styles.heading}>{t("workrooms.heading")}</Text>
           <Text style={styles.subheading}>
-            {onlinePeers.length} online host{onlinePeers.length === 1 ? "" : "s"} ·{" "}
-            {storeState.rooms.length} room{storeState.rooms.length === 1 ? "" : "s"}
+            {t("workrooms.subheading", {
+              hosts: onlinePeers.length,
+              rooms: storeState.rooms.length,
+            })}
           </Text>
         </View>
         <Pressable
@@ -157,7 +161,7 @@ export function WorkroomsScreen({
           {storeState.loadingList ? (
             <ActivityIndicator color={theme.accent} size="small" />
           ) : (
-            <Text style={styles.refreshBtnText}>Refresh</Text>
+            <Text style={styles.refreshBtnText}>{t("workrooms.refresh")}</Text>
           )}
         </Pressable>
       </View>
@@ -171,25 +175,21 @@ export function WorkroomsScreen({
       <ScrollView contentContainerStyle={styles.scrollContent}>
         {onlinePeers.length === 0 ? (
           <View style={styles.emptyCard}>
-            <Text style={styles.emptyTitle}>No hosts connected</Text>
-            <Text style={styles.emptyDesc}>
-              Connect to a paired Mac or Linux machine on the Machines tab to view and message AI Coworker Workrooms.
-            </Text>
+            <Text style={styles.emptyTitle}>{t("workrooms.noHostsTitle")}</Text>
+            <Text style={styles.emptyDesc}>{t("workrooms.noHostsDesc")}</Text>
             {onGoToMachines && (
               <Pressable
                 onPress={onGoToMachines}
                 style={({ pressed }) => [styles.ctaBtn, pressed && styles.pressed]}
               >
-                <Text style={styles.ctaText}>Open Machines</Text>
+                <Text style={styles.ctaText}>{t("workrooms.openMachines")}</Text>
               </Pressable>
             )}
           </View>
         ) : groupedByMachine.length === 0 && !storeState.loadingList ? (
           <View style={styles.emptyCard}>
-            <Text style={styles.emptyTitle}>No workrooms found</Text>
-            <Text style={styles.emptyDesc}>
-              Connected hosts currently have no active or archived Workrooms.
-            </Text>
+            <Text style={styles.emptyTitle}>{t("workrooms.emptyTitle")}</Text>
+            <Text style={styles.emptyDesc}>{t("workrooms.emptyDesc")}</Text>
           </View>
         ) : (
           groupedByMachine.map((group) => (
@@ -225,7 +225,9 @@ export function WorkroomsScreen({
                         <View style={styles.badgesRow}>
                           {workroom.needs_owner_attention && (
                             <View style={styles.needsYouBadge}>
-                              <Text style={styles.needsYouText}>Needs You</Text>
+                              <Text style={styles.needsYouText}>
+                                {t("workrooms.needsYou")}
+                              </Text>
                             </View>
                           )}
                           {memberSummary.unreadTotal > 0 && (
@@ -246,7 +248,10 @@ export function WorkroomsScreen({
 
                       <View style={styles.roomMetaRow}>
                         <Text style={styles.memberSummaryText} numberOfLines={1}>
-                          {memberSummary.summaryText} · {workroom.message_count} msgs
+                          {memberSummary.summaryText} ·{" "}
+                          {t("workrooms.msgsSuffix", {
+                            count: workroom.message_count,
+                          })}
                         </Text>
                         {primaryPath && onOpenFiles && (
                           <Pressable
@@ -256,7 +261,9 @@ export function WorkroomsScreen({
                             }}
                             style={styles.inlineFilesBtn}
                           >
-                            <Text style={styles.inlineFilesText}>Files</Text>
+                            <Text style={styles.inlineFilesText}>
+                              {t("workrooms.files")}
+                            </Text>
                           </Pressable>
                         )}
                       </View>

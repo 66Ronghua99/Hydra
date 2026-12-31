@@ -2142,6 +2142,12 @@ export interface PeerPairingPayload {
 // source: peer_types.go
 
 /**
+ * ActionDiscoverPeers is a read-only RPC allowing authenticated peer controllers
+ * (such as mobile clients that cannot invoke local Tailscale CLIs directly) to
+ * discover other reachable Hydra peers visible from this host.
+ */
+export const ActionDiscoverPeers = "discover_peers";
+/**
  * PeerInfoResponse is returned by GET /peer/info when discoverable is enabled.
  * It intentionally exposes only basic node identity and pairing readiness—never
  * session lists, project paths, workspaces, or secrets.
@@ -2263,6 +2269,38 @@ export interface PeerStatusResponse {
   tailscale_dns?: string;
   lan_addresses?: string[];
   controller_count: number /* int */;
+}
+/**
+ * DiscoverPeersRPCRequest triggers read-only peer-assisted Tailscale/LAN
+ * discovery from a trusted host (used by mobile clients that cannot invoke
+ * local Tailscale CLI binaries directly).
+ */
+export interface DiscoverPeersRPCRequest {
+  refresh?: boolean;
+}
+/**
+ * DiscoveredPeerRPCEntry describes a single non-secret Hydra peer observed on
+ * the host's Tailscale or LAN network. It never exposes pairing codes or secrets.
+ */
+export interface DiscoveredPeerRPCEntry {
+  machine_id: string;
+  name: string;
+  os: string;
+  arch?: string;
+  version?: string;
+  machine_pubkey?: string;
+  addresses: string[];
+  sources: string[];
+  pairable: boolean;
+}
+/**
+ * DiscoverPeersRPCResponse is returned by the strictly read-only discover_peers RPC.
+ */
+export interface DiscoverPeersRPCResponse {
+  peers: DiscoveredPeerRPCEntry[];
+  tailscale_available: boolean;
+  lan_available: boolean;
+  scanned_at: number /* int64 */;
 }
 
 //////////
