@@ -1,3 +1,5 @@
+import { isNativeMobileApp } from "./mobileBridge.js";
+
 /**
  * Non-sensitive UI preference tracking whether the user has seen the
  * Dashboard interactive spotlight tour, plus transient Companion -> Hub
@@ -201,16 +203,24 @@ export interface DashboardGuideAutoOpenState {
   dismissedInSession: boolean;
   seenVersion: DashboardGuideVersion | null;
   pendingTourHandoff?: boolean;
+  isNativeMobile?: boolean;
+  machineCount?: number;
 }
 
 /**
  * Pure fail-closed gating predicate for auto-opening the Dashboard interactive tour.
  * Never overlays LoginView, VaultUnlockModal, or any active modal.
+ * Defers auto-open on native mobile cold starts while 0 machines are paired so the
+ * zero-machine QR onboarding card stays unobstructed until the first host connects.
  * Strictly checks `seenVersion !== "v2"` (unless an explicit `/#tour=1` handoff is pending).
  */
 export function shouldAutoOpenDashboardGuide(state: DashboardGuideAutoOpenState): boolean {
   if (!state.checkedAuth || !state.authenticated) return false;
   if (state.showUnlock || state.settingsOpen || state.newSessionOpen || state.enrollOpen) {
+    return false;
+  }
+  const nativeMobile = state.isNativeMobile ?? isNativeMobileApp();
+  if (nativeMobile && state.machineCount === 0) {
     return false;
   }
   if (state.pendingTourHandoff) return true;

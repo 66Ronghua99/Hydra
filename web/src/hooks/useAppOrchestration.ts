@@ -449,6 +449,7 @@ export function useAppOrchestration(isDesktop: boolean) {
       dismissedInSession: guideDismissedInSession,
       seenVersion: loadDashboardGuideSeenVersion(),
       pendingTourHandoff,
+      machineCount: machines.length,
     });
     if (shouldOpen) {
       if (pendingTourHandoff) {
@@ -469,6 +470,7 @@ export function useAppOrchestration(isDesktop: boolean) {
     pairThisDeviceModalOpen,
     guideDismissedInSession,
     pendingTourHandoff,
+    machines.length,
     beginTourSession,
   ]);
 

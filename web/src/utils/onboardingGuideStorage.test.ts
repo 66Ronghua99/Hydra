@@ -133,6 +133,47 @@ describe("onboardingGuideStorage (v2 + Companion -> Hub handoff)", () => {
         pendingTourHandoff: true,
       })
     ).toBe(false);
+
+    // Native mobile cold start with 0 machines defers the 8-step tour until the first host is paired,
+    // leaving mobile-zero-machine-onboarding clean and unobstructed.
+    expect(
+      shouldAutoOpenDashboardGuide({
+        ...base,
+        isNativeMobile: true,
+        machineCount: 0,
+      })
+    ).toBe(false);
+    expect(
+      shouldAutoOpenDashboardGuide({
+        ...base,
+        isNativeMobile: true,
+        machineCount: 1,
+      })
+    ).toBe(true);
+    // Desktop / non-native mobile browser with 0 machines is NOT deferred.
+    expect(
+      shouldAutoOpenDashboardGuide({
+        ...base,
+        isNativeMobile: false,
+        machineCount: 0,
+      })
+    ).toBe(true);
+
+    // Implicit window.__HYDRA_MOBILE_BRIDGE__.isNativeMobile detection when isNativeMobile is omitted.
+    const origWin = (globalThis as { window?: unknown }).window;
+    try {
+      (globalThis as { window?: unknown }).window = {
+        __HYDRA_MOBILE_BRIDGE__: { isNativeMobile: true },
+      };
+      expect(shouldAutoOpenDashboardGuide({ ...base, machineCount: 0 })).toBe(false);
+      expect(shouldAutoOpenDashboardGuide({ ...base, machineCount: 1 })).toBe(true);
+    } finally {
+      if (origWin === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = origWin;
+      }
+    }
   });
 
   it("parses, scrubs, and persists /#tour=1 Companion -> Hub handoff strictly in transient sessionStorage", () => {
