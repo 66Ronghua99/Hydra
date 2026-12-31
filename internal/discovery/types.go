@@ -121,19 +121,78 @@ func ErrorCodeForProbeError(err error) string {
 	}
 }
 
-// FormatPeerEndpoints combines Tailscale DNS/IPs and LAN IPs with the port
-// extracted from listenAddr (defaulting to 7331), deduplicated in display order.
+// IsLoopbackListenAddr reports whether listenAddr explicitly binds to a
+// loopback host (127.0.0.0/8, ::1, or localhost).
+func IsLoopbackListenAddr(listenAddr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Unmap().IsLoopback()
+	}
+	return false
+}
+
+// FormatPeerEndpoints combines Tailscale IPs/DNS and LAN IPs with the port
+// extracted from listenAddr (defaulting to 7331), deduplicated in priority order:
+// Tailscale IPv4 -> Tailscale MagicDNS -> other Tailscale IPs (IPv6) -> LAN IPs.
+//
+// When listenAddr is explicitly bound to a loopback address (e.g. rootless
+// `tailscale serve --tcp=7331`), unreachable non-loopback LAN addresses are omitted.
 func FormatPeerEndpoints(listenAddr, tailscaleDNS string, tailscaleIPs, lanAddresses []string) []string {
 	port := strconv.Itoa(DefaultPeerPort)
 	if _, p, err := net.SplitHostPort(strings.TrimSpace(listenAddr)); err == nil && p != "" {
 		port = p
 	}
+
+	var tsIPv4, tsOther []string
+	for _, rawIP := range tailscaleIPs {
+		trimmed := strings.TrimSpace(rawIP)
+		if trimmed == "" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(trimmed); err == nil && addr.Unmap().Is4() {
+			tsIPv4 = append(tsIPv4, addr.Unmap().String())
+		} else {
+			tsOther = append(tsOther, trimmed)
+		}
+	}
+
 	candidates := make([]string, 0, 1+len(tailscaleIPs)+len(lanAddresses))
+	candidates = append(candidates, tsIPv4...)
 	if dns := strings.TrimSpace(tailscaleDNS); dns != "" {
 		candidates = append(candidates, dns)
 	}
-	candidates = append(candidates, tailscaleIPs...)
-	candidates = append(candidates, lanAddresses...)
+	candidates = append(candidates, tsOther...)
+
+	hasTailscale := len(candidates) > 0
+	loopbackListen := IsLoopbackListenAddr(listenAddr)
+	for _, rawLAN := range lanAddresses {
+		trimmed := strings.TrimSpace(rawLAN)
+		if trimmed == "" {
+			continue
+		}
+		if loopbackListen {
+			// When peer_listen is bound to loopback, external LAN IPs cannot reach it.
+			// Only retain explicit loopback addresses when no Tailscale endpoint exists.
+			if hasTailscale {
+				continue
+			}
+			addr, err := netip.ParseAddr(trimmed)
+			if err != nil || !addr.Unmap().IsLoopback() {
+				continue
+			}
+		}
+		candidates = append(candidates, trimmed)
+	}
 
 	out := make([]string, 0, len(candidates))
 	seen := make(map[string]struct{}, len(candidates))

@@ -692,6 +692,133 @@ func TestUsableLANIPv4FilteringAndProbeTimeoutHeadroom(t *testing.T) {
 	}
 }
 
+func TestVirtualBridgeInterfaceFilteringAndCollectLANIPv4s(t *testing.T) {
+	virtualNames := []string{
+		"docker0",
+		"docker_gwbridge",
+		"br-1234567890ab",
+		"BR-UPPER",
+		"veth9a8b7c6",
+		"virbr0",
+		"cni0",
+		"flannel.1",
+		"calico123",
+		"kube-ipvs0",
+		"podman0",
+		"lxcbr0",
+		"wg0",
+	}
+	for _, name := range virtualNames {
+		if !IsVirtualBridgeInterface(name) {
+			t.Fatalf("expected %q to be classified as virtual bridge interface", name)
+		}
+	}
+
+	realNames := []string{"eth0", "ens33", "enp3s0", "en0", "wlan0", "wlp2s0", "bond0", "bridge0", "Ethernet"}
+	for _, name := range realNames {
+		if IsVirtualBridgeInterface(name) {
+			t.Fatalf("expected real interface %q NOT to be classified as virtual bridge", name)
+		}
+	}
+
+	mkNet := func(ip string) net.Addr {
+		return &net.IPNet{IP: net.ParseIP(ip), Mask: net.CIDRMask(24, 32)}
+	}
+	ifaces := []lanInterfaceAddrs{
+		{Name: "docker0", Flags: net.FlagUp | net.FlagBroadcast, Addrs: []net.Addr{mkNet("172.17.0.1")}},
+		{Name: "br-aaa111", Flags: net.FlagUp | net.FlagBroadcast, Addrs: []net.Addr{mkNet("172.18.0.1")}},
+		{Name: "br-bbb222", Flags: net.FlagUp | net.FlagBroadcast, Addrs: []net.Addr{mkNet("172.19.0.1")}},
+		{Name: "veth1234", Flags: net.FlagUp | net.FlagBroadcast, Addrs: []net.Addr{mkNet("172.20.0.1")}},
+		{Name: "virbr0", Flags: net.FlagUp | net.FlagBroadcast, Addrs: []net.Addr{mkNet("192.168.122.1")}},
+		{Name: "cni0", Flags: net.FlagUp | net.FlagBroadcast, Addrs: []net.Addr{mkNet("10.244.0.1")}},
+		{Name: "flannel.1", Flags: net.FlagUp | net.FlagBroadcast, Addrs: []net.Addr{mkNet("10.244.1.0")}},
+		{Name: "calico0", Flags: net.FlagUp | net.FlagBroadcast, Addrs: []net.Addr{mkNet("10.244.2.1")}},
+		{Name: "kube-ipvs0", Flags: net.FlagUp | net.FlagBroadcast, Addrs: []net.Addr{mkNet("10.96.0.1")}},
+		{Name: "podman0", Flags: net.FlagUp | net.FlagBroadcast, Addrs: []net.Addr{mkNet("10.88.0.1")}},
+		{Name: "lxcbr0", Flags: net.FlagUp | net.FlagBroadcast, Addrs: []net.Addr{mkNet("10.0.3.1")}},
+		{Name: "wg0", Flags: net.FlagUp | net.FlagBroadcast, Addrs: []net.Addr{mkNet("10.200.0.1")}},
+		{Name: "tailscale0", Flags: net.FlagUp | net.FlagPointToPoint, Addrs: []net.Addr{mkNet("100.117.73.118")}},
+		{Name: "eth1", Flags: 0, Addrs: []net.Addr{mkNet("192.168.99.9")}}, // down
+		{Name: "lo", Flags: net.FlagUp | net.FlagLoopback, Addrs: []net.Addr{mkNet("127.0.0.1")}},
+		{Name: "ens33", Flags: net.FlagUp | net.FlagBroadcast, Addrs: []net.Addr{mkNet("192.168.1.40"), mkNet("100.100.1.2")}},
+		{Name: "eth0", Flags: net.FlagUp | net.FlagBroadcast, Addrs: []net.Addr{mkNet("10.10.0.8"), mkNet("192.168.1.40")}},
+	}
+	got := collectLANIPv4sFromInterfaces(ifaces)
+	gotStrs := make([]string, 0, len(got))
+	for _, ip := range got {
+		gotStrs = append(gotStrs, ip.String())
+	}
+	want := []string{"10.10.0.8", "192.168.1.40"}
+	if len(gotStrs) != len(want) || gotStrs[0] != want[0] || gotStrs[1] != want[1] {
+		t.Fatalf("collectLANIPv4sFromInterfaces = %v, want %v", gotStrs, want)
+	}
+}
+
+func TestIsLoopbackListenAddrAndFormatPeerEndpointsPriority(t *testing.T) {
+	for _, lb := range []string{"127.0.0.1:7331", "127.0.0.1:0", "127.0.1.1:7331", "[::1]:7331", "localhost:7331", "LOCALHOST:7331"} {
+		if !IsLoopbackListenAddr(lb) {
+			t.Fatalf("expected IsLoopbackListenAddr(%q) = true", lb)
+		}
+	}
+	for _, nonLB := range []string{"", ":7331", "0.0.0.0:7331", "[::]:7331", "192.168.1.10:7331", "100.117.73.118:7331", "devbox.ts.net:7331"} {
+		if IsLoopbackListenAddr(nonLB) {
+			t.Fatalf("expected IsLoopbackListenAddr(%q) = false", nonLB)
+		}
+	}
+
+	// Non-loopback listener: Tailscale IPv4 first, MagicDNS second, Tailscale IPv6 third, LAN fourth.
+	eps := FormatPeerEndpoints(
+		"0.0.0.0:7331",
+		"pro6000.tail7733c9.ts.net",
+		[]string{"fd7a:115c:a1e0::1234", "100.117.73.118"},
+		[]string{"192.168.1.50", "10.0.0.9"},
+	)
+	wantOrder := []string{
+		"100.117.73.118:7331",
+		"pro6000.tail7733c9.ts.net:7331",
+		"[fd7a:115c:a1e0::1234]:7331",
+		"192.168.1.50:7331",
+		"10.0.0.9:7331",
+	}
+	if len(eps) != len(wantOrder) {
+		t.Fatalf("FormatPeerEndpoints = %v, want %v", eps, wantOrder)
+	}
+	for i := range wantOrder {
+		if eps[i] != wantOrder[i] {
+			t.Fatalf("FormatPeerEndpoints[%d] = %q, want %q (all=%v)", i, eps[i], wantOrder[i], eps)
+		}
+	}
+
+	// Loopback listener with Tailscale: omits all unreachable LAN addresses.
+	for _, lb := range []string{"127.0.0.1:7331", "[::1]:7331", "localhost:7331"} {
+		lbEps := FormatPeerEndpoints(
+			lb,
+			"pro6000.tail7733c9.ts.net",
+			[]string{"fd7a:115c:a1e0::1234", "100.117.73.118"},
+			[]string{"192.168.1.50", "172.17.0.1"},
+		)
+		wantLB := []string{
+			"100.117.73.118:7331",
+			"pro6000.tail7733c9.ts.net:7331",
+			"[fd7a:115c:a1e0::1234]:7331",
+		}
+		if len(lbEps) != len(wantLB) {
+			t.Fatalf("FormatPeerEndpoints(%q) = %v, want %v", lb, lbEps, wantLB)
+		}
+		for i := range wantLB {
+			if lbEps[i] != wantLB[i] {
+				t.Fatalf("FormatPeerEndpoints(%q)[%d] = %q, want %q", lb, i, lbEps[i], wantLB[i])
+			}
+		}
+	}
+
+	// Loopback listener without Tailscale: drops unreachable non-loopback LAN IPs, keeps explicit loopback for local E2E.
+	noTSEps := FormatPeerEndpoints("127.0.0.1:17331", "", nil, []string{"192.168.1.50", "127.0.0.1"})
+	if len(noTSEps) != 1 || noTSEps[0] != "127.0.0.1:17331" {
+		t.Fatalf("FormatPeerEndpoints(loopback no-TS) = %v, want [127.0.0.1:17331]", noTSEps)
+	}
+}
+
 func TestBindMulticastSendInterfaceLoopback(t *testing.T) {
 	lo, ok := findLoopbackMulticastInterface()
 	if !ok {

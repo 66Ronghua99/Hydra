@@ -374,6 +374,7 @@ describe("AddDeviceModal & MobileAppShell native bridge UI rendering", () => {
     );
     expect(zeroLocalHtml).toContain('data-testid="mobile-zero-machine-onboarding"');
     expect(zeroLocalHtml).toContain('data-testid="mobile-onboarding-scan-qr-btn"');
+    expect(zeroLocalHtml).toContain('data-testid="mobile-onboarding-manual-btn"');
     expect(zeroLocalHtml).toContain('data-testid="mobile-onboarding-discover-btn"');
     expect(zeroLocalHtml).toContain("pt-[env(safe-area-inset-top)]");
     expect(zeroLocalHtml).toContain("safe-nav-pb");

@@ -111,8 +111,14 @@ func TestHydraPairAndPeerCLIAgainstRealUDS(t *testing.T) {
 	if !codeRe.MatchString(outStr) {
 		t.Fatalf("expected 6-digit Pairing Code in output, got:\n%s", outStr)
 	}
-	if !strings.Contains(outStr, "100.88.1.9:") || !strings.Contains(outStr, "192.168.50.9:") || !strings.Contains(outStr, "linux-box.ts.net:") {
-		t.Fatalf("expected Tailscale & LAN addresses in hydra pair output, got:\n%s", outStr)
+	if !strings.Contains(outStr, "100.88.1.9:") || !strings.Contains(outStr, "linux-box.ts.net:") {
+		t.Fatalf("expected Tailscale addresses in hydra pair output, got:\n%s", outStr)
+	}
+	if strings.Contains(outStr, "192.168.50.9:") {
+		t.Fatalf("expected loopback peer_listen to omit unreachable LAN address 192.168.50.9, got:\n%s", outStr)
+	}
+	if strings.Index(outStr, "100.88.1.9:") > strings.Index(outStr, "linux-box.ts.net:") {
+		t.Fatalf("expected Tailscale IPv4 before MagicDNS in hydra pair output, got:\n%s", outStr)
 	}
 
 	// 1b. `hydra pair --qr` renders terminal QR block art; `hydra pair --json` emits valid `pairing_uri`.
@@ -292,5 +298,72 @@ func TestHydraPairAndPeerCLIAgainstRealUDS(t *testing.T) {
 	}
 	if !strings.Contains(longOut.String(), "Paired with Long TTL Mac (ctrl-long-ttl)") {
 		t.Fatalf("unexpected 20m wait output:\n%s", longOut.String())
+	}
+}
+
+func TestBuildCLIPairingURITailscalePriorityAndLoopbackGuard(t *testing.T) {
+	pub, _, err := crypto.GenerateEd25519Keypair()
+	if err != nil {
+		t.Fatalf("GenerateEd25519Keypair: %v", err)
+	}
+	state := protocol.PairingCodeState{Active: true, Code: "482917", RemainingSeconds: 300}
+
+	// 1. Non-loopback listener: Tailscale IPv4 first, MagicDNS second, Tailscale IPv6 third, LAN fourth.
+	uriNonLB := buildCLIPairingURI(state, protocol.PeerStatusResponse{
+		MachineID:     "m_lan_ts",
+		MachineName:   "pro6000",
+		MachinePubKey: crypto.EncodePublicKey(pub),
+		PeerListen:    "0.0.0.0:7331",
+		TailscaleDNS:  "user-sys-521ge-tnrt.tail7733c9.ts.net",
+		TailscaleIPs:  []string{"fd7a:115c:a1e0::1", "100.117.73.118"},
+		LANAddresses:  []string{"192.168.1.50"},
+	})
+	parsedNonLB, err := protocol.ParsePeerPairingURI(uriNonLB)
+	if err != nil {
+		t.Fatalf("ParsePeerPairingURI(non-loopback): %v", err)
+	}
+	wantNonLB := []string{
+		"100.117.73.118:7331",
+		"user-sys-521ge-tnrt.tail7733c9.ts.net:7331",
+		"[fd7a:115c:a1e0::1]:7331",
+		"192.168.1.50:7331",
+	}
+	if len(parsedNonLB.Addresses) != len(wantNonLB) {
+		t.Fatalf("non-loopback QR addresses = %v, want %v", parsedNonLB.Addresses, wantNonLB)
+	}
+	for i := range wantNonLB {
+		if parsedNonLB.Addresses[i] != wantNonLB[i] {
+			t.Fatalf("non-loopback QR addresses[%d] = %q, want %q", i, parsedNonLB.Addresses[i], wantNonLB[i])
+		}
+	}
+
+	// 2. Loopback listener (rootless tailscale serve --tcp=7331): ONLY Tailscale endpoints, zero LAN leakage.
+	for _, listen := range []string{"127.0.0.1:7331", "[::1]:7331", "localhost:7331"} {
+		uriLB := buildCLIPairingURI(state, protocol.PeerStatusResponse{
+			MachineID:     "m_rootless",
+			MachineName:   "pro6000-frp",
+			MachinePubKey: crypto.EncodePublicKey(pub),
+			PeerListen:    listen,
+			TailscaleDNS:  "user-sys-521ge-tnrt.tail7733c9.ts.net",
+			TailscaleIPs:  []string{"fd7a:115c:a1e0::1", "100.117.73.118"},
+			LANAddresses:  []string{"172.17.0.1", "172.18.0.1", "192.168.1.50"},
+		})
+		parsedLB, err := protocol.ParsePeerPairingURI(uriLB)
+		if err != nil {
+			t.Fatalf("ParsePeerPairingURI(%s): %v", listen, err)
+		}
+		wantLB := []string{
+			"100.117.73.118:7331",
+			"user-sys-521ge-tnrt.tail7733c9.ts.net:7331",
+			"[fd7a:115c:a1e0::1]:7331",
+		}
+		if len(parsedLB.Addresses) != len(wantLB) {
+			t.Fatalf("loopback(%s) QR addresses = %v, want %v", listen, parsedLB.Addresses, wantLB)
+		}
+		for i := range wantLB {
+			if parsedLB.Addresses[i] != wantLB[i] {
+				t.Fatalf("loopback(%s) QR addresses[%d] = %q, want %q", listen, i, parsedLB.Addresses[i], wantLB[i])
+			}
+		}
 	}
 }
