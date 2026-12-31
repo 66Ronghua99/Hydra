@@ -12,6 +12,7 @@ pub mod service_install;
 pub mod system;
 pub mod uninstall;
 pub mod win_api;
+pub mod window_state;
 
 use std::sync::{Arc, Mutex};
 
@@ -52,6 +53,7 @@ use crate::uninstall::{
     run_local_uninstall_prepared, LocalUninstallInspection, LocalUninstallOptions,
     LocalUninstallResult,
 };
+use crate::window_state::WindowStateTracker;
 
 type DesktopControlSlot = Arc<Mutex<Option<DesktopControlServer>>>;
 
@@ -620,6 +622,9 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                     }
                 }
                 "quit" => {
+                    if let Some(ws) = app.try_state::<Arc<WindowStateTracker>>() {
+                        ws.shutdown_and_flush();
+                    }
                     if let Some(ctrl) = app.try_state::<DesktopControlSlot>() {
                         shutdown_desktop_control(ctrl.inner());
                     }
@@ -672,11 +677,13 @@ pub fn run() {
     let process_manager = Arc::new(ProcessManager::new());
     let desktop_runtime = Arc::new(DesktopRuntime::new());
     let desktop_control: DesktopControlSlot = Arc::new(Mutex::new(None));
+    let window_state = WindowStateTracker::new_default();
 
     let mut builder = tauri::Builder::default()
         .manage(Arc::clone(&process_manager))
         .manage(Arc::clone(&desktop_runtime))
         .manage(Arc::clone(&desktop_control))
+        .manage(Arc::clone(&window_state))
         .plugin(build_navigation_guard_plugin(Arc::clone(&desktop_runtime)));
     // Only enforce OS single-instance lock outside sandboxed QA/test runs (`[W-SBX-1]`).
     if !is_sandboxed_service_env() {
@@ -685,6 +692,8 @@ pub fn run() {
         }));
     }
 
+    let setup_window_state = Arc::clone(&window_state);
+    let event_window_state = Arc::clone(&window_state);
     let app = builder
         .setup(move |app| {
             #[cfg(target_os = "macos")]
@@ -692,17 +701,46 @@ pub fn run() {
                 // Run as a regular desktop app visible in the Dock and Cmd+Tab switcher.
                 app.set_activation_policy(tauri::ActivationPolicy::Regular);
             }
+            if let Some(main_win) = app.get_webview_window("main") {
+                setup_window_state.restore_and_arm(&main_win);
+            }
             build_tray(app)?;
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" {
+        .on_window_event(move |window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::Resized(size) => {
+                    let scale = window.scale_factor().unwrap_or(1.0);
+                    let is_max = window.is_maximized().unwrap_or(false);
+                    let is_min = window.is_minimized().unwrap_or(false);
+                    let is_fs = window.is_fullscreen().unwrap_or(false);
+                    event_window_state.on_resized(
+                        size.width,
+                        size.height,
+                        scale,
+                        is_max,
+                        is_min,
+                        is_fs,
+                    );
+                }
+                WindowEvent::Moved(pos) => {
+                    let scale = window.scale_factor().unwrap_or(1.0);
+                    let is_max = window.is_maximized().unwrap_or(false);
+                    let is_min = window.is_minimized().unwrap_or(false);
+                    let is_fs = window.is_fullscreen().unwrap_or(false);
+                    event_window_state.on_moved(pos.x, pos.y, scale, is_max, is_min, is_fs);
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    event_window_state.flush_now();
                     // Keep Hydra running in the tray when closing the main window so
                     // paired devices can continue discovering and connecting to this machine.
                     let _ = window.hide();
                     api.prevent_close();
                 }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -736,6 +774,9 @@ pub fn run() {
             }
         }
         tauri::RunEvent::Exit => {
+            if let Some(ws) = app_handle.try_state::<Arc<WindowStateTracker>>() {
+                ws.shutdown_and_flush();
+            }
             if let Some(ctrl) = app_handle.try_state::<DesktopControlSlot>() {
                 shutdown_desktop_control(ctrl.inner());
             }
