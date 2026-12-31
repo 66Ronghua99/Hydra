@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Check, FilePlus2, FolderPlus, Pencil, RefreshCw, Trash2 } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { Check, FilePlus2, FolderPlus, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import type {
   HydraClient,
   MachineInfo,
   ParsedFileLink,
   WriteSigner,
+  WorkroomWorkspaceMount,
 } from "@hydra/protocol";
 import { ConfirmActionModal } from "./ConfirmActionModal.js";
 import {
@@ -13,6 +15,10 @@ import {
   FileEditorModeButtons,
   FileEditorSaveButton,
 } from "./FileEditorSharedUI.js";
+import {
+  FileViewerErrorBanner,
+  FileViewerExternalBadge,
+} from "./FileViewerExternalGuard.js";
 import { FileTreeActionDialog } from "./FileTreeActionDialogs.js";
 import { MarkdownContent } from "./MarkdownContent.js";
 import { MediaFilePreview } from "./MediaFilePreview.js";
@@ -24,8 +30,16 @@ import {
 import { useFileEditorSession } from "../hooks/useFileEditorSession.js";
 import { useFileTreeCrud } from "../hooks/useFileTreeCrud.js";
 import { formatFileSize } from "../utils/mediaPreview.js";
+import { joinDisplayFilePath } from "../utils/resolveProjectFileLink.js";
 import { useTranslation } from "../i18n/index.js";
 import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
+
+function resolveMountPath(ws: WorkroomWorkspaceMount): string {
+  if (ws.git_worktree?.enabled && ws.git_worktree.worktree_path?.trim()) {
+    return ws.git_worktree.worktree_path.trim();
+  }
+  return ws.path.trim();
+}
 
 interface Props {
   client: HydraClient;
@@ -33,11 +47,15 @@ interface Props {
   machine?: MachineInfo | null;
   machineId: string;
   projectPath: string;
+  isExternal?: boolean;
   workroomId?: string;
+  workroomMounts?: ReadonlyArray<WorkroomWorkspaceMount>;
+  workroomArchived?: boolean;
   mountAccess?: "rw" | "ro";
   initialPath?: string;
   highlightStart?: number;
   highlightEnd?: number;
+  onAttachToChat?: (filePath: string, startLine?: number, endLine?: number) => void;
   onRequestUnlock?: () => void;
   onClose: () => void;
 }
@@ -51,7 +69,8 @@ type PendingDiscardAction =
   | { kind: "close" }
   | { kind: "open_file"; path: string; range?: HighlightRange; initialEditMode?: boolean }
   | { kind: "reload" }
-  | { kind: "new_file"; parentDir: string };
+  | { kind: "new_file"; parentDir: string }
+  | { kind: "switch_mount"; nextProjectPath: string };
 
 export function FileViewerModal({
   client,
@@ -59,15 +78,20 @@ export function FileViewerModal({
   machine,
   machineId,
   projectPath,
+  isExternal = false,
   workroomId,
+  workroomMounts,
+  workroomArchived = false,
   mountAccess,
   initialPath,
   highlightStart,
   highlightEnd,
+  onAttachToChat,
   onRequestUnlock,
   onClose,
 }: Props) {
   const { t } = useTranslation();
+  const [activeProjectPath, setActiveProjectPath] = useState(projectPath);
   const [drawerOpen, setDrawerOpen] = useState(!initialPath);
   const [selectedPath, setSelectedPath] = useState(initialPath ?? "");
   const [activeHighlight, setActiveHighlight] = useState<HighlightRange>({
@@ -75,17 +99,39 @@ export function FileViewerModal({
     end: highlightEnd,
   });
   const [pendingDiscard, setPendingDiscard] = useState<PendingDiscardAction | null>(null);
-  const lineRef = useRef<HTMLDivElement | null>(null);
+  const [attached, setAttached] = useState(false);
+  const mainScrollRef = useRef<HTMLElement | null>(null);
+  const attachedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setActiveProjectPath(projectPath);
+  }, [projectPath]);
+
+  useEffect(() => {
+    return () => {
+      if (attachedTimerRef.current !== null) clearTimeout(attachedTimerRef.current);
+    };
+  }, []);
+
+  const effectiveMountAccess = useMemo<"rw" | "ro" | undefined>(() => {
+    if (!workroomMounts || workroomMounts.length === 0) return mountAccess;
+    const matched = workroomMounts.find(
+      (ws) => ws.path === activeProjectPath || resolveMountPath(ws) === activeProjectPath
+    );
+    if (!matched) return mountAccess;
+    if (workroomArchived || matched.access === "ro") return "ro";
+    return "rw";
+  }, [activeProjectPath, mountAccess, workroomArchived, workroomMounts]);
 
   const editor = useFileEditorSession({
     client,
     vault,
     machine,
     machineId,
-    projectPath,
+    projectPath: activeProjectPath,
     filePath: selectedPath,
     workroomId,
-    mountAccess,
+    mountAccess: effectiveMountAccess,
     highlightStart: activeHighlight.start,
     initialMarkdownEditMode: "edit",
     suppressWhileLoading: true,
@@ -149,7 +195,7 @@ export function FileViewerModal({
     client,
     vault,
     machineId,
-    projectPath,
+    projectPath: activeProjectPath,
     workroomId,
     loadErrorKey: "files.loadDirTreeFailed",
     onRequestUnlock,
@@ -168,6 +214,29 @@ export function FileViewerModal({
       }
     },
   });
+
+  const switchMountNow = useCallback(
+    (nextProjectPath: string) => {
+      setActiveProjectPath(nextProjectPath);
+      setSelectedPath("");
+      setActiveHighlight({});
+      resetEmpty();
+      setDrawerOpen(true);
+    },
+    [resetEmpty]
+  );
+
+  const requestSwitchMount = useCallback(
+    (nextProjectPath: string) => {
+      if (!nextProjectPath || nextProjectPath === activeProjectPath) return;
+      if (isDirty) {
+        setPendingDiscard({ kind: "switch_mount", nextProjectPath });
+        return;
+      }
+      switchMountNow(nextProjectPath);
+    },
+    [activeProjectPath, isDirty, switchMountNow]
+  );
 
   useEffect(() => {
     if (initialPath) {
@@ -219,9 +288,31 @@ export function FileViewerModal({
     onBack: handleBackDismissDiscard,
   });
 
+  const showRawLines =
+    Boolean(activeFile) &&
+    !isUnsupportedBinary &&
+    !showMediaPreview &&
+    !isEditing &&
+    !showMarkdownPreviewOnly;
+
+  const lineVirtualizer = useVirtualizer({
+    count: showRawLines ? lines.length : 0,
+    getScrollElement: () => mainScrollRef.current,
+    estimateSize: () => 20,
+    overscan: 25,
+    initialRect: { width: 640, height: 640 },
+  });
+
   useEffect(() => {
-    if (lineRef.current) lineRef.current.scrollIntoView({ block: "center" });
-  }, [activeFile, activeHighlight.start, previewMode]);
+    if (
+      showRawLines &&
+      activeHighlight.start !== undefined &&
+      activeHighlight.start >= 1 &&
+      activeHighlight.start <= lines.length
+    ) {
+      lineVirtualizer.scrollToIndex(activeHighlight.start - 1, { align: "center" });
+    }
+  }, [activeFile, activeHighlight.start, lines.length, lineVirtualizer, showRawLines]);
 
   useEffect(() => {
     if (!isTabVisible || tree.dialog || pendingDiscard) return;
@@ -265,6 +356,34 @@ export function FileViewerModal({
           </button>
           {writeGate.canTreeMutate && (
             <div className="flex items-center gap-0.5 shrink-0 opacity-80 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100">
+              {e.is_dir && (
+                <>
+                  <button
+                    type="button"
+                    data-testid={`modal-tree-new-file-${e.path}`}
+                    onClick={() =>
+                      isDirty
+                        ? setPendingDiscard({ kind: "new_file", parentDir: e.path })
+                        : tree.openDialog({ kind: "new_file", parentDir: e.path })
+                    }
+                    title={t("files.crud.newFile")}
+                    aria-label={`${t("files.crud.newFile")} (${e.path})`}
+                    className="p-1 rounded text-fg-muted hover:bg-hover hover:text-fg"
+                  >
+                    <FilePlus2 className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`modal-tree-new-folder-${e.path}`}
+                    onClick={() => tree.openDialog({ kind: "new_folder", parentDir: e.path })}
+                    title={t("files.crud.newFolder")}
+                    aria-label={`${t("files.crud.newFolder")} (${e.path})`}
+                    className="p-1 rounded text-fg-muted hover:bg-hover hover:text-fg"
+                  >
+                    <FolderPlus className="h-3 w-3" />
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={() => tree.openDialog({ kind: "rename", fromPath: e.path, isDir: e.is_dir })}
@@ -314,12 +433,19 @@ export function FileViewerModal({
           >
             {t("files.title")}
           </button>
+          {isExternal && <FileViewerExternalBadge />}
           <span
             data-testid="modal-file-title"
             className="truncate font-mono text-xs text-fg min-w-0"
-            title={selectedPath || projectPath}
+            title={
+              isExternal && selectedPath
+                ? joinDisplayFilePath(activeProjectPath, selectedPath)
+                : selectedPath || activeProjectPath
+            }
           >
-            {selectedPath || projectPath}
+            {isExternal && selectedPath
+              ? joinDisplayFilePath(activeProjectPath, selectedPath)
+              : selectedPath || activeProjectPath}
           </span>
           {isDirty && (
             <span
@@ -403,6 +529,35 @@ export function FileViewerModal({
             </div>
 
             <div className="flex items-center gap-1.5">
+              {activeFile &&
+                onAttachToChat &&
+                !isExternal &&
+                !isBinaryMedia &&
+                !isUnsupportedBinary && (
+                  <button
+                    type="button"
+                    data-testid="modal-file-attach-btn"
+                    onClick={() => {
+                      onAttachToChat(selectedPath, activeHighlight.start, activeHighlight.end);
+                      setAttached(true);
+                      if (attachedTimerRef.current !== null) clearTimeout(attachedTimerRef.current);
+                      attachedTimerRef.current = setTimeout(() => {
+                        attachedTimerRef.current = null;
+                        setAttached(false);
+                      }, 1500);
+                    }}
+                    title={t("files.attachFileToChat", { path: selectedPath })}
+                    className="h-7 inline-flex items-center gap-1 rounded-lg border border-accent-line bg-accent-subtle hover:bg-surface px-2 text-xs text-accent-text transition"
+                  >
+                    {attached ? (
+                      <Check className="h-3 w-3 text-success" />
+                    ) : (
+                      <Plus className="h-3 w-3" />
+                    )}
+                    <span>{attached ? t("files.added") : t("files.attach")}</span>
+                  </button>
+                )}
+
               {canShowEditorControls && (isEditing || isDirty) && writeGate.canEditFile && (
                 <FileEditorSaveButton
                   testId="modal-file-save-btn"
@@ -449,6 +604,24 @@ export function FileViewerModal({
           } md:static md:inset-auto md:z-auto md:flex md:w-64 border-r border-line-subtle bg-surface-subtle flex-col shrink-0`}
         >
           <div className="p-2 border-b border-line-subtle space-y-1.5">
+            {!isExternal && workroomMounts && workroomMounts.length > 1 && (
+              <select
+                data-testid="modal-workroom-mount-select"
+                aria-label={t("files.switchWorkroomMountAria")}
+                value={activeProjectPath}
+                onChange={(e) => requestSwitchMount(e.target.value)}
+                className="w-full rounded-lg bg-input border border-line px-2 py-1.5 text-xs text-fg focus:border-line-strong focus:outline-none"
+              >
+                {workroomMounts.map((ws) => {
+                  const targetPath = resolveMountPath(ws);
+                  return (
+                    <option key={ws.id} value={targetPath}>
+                      {ws.label || ws.id}
+                    </option>
+                  );
+                })}
+              </select>
+            )}
             {vault && (
               <div className="flex items-center gap-1">
                 <button
@@ -501,6 +674,7 @@ export function FileViewerModal({
         </aside>
 
         <main
+          ref={mainScrollRef}
           className={`flex-1 min-h-0 bg-canvas flex flex-col ${
             isVideoCandidate || showMediaPreview || isEditing
               ? "overflow-hidden"
@@ -512,7 +686,7 @@ export function FileViewerModal({
               key={targetKey}
               client={client}
               machineId={machineId}
-              projectPath={projectPath}
+              projectPath={activeProjectPath}
               filePath={selectedPath}
               reloadToken={videoReloadToken}
               onMetadataLoaded={(meta) => setVideoMeta({ key: targetKey, ...meta })}
@@ -537,13 +711,20 @@ export function FileViewerModal({
                 </div>
               )}
               {activeFileErr && (
-                <div
-                  role="alert"
-                  data-testid="file-viewer-error"
-                  className="rounded-lg border border-warning-line bg-warning-subtle p-3 text-xs text-warning"
-                >
-                  {activeFileErr}
-                </div>
+                <FileViewerErrorBanner
+                  client={client}
+                  vault={vault}
+                  machine={machine}
+                  machineId={machineId}
+                  projectPath={activeProjectPath}
+                  filePath={selectedPath}
+                  error={activeFileErr}
+                  errorTestId="file-viewer-error"
+                  onRequestUnlock={onRequestUnlock}
+                  onAllowedRootAdded={() =>
+                    openFileNow(selectedPath, activeHighlight, true, isEditing)
+                  }
+                />
               )}
               {loadingFile && !activeFile && (
                 <p className="text-xs text-fg-muted">
@@ -590,7 +771,7 @@ export function FileViewerModal({
                     <FileCodeMirrorSplitPane
                       value={draftContent}
                       filePath={selectedPath}
-                      projectPath={projectPath}
+                      projectPath={activeProjectPath}
                       isMarkdown={isMarkdown}
                       isSplit={editMode === "split"}
                       readOnly={!writeGate.canEditFile || saving}
@@ -602,35 +783,56 @@ export function FileViewerModal({
                     <div className="max-w-3xl">
                       <MarkdownContent
                         markdown={displayedContent}
-                        projectPath={projectPath}
+                        projectPath={activeProjectPath}
                         onOpenFileLink={handlePreviewFileLink}
                       />
                     </div>
                   ) : (
-                    <div className="rounded-lg border border-line-subtle bg-code py-2 font-mono text-xs leading-5">
-                      {lines.map((line, i) => {
-                        const num = i + 1;
-                        const highlighted =
-                          activeHighlight.start !== undefined &&
-                          num >= activeHighlight.start &&
-                          num <= (activeHighlight.end ?? activeHighlight.start);
-                        return (
-                          <div
-                            key={num}
-                            ref={num === activeHighlight.start ? lineRef : undefined}
-                            className={`flex gap-3 px-2 ${
-                              highlighted ? "bg-accent-subtle border-l-2 border-accent" : ""
-                            }`}
-                          >
-                            <span className="w-10 shrink-0 select-none text-right text-fg-faint">
-                              {num}
-                            </span>
-                            <span className="whitespace-pre-wrap break-all text-code-fg">
-                              {line || " "}
-                            </span>
-                          </div>
-                        );
-                      })}
+                    <div
+                      data-testid="modal-virtualized-lines"
+                      className="rounded-lg border border-line-subtle bg-code py-2 font-mono text-xs leading-5"
+                    >
+                      <div
+                        style={{
+                          height: `${lineVirtualizer.getTotalSize()}px`,
+                          width: "100%",
+                          position: "relative",
+                          flexShrink: 0,
+                        }}
+                      >
+                        {lineVirtualizer.getVirtualItems().map((vRow) => {
+                          const num = vRow.index + 1;
+                          const line = lines[vRow.index] ?? "";
+                          const highlighted =
+                            activeHighlight.start !== undefined &&
+                            num >= activeHighlight.start &&
+                            num <= (activeHighlight.end ?? activeHighlight.start);
+                          return (
+                            <div
+                              key={vRow.key}
+                              data-index={vRow.index}
+                              ref={lineVirtualizer.measureElement}
+                              style={{
+                                position: "absolute",
+                                top: 0,
+                                left: 0,
+                                width: "100%",
+                                transform: `translateY(${vRow.start}px)`,
+                              }}
+                              className={`flex gap-3 px-2 ${
+                                highlighted ? "bg-accent-subtle border-l-2 border-accent" : ""
+                              }`}
+                            >
+                              <span className="w-10 shrink-0 select-none text-right tabular-nums text-fg-faint">
+                                {num}
+                              </span>
+                              <span className="whitespace-pre-wrap break-all text-code-fg">
+                                {line || " "}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
                   )}
                 </>
@@ -659,6 +861,8 @@ export function FileViewerModal({
             openFileNow(action.path, action.range, false, Boolean(action.initialEditMode));
           } else if (action.kind === "new_file") {
             tree.openDialog({ kind: "new_file", parentDir: action.parentDir });
+          } else if (action.kind === "switch_mount") {
+            switchMountNow(action.nextProjectPath);
           }
         }}
         onCancel={() => setPendingDiscard(null)}

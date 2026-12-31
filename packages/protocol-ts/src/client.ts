@@ -102,6 +102,14 @@ const CACHE_IDB_KEY = "latest";
 export const WS_RECONNECT_INITIAL_MS = 1000;
 export const WS_RECONNECT_MAX_MS = 15000;
 export const WS_RECONNECT_JITTER_RATIO = 0.25;
+export const WS_RECONNECT_STALE_AFTER_MS = 15000;
+
+export interface WSReconnectNowOptions {
+  /** Force recycling an OPEN socket even if recent activity was observed (e.g. network change). */
+  force?: boolean;
+  /** Treat an OPEN socket with no recent inbound activity as potentially half-open after this threshold. */
+  staleAfterMs?: number;
+}
 
 /**
  * Computes a randomized reconnect delay with ±25% uniform jitter around baseMs
@@ -324,6 +332,9 @@ export class HydraClient {
   private refreshInFlight: Promise<"ok" | "unauthorized" | "error"> | null = null;
   private eventListeners = new Set<(frame: WireFrame) => void>();
   private activeWS: WebSocket | null = null;
+  private activeWSController: {
+    reconnectNow: (opts?: WSReconnectNowOptions) => boolean;
+  } | null = null;
 
   constructor(baseURL = "", onUnauthorized?: () => void) {
     this.baseURL = baseURL.replace(/\/+$/, "");
@@ -336,6 +347,15 @@ export class HydraClient {
     if (!ws) return false;
     const openState = typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1;
     return ws.readyState === openState;
+  }
+
+  /**
+   * Immediately cancels any pending reconnect backoff timer and dials a fresh WebSocket,
+   * or probes/recycles a potentially half-open OPEN socket (e.g. after mobile screen wake
+   * or Wi-Fi/cellular network switch). Returns true if a reconnect dial was initiated.
+   */
+  reconnectNow(opts?: WSReconnectNowOptions): boolean {
+    return this.activeWSController?.reconnectNow(opts) ?? false;
   }
 
   subscribeEvent(listener: (frame: WireFrame) => void): () => void {
@@ -1244,6 +1264,8 @@ export class HydraClient {
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let retryMs = WS_RECONNECT_INITIAL_MS;
     let hasConnectedOnce = false;
+    let lastActivityAt = Date.now();
+    let reconnectEpoch = 0;
 
     const clearReconnectTimer = () => {
       if (reconnectTimer !== null) {
@@ -1252,9 +1274,28 @@ export class HydraClient {
       }
     };
 
+    const detachAndClose = (socket: WebSocket) => {
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onclose = null;
+      socket.onerror = null;
+      if (ws === socket) {
+        ws = null;
+      }
+      if (this.activeWS === socket) {
+        this.activeWS = null;
+      }
+      try {
+        socket.close();
+      } catch {
+        // ignore close errors on already-broken sockets
+      }
+    };
+
     const open = () => {
       if (closed) return;
       clearReconnectTimer();
+      const dialEpoch = ++reconnectEpoch;
 
       const url = this.baseURL
         ? this.baseURL.replace(/^http/i, "ws") + "/ws/client"
@@ -1265,10 +1306,11 @@ export class HydraClient {
       this.activeWS = socket;
 
       socket.onopen = () => {
-        if (closed) {
-          socket.close();
+        if (closed || dialEpoch !== reconnectEpoch) {
+          detachAndClose(socket);
           return;
         }
+        lastActivityAt = Date.now();
         retryMs = WS_RECONNECT_INITIAL_MS;
         if (hasConnectedOnce) {
           onReconnect?.();
@@ -1277,7 +1319,8 @@ export class HydraClient {
       };
 
       socket.onmessage = (ev) => {
-        if (closed) return;
+        if (closed || dialEpoch !== reconnectEpoch) return;
+        lastActivityAt = Date.now();
         try {
           const parsed = JSON.parse(String(ev.data)) as WireFrame;
           onEvent(parsed);
@@ -1300,10 +1343,11 @@ export class HydraClient {
         if (this.activeWS === socket) {
           this.activeWS = null;
         }
-        if (closed) return;
+        if (closed || dialEpoch !== reconnectEpoch) return;
+        const closeEpoch = dialEpoch;
         void (async () => {
           const status = await this.refreshAuth();
-          if (closed) return;
+          if (closed || closeEpoch !== reconnectEpoch) return;
           if (status === "unauthorized") {
             closed = true;
             this.onUnauthorized?.();
@@ -1317,22 +1361,67 @@ export class HydraClient {
       };
     };
 
+    const controller = {
+      reconnectNow: (opts?: WSReconnectNowOptions): boolean => {
+        if (closed) return false;
+        retryMs = WS_RECONNECT_INITIAL_MS;
+        clearReconnectTimer();
+
+        const openState = typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1;
+        const connectingState = typeof WebSocket !== "undefined" ? WebSocket.CONNECTING : 0;
+
+        if (!ws || (ws.readyState !== openState && ws.readyState !== connectingState)) {
+          if (ws) {
+            detachAndClose(ws);
+          }
+          open();
+          return true;
+        }
+
+        if (ws.readyState === connectingState) {
+          if (opts?.force) {
+            detachAndClose(ws);
+            open();
+            return true;
+          }
+          return false;
+        }
+
+        // Socket reports OPEN: guard against half-open zombie TCP connections after
+        // mobile backgrounding or Wi-Fi/cellular switches.
+        const staleAfterMs = opts?.staleAfterMs ?? WS_RECONNECT_STALE_AFTER_MS;
+        const idleMs = Math.max(0, Date.now() - lastActivityAt);
+        if (opts?.force || idleMs >= staleAfterMs) {
+          detachAndClose(ws);
+          open();
+          return true;
+        }
+
+        // Lightweight liveness probe: Hub discards client text frames cleanly while a
+        // broken/closed transport throws or triggers onclose immediately.
+        try {
+          ws.send('{"type":"ping"}');
+          return false;
+        } catch {
+          detachAndClose(ws);
+          open();
+          return true;
+        }
+      },
+    };
+    this.activeWSController = controller;
+
     open();
 
     return () => {
       closed = true;
+      reconnectEpoch++;
       clearReconnectTimer();
+      if (this.activeWSController === controller) {
+        this.activeWSController = null;
+      }
       if (ws) {
-        const closing = ws;
-        ws.onopen = null;
-        ws.onmessage = null;
-        ws.onclose = null;
-        ws.onerror = null;
-        ws.close();
-        ws = null;
-        if (this.activeWS === closing) {
-          this.activeWS = null;
-        }
+        detachAndClose(ws);
       }
     };
   }

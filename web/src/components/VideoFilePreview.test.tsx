@@ -7,6 +7,7 @@ import {
   VideoFilePreviewView,
   isMediaTicketExpiringSoon,
   probeVideoStreamSource,
+  renewExpiredVideoStream,
 } from "./VideoFilePreview.js";
 import { isVideoMediaCandidatePath } from "../utils/mediaPreview.js";
 import { I18nProvider, translate, type TranslateFn } from "../i18n/index.js";
@@ -217,5 +218,37 @@ describe("VideoFilePreviewView", () => {
     );
     expect(isMediaTicketExpiringSoon(nowSec - 10, nowMs)).toBe(true);
     expect(isMediaTicketExpiringSoon(0, nowMs)).toBe(true);
+  });
+
+  it("silently renews an expired media stream ticket while preserving MIME and size metadata", async () => {
+    const client = createMockClient({
+      createMediaStreamTicket: vi.fn(async () => ({
+        status: "ok" as const,
+        ticket: "tok_fresh_999",
+        expiresAt: 2_000_000_900,
+      })),
+    });
+
+    const renewed = await renewExpiredVideoStream({
+      client,
+      machineId: "m1",
+      projectPath: "/repo",
+      filePath: "clips/demo.mp4",
+      prev: {
+        streamUrl: "/api/machines/m1/files/stream?ticket=tok_expired",
+        downloadUrl: "/api/machines/m1/files/stream?ticket=tok_expired&download=1",
+        expiresAt: 1_700_000_000,
+        mimeType: "video/mp4",
+        size: 123456,
+      },
+    });
+
+    expect(renewed).toEqual({
+      streamUrl: "/api/machines/m1/files/stream?ticket=tok_fresh_999",
+      downloadUrl: "/api/machines/m1/files/stream?ticket=tok_fresh_999&download=1",
+      expiresAt: 2_000_000_900,
+      mimeType: "video/mp4",
+      size: 123456,
+    });
   });
 });

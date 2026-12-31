@@ -4,11 +4,13 @@ import {
   ChevronRight,
   Clock,
   Folder,
+  FolderOpen,
+  GitCompare,
   Pin,
   Plus,
   Server,
 } from "lucide-react";
-import type { MachineInfo, SessionSummary } from "@hydra/protocol";
+import type { HydraClient, MachineInfo, SessionSummary, WriteSigner } from "@hydra/protocol";
 import {
   filterPinnedSessions,
   formatRelativeTime,
@@ -21,7 +23,10 @@ import {
 } from "./sorting.js";
 import { projectExpandKey } from "./workspaceState.js";
 import { AgentBadge, AgentIcon, StatusDot } from "../components/AgentBadge.js";
+import { FileViewerModal } from "../components/FileViewerModal.js";
+import { GitDiffModal } from "../components/GitDiffModal.js";
 import { PinnedStrip } from "../components/PinnedStrip.js";
+import { useAuthVaultStore } from "../stores/authVaultStore.js";
 import { useTranslation } from "../i18n/index.js";
 
 interface Props {
@@ -30,8 +35,13 @@ interface Props {
   selectedMachineId: string | null;
   expandedProjectIds: Record<string, boolean>;
   activeSessionKey: string | null;
+  client?: HydraClient;
+  vault?: WriteSigner;
+  onRequestUnlock?: () => void;
   onToggleExpandProject: (machineId: string, projectId: string) => void;
   onOpenProjectHistory: (machineId: string, projectId: string) => void;
+  onOpenProjectFiles?: (machineId: string, projectPath: string) => void;
+  onOpenProjectDiff?: (machineId: string, projectPath: string) => void;
   onSelectSession: (s: SessionSummary) => void;
   onTogglePin: (s: SessionSummary) => void;
   onOpenAddMachine: () => void;
@@ -44,15 +54,35 @@ export function WorkspaceView({
   selectedMachineId,
   expandedProjectIds,
   activeSessionKey,
+  client: clientProp,
+  vault: vaultProp,
+  onRequestUnlock: onRequestUnlockProp,
   onToggleExpandProject,
   onOpenProjectHistory,
+  onOpenProjectFiles,
+  onOpenProjectDiff,
   onSelectSession,
   onTogglePin,
   onOpenAddMachine,
   onOpenNewSession,
 }: Props) {
   const { t, locale } = useTranslation();
+  const storeClient = useAuthVaultStore((s) => s.client);
+  const storeVault = useAuthVaultStore((s) => s.vault);
+  const client = clientProp ?? storeClient;
+  const vault = vaultProp ?? storeVault;
+  const requestUnlock =
+    onRequestUnlockProp ?? (() => useAuthVaultStore.getState().setShowUnlock(true));
+
   const [showInactiveProjects, setShowInactiveProjects] = useState(false);
+  const [inlineFilesModal, setInlineFilesModal] = useState<{
+    machineId: string;
+    projectPath: string;
+  } | null>(null);
+  const [inlineDiffModal, setInlineDiffModal] = useState<{
+    machineId: string;
+    projectPath: string;
+  } | null>(null);
 
   const activeMachine = useMemo(() => {
     if (machines.length === 0) return null;
@@ -190,16 +220,56 @@ export function WorkspaceView({
             </div>
           </button>
 
-          <button
-            type="button"
-            onClick={() => onOpenProjectHistory(group.machineId, group.projectId)}
-            className="shrink-0 rounded-lg border border-line-subtle bg-surface-subtle hover:bg-hover px-2.5 py-1.5 text-[11px] font-medium text-fg-secondary hover:text-fg transition tabular-nums"
-          >
-            {autoOnly
-              ? t("workspace.autoCountButton", { count: group.automatedSessions.length })
-              : t("workspace.allCountButton", { count: totalCount })}{" "}
-            →
-          </button>
+          <div className="flex items-center gap-1 shrink-0">
+            {activeMachine?.online && group.projectPath && (
+              <>
+                <button
+                  type="button"
+                  data-testid={`workspace-project-files-${group.projectId}`}
+                  onClick={() =>
+                    onOpenProjectFiles
+                      ? onOpenProjectFiles(group.machineId, group.projectPath)
+                      : setInlineFilesModal({
+                          machineId: group.machineId,
+                          projectPath: group.projectPath,
+                        })
+                  }
+                  title={t("workspace.openFilesAria", { name: group.projectName })}
+                  aria-label={t("workspace.openFilesAria", { name: group.projectName })}
+                  className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line-subtle bg-surface-subtle hover:bg-hover text-fg-secondary hover:text-fg transition"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  data-testid={`workspace-project-diff-${group.projectId}`}
+                  onClick={() =>
+                    onOpenProjectDiff
+                      ? onOpenProjectDiff(group.machineId, group.projectPath)
+                      : setInlineDiffModal({
+                          machineId: group.machineId,
+                          projectPath: group.projectPath,
+                        })
+                  }
+                  title={t("workspace.openDiffAria", { name: group.projectName })}
+                  aria-label={t("workspace.openDiffAria", { name: group.projectName })}
+                  className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line-subtle bg-surface-subtle hover:bg-hover text-fg-secondary hover:text-fg transition"
+                >
+                  <GitCompare className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => onOpenProjectHistory(group.machineId, group.projectId)}
+              className="shrink-0 rounded-lg border border-line-subtle bg-surface-subtle hover:bg-hover px-2.5 py-1.5 text-[11px] font-medium text-fg-secondary hover:text-fg transition tabular-nums"
+            >
+              {autoOnly
+                ? t("workspace.autoCountButton", { count: group.automatedSessions.length })
+                : t("workspace.allCountButton", { count: totalCount })}{" "}
+              →
+            </button>
+          </div>
         </div>
 
         {/* Inline Expanded Recent Sessions (hairline-divided, strictly 2-line rhythm, all agents time-first) */}
@@ -405,6 +475,28 @@ export function WorkspaceView({
             </div>
           )}
         </div>
+      )}
+
+      {inlineFilesModal && (
+        <FileViewerModal
+          client={client}
+          vault={vault}
+          machine={
+            machines.find((m) => m.machine_id === inlineFilesModal.machineId) ?? activeMachine
+          }
+          machineId={inlineFilesModal.machineId}
+          projectPath={inlineFilesModal.projectPath}
+          onRequestUnlock={requestUnlock}
+          onClose={() => setInlineFilesModal(null)}
+        />
+      )}
+      {inlineDiffModal && (
+        <GitDiffModal
+          client={client}
+          machineId={inlineDiffModal.machineId}
+          projectPath={inlineDiffModal.projectPath}
+          onClose={() => setInlineDiffModal(null)}
+        />
       )}
     </div>
   );

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { ArrowLeft, Bot, Clock, Pin, Plus } from "lucide-react";
-import type { MachineInfo, SessionSummary } from "@hydra/protocol";
+import { ArrowLeft, Bot, Clock, FileDiff, FolderOpen, Pin, Plus } from "lucide-react";
+import type { HydraClient, MachineInfo, SessionSummary, WriteSigner } from "@hydra/protocol";
 import {
   filterProjectSessions,
   formatRelativeTime,
@@ -10,6 +10,9 @@ import {
   shortenPath,
 } from "./sorting.js";
 import { AgentBadge, AgentIcon, StatusDot } from "../components/AgentBadge.js";
+import { FileViewerModal } from "../components/FileViewerModal.js";
+import { GitDiffModal } from "../components/GitDiffModal.js";
+import { useAuthVaultStore } from "../stores/authVaultStore.js";
 import { useTranslation } from "../i18n/index.js";
 
 interface Props {
@@ -20,6 +23,11 @@ interface Props {
   agentFilter: string;
   showAutomated: boolean;
   activeSessionKey: string | null;
+  client?: HydraClient;
+  vault?: WriteSigner;
+  onRequestUnlock?: () => void;
+  onOpenProjectFiles?: () => void;
+  onOpenProjectDiff?: () => void;
   onBack: () => void;
   onChangeAgentFilter: (agent: string) => void;
   onToggleShowAutomated: () => void;
@@ -36,6 +44,11 @@ export function ProjectDetailView({
   agentFilter,
   showAutomated,
   activeSessionKey,
+  client: clientProp,
+  vault: vaultProp,
+  onRequestUnlock: onRequestUnlockProp,
+  onOpenProjectFiles,
+  onOpenProjectDiff,
   onBack,
   onChangeAgentFilter,
   onToggleShowAutomated,
@@ -44,10 +57,21 @@ export function ProjectDetailView({
   onOpenNewSession,
 }: Props) {
   const { t, locale } = useTranslation();
+  const storeClient = useAuthVaultStore((s) => s.client);
+  const storeVault = useAuthVaultStore((s) => s.vault);
+  const client = clientProp ?? storeClient;
+  const vault = vaultProp ?? storeVault;
+  const requestUnlock =
+    onRequestUnlockProp ?? (() => useAuthVaultStore.getState().setShowUnlock(true));
+
   const [showInactive, setShowInactive] = useState(false);
+  const [showFilesModal, setShowFilesModal] = useState(false);
+  const [showDiffModal, setShowDiffModal] = useState(false);
 
   useEffect(() => {
     setShowInactive(false);
+    setShowFilesModal(false);
+    setShowDiffModal(false);
   }, [machineId, projectId]);
 
   const projectAll = useMemo(
@@ -151,20 +175,48 @@ export function ProjectDetailView({
           </div>
 
           {machine?.online && projectPath && (
-            <button
-              type="button"
-              onClick={() =>
-                onOpenNewSession({
-                  machineId,
-                  projectPath,
-                  agent: effectiveAgentFilter !== "all" ? effectiveAgentFilter : undefined,
-                })
-              }
-              className="h-8 shrink-0 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover px-2.5 text-xs font-semibold text-accent-fg transition"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>{t("workspace.new")}</span>
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                data-testid="project-detail-files-btn"
+                onClick={() =>
+                  onOpenProjectFiles ? onOpenProjectFiles() : setShowFilesModal(true)
+                }
+                title={t("workspace.openFilesAria", { name: projectName })}
+                aria-label={t("workspace.openFilesAria", { name: projectName })}
+                className="h-8 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2 text-xs font-medium text-fg-secondary hover:text-fg transition"
+              >
+                <FolderOpen className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{t("files.title")}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="project-detail-diff-btn"
+                onClick={() =>
+                  onOpenProjectDiff ? onOpenProjectDiff() : setShowDiffModal(true)
+                }
+                title={t("workspace.openDiffAria", { name: projectName })}
+                aria-label={t("workspace.openDiffAria", { name: projectName })}
+                className="h-8 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2 text-xs font-medium text-fg-secondary hover:text-fg transition"
+              >
+                <FileDiff className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{t("diff.title")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenNewSession({
+                    machineId,
+                    projectPath,
+                    agent: effectiveAgentFilter !== "all" ? effectiveAgentFilter : undefined,
+                  })
+                }
+                className="h-8 shrink-0 inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover px-2.5 text-xs font-semibold text-accent-fg transition"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>{t("workspace.new")}</span>
+              </button>
+            </div>
           )}
         </div>
 
@@ -339,6 +391,26 @@ export function ProjectDetailView({
           </div>
         )}
       </div>
+
+      {showFilesModal && projectPath && (
+        <FileViewerModal
+          client={client}
+          vault={vault}
+          machine={machine}
+          machineId={machineId}
+          projectPath={projectPath}
+          onRequestUnlock={requestUnlock}
+          onClose={() => setShowFilesModal(false)}
+        />
+      )}
+      {showDiffModal && projectPath && (
+        <GitDiffModal
+          client={client}
+          machineId={machineId}
+          projectPath={projectPath}
+          onClose={() => setShowDiffModal(false)}
+        />
+      )}
     </div>
   );
 }

@@ -750,13 +750,21 @@ describe("useCoworkersActions", () => {
     expect(onOpenFileLink.mock.calls.length).toBe(callCountBeforeMissing);
     expect(setRoomActionErr).toHaveBeenLastCalledWith(expect.stringContaining("missing-404.md"));
 
-    // 5. External absolute path splits into dirname + basename synchronously without file_search
+    // 5. External absolute & ~/... paths split into dirname + basename synchronously without file_search
     await actions.handleOpenFeedFileLink({ path: "/Users/dev/shared/diagram.png" });
     expect(onOpenFileLink).toHaveBeenLastCalledWith({
       machineId: "m1",
       projectPath: "/Users/dev/shared",
-      projectName: "shared",
-      link: { path: "diagram.png" },
+      projectName: "__hydra_external__",
+      link: { path: "diagram.png", isExternal: true },
+    });
+
+    await actions.handleOpenFeedFileLink({ path: "~/.gemini/plan.md", isHomeRelative: true, isExternal: true });
+    expect(onOpenFileLink).toHaveBeenLastCalledWith({
+      machineId: "m1",
+      projectPath: "~/.gemini",
+      projectName: "__hydra_external__",
+      link: { path: "plan.md", isHomeRelative: true, isExternal: true },
     });
 
     // 6. Stale click race: slower first click is discarded when a second click supersedes it

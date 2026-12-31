@@ -2541,4 +2541,106 @@ describe("PR-F2 protocol-ts NDJSON cursor & persistent IDB cache", () => {
       });
     }
   });
+
+  it("cancels backoff and probes/recycles half-open sockets via reconnectNow()", async () => {
+    vi.useFakeTimers();
+    const instances: FakeWS[] = [];
+    class FakeWS {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      readyState = FakeWS.CONNECTING;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      sent: string[] = [];
+      throwOnSend = false;
+      closedCount = 0;
+      constructor(public url: string) {
+        instances.push(this);
+      }
+      send(data: string) {
+        if (this.throwOnSend) {
+          throw new Error("broken pipe");
+        }
+        this.sent.push(data);
+      }
+      close() {
+        this.closedCount++;
+        this.readyState = FakeWS.CLOSED;
+      }
+    }
+    const origWS = (globalThis as Record<string, unknown>).WebSocket;
+    const origFetch = globalThis.fetch;
+    Object.defineProperty(globalThis, "WebSocket", {
+      value: FakeWS,
+      configurable: true,
+      writable: true,
+    });
+    globalThis.fetch = vi.fn(
+      async () => new Response(JSON.stringify({ status: "ok" }), { status: 200 })
+    ) as unknown as typeof fetch;
+
+    try {
+      const client = new HydraClient("https://hub.example");
+      const onReconnect = vi.fn();
+      const disconnect = client.connectWS(() => {}, onReconnect);
+      expect(instances).toHaveLength(1);
+
+      // Initial open
+      instances[0]!.readyState = FakeWS.OPEN;
+      instances[0]!.onopen?.();
+      expect(onReconnect).toHaveBeenCalledTimes(0);
+
+      // Fresh OPEN socket: reconnectNow() probes with lightweight ping and keeps healthy socket
+      expect(client.reconnectNow()).toBe(false);
+      expect(instances).toHaveLength(1);
+      expect(instances[0]!.sent).toEqual(['{"type":"ping"}']);
+
+      // Broken transport throws on probe -> immediately recycles without waiting for backoff
+      instances[0]!.throwOnSend = true;
+      expect(client.reconnectNow()).toBe(true);
+      expect(instances).toHaveLength(2);
+      expect(instances[0]!.closedCount).toBe(1);
+      instances[1]!.readyState = FakeWS.OPEN;
+      instances[1]!.onopen?.();
+      expect(onReconnect).toHaveBeenCalledTimes(1);
+
+      // Disconnect triggers backoff timer -> reconnectNow() cancels backoff and dials immediately
+      instances[1]!.readyState = FakeWS.CLOSED;
+      instances[1]!.onclose?.();
+      await vi.advanceTimersByTimeAsync(10); // let refreshAuth settle & schedule backoff timer
+      expect(instances).toHaveLength(2);
+      expect(client.reconnectNow()).toBe(true);
+      expect(instances).toHaveLength(3);
+      instances[2]!.readyState = FakeWS.OPEN;
+      instances[2]!.onopen?.();
+      expect(onReconnect).toHaveBeenCalledTimes(2);
+
+      // Stale OPEN socket (e.g. phone resumed after 20s sleep) -> recycles proactively
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(client.reconnectNow()).toBe(true);
+      expect(instances).toHaveLength(4);
+      instances[3]!.readyState = FakeWS.OPEN;
+      instances[3]!.onopen?.();
+      expect(onReconnect).toHaveBeenCalledTimes(3);
+
+      // Forced recycle (e.g. online network change) -> recycles even if recently active
+      expect(client.reconnectNow({ force: true })).toBe(true);
+      expect(instances).toHaveLength(5);
+
+      disconnect();
+      expect(client.reconnectNow()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(globalThis, "WebSocket", {
+        value: origWS,
+        configurable: true,
+        writable: true,
+      });
+      globalThis.fetch = origFetch;
+    }
+  });
 });

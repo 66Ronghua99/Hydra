@@ -7,6 +7,8 @@ import {
   PDF_MAX_CANVAS_PIXELS,
   PDF_MAX_DPR,
   PDF_MAX_INLINE_PAGES,
+  PDF_MOBILE_MAX_CANVAS_PIXELS,
+  PDF_MOBILE_MAX_CONCURRENT_PAGES,
   PDF_ZOOM_DEFAULT,
   PDF_ZOOM_MAX,
   PDF_ZOOM_MIN,
@@ -17,11 +19,13 @@ import {
   computeRenderedPageWindow,
   formatPdfZoomPercent,
   getInlinePdfPageCount,
+  isMobilePdfViewport,
   resolvePdfBytes,
   stepPdfZoomIn,
   stepPdfZoomOut,
   supportsNativePdfViewer,
 } from "./pdfViewerState.js";
+import { computePinchZoomScale, computeTouchDistance } from "../MediaFilePreviewGestures.js";
 
 const hookState = vi.hoisted(() => ({
   slots: [] as unknown[],
@@ -136,7 +140,9 @@ import { PdfCanvasViewer, type PdfCanvasViewerProps } from "./PdfCanvasViewer.js
 import { PdfPageCanvas, type PdfPageCanvasProps } from "./PdfPageCanvas.js";
 import { PdfToolbar } from "./PdfToolbar.js";
 import {
+  PDF_CMAP_URL,
   PDF_MAX_WORKER_IMAGE_PIXELS,
+  PDF_STANDARD_FONT_DATA_URL,
   defaultPdfDocumentLoader,
   isRenderingCancelledError,
   type PdfDocumentLoader,
@@ -233,18 +239,23 @@ describe("pdfViewerState & pdfDocumentLoader", () => {
     pdfjsMock.getDocument.mockClear();
   });
 
-  it("enforces strict CSP/offline/maxImageSize flags in defaultPdfDocumentLoader", () => {
+  it("enforces strict CSP/offline/maxImageSize and same-origin CMap/standardFont flags in defaultPdfDocumentLoader", () => {
     const sample = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
     defaultPdfDocumentLoader.load(sample);
     expect(pdfjsMock.getDocument).toHaveBeenCalledWith(
       expect.objectContaining({
         data: sample,
         isEvalSupported: false,
+        cMapUrl: PDF_CMAP_URL,
+        cMapPacked: true,
+        standardFontDataUrl: PDF_STANDARD_FONT_DATA_URL,
         useSystemFonts: true,
         isOffscreenCanvasSupported: false,
         maxImageSize: PDF_MAX_WORKER_IMAGE_PIXELS,
       })
     );
+    expect(PDF_CMAP_URL).toBe("/cmaps/");
+    expect(PDF_STANDARD_FONT_DATA_URL).toBe("/standard_fonts/");
     expect(PDF_MAX_WORKER_IMAGE_PIXELS).toBe(16_777_216);
   });
 
@@ -296,6 +307,50 @@ describe("pdfViewerState & pdfDocumentLoader", () => {
       PDF_MAX_CANVAS_PIXELS + 10_000
     );
     expect(zoomedHuge.effectiveDpr).toBeLessThan(PDF_MAX_DPR);
+
+    // Mobile viewports (<768px) tighten canvas pixel budget to 4.2 MP and cap concurrent pages to 2
+    expect(isMobilePdfViewport(390)).toBe(true);
+    expect(isMobilePdfViewport(768)).toBe(false);
+    const mobileZoomed = computePdfPageRenderMetrics({
+      pageWidthPt: 612,
+      pageHeightPt: 792,
+      containerWidthPx: 412,
+      zoomScale: 2.5,
+      devicePixelRatio: 3,
+    });
+    expect(mobileZoomed.canvasWidth * mobileZoomed.canvasHeight).toBeLessThanOrEqual(
+      PDF_MOBILE_MAX_CANVAS_PIXELS + 10_000
+    );
+    const mobileWindow = computeRenderedPageWindow(
+      new Set([4, 5, 6, 7]),
+      5,
+      20,
+      0,
+      PDF_MOBILE_MAX_CONCURRENT_PAGES
+    );
+    expect(mobileWindow.size).toBe(PDF_MOBILE_MAX_CONCURRENT_PAGES);
+    expect(mobileWindow.has(5)).toBe(true);
+
+    // Pinch-to-zoom math clamps cleanly
+    expect(computeTouchDistance({ clientX: 0, clientY: 0 }, { clientX: 30, clientY: 40 })).toBe(50);
+    expect(
+      computePinchZoomScale({
+        startZoom: 1,
+        startDistance: 100,
+        currentDistance: 175,
+        minZoom: PDF_ZOOM_MIN,
+        maxZoom: PDF_ZOOM_MAX,
+      })
+    ).toBe(1.75);
+    expect(
+      computePinchZoomScale({
+        startZoom: 2,
+        startDistance: 100,
+        currentDistance: 300,
+        minZoom: PDF_ZOOM_MIN,
+        maxZoom: PDF_ZOOM_MAX,
+      })
+    ).toBe(PDF_ZOOM_MAX);
   });
 
   it("computes active page and bounded lazy-render page window for offscreen eviction", () => {

@@ -14,11 +14,16 @@ import {
   FileEditorModeButtons,
   FileEditorSaveButton,
 } from "./FileEditorSharedUI.js";
+import {
+  FileViewerErrorBanner,
+  FileViewerExternalBadge,
+} from "./FileViewerExternalGuard.js";
 import { MarkdownContent } from "./MarkdownContent.js";
 import { MediaFilePreview } from "./MediaFilePreview.js";
 import { VideoFilePreview } from "./VideoFilePreview.js";
 import { useFileEditorSession } from "../hooks/useFileEditorSession.js";
 import { formatFileSize } from "../utils/mediaPreview.js";
+import { joinDisplayFilePath } from "../utils/resolveProjectFileLink.js";
 import { useTranslation } from "../i18n/index.js";
 
 interface Props {
@@ -28,6 +33,7 @@ interface Props {
   machineId: string;
   projectPath: string;
   filePath: string;
+  isExternal?: boolean;
   workroomId?: string;
   mountAccess?: "rw" | "ro";
   highlightStart?: number;
@@ -47,6 +53,7 @@ export function FileViewerContent({
   machineId,
   projectPath,
   filePath,
+  isExternal = false,
   workroomId,
   mountAccess,
   highlightStart,
@@ -172,8 +179,12 @@ export function FileViewerContent({
       {/* Compact File Sub-Header */}
       <div className="h-9 shrink-0 flex items-center justify-between gap-2 border-b border-line-subtle bg-surface-subtle px-3 text-[11px]">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="font-mono text-fg truncate" title={filePath}>
-            {filePath}
+          {isExternal && <FileViewerExternalBadge />}
+          <span
+            className="font-mono text-fg truncate"
+            title={isExternal ? joinDisplayFilePath(projectPath, filePath) : filePath}
+          >
+            {isExternal ? joinDisplayFilePath(projectPath, filePath) : filePath}
           </span>
           {isDirty && (
             <span
@@ -375,12 +386,17 @@ export function FileViewerContent({
           <>
             {activeErr && (
               <div className="p-4">
-                <div
-                  role="alert"
-                  className="rounded-lg border border-warning-line bg-warning-subtle p-3 text-xs text-warning font-mono"
-                >
-                  {activeErr}
-                </div>
+                <FileViewerErrorBanner
+                  client={client}
+                  vault={vault}
+                  machine={machine}
+                  machineId={machineId}
+                  projectPath={projectPath}
+                  filePath={filePath}
+                  error={activeErr}
+                  onRequestUnlock={onRequestUnlock}
+                  onAllowedRootAdded={() => void loadFile(true, true)}
+                />
               </div>
             )}
             {loading && !activeFile && !activeErr && (

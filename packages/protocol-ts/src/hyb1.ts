@@ -1,7 +1,7 @@
 export const RawFileFrameMagic = "HYB1" as const;
 export const MaxRawFileHeaderBytes = 16 * 1024;
-export const MaxRawFilePayloadBytes = 10 * 1024 * 1024;
-export const MaxRawFileChunks = 1024;
+export const MaxRawFilePayloadBytes = 64 * 1024 * 1024;
+export const MaxRawFileChunks = 4096;
 
 export interface FileReadRawRequest {
   project_path: string;

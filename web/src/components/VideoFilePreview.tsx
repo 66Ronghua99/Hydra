@@ -5,6 +5,7 @@ import {
   formatFileSize,
   getFileBasename,
   PREVIEWABLE_VIDEO_MIMES,
+  triggerBlobDownload,
 } from "../utils/mediaPreview.js";
 import { useTranslation, type TranslateFn } from "../i18n/index.js";
 import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
@@ -168,6 +169,31 @@ export async function probeVideoStreamSource(params: {
   }
 }
 
+export interface VideoPlaybackResumeState {
+  currentTime: number;
+  shouldPlay: boolean;
+}
+
+export async function renewExpiredVideoStream(params: {
+  client: Pick<HydraClient, "createMediaStreamTicket" | "buildMediaStreamUrl">;
+  machineId: string;
+  projectPath: string;
+  filePath: string;
+  prev: ReadyVideoStream;
+}): Promise<ReadyVideoStream | null> {
+  const { client, machineId, projectPath, filePath, prev } = params;
+  const res = await client.createMediaStreamTicket(machineId, projectPath, filePath);
+  if (res.status !== "ok") {
+    return null;
+  }
+  return {
+    ...prev,
+    streamUrl: client.buildMediaStreamUrl(machineId, res.ticket),
+    downloadUrl: client.buildMediaStreamUrl(machineId, res.ticket, { download: true }),
+    expiresAt: res.expiresAt,
+  };
+}
+
 export interface VideoFilePreviewViewProps {
   filePath: string;
   loading: boolean;
@@ -178,6 +204,7 @@ export interface VideoFilePreviewViewProps {
   onRetry: () => void;
   onLoadedMetadata: () => void;
   onPlaybackError: () => void;
+  onPlayStateChange?: (playing: boolean) => void;
   onDownloadClick?: (e: React.MouseEvent<HTMLAnchorElement>) => void;
 }
 
@@ -191,6 +218,7 @@ export function VideoFilePreviewView({
   onRetry,
   onLoadedMetadata,
   onPlaybackError,
+  onPlayStateChange,
   onDownloadClick,
 }: VideoFilePreviewViewProps) {
   const { t } = useTranslation();
@@ -297,6 +325,8 @@ export function VideoFilePreviewView({
           controls
           playsInline
           preload="metadata"
+          onPlay={() => onPlayStateChange?.(true)}
+          onPause={() => onPlayStateChange?.(false)}
           onLoadedMetadata={onLoadedMetadata}
           onError={onPlaybackError}
           className="max-h-full max-w-full w-full h-full object-contain rounded"
@@ -324,6 +354,10 @@ export function VideoFilePreview({
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const refreshingDownloadRef = useRef(false);
+  const renewingPlaybackRef = useRef(false);
+  const renewedForStreamUrlRef = useRef<string | null>(null);
+  const resumeStateRef = useRef<VideoPlaybackResumeState | null>(null);
+  const wasPlayingRef = useRef(false);
   const unmountedRef = useRef(false);
   const onMetadataLoadedRef = useRef(onMetadataLoaded);
   onMetadataLoadedRef.current = onMetadataLoaded;
@@ -351,6 +385,10 @@ export function VideoFilePreview({
     setReady(null);
     setProbeError("");
     setPlaybackError(false);
+    renewingPlaybackRef.current = false;
+    renewedForStreamUrlRef.current = null;
+    resumeStateRef.current = null;
+    wasPlayingRef.current = false;
 
     void probeVideoStreamSource({
       client,
@@ -387,8 +425,85 @@ export function VideoFilePreview({
     };
   }, [client, machineId, projectPath, filePath, reloadToken, localRetry]);
 
+  const handleLoadedMetadata = () => {
+    setPlaybackError(false);
+    const pendingResume = resumeStateRef.current;
+    const el = videoRef.current;
+    if (pendingResume && el) {
+      resumeStateRef.current = null;
+      if (Number.isFinite(pendingResume.currentTime) && pendingResume.currentTime > 0) {
+        try {
+          el.currentTime = pendingResume.currentTime;
+        } catch {
+          // ignore seek failure if duration is unavailable
+        }
+      }
+      if (pendingResume.shouldPlay) {
+        void Promise.resolve(el.play?.()).catch(() => {});
+      }
+    }
+  };
+
+  const handlePlaybackError = () => {
+    if (!ready) {
+      setPlaybackError(true);
+      return;
+    }
+    // Auto-renew an expired media ticket once on <video> error (e.g. after a 15-min pause + seek)
+    // and seamlessly restore the saved playback position.
+    if (renewingPlaybackRef.current || renewedForStreamUrlRef.current === ready.streamUrl) {
+      setPlaybackError(true);
+      return;
+    }
+    const failingUrl = ready.streamUrl;
+    const el = videoRef.current;
+    const savedTime = el && Number.isFinite(el.currentTime) ? el.currentTime : 0;
+    const shouldPlay = Boolean((el && !el.paused) || wasPlayingRef.current);
+
+    renewingPlaybackRef.current = true;
+    renewedForStreamUrlRef.current = failingUrl;
+    void renewExpiredVideoStream({
+      client,
+      machineId,
+      projectPath,
+      filePath,
+      prev: ready,
+    })
+      .then((fresh) => {
+        if (unmountedRef.current) return;
+        if (!fresh) {
+          setPlaybackError(true);
+          return;
+        }
+        resumeStateRef.current = { currentTime: savedTime, shouldPlay };
+        setPlaybackError(false);
+        setReady(fresh);
+      })
+      .catch(() => {
+        if (!unmountedRef.current) {
+          setPlaybackError(true);
+        }
+      })
+      .finally(() => {
+        renewingPlaybackRef.current = false;
+      });
+  };
+
   const handleDownloadClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
-    if (!ready || !isMediaTicketExpiringSoon(ready.expiresAt)) {
+    if (!ready) return;
+    const hasMobileBridge =
+      typeof window !== "undefined" &&
+      typeof (
+        window as Window & {
+          __HYDRA_MOBILE_BRIDGE__?: { downloadUrl?: unknown };
+        }
+      ).__HYDRA_MOBILE_BRIDGE__?.downloadUrl === "function";
+
+    if (!isMediaTicketExpiringSoon(ready.expiresAt)) {
+      if (hasMobileBridge) {
+        e.preventDefault();
+        triggerBlobDownload(ready.downloadUrl, filePath);
+      }
       return;
     }
     e.preventDefault();
@@ -418,19 +533,7 @@ export function VideoFilePreview({
               }
             : prev
         );
-        if (typeof document !== "undefined") {
-          const anchor = document.createElement("a");
-          anchor.href = freshDownloadUrl;
-          anchor.download = getFileBasename(filePath);
-          anchor.rel = "noopener noreferrer";
-          anchor.style.display = "none";
-          document.body.appendChild(anchor);
-          try {
-            anchor.click();
-          } finally {
-            anchor.remove();
-          }
-        }
+        triggerBlobDownload(freshDownloadUrl, filePath);
       })
       .finally(() => {
         refreshingDownloadRef.current = false;
@@ -446,8 +549,11 @@ export function VideoFilePreview({
       playbackError={playbackError}
       videoRef={videoRef}
       onRetry={() => setLocalRetry((n) => n + 1)}
-      onLoadedMetadata={() => setPlaybackError(false)}
-      onPlaybackError={() => setPlaybackError(true)}
+      onLoadedMetadata={handleLoadedMetadata}
+      onPlaybackError={handlePlaybackError}
+      onPlayStateChange={(playing) => {
+        wasPlayingRef.current = playing;
+      }}
       onDownloadClick={handleDownloadClick}
     />
   );

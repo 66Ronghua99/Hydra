@@ -11,13 +11,20 @@ import {
 } from "./pdfDocumentLoader.js";
 import { PdfPageCanvas } from "./PdfPageCanvas.js";
 import { PdfToolbar } from "./PdfToolbar.js";
+import { attachPinchZoomAndPan } from "../MediaFilePreviewGestures.js";
 import {
   PDF_DEFAULT_CONTAINER_WIDTH_PX,
+  PDF_MOBILE_MAX_CONCURRENT_PAGES,
+  PDF_MOBILE_RENDER_BUFFER_PAGES,
+  PDF_RENDER_BUFFER_PAGES,
   PDF_ZOOM_DEFAULT,
+  PDF_ZOOM_MAX,
+  PDF_ZOOM_MIN,
   classifyPdfError,
   computeActivePdfPage,
   computeRenderedPageWindow,
   getInlinePdfPageCount,
+  isMobilePdfViewport,
   resolvePdfBytes,
   stepPdfZoomIn,
   stepPdfZoomOut,
@@ -77,6 +84,8 @@ export function PdfCanvasViewer({
   const [activePage, setActivePage] = useState(1);
   const [visiblePages, setVisiblePages] = useState<Set<number>>(() => new Set([1]));
   const [zoomScale, setZoomScale] = useState(PDF_ZOOM_DEFAULT);
+  const zoomScaleRef = useRef(zoomScale);
+  zoomScaleRef.current = zoomScale;
   const [containerWidthPx, setContainerWidthPx] = useState(PDF_DEFAULT_CONTAINER_WIDTH_PX);
   const [loading, setLoading] = useState(true);
   const [errorKind, setErrorKind] = useState<PdfErrorKind | null>(null);
@@ -233,9 +242,28 @@ export function PdfCanvasViewer({
     }
   }, []);
 
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    return attachPinchZoomAndPan(el, {
+      minZoom: PDF_ZOOM_MIN,
+      maxZoom: PDF_ZOOM_MAX,
+      getZoom: () => zoomScaleRef.current,
+      setZoom: setZoomScale,
+    });
+  }, [pdfDoc]);
+
+  const mobileViewport = isMobilePdfViewport(containerWidthPx);
   const renderedWindow = useMemo(
-    () => computeRenderedPageWindow(visiblePages, activePage, renderedPages),
-    [activePage, renderedPages, visiblePages]
+    () =>
+      computeRenderedPageWindow(
+        visiblePages,
+        activePage,
+        renderedPages,
+        mobileViewport ? PDF_MOBILE_RENDER_BUFFER_PAGES : PDF_RENDER_BUFFER_PAGES,
+        mobileViewport ? PDF_MOBILE_MAX_CONCURRENT_PAGES : undefined
+      ),
+    [activePage, mobileViewport, renderedPages, visiblePages]
   );
   const pageNumbers = useMemo(
     () => Array.from({ length: renderedPages }, (_, idx) => idx + 1),

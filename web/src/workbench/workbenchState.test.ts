@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { SessionSummary, WorkroomWorkspaceMount } from "@hydra/protocol";
 import type { CoworkersContextSnapshot } from "./types.js";
+import { EXTERNAL_FILE_PROJECT_MARKER } from "../utils/resolveProjectFileLink.js";
+import { buildWorkbenchTabTooltipData } from "../components/workbenchTabBarHelpers.js";
 import {
   bindUnscopedSectionTabsToMachine,
   clampSplitRatio,
@@ -823,5 +825,52 @@ describe("Desktop Workbench state machine", () => {
     const withoutM1 = { "coworkers:m2": ctxMap["coworkers:m2"] };
     st = focusWorkbenchPane(st, "secondary");
     expect(resolveCoworkersContextForWorkbench(st, withoutM1)?.roomId).toBe("rm-b");
+  });
+
+  it("never lets an external file tab hijack the Right File Tree sidebar and shows external tooltip metadata", () => {
+    const sess = mockSession({
+      machine_id: "m1",
+      project_id: "p1",
+      project_name: "Hydra",
+      project_path: "/Users/dev/codes/Hydra",
+    });
+
+    let st = createInitialWorkbenchState({ machineId: "m1", machineName: "Mac" });
+    st = openWorkbenchTab(st, sessionTabFromSummary(sess), "active");
+    const extTab = fileTab({
+      machineId: "m1",
+      projectPath: "~/.gemini/antigravity",
+      projectName: EXTERNAL_FILE_PROJECT_MARKER,
+      filePath: "plan.md",
+      highlightStart: 10,
+      highlightEnd: 20,
+    });
+    st = openWorkbenchTab(st, extTab, "side");
+
+    // Focused tab is now the external file in the secondary pane, yet Right File Tree stays pinned to the sibling session!
+    const resolved = resolveRightFileTreeState({
+      state: st,
+      coworkersCtx: null,
+      selectedMountByRoomId: {},
+      manualProjectCtx: null,
+    });
+    expect(resolved.project?.projectPath).toBe("/Users/dev/codes/Hydra");
+    expect(resolved.source).toBe("session");
+
+    // Tooltip formats external badge + full path rather than leaking internal marker
+    const tooltip = buildWorkbenchTabTooltipData(extTab, [sess], [], "en");
+    expect(tooltip.projectName).toBe("External");
+    expect(tooltip.filePath).toBe("~/.gemini/antigravity/plan.md:L10-L20");
+
+    // Single-pane external file tab returns null project (never hijacks sidebar to external folder)
+    let singlePane = createInitialWorkbenchState({ machineId: "m1", machineName: "Mac" });
+    singlePane = openWorkbenchTab(singlePane, extTab, "active");
+    const singleResolved = resolveRightFileTreeState({
+      state: singlePane,
+      coworkersCtx: null,
+      selectedMountByRoomId: {},
+      manualProjectCtx: null,
+    });
+    expect(singleResolved.project).toBeNull();
   });
 });

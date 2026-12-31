@@ -3,6 +3,8 @@ import {
   classifyFileRefKind,
   extractMessageFileReferences,
   isAbsoluteFilePath,
+  isExternalFilePath,
+  isHomeRelativeFilePath,
   isLikelySensitiveFilePath,
   parseInlineCodeFileLink,
   parseProjectFileLink,
@@ -65,6 +67,12 @@ describe("isLikelySensitiveFilePath", () => {
       "package.json",
       "config/settings.yaml",
       "README.md",
+      ".env.example",
+      ".env.sample",
+      ".env.template",
+      ".env.dist",
+      ".env.schema",
+      "deploy/.env.example",
     ];
     for (const p of safe) {
       expect(isLikelySensitiveFilePath(p), `expected safe for ${p}`).toBe(false);
@@ -107,11 +115,13 @@ describe("parseProjectFileLink (Windows & traversal enhancements)", () => {
   it("supports Windows drive paths, file:///C:/ URLs, line ranges, and case-insensitive prefix stripping", () => {
     expect(parseProjectFileLink("C:\\work\\hydra\\README.md", "")).toEqual({
       path: "C:\\work\\hydra\\README.md",
+      isExternal: true,
     });
     expect(parseProjectFileLink("C:/work/hydra/spec.md:12-20", "")).toEqual({
       path: "C:/work/hydra/spec.md",
       startLine: 12,
       endLine: 20,
+      isExternal: true,
     });
     expect(
       parseProjectFileLink("file:///C:/work/hydra/docs/spec.md#L10-L20", "c:\\work\\hydra")
@@ -124,6 +134,7 @@ describe("parseProjectFileLink (Windows & traversal enhancements)", () => {
       parseProjectFileLink("file:///C:/work/a.pdf", "")
     ).toEqual({
       path: "C:/work/a.pdf",
+      isExternal: true,
     });
     expect(
       parseProjectFileLink("C:\\WORK\\Hydra\\src\\main.go:42", "C:/work/hydra")
@@ -132,6 +143,48 @@ describe("parseProjectFileLink (Windows & traversal enhancements)", () => {
       startLine: 42,
       endLine: 42,
     });
+  });
+
+  it("recognizes ~/... home-relative paths as external home paths in markdown links and inline code", () => {
+    expect(isHomeRelativeFilePath("~/.gemini/plan.md")).toBe(true);
+    expect(isHomeRelativeFilePath("~\\notes\\todo.md")).toBe(true);
+    expect(isHomeRelativeFilePath("~/")).toBe(false);
+    expect(isHomeRelativeFilePath("~user/file.md")).toBe(false);
+    expect(isExternalFilePath("~/.gemini/plan.md")).toBe(true);
+    expect(isExternalFilePath("/Users/cory/report.pdf")).toBe(true);
+    expect(isExternalFilePath("src/App.tsx")).toBe(false);
+
+    expect(
+      parseProjectFileLink("~/.gemini/antigravity/plan.md#L10-L25", "/Users/cory/codes/Hydra")
+    ).toEqual({
+      path: "~/.gemini/antigravity/plan.md",
+      startLine: 10,
+      endLine: 25,
+      isHomeRelative: true,
+      isExternal: true,
+    });
+
+    expect(
+      parseInlineCodeFileLink("~/.gemini/plan.md:42", "/Users/cory/codes/Hydra")
+    ).toEqual({
+      path: "~/.gemini/plan.md",
+      startLine: 42,
+      endLine: 42,
+      isHomeRelative: true,
+      isExternal: true,
+    });
+
+    expect(
+      parseInlineCodeFileLink("~/docs/spec.md", "", { allowRelative: false })
+    ).toEqual({
+      path: "~/docs/spec.md",
+      isHomeRelative: true,
+      isExternal: true,
+    });
+
+    // Traversal inside ~/... is still rejected
+    expect(parseProjectFileLink("~/../etc/passwd", "/Users/cory/codes/Hydra")).toBeNull();
+    expect(parseInlineCodeFileLink("~/../etc/passwd", "/Users/cory/codes/Hydra")).toBeNull();
   });
 
   it("rejects path traversal segments (raw or percent-encoded) and control characters", () => {
@@ -167,6 +220,7 @@ describe("parseInlineCodeFileLink", () => {
     });
     expect(parseInlineCodeFileLink("/Users/cory/demo/report.pdf", proj)).toEqual({
       path: "/Users/cory/demo/report.pdf",
+      isExternal: true,
     });
     expect(parseInlineCodeFileLink("/Users/cory/codes/Hydra/docs/plan.md#L5-L12", proj)).toEqual({
       path: "docs/plan.md",
@@ -175,9 +229,11 @@ describe("parseInlineCodeFileLink", () => {
     });
     expect(parseInlineCodeFileLink("C:\\work\\hydra\\README.md", "")).toEqual({
       path: "C:\\work\\hydra\\README.md",
+      isExternal: true,
     });
     expect(parseInlineCodeFileLink("file:///C:/work/a.pdf", "")).toEqual({
       path: "C:/work/a.pdf",
+      isExternal: true,
     });
     expect(parseInlineCodeFileLink("docker/Dockerfile", proj)).toEqual({
       path: "docker/Dockerfile",
@@ -209,10 +265,10 @@ describe("parseInlineCodeFileLink", () => {
     expect(parseInlineCodeFileLink("src/App.tsx:42", "", { allowRelative: false })).toBeNull();
     expect(
       parseInlineCodeFileLink("/Users/cory/demo/report.pdf", "", { allowRelative: false })
-    ).toEqual({ path: "/Users/cory/demo/report.pdf" });
+    ).toEqual({ path: "/Users/cory/demo/report.pdf", isExternal: true });
     expect(
       parseInlineCodeFileLink("C:\\work\\hydra\\README.md", "", { allowRelative: false })
-    ).toEqual({ path: "C:\\work\\hydra\\README.md" });
+    ).toEqual({ path: "C:\\work\\hydra\\README.md", isExternal: true });
   });
 
   it("rejects CLI commands, API routes, single-segment root paths, versions, domains, code symbols, and sensitive files", () => {
@@ -243,7 +299,6 @@ describe("parseInlineCodeFileLink", () => {
       "pkg.sub.go",
       "@swarm",
       "--json",
-      "~/docs/spec.md",
       "https://example.com/report.pdf",
       "mailto:owner@example.com",
       // Invalid line numbers / fragments
@@ -321,18 +376,53 @@ describe("extractMessageFileReferences", () => {
         isAbsolute: false,
       },
       {
-        link: { path: "/Users/cory/img/arch.png" },
+        link: { path: "/Users/cory/img/arch.png", isExternal: true },
         displayName: "arch.png",
         dirHint: ".../cory/img",
         mediaKind: "image",
         isAbsolute: true,
+        isExternal: true,
       },
       {
-        link: { path: "C:\\work\\hydra\\report.pdf" },
+        link: { path: "C:\\work\\hydra\\report.pdf", isExternal: true },
         displayName: "report.pdf",
         dirHint: "C:/work/hydra",
         mediaKind: "pdf",
         isAbsolute: true,
+        isExternal: true,
+      },
+    ]);
+
+    // Home-relative ~/... references are extracted with isHomeRelative + isExternal flags.
+    const homeMd = "请看 [计划](~/.gemini/antigravity/plan.md#L5) 和 `~/notes/todo.md`。";
+    expect(extractMessageFileReferences(homeMd, proj)).toEqual([
+      {
+        link: {
+          path: "~/.gemini/antigravity/plan.md",
+          startLine: 5,
+          endLine: 5,
+          isHomeRelative: true,
+          isExternal: true,
+        },
+        displayName: "plan.md",
+        dirHint: "~/.gemini/antigravity",
+        mediaKind: "markdown",
+        isAbsolute: false,
+        isHomeRelative: true,
+        isExternal: true,
+      },
+      {
+        link: {
+          path: "~/notes/todo.md",
+          isHomeRelative: true,
+          isExternal: true,
+        },
+        displayName: "todo.md",
+        dirHint: "~/notes",
+        mediaKind: "markdown",
+        isAbsolute: false,
+        isHomeRelative: true,
+        isExternal: true,
       },
     ]);
   });
@@ -356,22 +446,32 @@ describe("extractMessageFileReferences", () => {
       "详见C:\\work\\hydra\\spec.md，行号见 [spec](file:///c:/work/hydra/spec.md#L12-L20) 与请看/Users/cory/demo/report.pdf。";
     const winRefs = extractMessageFileReferences(winMd, "");
     expect(winRefs.map((r) => r.link)).toEqual([
-      { path: "c:/work/hydra/spec.md", startLine: 12, endLine: 20 },
-      { path: "/Users/cory/demo/report.pdf" },
+      { path: "c:/work/hydra/spec.md", startLine: 12, endLine: 20, isExternal: true },
+      { path: "/Users/cory/demo/report.pdf", isExternal: true },
     ]);
   });
 
-  it("respects allowRelative: false by dropping relative links/inline/bare paths and keeping only absolute paths", () => {
+  it("respects allowRelative: false by dropping relative links/inline/bare paths and keeping only external paths", () => {
     const md =
-      "Check [readme](README.md), `src/App.tsx:10`, ./docs/a.md, and /Users/cory/demo/report.pdf.";
+      "Check [readme](README.md), `src/App.tsx:10`, ./docs/a.md, ~/.gemini/plan.md, and /Users/cory/demo/report.pdf.";
     const refs = extractMessageFileReferences(md, "", { allowRelative: false });
     expect(refs).toEqual([
       {
-        link: { path: "/Users/cory/demo/report.pdf" },
+        link: { path: "~/.gemini/plan.md", isHomeRelative: true, isExternal: true },
+        displayName: "plan.md",
+        dirHint: "~/.gemini",
+        mediaKind: "markdown",
+        isAbsolute: false,
+        isHomeRelative: true,
+        isExternal: true,
+      },
+      {
+        link: { path: "/Users/cory/demo/report.pdf", isExternal: true },
         displayName: "report.pdf",
         dirHint: ".../cory/demo",
         mediaKind: "pdf",
         isAbsolute: true,
+        isExternal: true,
       },
     ]);
   });

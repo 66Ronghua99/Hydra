@@ -126,7 +126,9 @@ const FeedReferencedFilesBar = React.memo(function FeedReferencedFilesBar({
 
   if (referencedFiles.length === 0) return null;
 
-  const hasRelativeRef = referencedFiles.some((r) => !r.isAbsolute);
+  const hasRelativeRef = referencedFiles.some(
+    (r) => !r.isAbsolute && !r.isExternal && !r.isHomeRelative
+  );
   const hiddenCount = Math.max(0, referencedFiles.length - MAX_VISIBLE_FILE_CHIPS);
   const visibleRefs =
     showAllRefs || hiddenCount === 0
@@ -170,6 +172,7 @@ const FeedReferencedFilesBar = React.memo(function FeedReferencedFilesBar({
       <div className="flex flex-wrap items-center gap-1.5 min-w-0">
         {visibleRefs.map((ref) => {
           const visual = fileRefChipVisual(ref.mediaKind);
+          const isExt = Boolean(ref.isExternal || ref.isAbsolute || ref.isHomeRelative);
           const lineTag =
             ref.link.startLine !== undefined
               ? ref.link.endLine !== undefined && ref.link.endLine > ref.link.startLine
@@ -183,6 +186,7 @@ const FeedReferencedFilesBar = React.memo(function FeedReferencedFilesBar({
               data-testid="feed-file-chip"
               data-file-kind={ref.mediaKind}
               data-file-path={ref.link.path}
+              data-file-external={isExt ? "true" : undefined}
               title={`${ref.link.path}${lineTag}`}
               onClick={() => onOpenFileLink(ref.link, selectedWorkspaceId || undefined)}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] max-w-full min-w-0 cursor-pointer transition ${visual.chipClass}`}
@@ -191,15 +195,29 @@ const FeedReferencedFilesBar = React.memo(function FeedReferencedFilesBar({
               <span className="font-mono font-medium truncate min-w-0 max-w-[180px] sm:max-w-[220px]">
                 {ref.displayName}
               </span>
+              {isExt && (
+                <span
+                  data-testid="feed-file-external-badge"
+                  className="rounded border border-warning-line/70 bg-warning-subtle px-1 py-0.25 text-[9.5px] font-medium text-warning shrink-0"
+                >
+                  {t("files.externalPathBadge")}
+                </span>
+              )}
               {lineTag && (
                 <span className="font-mono text-[10px] text-accent-text shrink-0 tabular-nums">
                   {lineTag}
                 </span>
               )}
-              {ref.dirHint && (
-                <span className="font-mono text-[10px] text-fg-muted truncate max-w-[120px] hidden sm:inline">
-                  {ref.dirHint}
+              {isExt ? (
+                <span className="font-mono text-[10px] text-fg-muted truncate max-w-[180px] hidden sm:inline">
+                  {ref.link.path}
                 </span>
+              ) : (
+                ref.dirHint && (
+                  <span className="font-mono text-[10px] text-fg-muted truncate max-w-[120px] hidden sm:inline">
+                    {ref.dirHint}
+                  </span>
+                )
               )}
             </button>
           );

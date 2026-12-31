@@ -24,6 +24,10 @@ import type { SettingsSection } from "./SettingsModal.js";
 import { useTranslation } from "../i18n/index.js";
 import { InboxView } from "../views/InboxView.js";
 import { pathBaseName } from "../utils/pathUtils.js";
+import {
+  isExternalFileTab,
+  resolveWorkbenchFileLinkTarget,
+} from "../workbench/workbenchState.js";
 import { ProjectDetailView } from "../views/ProjectDetailView.js";
 import { SessionChatView, type ExternalFileAttachmentRequest } from "../views/SessionChatView.js";
 
@@ -380,17 +384,19 @@ function WorkbenchTabContentInner({
   const handleSessionOpenFileLinkTab = useCallback((link: ParsedFileLink) => {
     const live = sessionLiveRef.current;
     if (!live) return;
-    latestRef.current.onOpenFileInWorkbench(
+    const { proj, relPath } = resolveWorkbenchFileLinkTarget(
       {
         machineId: live.machine_id,
         projectId: live.project_id,
         projectName: live.project_name || live.project_id,
         projectPath: live.project_path,
       },
-      link.path,
-      "side",
-      { start: link.startLine, end: link.endLine }
+      link
     );
+    latestRef.current.onOpenFileInWorkbench(proj, relPath, "side", {
+      start: link.startLine,
+      end: link.endLine,
+    });
   }, []);
 
   const handleSessionOpenDiffTab = useCallback(() => {
@@ -410,16 +416,18 @@ function WorkbenchTabContentInner({
   const handleFileOpenLink = useCallback((link: ParsedFileLink) => {
     const curTab = latestRef.current.tab;
     if (curTab.kind !== "file") return;
-    latestRef.current.onOpenFileInWorkbench(
+    const { proj, relPath } = resolveWorkbenchFileLinkTarget(
       {
         machineId: curTab.machineId,
         projectName: curTab.projectName,
         projectPath: curTab.projectPath,
       },
-      link.path,
-      latestRef.current.paneId,
-      { start: link.startLine, end: link.endLine }
+      link
     );
+    latestRef.current.onOpenFileInWorkbench(proj, relPath, latestRef.current.paneId, {
+      start: link.startLine,
+      end: link.endLine,
+    });
   }, []);
 
   const handleFileAttachToChat = useCallback(
@@ -556,6 +564,21 @@ function WorkbenchTabContentInner({
             onSelectSession={handleOpenSessionInPane}
             onTogglePin={onTogglePin}
             onOpenNewSession={handleOpenNewSessionStable}
+            onOpenProjectFiles={handleToggleCurrentFilesPanel}
+            onOpenProjectDiff={
+              tab.projectPath
+                ? () =>
+                    onOpenDiffInWorkbench(
+                      {
+                        machineId: tab.machineId,
+                        projectId: tab.projectId,
+                        projectName: tab.projectName || tab.projectId,
+                        projectPath: tab.projectPath,
+                      },
+                      "side"
+                    )
+                : undefined
+            }
           />
         </div>
       );
@@ -603,9 +626,9 @@ function WorkbenchTabContentInner({
     }
 
     case "file": {
-      const canAttachFile = Boolean(
-        findVisibleNativeSessionKey(tab.machineId, tab.projectPath)
-      );
+      const isExternal = isExternalFileTab(tab);
+      const canAttachFile =
+        !isExternal && Boolean(findVisibleNativeSessionKey(tab.machineId, tab.projectPath));
       const fileMachine =
         machines.find((m) => m.machine_id === tab.machineId) ?? null;
       return (
@@ -616,6 +639,7 @@ function WorkbenchTabContentInner({
           machineId={tab.machineId}
           projectPath={tab.projectPath}
           filePath={tab.filePath}
+          isExternal={isExternal}
           workroomId={tab.workroomId}
           mountAccess={tab.mountAccess}
           highlightStart={tab.highlightStart}

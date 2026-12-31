@@ -8,7 +8,7 @@ import {
   ActionDismissCoworkerDraft,
   ActionTriggerWorkroomSchedule,
   ActionUpdateWorkroomSchedule,
-  isAbsoluteFilePath,
+  isExternalFilePath,
   type AIDraftCoworkerResponse,
   type CoworkerDetail,
   type CoworkerDraftJob,
@@ -52,6 +52,7 @@ import {
 import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
 import { upsertDraftJobInList } from "../../hooks/coworkersDataHelpers.js";
 import {
+  EXTERNAL_FILE_PROJECT_MARKER,
   extractContextHintPaths,
   resolveProjectFileLink,
   type FileLinkCandidate,
@@ -72,6 +73,7 @@ export interface InlineFileModalState {
   filePath?: string;
   highlightStart?: number;
   highlightEnd?: number;
+  isExternal?: boolean;
 }
 
 export interface InlineDiffModalState {
@@ -520,17 +522,21 @@ export function useCoworkersActions({
       projectPath: string,
       projectName: string,
       filePath: string,
-      link: ParsedFileLink
+      link: ParsedFileLink,
+      isExternal = false
     ) => {
       const resolvedLink: ParsedFileLink = {
         ...link,
         path: filePath,
+        ...(isExternal ? { isExternal: true } : {}),
       };
       if (onOpenFileLink) {
         onOpenFileLink({
           machineId: activeMachineId,
           projectPath,
-          projectName: projectName || selectedWorkroom?.title || projectPath,
+          projectName: isExternal
+            ? EXTERNAL_FILE_PROJECT_MARKER
+            : projectName || selectedWorkroom?.title || projectPath,
           link: resolvedLink,
         });
       } else {
@@ -539,6 +545,7 @@ export function useCoworkersActions({
           filePath,
           highlightStart: link.startLine,
           highlightEnd: link.endLine,
+          ...(isExternal ? { isExternal: true } : {}),
         });
       }
     },
@@ -581,15 +588,17 @@ export function useCoworkersActions({
       }
       setRoomActionErr("");
 
-      // Absolute paths already resolve deterministically without searching workspaces.
-      if (isAbsoluteFilePath(link.path) || resolved.source === "absolute") {
+      // Absolute and home-relative (`~/...`) paths already resolve deterministically
+      // without searching mounted workspaces.
+      if (isExternalFilePath(link.path) || resolved.source === "absolute") {
         fileLinkResolveSeqRef.current += 1;
         setFileLinkCandidates(null);
         openResolvedFileTarget(
           resolved.projectPath,
           resolved.projectName,
           resolved.filePath,
-          link
+          link,
+          resolved.source === "absolute"
         );
         return;
       }
