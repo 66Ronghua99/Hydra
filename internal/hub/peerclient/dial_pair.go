@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +27,20 @@ import (
 // verifies leaf certificate channel binding against PeerPairResponse.MachinePubKey,
 // persists known_peers.json, and immediately starts the peer's connection worker.
 func (m *Manager) PairPeer(ctx context.Context, rawAddr string, extraAddrs []string, rawCode string) (KnownPeerRecord, error) {
+	return m.PairPeerWithExpectedPubKey(ctx, rawAddr, extraAddrs, rawCode, "")
+}
+
+// PairPeerWithExpectedPubKey behaves like PairPeer, and when rawExpectedPubKey is
+// non-empty it strictly validates and pins the peer's Ed25519 machine_pubkey during
+// the TLS 1.3 handshake (supporting both native Ed25519 and Hydra-bound ECDSA P-256
+// leaf certificates) BEFORE transmitting the 6-digit pairing code.
+func (m *Manager) PairPeerWithExpectedPubKey(
+	ctx context.Context,
+	rawAddr string,
+	extraAddrs []string,
+	rawCode string,
+	rawExpectedPubKey string,
+) (KnownPeerRecord, error) {
 	normAddr, err := discovery.NormalizePeerAddress(rawAddr, discovery.DefaultPeerPort)
 	if err != nil {
 		return KnownPeerRecord{}, err
@@ -34,22 +50,61 @@ func (m *Manager) PairPeer(ctx context.Context, rawAddr string, extraAddrs []str
 		return KnownPeerRecord{}, ErrInvalidCode
 	}
 
+	var expectedPub ed25519.PublicKey
+	trimmedExpectedPub := strings.TrimSpace(rawExpectedPubKey)
+	if trimmedExpectedPub != "" {
+		decoded, err := crypto.DecodePublicKey(trimmedExpectedPub)
+		if err != nil || len(decoded) != ed25519.PublicKeySize || crypto.EncodePublicKey(decoded) != trimmedExpectedPub {
+			return KnownPeerRecord{}, ErrInvalidPubKey
+		}
+		expectedPub = decoded
+	}
+
 	pairCtx, cancel := context.WithTimeout(ctx, defaultPairTimeout)
 	defer cancel()
 
 	var (
-		certMu  sync.Mutex
-		certPub ed25519.PublicKey
+		certMu          sync.Mutex
+		certPub         ed25519.PublicKey
+		certPubMismatch bool
 	)
+	var tlsCfg *tls.Config
+	if len(expectedPub) == ed25519.PublicKeySize {
+		pinned := make(ed25519.PublicKey, ed25519.PublicKeySize)
+		copy(pinned, expectedPub)
+		tlsCfg = &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: true, // CA verification intentionally replaced by pinned Ed25519/ECDSA-bound leaf cert check.
+			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				pub, err := discovery.ExtractCertEd25519PubKey(rawCerts)
+				if err != nil {
+					return err
+				}
+				if subtle.ConstantTimeCompare(pub, pinned) != 1 {
+					certMu.Lock()
+					certPubMismatch = true
+					certMu.Unlock()
+					return ErrPubKeyMismatch
+				}
+				certMu.Lock()
+				certPub = pub
+				certMu.Unlock()
+				return nil
+			},
+		}
+	} else {
+		tlsCfg = discovery.ClientTLSConfigUnpinnedExtract(func(pub ed25519.PublicKey) {
+			certMu.Lock()
+			certPub = pub
+			certMu.Unlock()
+		})
+	}
+
 	tr := &http.Transport{
 		DialContext:         (&net.Dialer{Timeout: m.dialTimeout}).DialContext,
 		TLSHandshakeTimeout: m.dialTimeout,
 		DisableKeepAlives:   true,
-		TLSClientConfig: discovery.ClientTLSConfigUnpinnedExtract(func(pub ed25519.PublicKey) {
-			certMu.Lock()
-			certPub = pub
-			certMu.Unlock()
-		}),
+		TLSClientConfig:     tlsCfg,
 	}
 	defer tr.CloseIdleConnections()
 
@@ -78,6 +133,12 @@ func (m *Manager) PairPeer(ctx context.Context, rawAddr string, extraAddrs []str
 
 	resp, err := hc.Do(req)
 	if err != nil {
+		certMu.Lock()
+		mismatch := certPubMismatch
+		certMu.Unlock()
+		if mismatch || errors.Is(err, ErrPubKeyMismatch) {
+			return KnownPeerRecord{}, fmt.Errorf("%w: %v", ErrPubKeyMismatch, err)
+		}
 		return KnownPeerRecord{}, fmt.Errorf("%w: %v", ErrPeerUnreachable, err)
 	}
 	defer resp.Body.Close()
@@ -108,7 +169,13 @@ func (m *Manager) PairPeer(ctx context.Context, rawAddr string, extraAddrs []str
 	actualCertPub := certPub
 	certMu.Unlock()
 	if len(actualCertPub) != ed25519.PublicKeySize || subtle.ConstantTimeCompare(reportedPub, actualCertPub) != 1 {
+		if len(expectedPub) == ed25519.PublicKeySize {
+			return KnownPeerRecord{}, fmt.Errorf("%w: %v", ErrPubKeyMismatch, discovery.ErrCertPubKeyMismatch)
+		}
 		return KnownPeerRecord{}, fmt.Errorf("%w: %v", ErrPeerUnreachable, discovery.ErrCertPubKeyMismatch)
+	}
+	if len(expectedPub) == ed25519.PublicKeySize && subtle.ConstantTimeCompare(reportedPub, expectedPub) != 1 {
+		return KnownPeerRecord{}, fmt.Errorf("%w: reported machine_pubkey mismatch", ErrPubKeyMismatch)
 	}
 
 	// If pairing targeted our own local node, return the local record without duplicating in known_peers.json.
@@ -179,6 +246,10 @@ func ErrorCodeForPairError(err error) string {
 		return "ERR_INVALID_ADDRESS"
 	case errors.Is(err, ErrInvalidCode):
 		return "ERR_INVALID_CODE"
+	case errors.Is(err, ErrInvalidPubKey):
+		return "ERR_INVALID_PUBKEY"
+	case errors.Is(err, ErrPubKeyMismatch):
+		return "ERR_PUBKEY_MISMATCH"
 	case errors.Is(err, ErrCodeExpired):
 		return "ERR_CODE_EXPIRED"
 	case errors.Is(err, ErrPairingLocked):

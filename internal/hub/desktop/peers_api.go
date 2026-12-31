@@ -133,9 +133,10 @@ func (h *Handler) handlePeersPair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Address   string   `json:"address"`
-		Addresses []string `json:"addresses"`
-		Code      string   `json:"code"`
+		Address        string   `json:"address"`
+		Addresses      []string `json:"addresses"`
+		Code           string   `json:"code"`
+		ExpectedPubKey string   `json:"expected_pubkey"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxPeerAPIBodyBytes)).Decode(&req); err != nil {
 		writeDesktopCodeError(w, http.StatusBadRequest, "ERR_INVALID_ADDRESS", "invalid request body")
@@ -150,13 +151,15 @@ func (h *Handler) handlePeersPair(w http.ResponseWriter, r *http.Request) {
 		writeDesktopCodeError(w, http.StatusBadGateway, "ERR_PEER_UNREACHABLE", "peer manager not configured")
 		return
 	}
-	peer, err := peerMgr.PairPeer(r.Context(), req.Address, req.Addresses, req.Code)
+	peer, err := peerMgr.PairPeerWithExpectedPubKey(r.Context(), req.Address, req.Addresses, req.Code, req.ExpectedPubKey)
 	if err != nil {
 		code := peerclient.ErrorCodeForPairError(err)
 		status := http.StatusBadGateway
 		switch code {
-		case "ERR_INVALID_ADDRESS", "ERR_INVALID_CODE":
+		case "ERR_INVALID_ADDRESS", "ERR_INVALID_CODE", "ERR_INVALID_PUBKEY":
 			status = http.StatusBadRequest
+		case "ERR_PUBKEY_MISMATCH":
+			status = http.StatusForbidden
 		case "ERR_CODE_EXPIRED":
 			status = http.StatusGone
 		case "ERR_PAIRING_LOCKED", "ERR_RATE_LIMITED":

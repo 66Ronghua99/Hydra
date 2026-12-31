@@ -30,6 +30,8 @@ const (
 var (
 	ErrInvalidAddress    = discovery.ErrInvalidAddress
 	ErrInvalidCode       = errors.New("invalid pairing code")
+	ErrInvalidPubKey     = errors.New("invalid expected_pubkey")
+	ErrPubKeyMismatch    = errors.New("peer public key mismatch")
 	ErrCodeExpired       = errors.New("pairing code has expired")
 	ErrPairingLocked     = errors.New("pairing temporarily locked due to failed attempts")
 	ErrRateLimited       = errors.New("pairing rate limit exceeded")
