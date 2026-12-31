@@ -82,7 +82,6 @@ var fileLOCRatchet = map[string]int{
 	"internal/agent/files/write.go":               809,
 	"internal/agent/runtime/jsonrpc.go":           1137,
 	"internal/agent/skillsmgr/manager.go":         970,
-	"internal/agent/watcher/rewind.go":            1091,
 	"internal/agent/watcher/scan.go":              970,
 	"internal/agent/watcher/session_rpcs.go":      887,
 	"internal/hub/security/middleware.go":         841,

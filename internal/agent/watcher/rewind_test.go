@@ -940,3 +940,63 @@ func TestWatcherParserVersionUpgradeSeqShrinkAndTurnCompleted(t *testing.T) {
 		t.Fatalf("expected 1 session.turn_completed after post-upgrade reply, got %d", rec.countAction("session.turn_completed"))
 	}
 }
+
+func TestBuildDerivedSessionState(t *testing.T) {
+	parent := &store.SessionState{
+		Pinned:         true,
+		Watched:        true,
+		PermissionMode: "default",
+		Model:          "model-parent",
+		Effort:         "medium",
+		AgentMode:      "code",
+		ParserVersion:  99,
+	}
+
+	// Rebind path: inherits Pinned/Watched and overlays non-empty cfgState values.
+	rebound := buildDerivedSessionState(derivedSessionStateOpts{
+		agentType:         "agy",
+		sessionID:         "s2",
+		projectPath:       "/repo",
+		title:             "Rebound Title",
+		historyPrefixJSON: `[{"seq":1,"role":"user","markdown":"hi"}]`,
+		inheritFlags:      true,
+		parent:            parent,
+		cfgState: &protocol.SessionConfigState{
+			CurrentModel:     "model-override",
+			CurrentAgentMode: "plan",
+		},
+	})
+	if !rebound.Pinned || !rebound.Watched {
+		t.Fatalf("expected rebind state to inherit Pinned/Watched, got %+v", rebound)
+	}
+	if rebound.PermissionMode != "default" || rebound.Model != "model-override" || rebound.Effort != "medium" || rebound.AgentMode != "plan" {
+		t.Fatalf("unexpected rebind config overlay: %+v", rebound)
+	}
+	if rebound.ParserVersion != 99 || rebound.PendingContextSeed || !rebound.EverRemote || !rebound.CreatedRemotely || rebound.LastOrigin != "remote" {
+		t.Fatalf("unexpected rebind metadata: %+v", rebound)
+	}
+
+	// Seeded fork path: does not inherit Pinned/Watched, sets PendingContextSeed, overlays cfgState.
+	forked := buildDerivedSessionState(derivedSessionStateOpts{
+		agentType:          "agy",
+		sessionID:          "s3",
+		projectPath:        "/repo",
+		title:              "Fork: Title",
+		historyPrefixJSON:  `[{"seq":1,"role":"user","markdown":"hi"}]`,
+		pendingContextSeed: true,
+		parent:             parent,
+		cfgState: &protocol.SessionConfigState{
+			PermissionMode: "bypass",
+			CurrentEffort:  "high",
+		},
+	})
+	if forked.Pinned || forked.Watched {
+		t.Fatalf("expected fork state not to inherit Pinned/Watched, got %+v", forked)
+	}
+	if !forked.PendingContextSeed {
+		t.Fatalf("expected fork state PendingContextSeed=true")
+	}
+	if forked.PermissionMode != "bypass" || forked.Model != "model-parent" || forked.Effort != "high" || forked.AgentMode != "code" {
+		t.Fatalf("unexpected fork config overlay: %+v", forked)
+	}
+}
