@@ -16,6 +16,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
 	"github.com/66Ronghua99/Hydra/internal/agent/peer"
+	"github.com/66Ronghua99/Hydra/internal/discovery"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/66Ronghua99/Hydra/internal/qr"
 )
@@ -352,34 +353,12 @@ func printPairingSummary(w io.Writer, state protocol.PairingCodeState, status pr
 }
 
 func formatPeerEndpoints(status protocol.PeerStatusResponse) []string {
-	port := "7331"
-	if _, p, err := net.SplitHostPort(strings.TrimSpace(status.PeerListen)); err == nil && p != "" {
-		port = p
-	}
-	var out []string
-	seen := make(map[string]struct{})
-	add := func(host string) {
-		host = strings.TrimSpace(host)
-		if host == "" {
-			return
-		}
-		ep := net.JoinHostPort(host, port)
-		if _, dup := seen[ep]; dup {
-			return
-		}
-		seen[ep] = struct{}{}
-		out = append(out, ep)
-	}
-	if status.TailscaleDNS != "" {
-		add(status.TailscaleDNS)
-	}
-	for _, ip := range status.TailscaleIPs {
-		add(ip)
-	}
-	for _, ip := range status.LANAddresses {
-		add(ip)
-	}
-	return out
+	return discovery.FormatPeerEndpoints(
+		status.PeerListen,
+		status.TailscaleDNS,
+		status.TailscaleIPs,
+		status.LANAddresses,
+	)
 }
 
 func writePrettyJSON(w io.Writer, v any) error {

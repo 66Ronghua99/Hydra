@@ -23,11 +23,12 @@ import (
 )
 
 const (
-	DefaultAdminSocketName = "peer-admin.sock"
-	maxAdminBodyBytes      = 16 << 10 // 16 KiB
-	defaultPairingWaitSec  = int(DefaultPairingTTL / time.Second)
-	maxPairingWaitSec      = int(MaxPairingTTL / time.Second)
-	localAddrProbeTimeout  = 1500 * time.Millisecond
+	DefaultAdminSocketName               = "peer-admin.sock"
+	maxAdminBodyBytes                    = 16 << 10 // 16 KiB
+	defaultPairingWaitSec                = int(DefaultPairingTTL / time.Second)
+	maxPairingWaitSec                    = int(MaxPairingTTL / time.Second)
+	localAddrProbeTimeout                = 5 * time.Second
+	defaultTailscaleFallbackSplitTimeout = 2 * time.Second
 )
 
 // LocalNetworkAddresses summarizes local Tailscale and LAN addresses reported
@@ -38,34 +39,49 @@ type LocalNetworkAddresses struct {
 	LANAddresses []string
 }
 
+// LocalAddressDiscoveryOptions configures how DiscoverLocalAddressesWithOptions
+// queries Tailscale and local LAN interfaces.
+type LocalAddressDiscoveryOptions struct {
+	TailscaleBin            string
+	TailscaleSocket         string
+	RootlessTailscaleSocket string
+	SkipLAN                 bool
+}
+
 // AdminUDSOptions configures the local-only P2P management server.
 // Exactly one of SockPath (Unix UDS) or TokenFilePath (loopback + bearer token)
 // must be provided.
 type AdminUDSOptions struct {
-	SockPath         string
-	TokenFilePath    string
-	Server           *Server
-	Store            *Store
-	Pairing          *PairingManager
-	Guard            *guard.Guard
-	Transport        PeerTransport
-	PeerVerifier     udsauth.PeerVerifier
-	LocalAddressesFn func(ctx context.Context) LocalNetworkAddresses
+	SockPath                string
+	TokenFilePath           string
+	Server                  *Server
+	Store                   *Store
+	Pairing                 *PairingManager
+	Guard                   *guard.Guard
+	Transport               PeerTransport
+	PeerVerifier            udsauth.PeerVerifier
+	TailscaleBin            string
+	TailscaleSocket         string
+	RootlessTailscaleSocket string
+	LocalAddressesFn        func(ctx context.Context) LocalNetworkAddresses
 }
 
 // AdminUDSServer serves local-only P2P management endpoints over either a 0600
 // Unix domain socket verified by udsauth peer credentials or a loopback TCP
 // listener authenticated by an atomic 0600 bearer-token file (Windows parity).
 type AdminUDSServer struct {
-	sockPath         string
-	tokenFilePath    string
-	peerSrv          *Server
-	store            *Store
-	pairing          *PairingManager
-	guard            *guard.Guard
-	transport        PeerTransport
-	peerVerifier     udsauth.PeerVerifier
-	localAddressesFn func(ctx context.Context) LocalNetworkAddresses
+	sockPath                string
+	tokenFilePath           string
+	peerSrv                 *Server
+	store                   *Store
+	pairing                 *PairingManager
+	guard                   *guard.Guard
+	transport               PeerTransport
+	peerVerifier            udsauth.PeerVerifier
+	tailscaleBin            string
+	tailscaleSocket         string
+	rootlessTailscaleSocket string
+	localAddressesFn        func(ctx context.Context) LocalNetworkAddresses
 
 	mu            sync.Mutex
 	srv           *orch.UDSServer
@@ -89,21 +105,20 @@ func NewAdminUDSServer(opts AdminUDSOptions) (*AdminUDSServer, error) {
 	if opts.Server == nil || opts.Store == nil || opts.Pairing == nil || opts.Guard == nil || opts.Transport == nil {
 		return nil, errors.New("peer admin uds server requires server, store, pairing, guard, and transport")
 	}
-	addrFn := opts.LocalAddressesFn
-	if addrFn == nil {
-		addrFn = DiscoverLocalAddresses
-	}
 	return &AdminUDSServer{
-		sockPath:         sp,
-		tokenFilePath:    tf,
-		peerSrv:          opts.Server,
-		store:            opts.Store,
-		pairing:          opts.Pairing,
-		guard:            opts.Guard,
-		transport:        opts.Transport,
-		peerVerifier:     opts.PeerVerifier,
-		localAddressesFn: addrFn,
-		closedCh:         make(chan struct{}),
+		sockPath:                sp,
+		tokenFilePath:           tf,
+		peerSrv:                 opts.Server,
+		store:                   opts.Store,
+		pairing:                 opts.Pairing,
+		guard:                   opts.Guard,
+		transport:               opts.Transport,
+		peerVerifier:            opts.PeerVerifier,
+		tailscaleBin:            strings.TrimSpace(opts.TailscaleBin),
+		tailscaleSocket:         strings.TrimSpace(opts.TailscaleSocket),
+		rootlessTailscaleSocket: strings.TrimSpace(opts.RootlessTailscaleSocket),
+		localAddressesFn:        opts.LocalAddressesFn,
+		closedCh:                make(chan struct{}),
 	}, nil
 }
 
@@ -412,22 +427,56 @@ func (a *AdminUDSServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w)
 		return
 	}
+	listenAddr := a.peerSrv.Addr()
+	loopbackListen := discovery.IsLoopbackListenAddr(listenAddr)
+
 	probeCtx, cancel := context.WithTimeout(r.Context(), localAddrProbeTimeout)
-	addrs := a.localAddressesFn(probeCtx)
+	var addrs LocalNetworkAddresses
+	if a.localAddressesFn != nil {
+		addrs = a.localAddressesFn(probeCtx)
+	} else {
+		addrs = DiscoverLocalAddressesWithOptions(probeCtx, LocalAddressDiscoveryOptions{
+			TailscaleBin:            a.tailscaleBin,
+			TailscaleSocket:         a.tailscaleSocket,
+			RootlessTailscaleSocket: a.rootlessTailscaleSocket,
+			SkipLAN:                 loopbackListen,
+		})
+	}
 	cancel()
+
+	lanAddrs := filterLANAddressesForListener(listenAddr, addrs.TailscaleDNS, addrs.TailscaleIPs, addrs.LANAddresses)
 
 	orch.WriteJSON(w, http.StatusOK, protocol.PeerStatusResponse{
 		MachineID:       a.peerSrv.machineID,
 		MachineName:     a.peerSrv.machineName(),
 		MachinePubKey:   crypto.EncodePublicKey(a.peerSrv.MachinePubKey()),
-		PeerListen:      a.peerSrv.Addr(),
+		PeerListen:      listenAddr,
 		Discoverable:    a.store.Discoverable(),
 		Pairable:        a.pairing.IsActive(),
 		TailscaleIPs:    addrs.TailscaleIPs,
 		TailscaleDNS:    addrs.TailscaleDNS,
-		LANAddresses:    addrs.LANAddresses,
+		LANAddresses:    lanAddrs,
 		ControllerCount: a.store.Count(),
 	})
+}
+
+func filterLANAddressesForListener(listenAddr, tailscaleDNS string, tailscaleIPs, lanAddresses []string) []string {
+	if !discovery.IsLoopbackListenAddr(listenAddr) {
+		return lanAddresses
+	}
+	// When peer_listen is explicitly bound to loopback (e.g. rootless
+	// `tailscale serve --tcp=7331`), external LAN IPs cannot reach the listener.
+	if strings.TrimSpace(tailscaleDNS) != "" || len(tailscaleIPs) > 0 {
+		return nil
+	}
+	var kept []string
+	for _, raw := range lanAddresses {
+		trimmed := strings.TrimSpace(raw)
+		if ip := net.ParseIP(trimmed); ip != nil && ip.IsLoopback() {
+			kept = append(kept, trimmed)
+		}
+	}
+	return kept
 }
 
 func writeMethodNotAllowed(w http.ResponseWriter) {
@@ -440,11 +489,60 @@ func writeMethodNotAllowed(w http.ResponseWriter) {
 // DiscoverLocalAddresses returns local Tailscale IPs/DNS (if available) and
 // non-loopback LAN IPv4 addresses without failing if Tailscale is absent.
 func DiscoverLocalAddresses(ctx context.Context) LocalNetworkAddresses {
+	return DiscoverLocalAddressesWithOptions(ctx, LocalAddressDiscoveryOptions{})
+}
+
+func hasUsableTailscaleStatus(st *tailscale.StatusInfo) bool {
+	if st == nil || st.Self == nil {
+		return false
+	}
+	if strings.TrimSpace(st.Self.DNSName) != "" {
+		return true
+	}
+	for _, ip := range st.Self.TailscaleIPs {
+		if strings.TrimSpace(ip) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// DiscoverLocalAddressesWithOptions returns local Tailscale IPs/DNS (forwarding
+// any configured rootless TailscaleSocket/TailscaleBin) and usable non-virtual
+// LAN IPv4 addresses (unless opts.SkipLAN is true).
+func DiscoverLocalAddressesWithOptions(ctx context.Context, opts LocalAddressDiscoveryOptions) LocalNetworkAddresses {
 	var out LocalNetworkAddresses
 	tsSet := make(map[string]struct{})
 
-	tsClient := tailscale.Client{}
-	if st, err := tsClient.Status(ctx); err == nil && st != nil && st.Self != nil {
+	tsClient := tailscale.Client{
+		Bin:        strings.TrimSpace(opts.TailscaleBin),
+		SocketPath: strings.TrimSpace(opts.TailscaleSocket),
+	}
+	fallback := strings.TrimSpace(opts.RootlessTailscaleSocket)
+	hasValidFallback := tsClient.SocketPath == "" && fallback != "" && tailscale.ValidatePrivateSocketPath(fallback, true) == nil
+
+	primaryCtx := ctx
+	var primaryCancel context.CancelFunc
+	if hasValidFallback {
+		// Cap the default system socket probe so a hung system daemon still leaves
+		// ample budget in ctx to query the validated rootless Tailscale socket.
+		primaryCtx, primaryCancel = context.WithTimeout(ctx, defaultTailscaleFallbackSplitTimeout)
+	}
+	st, err := tsClient.Status(primaryCtx)
+	if primaryCancel != nil {
+		primaryCancel()
+	}
+	if (err != nil || !hasUsableTailscaleStatus(st)) && hasValidFallback {
+		fbClient := tailscale.Client{
+			Bin:        tsClient.Bin,
+			SocketPath: fallback,
+		}
+		if fbSt, fbErr := fbClient.Status(ctx); fbErr == nil && hasUsableTailscaleStatus(fbSt) {
+			st = fbSt
+			err = nil
+		}
+	}
+	if err == nil && hasUsableTailscaleStatus(st) {
 		out.TailscaleDNS = strings.TrimSuffix(strings.TrimSpace(st.Self.DNSName), ".")
 		for _, ip := range st.Self.TailscaleIPs {
 			trimmed := strings.TrimSpace(ip)
@@ -456,12 +554,14 @@ func DiscoverLocalAddresses(ctx context.Context) LocalNetworkAddresses {
 		}
 	}
 
-	for _, ipStr := range discovery.CollectLANIPv4Strings() {
-		if _, isTS := tsSet[ipStr]; isTS {
-			continue
+	if !opts.SkipLAN {
+		for _, ipStr := range discovery.CollectLANIPv4Strings() {
+			if _, isTS := tsSet[ipStr]; isTS {
+				continue
+			}
+			out.LANAddresses = append(out.LANAddresses, ipStr)
 		}
-		out.LANAddresses = append(out.LANAddresses, ipStr)
+		sort.Strings(out.LANAddresses)
 	}
-	sort.Strings(out.LANAddresses)
 	return out
 }

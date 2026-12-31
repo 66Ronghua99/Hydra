@@ -296,11 +296,13 @@ describe("useRoomFeedScrollNavigation virtualized align-start jump & settle", ()
       } as unknown as HTMLDivElement;
 
       const scrollToIndex = vi.fn();
+      const syncScrollOffset = vi.fn();
       const bridge: RoomFeedVirtualizerBridge = {
         getVisibleIndexRange: () => ({ startIndex: 2, endIndex: 2 }),
         getFirstVisibleAnchor: () => ({ msgId: 30, offsetInItem: 0 }),
         scrollToIndex,
         measure: vi.fn(),
+        syncScrollOffset,
       };
 
       const nav = renderHook({
@@ -315,6 +317,8 @@ describe("useRoomFeedScrollNavigation virtualized align-start jump & settle", ()
       expect(nav.jumpToMessageById(20)).toBe(true);
       expect(scrollToIndex).toHaveBeenCalledTimes(1);
       expect(scrollToIndex).toHaveBeenNthCalledWith(1, 1, { align: "start" });
+      // Syncs virtualizer immediately in the same event turn to prevent 1-frame WebKit blank flash.
+      expect(syncScrollOffset).toHaveBeenCalledTimes(1);
 
       raf.flushNext();
       expect(scrollToIndex).toHaveBeenCalledTimes(2);

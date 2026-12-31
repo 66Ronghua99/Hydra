@@ -412,7 +412,28 @@ test.describe("Workroom Virtualizer Jump & Latest Blank-Paint Stress Regression"
       })
       .not.toBe("");
 
-    // Seed 124 messages with drastic height variance:
+    // Wait for the seed turn to finish and explicitly pause the workroom BEFORE seeding
+    // 124 messages so zero background mock-ACP turns or auto-escalations can fire on slow CI.
+    const rightRail = page.getByTestId("workrooms-right-rail");
+    await expect(rightRail.getByTestId("rail-member-vjump-lead")).toContainText("idle", {
+      timeout: 20_000,
+    });
+    const pauseBtn = page.getByTestId("workroom-pause-btn");
+    await expect(pauseBtn).toBeVisible();
+    await pauseBtn.click();
+    const pauseDialog = page.getByRole("dialog");
+    await expect(pauseDialog).toBeVisible();
+    await pauseDialog.getByRole("button", { name: /Pause/i }).click();
+    await expect(pauseDialog).toBeHidden();
+    await expect(pauseBtn).toBeHidden();
+    await expect(rightRail.getByTestId("rail-member-vjump-lead")).toContainText("idle", {
+      timeout: 15_000,
+    });
+    await expect(rightRail.getByTestId("rail-member-vjump-dev")).toContainText("idle", {
+      timeout: 15_000,
+    });
+
+    // Seed 124 messages with drastic height variance while paused:
     // - Short 1-line notices (~44-80px)
     // - Huge multi-section Markdown reports (~2200-2800px) every 4th message
     // - 8 @owner targets distributed across the entire 125-message timeline (some short, some huge)

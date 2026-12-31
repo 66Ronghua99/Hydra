@@ -30,6 +30,7 @@ export interface UiModalState {
   createdSessionForDesktop: SessionSummary | null;
   enrollModal: EnrollModalState | null;
   addDeviceModalOpen: boolean;
+  addDeviceInitialTab: "discover" | "manual";
   pairThisDeviceModalOpen: boolean;
   bannerErr: string;
   guideOpen: boolean;
@@ -46,6 +47,7 @@ export interface UiModalState {
   setCreatedSessionForDesktop: (session: SessionSummary | null) => void;
   setEnrollModal: (enroll: EnrollModalState | null) => void;
   setAddDeviceModalOpen: (open: boolean) => void;
+  setAddDeviceInitialTab: (tab: "discover" | "manual") => void;
   setPairThisDeviceModalOpen: (open: boolean) => void;
   setBannerErr: (err: string) => void;
   setGuideOpen: (open: boolean) => void;
@@ -68,6 +70,7 @@ export const useUiModalStore = create<UiModalState>((set) => ({
   createdSessionForDesktop: null,
   enrollModal: null,
   addDeviceModalOpen: false,
+  addDeviceInitialTab: "discover",
   pairThisDeviceModalOpen: false,
   bannerErr: "",
   guideOpen: false,
@@ -88,7 +91,12 @@ export const useUiModalStore = create<UiModalState>((set) => ({
   setNewSessionDefaults: (newSessionDefaults) => set({ newSessionDefaults }),
   setCreatedSessionForDesktop: (createdSessionForDesktop) => set({ createdSessionForDesktop }),
   setEnrollModal: (enrollModal) => set({ enrollModal }),
-  setAddDeviceModalOpen: (addDeviceModalOpen) => set({ addDeviceModalOpen }),
+  setAddDeviceModalOpen: (addDeviceModalOpen) =>
+    set((state) => ({
+      addDeviceModalOpen,
+      addDeviceInitialTab: addDeviceModalOpen ? state.addDeviceInitialTab : "discover",
+    })),
+  setAddDeviceInitialTab: (addDeviceInitialTab) => set({ addDeviceInitialTab }),
   setPairThisDeviceModalOpen: (pairThisDeviceModalOpen) => set({ pairThisDeviceModalOpen }),
   setBannerErr: (bannerErr) => set({ bannerErr }),
   setGuideOpen: (guideOpen) => set({ guideOpen }),
@@ -150,6 +158,7 @@ export const useUiModalStore = create<UiModalState>((set) => ({
       settingsModalExplicit: false,
       enrollModal: null,
       addDeviceModalOpen: false,
+      addDeviceInitialTab: "discover",
       pairThisDeviceModalOpen: false,
       newSessionDefaults: null,
       createdSessionForDesktop: null,
