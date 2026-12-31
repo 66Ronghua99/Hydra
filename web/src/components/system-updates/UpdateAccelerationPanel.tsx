@@ -8,6 +8,7 @@ import type {
 } from "@hydra/protocol";
 import { NetworkAccelCard } from "../NetworkAccelCard.js";
 import { useTranslation } from "../../i18n/index.js";
+import { isDesktopLocalAuth, useAuthVaultStore } from "../../stores/authVaultStore.js";
 
 export interface UpdateAccelerationPanelProps {
   client: HydraClient;
@@ -16,6 +17,7 @@ export interface UpdateAccelerationPanelProps {
   onRequestUnlock: () => void;
   initialHubNetworkConfig?: NetworkAccelConfigView | null;
   initialMachineNetworkConfigs?: Record<string, NetworkAccelConfigView>;
+  isDesktopLocal?: boolean;
 }
 
 export function UpdateAccelerationPanel({
@@ -25,8 +27,11 @@ export function UpdateAccelerationPanel({
   onRequestUnlock,
   initialHubNetworkConfig = null,
   initialMachineNetworkConfigs,
+  isDesktopLocal: isDesktopLocalProp,
 }: UpdateAccelerationPanelProps) {
   const { t } = useTranslation();
+  const storeIsDesktopLocal = useAuthVaultStore((s) => isDesktopLocalAuth(s.authMeta));
+  const isDesktopLocal = isDesktopLocalProp ?? storeIsDesktopLocal;
   const accelMachineSelectId = useId();
   const [accelOpen, setAccelOpen] = useState(true);
   const [hubNetConfig, setHubNetConfig] = useState<NetworkAccelConfigView | null>(
@@ -80,11 +85,17 @@ export function UpdateAccelerationPanel({
       >
         <div className="flex items-center gap-2 min-w-0">
           <Globe className="h-3.5 w-3.5 text-accent-text shrink-0" />
-          <span className="text-xs font-semibold text-fg">{t("updates.accel.heading")}</span>
+          <span className="text-xs font-semibold text-fg">
+            {isDesktopLocal ? t("updates.accel.headingMachinesOnly") : t("updates.accel.heading")}
+          </span>
         </div>
         <div className="flex items-center gap-2 shrink-0 text-[11px] text-fg-muted">
           <span>
-            {onlineMachineCount === 1
+            {isDesktopLocal
+              ? onlineMachineCount === 1
+                ? t("updates.accel.summaryMachinesOne")
+                : t("updates.accel.summaryMachinesMany", { count: onlineMachineCount })
+              : onlineMachineCount === 1
               ? t("updates.accel.summaryOne")
               : t("updates.accel.summaryMany", { count: onlineMachineCount })}
           </span>
@@ -98,14 +109,16 @@ export function UpdateAccelerationPanel({
 
       {accelOpen && (
         <div className="border-t border-line-subtle p-3.5 space-y-3 bg-canvas">
-          <NetworkAccelCard
-            target="hub"
-            client={client}
-            vault={vault}
-            onRequestUnlock={onRequestUnlock}
-            initialConfig={hubNetConfig}
-            onConfigSaved={(cfg) => setHubNetConfig(cfg)}
-          />
+          {!isDesktopLocal && (
+            <NetworkAccelCard
+              target="hub"
+              client={client}
+              vault={vault}
+              onRequestUnlock={onRequestUnlock}
+              initialConfig={hubNetConfig}
+              onConfigSaved={(cfg) => setHubNetConfig(cfg)}
+            />
+          )}
 
           {orderedAccelMachines.length > 0 ? (
             <div className="space-y-2">
@@ -158,7 +171,7 @@ export function UpdateAccelerationPanel({
             </div>
           ) : (
             <div className="rounded-lg border border-dashed border-line px-3 py-2.5 text-xs text-fg-muted">
-              {t("updates.accel.noMachines")}
+              {isDesktopLocal ? t("updates.accel.noMachinesDesktop") : t("updates.accel.noMachines")}
             </div>
           )}
         </div>

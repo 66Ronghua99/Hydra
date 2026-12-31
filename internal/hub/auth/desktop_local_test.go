@@ -70,14 +70,15 @@ func TestDesktopLocalAuthIsolationAndMeEndpoint(t *testing.T) {
 	if meRec.Code != http.StatusOK {
 		t.Fatalf("authenticated /api/auth/me expected 200, got %d (%s)", meRec.Code, meRec.Body.String())
 	}
-	var body map[string]string
+	var body map[string]any
 	if err := json.Unmarshal(meRec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("unmarshal /api/auth/me: %v", err)
 	}
 	if body["auth_mode"] != AuthModeDesktopLocal ||
 		body["controller_id"] != "ctrl_test_123" ||
 		body["controller_name"] != "dev-macbook" ||
-		body["controller_pubkey"] != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" {
+		body["controller_pubkey"] != "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ||
+		body["has_local_agent"] != true {
 		t.Fatalf("unexpected /api/auth/me body: %+v", body)
 	}
 
@@ -129,5 +130,36 @@ func TestDesktopLocalAuthIsolationAndMeEndpoint(t *testing.T) {
 	mux.ServeHTTP(refBadRec, refBad)
 	if refBadRec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated desktop refresh expected 401, got %d", refBadRec.Code)
+	}
+
+	// 6. Controller-only mobile-local mode reports has_local_agent=false.
+	if err := svc.EnableDesktopLocal(DesktopLocalConfig{
+		ControllerID:     "ctrl_mobile_1",
+		ControllerName:   "Pixel",
+		ControllerPubKey: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		SessionSecret:    secret,
+		NoLocalAgent:     true,
+	}); err != nil {
+		t.Fatalf("EnableDesktopLocal (NoLocalAgent): %v", err)
+	}
+	mobileCookieRec := httptest.NewRecorder()
+	if err := svc.IssueDesktopSessionCookie(mobileCookieRec); err != nil {
+		t.Fatalf("IssueDesktopSessionCookie (mobile): %v", err)
+	}
+	mobileMeReq := httptest.NewRequest(http.MethodGet, "/api/auth/me", nil)
+	for _, c := range mobileCookieRec.Result().Cookies() {
+		mobileMeReq.AddCookie(c)
+	}
+	mobileMeRec := httptest.NewRecorder()
+	mux.ServeHTTP(mobileMeRec, mobileMeReq)
+	if mobileMeRec.Code != http.StatusOK {
+		t.Fatalf("mobile /api/auth/me expected 200, got %d", mobileMeRec.Code)
+	}
+	var mobileBody map[string]any
+	if err := json.Unmarshal(mobileMeRec.Body.Bytes(), &mobileBody); err != nil {
+		t.Fatalf("unmarshal mobile /api/auth/me: %v", err)
+	}
+	if mobileBody["has_local_agent"] != false {
+		t.Fatalf("expected has_local_agent=false for NoLocalAgent mode, got %+v", mobileBody)
 	}
 }

@@ -1,3 +1,5 @@
+//go:build !nosqlite && !android && !ios
+
 package store
 
 import (
@@ -16,53 +18,11 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// ErrNotFound indicates the target record does not exist (or is no longer active).
-var ErrNotFound = errors.New("not found")
-
-// ErrOwnerAlreadyInitialized is returned when InitOwner is called on a Hub
-// database that already contains an owner_auth record.
-var ErrOwnerAlreadyInitialized = errors.New("hub owner is already initialized")
-
-type OwnerAuth struct {
-	PasswordHash   string
-	TOTPSecret     string
-	VaultSalt      []byte
-	OwnerPubKey    string
-	RecoveryHashes []string
-	JWTSecret      []byte
-}
-
-type ClientDevice struct {
-	ID               string `json:"id"`
-	Label            string `json:"label"`
-	RefreshTokenHash string `json:"-"`
-	LastIP           string `json:"last_ip"`
-	LastUA           string `json:"last_ua"`
-	CreatedAt        int64  `json:"created_at"`
-	LastUsedAt       int64  `json:"last_used_at"`
-	Revoked          bool   `json:"revoked"`
-}
-
-type MachineRecord struct {
-	ID         string `json:"machine_id"`
-	Name       string `json:"name"`
-	OS         string `json:"os"`
-	PubKey     string `json:"-"`
-	LastSeenAt int64  `json:"last_seen_at"`
-	Revoked    bool   `json:"revoked"`
-}
-
-type NotifierRecord struct {
-	ID         string `json:"id"`
-	Kind       string `json:"kind"` // ntfy | bark | webhook
-	Name       string `json:"name"`
-	ConfigJSON string `json:"config_json"`
-	Enabled    bool   `json:"enabled"`
-}
-
 type Store struct {
 	db *sql.DB
 }
+
+var _ HubStore = (*Store)(nil)
 
 func isFileDBPath(dbPath string) bool {
 	return dbPath != ":memory:" && !strings.HasPrefix(dbPath, "file:")
@@ -307,20 +267,8 @@ CREATE TABLE IF NOT EXISTS hub_settings (
 }
 
 func (s *Store) InitOwner(o OwnerAuth) error {
-	if strings.TrimSpace(o.PasswordHash) == "" {
-		return fmt.Errorf("password hash must not be empty")
-	}
-	if strings.TrimSpace(o.TOTPSecret) == "" {
-		return fmt.Errorf("totp secret must not be empty")
-	}
-	if len(o.VaultSalt) == 0 {
-		return fmt.Errorf("vault salt must not be empty")
-	}
-	if strings.TrimSpace(o.OwnerPubKey) == "" {
-		return fmt.Errorf("owner public key must not be empty")
-	}
-	if len(o.JWTSecret) == 0 {
-		return fmt.Errorf("jwt secret must not be empty")
+	if err := validateOwnerAuth(o); err != nil {
+		return err
 	}
 
 	hashes := o.RecoveryHashes
@@ -714,17 +662,8 @@ func (s *Store) RevokeMachine(id string) error {
 }
 
 func (s *Store) SaveNotifier(n NotifierRecord) error {
-	if strings.TrimSpace(n.ID) == "" {
-		return fmt.Errorf("notifier id must not be empty")
-	}
-	if strings.TrimSpace(n.Kind) == "" {
-		return fmt.Errorf("notifier kind must not be empty")
-	}
-	if strings.TrimSpace(n.Name) == "" {
-		return fmt.Errorf("notifier name must not be empty")
-	}
-	if strings.TrimSpace(n.ConfigJSON) == "" {
-		return fmt.Errorf("notifier config must not be empty")
+	if err := validateNotifierRecord(n); err != nil {
+		return err
 	}
 	enabled := 0
 	if n.Enabled {

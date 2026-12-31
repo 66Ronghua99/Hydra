@@ -83,6 +83,7 @@ export interface SettingsModalProps {
   initialAccountsData?: ListCLIAccountsResponse | null;
   mobileHubOriginOverride?: string;
   isDesktopLocal?: boolean;
+  localPeerAvailable?: boolean;
 }
 
 export function SettingsModal({
@@ -116,15 +117,21 @@ export function SettingsModal({
   initialAccountsData = null,
   mobileHubOriginOverride,
   isDesktopLocal: isDesktopLocalProp,
+  localPeerAvailable: localPeerAvailableProp,
 }: SettingsModalProps) {
   const storeClient = useAuthVaultStore((s) => s.client);
   const storeVault = useAuthVaultStore((s) => s.vault);
   const storeIsDesktopLocal = useAuthVaultStore((s) => s.authMeta?.auth_mode === "desktop_local");
+  const storeLocalPeerAvailable = useAuthVaultStore((s) =>
+    s.authMeta ? s.authMeta.has_local_agent !== false : true
+  );
   const storeMachines = useFleetStore((s) => s.machines);
   const storeReleaseUpdateAvailable = useFleetStore((s) => s.releaseUpdateAvailable);
   const client = clientProp ?? storeClient;
   const vault = vaultProp ?? storeVault;
   const isDesktopLocal = isDesktopLocalProp ?? storeIsDesktopLocal;
+  const localPeerAvailable = localPeerAvailableProp ?? storeLocalPeerAvailable;
+  const showPairPhoneQr = isDesktopLocal && localPeerAvailable;
   const machines = machinesProp ?? storeMachines;
   const releaseUpdateAvailable = releaseUpdateAvailableProp ?? storeReleaseUpdateAvailable;
   const { t } = useTranslation();
@@ -488,7 +495,7 @@ export function SettingsModal({
                     </button>
                   );
                 })}
-                {isDesktopLocal && (
+                {showPairPhoneQr && (
                   <button
                     type="button"
                     data-testid="mobile-settings-pair-phone-qr-btn"
@@ -607,7 +614,7 @@ export function SettingsModal({
                     </button>
                   );
                 })}
-                {isDesktopLocal && (
+                {showPairPhoneQr && (
                   <div className="mt-2 pt-2 border-t border-line-subtle">
                     <button
                       type="button"

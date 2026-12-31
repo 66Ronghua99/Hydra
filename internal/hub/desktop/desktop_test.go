@@ -380,14 +380,15 @@ func TestDesktopBootstrapGetSingleUseAndCookieRefresh(t *testing.T) {
 	if meRec.Code != http.StatusOK {
 		t.Fatalf("GET /api/auth/me expected 200, got %d (%s)", meRec.Code, meRec.Body.String())
 	}
-	var meBody map[string]string
+	var meBody map[string]any
 	if err := json.Unmarshal(meRec.Body.Bytes(), &meBody); err != nil {
 		t.Fatalf("decode /api/auth/me: %v", err)
 	}
 	if meBody["auth_mode"] != auth.AuthModeDesktopLocal ||
 		meBody["controller_id"] != h.identity.ControllerID ||
 		meBody["controller_pubkey"] != h.identity.PublicKeyB64 ||
-		meBody["controller_name"] != h.identity.ControllerName {
+		meBody["controller_name"] != h.identity.ControllerName ||
+		meBody["has_local_agent"] != true {
 		t.Fatalf("unexpected /api/auth/me response: %+v", meBody)
 	}
 }

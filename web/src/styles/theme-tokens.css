@@ -219,3 +219,22 @@
     animation: none !important;
   }
 }
+
+/* User-forced reduced motion preference (Settings -> Appearance & Language). */
+[data-reduced-motion="reduce"],
+[data-reduced-motion="reduce"] * {
+  scroll-behavior: auto !important;
+}
+
+[data-reduced-motion="reduce"] *,
+[data-reduced-motion="reduce"] *::before,
+[data-reduced-motion="reduce"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+}
+
+[data-reduced-motion="reduce"] .wf-edge-flow,
+[data-reduced-motion="reduce"] .wf-node-halo {
+  animation: none !important;
+}

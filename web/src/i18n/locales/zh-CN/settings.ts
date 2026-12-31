@@ -534,8 +534,11 @@ export const ZH_CN_SETTINGS = {
 
   // UpdateAccelerationPanel
   "updates.accel.heading": "更新加速 — Hub 与主机",
+  "updates.accel.headingMachinesOnly": "更新加速 — 节点网络",
   "updates.accel.summaryOne": "Hub + 1 台在线主机",
   "updates.accel.summaryMany": "Hub + {{count}} 台在线主机",
+  "updates.accel.summaryMachinesOne": "1 台在线主机",
+  "updates.accel.summaryMachinesMany": "{{count}} 台在线主机",
   "updates.accel.machineLabel": "主机加速配置",
   "updates.accel.selectMachineAria": "选择要配置网络加速的主机",
   "updates.accel.optionOffline": "（离线）",
@@ -543,6 +546,7 @@ export const ZH_CN_SETTINGS = {
   "updates.accel.optionOnline": "（在线）",
   "updates.accel.machineTitle": "主机加速 — {{name}}",
   "updates.accel.noMachines": "尚未注册主机。注册主机后可配置单机代理或镜像加速。",
+  "updates.accel.noMachinesDesktop": "尚未配对其他主机。配对主机后可配置单机代理或镜像加速。",
 
   // UpdateChannelDetails
   "updates.details.checkingRelease": "正在检查最新正式版发布...",
@@ -955,4 +959,37 @@ export const ZH_CN_SETTINGS = {
   "notifications.deliveryFallbackNote":
     "浏览器或 PWA 打开期间（含切至后台或最小化）将实时弹出系统原生通知；完全关闭浏览器后，将由已配置的离线推送渠道（ntfy / Bark / Webhook）自动兜底。",
   "notifications.footerNote": "通知开关仅保存在当前浏览器本地，绝不落盘任何消息正文或会话数据。",
+
+  // Appearance Typography, Density & Reduced Motion
+  "appearance.display.heading": "字号、密度与动效",
+  "appearance.display.description": "自定义当前设备的界面字号、代码等宽字号、界面密度与动效策略。",
+  "appearance.display.resetBtn": "恢复默认",
+  "appearance.display.uiFontSizeLabel": "界面字号",
+  "appearance.display.uiFontSizeDesc": "平滑缩放全站标签、对话内容与控件文字大小。",
+  "appearance.display.uiFontSizeAria": "界面字号",
+  "appearance.display.uiSize.13": "小",
+  "appearance.display.uiSize.14": "标准",
+  "appearance.display.uiSize.15": "舒适",
+  "appearance.display.uiSize.16": "大",
+  "appearance.display.codeFontSizeLabel": "代码等宽字号",
+  "appearance.display.codeFontSizeDesc": "独立控制代码块、文件查看器与 Git Diff 的等宽字体大小。",
+  "appearance.display.codeFontSizeAria": "代码等宽字号",
+  "appearance.display.densityLabel": "界面密度",
+  "appearance.display.densityDesc": "调节消息流与列表项的纵向内边距和间距。",
+  "appearance.display.densityAria": "界面密度",
+  "appearance.display.density.compact": "紧凑",
+  "appearance.display.density.compactDesc": "更紧凑的排版间距，单屏呈现更多消息与条目。",
+  "appearance.display.density.comfortable": "舒适",
+  "appearance.display.density.comfortableDesc": "均衡舒展的视觉留白，适合日常阅读。",
+  "appearance.display.motionLabel": "减弱动效",
+  "appearance.display.motionDesc": "减少界面过渡动画与脉冲动效，提升专注度与续航。",
+  "appearance.display.motionAria": "减弱动效偏好",
+  "appearance.display.motion.system": "跟随系统",
+  "appearance.display.motion.systemDesc": "遵循操作系统的“减弱动态效果”辅助功能设置。",
+  "appearance.display.motion.reduce": "强制开启",
+  "appearance.display.motion.reduceDesc": "在 Hydra 内强制关闭界面过渡与循环动效。",
+  "appearance.display.previewHeading": "实时预览",
+  "appearance.display.previewMeta": "界面 {{ui}}px · 代码 {{code}}px · {{density}}",
+  "appearance.display.previewMessage": "MacBook Pro 全部校验已通过，可直接查看最新代码变更。",
+  "appearance.display.previewCode": "const ready = await peer.verifySignature(envelope);",
 } satisfies Record<keyof typeof EN_SETTINGS, string>;

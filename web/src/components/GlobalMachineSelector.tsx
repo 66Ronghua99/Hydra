@@ -35,6 +35,7 @@ interface Props {
   onRemovePeer?: (machineId: string) => Promise<void> | void;
   onOpenSettings?: () => void;
   isDesktopLocal?: boolean;
+  localPeerAvailable?: boolean;
   skillsNeedsUpdate?: boolean;
   releaseUpdateAvailable?: boolean;
   compact?: boolean;
@@ -54,6 +55,7 @@ export function GlobalMachineSelector({
   onRemovePeer: onRemovePeerProp,
   onOpenSettings,
   isDesktopLocal: isDesktopLocalProp,
+  localPeerAvailable: localPeerAvailableProp,
   skillsNeedsUpdate = false,
   releaseUpdateAvailable = false,
   compact = false,
@@ -63,8 +65,13 @@ export function GlobalMachineSelector({
   const storeIsDesktopLocal = useAuthVaultStore(
     (s) => s.authMeta?.auth_mode === "desktop_local"
   );
+  const storeLocalPeerAvailable = useAuthVaultStore((s) =>
+    s.authMeta ? s.authMeta.has_local_agent !== false : true
+  );
   const storeClient = useAuthVaultStore((s) => s.client);
   const isDesktopLocal = isDesktopLocalProp ?? storeIsDesktopLocal;
+  const localPeerAvailable = localPeerAvailableProp ?? storeLocalPeerAvailable;
+  const showPairThisDevice = isDesktopLocal && localPeerAvailable;
 
   const [open, setOpen] = useState(defaultOpen);
   const [confirmRemovePeer, setConfirmRemovePeer] = useState<MachineInfo | null>(null);
@@ -243,7 +250,7 @@ export function GlobalMachineSelector({
     ? `${baseSelectorTooltip} · ${otherAttentionLabel}`
     : baseSelectorTooltip;
 
-  const pairThisDeviceButton = isDesktopLocal ? (
+  const pairThisDeviceButton = showPairThisDevice ? (
     <Tooltip content={t("desktopDevices.pairThisDevice")} side="bottom">
       <button
         type="button"
@@ -541,7 +548,7 @@ export function GlobalMachineSelector({
                       : t("nav.enrollNewMachine")}
                   </span>
                 </button>
-                {isDesktopLocal && (
+                {showPairThisDevice && (
                   <button
                     type="button"
                     role="menuitem"

@@ -14,7 +14,22 @@ import {
 
 export { bootstrapDesktopTokenIfPresent, isDesktopLocalAuth };
 
-export type AuthMeta = AuthMeResponse;
+export type AuthMeta = AuthMeResponse & {
+  has_local_agent?: boolean;
+};
+
+/**
+ * Returns true when the current local gateway (`desktop_local`) has a co-located
+ * agent-server capable of pairing phones via QR code. Controller-only mobile
+ * gateways return `has_local_agent: false` from `/api/auth/me`.
+ */
+export function hasLocalPeerAgent(meta: AuthMeta | null | undefined): boolean {
+  const hasLocal = meta?.has_local_agent;
+  if (!isDesktopLocalAuth(meta)) {
+    return false;
+  }
+  return hasLocal !== false;
+}
 
 export interface SessionTeardownDeps {
   resetFleetSync: () => void;

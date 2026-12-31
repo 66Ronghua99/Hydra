@@ -1,23 +1,31 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  APPEARANCE_STORAGE_KEY,
+  DEFAULT_APPEARANCE_DISPLAY_PREFERENCE,
   DEFAULT_DARK_THEME_ID,
   DEFAULT_LIGHT_THEME_ID,
   DEFAULT_THEME_PREFERENCE,
   THEME_REGISTRY,
   THEME_STORAGE_KEY,
   ThemeProvider,
+  applyAppearanceDisplayToDocument,
   applyThemeToDocument,
   getThemeById,
   getThemesByAppearance,
+  loadAppearanceDisplayPreference,
   loadThemePreference,
+  notifyMobileThemeBridge,
   resolveAppearanceFallback,
   resolveEffectiveTheme,
   resolveValidThemeId,
+  sanitizeAppearanceDisplayPreference,
   sanitizeThemePreference,
+  saveAppearanceDisplayPreference,
   saveThemePreference,
   useTheme,
+  type AppearanceDisplayPreference,
   type ThemeDefinition,
   type ThemePreference,
 } from "./index.js";
@@ -322,5 +330,108 @@ describe("ThemeProvider and useTheme() SSR safety", () => {
     expect(customHtml).toContain('data-appearance="dark"');
     expect(customHtml).toContain('data-count="2"');
     expect(customHtml).toContain("Nord Polar");
+  });
+});
+
+describe("appearance typography, density, reduced motion, and mobile bridge", () => {
+  it("sanitizes invalid display preferences back to safe defaults", () => {
+    expect(sanitizeAppearanceDisplayPreference(null)).toEqual(
+      DEFAULT_APPEARANCE_DISPLAY_PREFERENCE
+    );
+    expect(sanitizeAppearanceDisplayPreference("{corrupt")).toEqual(
+      DEFAULT_APPEARANCE_DISPLAY_PREFERENCE
+    );
+    expect(
+      sanitizeAppearanceDisplayPreference({
+        uiFontSize: 99,
+        codeFontSize: 8,
+        density: "ultra",
+        reducedMotion: "always",
+      })
+    ).toEqual(DEFAULT_APPEARANCE_DISPLAY_PREFERENCE);
+
+    expect(
+      sanitizeAppearanceDisplayPreference(
+        JSON.stringify({
+          uiFontSize: 16,
+          codeFontSize: 15,
+          density: "compact",
+          reducedMotion: "reduce",
+        })
+      )
+    ).toEqual({
+      uiFontSize: 16,
+      codeFontSize: 15,
+      density: "compact",
+      reducedMotion: "reduce",
+    });
+  });
+
+  it("persists and applies display preferences cleanly", () => {
+    const store = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        store.set(key, value);
+      },
+    };
+    const pref: AppearanceDisplayPreference = {
+      uiFontSize: 15,
+      codeFontSize: 14,
+      density: "compact",
+      reducedMotion: "reduce",
+    };
+    saveAppearanceDisplayPreference(pref, fakeStorage);
+    expect(store.has(APPEARANCE_STORAGE_KEY)).toBe(true);
+    expect(loadAppearanceDisplayPreference(fakeStorage)).toEqual(pref);
+
+    const cssProps = new Map<string, string>();
+    const fakeRoot = {
+      dataset: {} as DOMStringMap,
+      style: {
+        setProperty: (k: string, v: string) => cssProps.set(k, v),
+      } as unknown as CSSStyleDeclaration,
+    } as unknown as HTMLElement;
+
+    applyAppearanceDisplayToDocument(pref, fakeRoot);
+    expect(fakeRoot.dataset.uiFontSize).toBe("15");
+    expect(fakeRoot.dataset.codeFontSize).toBe("14");
+    expect(fakeRoot.dataset.density).toBe("compact");
+    expect(fakeRoot.dataset.reducedMotion).toBe("reduce");
+    expect(cssProps.get("--hydra-ui-font-size")).toBe("15px");
+    expect(cssProps.get("--hydra-code-font-size")).toBe("14px");
+    expect(cssProps.get("--hydra-ui-font-scale")).toBe("1.0714");
+  });
+
+  it("notifies window.__HYDRA_MOBILE_BRIDGE__.syncTheme on resolved theme changes without throwing", () => {
+    const syncTheme = vi.fn();
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      __HYDRA_MOBILE_BRIDGE__: { syncTheme },
+    };
+    try {
+      const dark = getThemeById("dark")!;
+      const light = getThemeById("light")!;
+      notifyMobileThemeBridge(dark);
+      notifyMobileThemeBridge(light);
+      expect(syncTheme).toHaveBeenNthCalledWith(1, {
+        theme: "dark",
+        isDark: true,
+        backgroundColor: dark.preview.canvas,
+      });
+      expect(syncTheme).toHaveBeenNthCalledWith(2, {
+        theme: "light",
+        isDark: false,
+        backgroundColor: light.preview.canvas,
+      });
+
+      // Throwing bridge must never bubble errors.
+      syncTheme.mockImplementationOnce(() => {
+        throw new Error("bridge disconnected");
+      });
+      expect(() => notifyMobileThemeBridge(dark)).not.toThrow();
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
   });
 });

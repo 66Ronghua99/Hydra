@@ -55,20 +55,10 @@ type BootstrapManager struct {
 // SHA-256 digest in RAM, and writes the raw token to tokenFile with 0600 perms.
 // Raw token bytes are never logged.
 func NewBootstrapManager(tokenFile string, ttl time.Duration, nowFn func() time.Time) (*BootstrapManager, error) {
-	if ttl <= 0 {
-		ttl = DefaultBootstrapTTL
+	mgr, token, err := NewInMemoryBootstrapManager(ttl, nowFn)
+	if err != nil {
+		return nil, err
 	}
-	if nowFn == nil {
-		nowFn = time.Now
-	}
-	raw := make([]byte, bootstrapTokenRawBytes)
-	if _, err := rand.Read(raw); err != nil {
-		return nil, fmt.Errorf("generate desktop bootstrap token: %w", err)
-	}
-	token := base64.RawURLEncoding.EncodeToString(raw)
-	clear(raw)
-
-	sum := sha256.Sum256([]byte(token))
 	if trimmedFile := strings.TrimSpace(tokenFile); trimmedFile != "" {
 		payload := []byte(token + "\n")
 		err := fssec.WriteFileAtomic(trimmedFile, payload, 0o600)
@@ -77,12 +67,32 @@ func NewBootstrapManager(tokenFile string, ttl time.Duration, nowFn func() time.
 			return nil, fmt.Errorf("write desktop bootstrap token file: %w", err)
 		}
 	}
+	return mgr, nil
+}
 
+// NewInMemoryBootstrapManager generates a 32-byte one-time launch token,
+// keeps only its SHA-256 digest inside the manager, and returns the raw token
+// in memory for in-process hosts (e.g. mobile WebView) without touching disk.
+func NewInMemoryBootstrapManager(ttl time.Duration, nowFn func() time.Time) (*BootstrapManager, string, error) {
+	if ttl <= 0 {
+		ttl = DefaultBootstrapTTL
+	}
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	raw := make([]byte, bootstrapTokenRawBytes)
+	if _, err := rand.Read(raw); err != nil {
+		return nil, "", fmt.Errorf("generate desktop bootstrap token: %w", err)
+	}
+	token := base64.RawURLEncoding.EncodeToString(raw)
+	clear(raw)
+
+	sum := sha256.Sum256([]byte(token))
 	return &BootstrapManager{
 		tokenHash: sum,
 		expiresAt: nowFn().Add(ttl),
 		now:       nowFn,
-	}, nil
+	}, token, nil
 }
 
 // Consume validates candidate in constant time and atomically consumes the
@@ -123,6 +133,7 @@ type Handler struct {
 	auth          SessionAuth
 	publicURL     string
 	now           func() time.Time
+	peerMu        sync.RWMutex
 	peerMgr       *peerclient.Manager
 	discovery     *discovery.Engine
 	localAdmin    *peerclient.LocalAdminClient

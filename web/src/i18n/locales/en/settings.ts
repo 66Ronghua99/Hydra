@@ -561,8 +561,11 @@ export const EN_SETTINGS = {
 
   // UpdateAccelerationPanel
   "updates.accel.heading": "Update Acceleration — Hub & Machines",
+  "updates.accel.headingMachinesOnly": "Update Acceleration — Machines",
   "updates.accel.summaryOne": "Hub + 1 online machine",
   "updates.accel.summaryMany": "Hub + {{count}} online machines",
+  "updates.accel.summaryMachinesOne": "1 online machine",
+  "updates.accel.summaryMachinesMany": "{{count}} online machines",
   "updates.accel.machineLabel": "Machine Acceleration",
   "updates.accel.selectMachineAria": "Select machine for network acceleration",
   "updates.accel.optionOffline": " (offline)",
@@ -571,6 +574,8 @@ export const EN_SETTINGS = {
   "updates.accel.machineTitle": "Machine Acceleration — {{name}}",
   "updates.accel.noMachines":
     "No machines enrolled yet. Enroll a machine to configure per-machine proxy or mirror acceleration.",
+  "updates.accel.noMachinesDesktop":
+    "No paired machines yet. Pair a machine to configure per-machine proxy or mirror acceleration.",
 
   // UpdateChannelDetails
   "updates.details.checkingRelease": "Checking latest official Release...",
@@ -993,4 +998,39 @@ export const EN_SETTINGS = {
     "Real-time desktop notifications work while Hydra is open in a browser or PWA window (including backgrounded or minimized tabs). After closing the browser completely, your configured offline push channels (ntfy, Bark, or Webhook) handle delivery.",
   "notifications.footerNote":
     "Notification toggles are saved locally in this browser; zero message content is stored.",
+
+  // Appearance Typography, Density & Reduced Motion
+  "appearance.display.heading": "Typography, Density & Motion",
+  "appearance.display.description":
+    "Personalize text scale, code readability, spacing density, and animations on this device.",
+  "appearance.display.resetBtn": "Reset Defaults",
+  "appearance.display.uiFontSizeLabel": "Interface Font Size",
+  "appearance.display.uiFontSizeDesc": "Smoothly scales labels, messages, and controls across Hydra.",
+  "appearance.display.uiFontSizeAria": "Interface font size",
+  "appearance.display.uiSize.13": "Small",
+  "appearance.display.uiSize.14": "Standard",
+  "appearance.display.uiSize.15": "Comfortable",
+  "appearance.display.uiSize.16": "Large",
+  "appearance.display.codeFontSizeLabel": "Code & Diff Font Size",
+  "appearance.display.codeFontSizeDesc": "Controls monospace size in code blocks, file previews, and Git diffs.",
+  "appearance.display.codeFontSizeAria": "Code font size",
+  "appearance.display.densityLabel": "Interface Density",
+  "appearance.display.densityDesc": "Adjust vertical padding and spacing in lists and message feeds.",
+  "appearance.display.densityAria": "Interface density",
+  "appearance.display.density.compact": "Compact",
+  "appearance.display.density.compactDesc": "Tighter spacing to fit more messages and rows on screen.",
+  "appearance.display.density.comfortable": "Comfortable",
+  "appearance.display.density.comfortableDesc": "Balanced breathing room for everyday reading.",
+  "appearance.display.motionLabel": "Reduced Motion",
+  "appearance.display.motionDesc": "Minimize transitions and animated status pulses.",
+  "appearance.display.motionAria": "Reduced motion preference",
+  "appearance.display.motion.system": "Follow System",
+  "appearance.display.motion.systemDesc": "Respect your OS reduced-motion accessibility setting.",
+  "appearance.display.motion.reduce": "Force Reduced Motion",
+  "appearance.display.motion.reduceDesc": "Disable UI transitions and animations across Hydra.",
+  "appearance.display.previewHeading": "Live Preview",
+  "appearance.display.previewMeta": "UI {{ui}}px · Code {{code}}px · {{density}}",
+  "appearance.display.previewMessage":
+    "All checks passed on MacBook Pro. Ready to inspect the latest diff.",
+  "appearance.display.previewCode": "const ready = await peer.verifySignature(envelope);",
 } as const;

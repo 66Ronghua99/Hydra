@@ -19,15 +19,26 @@ const (
 )
 
 // SetPeerServices wires the discovery engine, PeerClientManager, and local
-// peer-admin UDS client into the desktop-local Handler.
+// peer-admin UDS client into the desktop-local Handler safely across lifecycle transitions.
 func (h *Handler) SetPeerServices(
 	peerMgr *peerclient.Manager,
 	disc *discovery.Engine,
 	localAdmin *peerclient.LocalAdminClient,
 ) {
+	h.peerMu.Lock()
 	h.peerMgr = peerMgr
 	h.discovery = disc
 	h.localAdmin = localAdmin
+	h.peerMu.Unlock()
+}
+
+func (h *Handler) getPeerServices() (*peerclient.Manager, *discovery.Engine, *peerclient.LocalAdminClient) {
+	h.peerMu.RLock()
+	peerMgr := h.peerMgr
+	disc := h.discovery
+	localAdmin := h.localAdmin
+	h.peerMu.RUnlock()
+	return peerMgr, disc, localAdmin
 }
 
 func (h *Handler) registerPeerRoutes(mux *http.ServeMux) {
@@ -53,7 +64,8 @@ func (h *Handler) requireSameOrigin(w http.ResponseWriter, r *http.Request) bool
 }
 
 func (h *Handler) handlePeersDiscover(w http.ResponseWriter, r *http.Request) {
-	if h.discovery == nil {
+	peerMgr, disc, _ := h.getPeerServices()
+	if disc == nil {
 		writeDesktopJSON(w, http.StatusOK, discovery.DiscoverResult{
 			Peers:     []discovery.DiscoveredPeer{},
 			ScannedAt: h.now().Unix(),
@@ -63,11 +75,11 @@ func (h *Handler) handlePeersDiscover(w http.ResponseWriter, r *http.Request) {
 	refresh := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
 	var selfID string
 	var pairedIDs map[string]bool
-	if h.peerMgr != nil {
-		selfID = h.peerMgr.SelfMachineID()
-		pairedIDs = h.peerMgr.PairedMachineIDs()
+	if peerMgr != nil {
+		selfID = peerMgr.SelfMachineID()
+		pairedIDs = peerMgr.PairedMachineIDs()
 	}
-	res := h.discovery.Discover(r.Context(), discovery.DiscoverOptions{
+	res := disc.Discover(r.Context(), discovery.DiscoverOptions{
 		Refresh:       refresh,
 		SelfMachineID: selfID,
 		PairedIDs:     pairedIDs,
@@ -89,17 +101,18 @@ func (h *Handler) handlePeersProbe(w http.ResponseWriter, r *http.Request) {
 		writeDesktopCodeError(w, http.StatusBadRequest, "ERR_INVALID_ADDRESS", "invalid request body")
 		return
 	}
-	if h.discovery == nil {
+	peerMgr, disc, _ := h.getPeerServices()
+	if disc == nil {
 		writeDesktopCodeError(w, http.StatusBadGateway, "ERR_PEER_UNREACHABLE", "discovery engine not configured")
 		return
 	}
 	var selfID string
 	var pairedIDs map[string]bool
-	if h.peerMgr != nil {
-		selfID = h.peerMgr.SelfMachineID()
-		pairedIDs = h.peerMgr.PairedMachineIDs()
+	if peerMgr != nil {
+		selfID = peerMgr.SelfMachineID()
+		pairedIDs = peerMgr.PairedMachineIDs()
 	}
-	peer, err := h.discovery.ProbeAddress(r.Context(), req.Address, selfID, pairedIDs)
+	peer, err := disc.ProbeAddress(r.Context(), req.Address, selfID, pairedIDs)
 	if err != nil {
 		code := discovery.ErrorCodeForProbeError(err)
 		status := http.StatusBadGateway
@@ -132,11 +145,12 @@ func (h *Handler) handlePeersPair(w http.ResponseWriter, r *http.Request) {
 		writeDesktopCodeError(w, http.StatusBadRequest, "ERR_INVALID_ADDRESS", "too many peer addresses")
 		return
 	}
-	if h.peerMgr == nil {
+	peerMgr, _, _ := h.getPeerServices()
+	if peerMgr == nil {
 		writeDesktopCodeError(w, http.StatusBadGateway, "ERR_PEER_UNREACHABLE", "peer manager not configured")
 		return
 	}
-	peer, err := h.peerMgr.PairPeer(r.Context(), req.Address, req.Addresses, req.Code)
+	peer, err := peerMgr.PairPeer(r.Context(), req.Address, req.Addresses, req.Code)
 	if err != nil {
 		code := peerclient.ErrorCodeForPairError(err)
 		status := http.StatusBadGateway
@@ -155,9 +169,10 @@ func (h *Handler) handlePeersPair(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handlePeersList(w http.ResponseWriter, r *http.Request) {
+	peerMgr, _, _ := h.getPeerServices()
 	peers := []peerclient.KnownPeerRecord{}
-	if h.peerMgr != nil {
-		if list := h.peerMgr.ListPeers(); list != nil {
+	if peerMgr != nil {
+		if list := peerMgr.ListPeers(); list != nil {
 			peers = list
 		}
 	}
@@ -168,12 +183,13 @@ func (h *Handler) handlePeersDelete(w http.ResponseWriter, r *http.Request) {
 	if !h.requireSameOrigin(w, r) {
 		return
 	}
+	peerMgr, _, _ := h.getPeerServices()
 	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" || h.peerMgr == nil {
+	if id == "" || peerMgr == nil {
 		writeDesktopCodeError(w, http.StatusNotFound, "ERR_NOT_FOUND", "peer not found")
 		return
 	}
-	err := h.peerMgr.RemovePeer(id)
+	err := peerMgr.RemovePeer(id)
 	if err != nil {
 		switch {
 		case errors.Is(err, peerclient.ErrCannotRemoveLocal):
@@ -201,24 +217,25 @@ type localPeerStatusResponse struct {
 }
 
 func (h *Handler) handleLocalPeerStatus(w http.ResponseWriter, r *http.Request) {
+	_, _, localAdmin := h.getPeerServices()
 	unavailable := localPeerStatusResponse{
 		Available:   false,
 		Addresses:   []string{},
 		Pairing:     protocol.PairingCodeState{Active: false, RemainingSeconds: 0},
 		Controllers: []protocol.TrustedControllerRecord{},
 	}
-	if h.localAdmin == nil {
+	if localAdmin == nil {
 		writeDesktopJSON(w, http.StatusOK, unavailable)
 		return
 	}
-	st, err := h.localAdmin.Status(r.Context())
+	st, err := localAdmin.Status(r.Context())
 	if err != nil {
 		// Gracefully degrade with 200 + available=false when local UDS is temporarily unreachable.
 		writeDesktopJSON(w, http.StatusOK, unavailable)
 		return
 	}
-	pairing, _ := h.localAdmin.PairingCode(r.Context())
-	controllers, err := h.localAdmin.ListControllers(r.Context())
+	pairing, _ := localAdmin.PairingCode(r.Context())
+	controllers, err := localAdmin.ListControllers(r.Context())
 	if err != nil || controllers == nil {
 		controllers = []protocol.TrustedControllerRecord{}
 	}
@@ -250,11 +267,12 @@ func (h *Handler) handleLocalDiscoverable(w http.ResponseWriter, r *http.Request
 		writeDesktopCodeError(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "discoverable boolean is required")
 		return
 	}
-	if h.localAdmin == nil {
+	_, _, localAdmin := h.getPeerServices()
+	if localAdmin == nil {
 		writeDesktopCodeError(w, http.StatusServiceUnavailable, "ERR_LOCAL_UNAVAILABLE", "local agent peer admin unavailable")
 		return
 	}
-	val, err := h.localAdmin.SetDiscoverable(r.Context(), *req.Discoverable)
+	val, err := localAdmin.SetDiscoverable(r.Context(), *req.Discoverable)
 	if err != nil {
 		writeLocalAdminHTTPError(w, err)
 		return
@@ -279,11 +297,12 @@ func (h *Handler) handleLocalPairingCode(w http.ResponseWriter, r *http.Request)
 		writeDesktopCodeError(w, http.StatusBadRequest, "ERR_BAD_REQUEST", "ttl_seconds must not be negative")
 		return
 	}
-	if h.localAdmin == nil {
+	_, _, localAdmin := h.getPeerServices()
+	if localAdmin == nil {
 		writeDesktopCodeError(w, http.StatusServiceUnavailable, "ERR_LOCAL_UNAVAILABLE", "local agent peer admin unavailable")
 		return
 	}
-	st, err := h.localAdmin.GeneratePairingCode(r.Context(), req.TTLSeconds)
+	st, err := localAdmin.GeneratePairingCode(r.Context(), req.TTLSeconds)
 	if err != nil {
 		writeLocalAdminHTTPError(w, err)
 		return
@@ -295,11 +314,12 @@ func (h *Handler) handleLocalPairingCodeCancel(w http.ResponseWriter, r *http.Re
 	if !h.requireSameOrigin(w, r) {
 		return
 	}
-	if h.localAdmin == nil {
+	_, _, localAdmin := h.getPeerServices()
+	if localAdmin == nil {
 		writeDesktopCodeError(w, http.StatusServiceUnavailable, "ERR_LOCAL_UNAVAILABLE", "local agent peer admin unavailable")
 		return
 	}
-	if err := h.localAdmin.CancelPairingCode(r.Context()); err != nil {
+	if err := localAdmin.CancelPairingCode(r.Context()); err != nil {
 		writeLocalAdminHTTPError(w, err)
 		return
 	}
@@ -322,11 +342,12 @@ func (h *Handler) handleLocalRevokeController(w http.ResponseWriter, r *http.Req
 		writeDesktopCodeError(w, http.StatusBadRequest, "ERR_CANNOT_REVOKE_LOCAL", "cannot revoke local desktop controller")
 		return
 	}
-	if h.localAdmin == nil {
+	_, _, localAdmin := h.getPeerServices()
+	if localAdmin == nil {
 		writeDesktopCodeError(w, http.StatusServiceUnavailable, "ERR_LOCAL_UNAVAILABLE", "local agent peer admin unavailable")
 		return
 	}
-	disconnected, err := h.localAdmin.RevokeController(r.Context(), id)
+	disconnected, err := localAdmin.RevokeController(r.Context(), id)
 	if err != nil {
 		writeLocalAdminHTTPError(w, err)
 		return

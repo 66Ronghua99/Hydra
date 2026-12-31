@@ -39,12 +39,30 @@ const (
 )
 
 // DesktopLocalConfig configures isolated loopback session authentication for
-// `hub serve --desktop-local`. When nil, Hub runs strictly in Remote Web mode.
+// `hub serve --desktop-local` and in-process mobile-local gateways. When nil,
+// Hub runs strictly in Remote Web mode.
 type DesktopLocalConfig struct {
 	ControllerID     string
 	ControllerName   string
 	ControllerPubKey string
 	SessionSecret    []byte
+	// NoLocalAgent marks a controller-only local gateway (such as mobile-local)
+	// that has no co-located agent-server on the same device.
+	NoLocalAgent bool
+}
+
+// AuthStore defines the minimal Hub store operations required by auth.Service.
+type AuthStore interface {
+	GetOwner() (*store.OwnerAuth, error)
+	ConsumeRecoveryCode(code string) (bool, error)
+	CreateDevice(d store.ClientDevice) error
+	GetDeviceByRefreshHash(hash string) (*store.ClientDevice, error)
+	RotateDeviceRefresh(id, newHash, ip, ua string) error
+	ListDevices() ([]store.ClientDevice, error)
+	IsDeviceActive(id string) (bool, error)
+	RevokeDevice(id string) error
+	RevokeAllDevices() error
+	AppendAudit(actor, event, detail, ip string) error
 }
 
 type deviceIDContextKey struct{}
@@ -58,7 +76,7 @@ func DeviceIDFromContext(ctx context.Context) string {
 type AlertFunc func(title, body string)
 
 type Service struct {
-	store               *store.Store
+	store               AuthStore
 	secureCookies       bool
 	trustTailscaleProxy bool
 	alert               AlertFunc
@@ -73,7 +91,7 @@ type Service struct {
 	now             func() time.Time
 }
 
-func NewService(st *store.Store, secureCookies bool, alert AlertFunc) *Service {
+func NewService(st AuthStore, secureCookies bool, alert AlertFunc) *Service {
 	return &Service{
 		store:          st,
 		secureCookies:  secureCookies,
@@ -111,6 +129,7 @@ func (s *Service) EnableDesktopLocal(cfg DesktopLocalConfig) error {
 		ControllerName:   strings.TrimSpace(cfg.ControllerName),
 		ControllerPubKey: ctrlPub,
 		SessionSecret:    secretCopy,
+		NoLocalAgent:     cfg.NoLocalAgent,
 	}
 	s.hookMu.Lock()
 	s.desktopLocal = copied
@@ -447,6 +466,7 @@ func (s *Service) handleMe(w http.ResponseWriter, r *http.Request) {
 			"controller_id":     cfg.ControllerID,
 			"controller_pubkey": cfg.ControllerPubKey,
 			"controller_name":   cfg.ControllerName,
+			"has_local_agent":   !cfg.NoLocalAgent,
 		})
 		return
 	}

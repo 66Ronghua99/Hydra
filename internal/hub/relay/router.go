@@ -102,8 +102,23 @@ type desktopMachineInfo struct {
 	PeerPort      int      `json:"peer_port,omitempty"`
 }
 
+// RelayStore defines the minimal Hub store operations required by relay.Router.
+type RelayStore interface {
+	GetOwner() (*store.OwnerAuth, error)
+	IsDeviceActive(id string) (bool, error)
+	CreatePairingToken(tokenHash string, expiresAt int64) error
+	ConsumePairingToken(tokenHash string, now int64) (bool, error)
+	RegisterMachine(m store.MachineRecord) error
+	GetMachine(id string) (*store.MachineRecord, error)
+	ListMachines() ([]store.MachineRecord, error)
+	TouchMachine(id string, ts int64) error
+	UpdateMachineName(id, name string) error
+	RevokeMachine(id string) error
+	AppendAudit(actor, event, detail, ip string) error
+}
+
 type Router struct {
-	store          *store.Store
+	store          RelayStore
 	auth           *auth.Service
 	notifier       *notify.Dispatcher
 	publicBaseURL  string
@@ -186,7 +201,7 @@ func (rt *Router) effectiveStreamSessionsConcurrency() int {
 	return maxStreamSessionsConcurrency
 }
 
-func NewRouter(st *store.Store, authSvc *auth.Service, disp *notify.Dispatcher, publicBaseURL string) *Router {
+func NewRouter(st RelayStore, authSvc *auth.Service, disp *notify.Dispatcher, publicBaseURL string) *Router {
 	rt := &Router{
 		store:         st,
 		auth:          authSvc,
