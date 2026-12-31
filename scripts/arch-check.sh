@@ -12,19 +12,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> [1/8] Go native architecture & ratchet tests (internal/archtest)"
+echo "==> [1/9] Go native architecture & ratchet tests (internal/archtest)"
 HYDRA_NO_SERVICE_CTL=1 go test ./internal/archtest/...
 
-echo "==> [2/8] Protocol schema codegen drift check (tygo)"
+echo "==> [2/9] Protocol schema codegen drift check (tygo)"
 bash scripts/gen-protocol.sh --check
 
-echo "==> [3/8] TypeScript dead-code & unused-export check (knip)"
+echo "==> [3/9] TypeScript dead-code & unused-export check (knip)"
 pnpm exec knip
 
-echo "==> [4/8] TypeScript module boundary, encapsulation & cycle check (dependency-cruiser)"
+echo "==> [4/9] TypeScript module boundary, encapsulation & cycle check (dependency-cruiser)"
 pnpm exec depcruise --config .dependency-cruiser.cjs packages/protocol-ts/src web/src
 
-echo "==> [5/8] TypeScript internal relative import fan-out ratchet"
+echo "==> [5/9] TypeScript internal relative import fan-out ratchet"
 DEPCRUISE_JSON="${ARCH_TMP_DIR}/depcruise.json"
 pnpm exec depcruise --config .dependency-cruiser.cjs --output-type json \
   packages/protocol-ts/src web/src > "${DEPCRUISE_JSON}"
@@ -100,7 +100,7 @@ if tightenable:
         print(f"  - {src}: {cap} -> {fanout}")
 PYEOF
 
-echo "==> [6/8] Production code duplication / copy-paste ratchet (jscpd)"
+echo "==> [6/9] Production code duplication / copy-paste ratchet (jscpd)"
 JSCPD_OUT="${ARCH_TMP_DIR}/jscpd"
 mkdir -p "${JSCPD_OUT}"
 pnpm exec jscpd --config .jscpd.json --silent --reporters json --output "${JSCPD_OUT}"
@@ -157,7 +157,7 @@ if clones < MAX_CLONES or dup_lines < MAX_DUPLICATED_LINES:
     )
 PYEOF
 
-echo "==> [7/8] Raw string-literal .rpc() guard (zero tolerance)"
+echo "==> [7/9] Raw string-literal .rpc() guard (zero tolerance)"
 python3 - <<'PYEOF'
 import os
 import re
@@ -317,7 +317,7 @@ if violations:
 print(f"OK: raw string-literal .rpc() within ratchet ({total_calls} calls across {total_files} grandfathered files)")
 PYEOF
 
-echo "==> [8/8] E2E waitForTimeout telemetry report"
+echo "==> [8/9] E2E waitForTimeout telemetry report"
 python3 - <<'PYEOF'
 import os
 
@@ -337,6 +337,214 @@ if os.path.isdir("e2e"):
 print(f"INFO: e2e waitForTimeout occurrences = {total} across {len(files_hit)} file(s)")
 for rel, c in files_hit:
     print(f"  - {rel}: {c}")
+PYEOF
+
+echo "==> [9/9] Rust production file LOC monotonic ratchet (desktop/src-tauri/src)"
+python3 - <<'PYEOF'
+import os
+import re
+import sys
+
+DEFAULT_MAX_PROD_LOC = 800
+
+# Monotonic ratchet for existing Rust production files exceeding DEFAULT_MAX_PROD_LOC.
+# Values may only move DOWN (delete entry once <= 800); never add new entries.
+RUST_LOC_RATCHET = {
+    "desktop/src-tauri/src/bundled_binaries.rs": 880,
+    "desktop/src-tauri/src/desktop_runtime.rs": 1220,  # 1144 on dev; headroom for in-flight PR #274 (1217)
+    "desktop/src-tauri/src/system.rs": 972,
+    "desktop/src-tauri/src/win_api.rs": 904,
+}
+
+cfg_test_attr_re = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*$")
+inline_mod_re = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{")
+external_mod_re = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;")
+
+
+def skip_brace_block(lines, start_idx):
+    """Advance past a `{ ... }` block starting at or after `start_idx`, respecting
+    Rust comments, string/raw-string literals, and char literals."""
+    depth = 0
+    seen_open = False
+    block_comment = 0
+    i = start_idx
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        k = 0
+        m = len(line)
+        while k < m:
+            if block_comment > 0:
+                if line.startswith("/*", k):
+                    block_comment += 1
+                    k += 2
+                elif line.startswith("*/", k):
+                    block_comment -= 1
+                    k += 2
+                else:
+                    k += 1
+                continue
+            if line.startswith("//", k):
+                break
+            if line.startswith("/*", k):
+                block_comment += 1
+                k += 2
+                continue
+            # Raw string literal: r#"..."# / br#"..."#
+            if (line[k] == "r" or (line[k] == "b" and k + 1 < m and line[k + 1] == "r")):
+                rk = k + (2 if line[k] == "b" else 1)
+                hashes = 0
+                while rk < m and line[rk] == "#":
+                    hashes += 1
+                    rk += 1
+                if rk < m and line[rk] == '"':
+                    end_delim = '"' + ("#" * hashes)
+                    rk += 1
+                    while True:
+                        pos = line.find(end_delim, rk)
+                        if pos != -1:
+                            k = pos + len(end_delim)
+                            break
+                        i += 1
+                        if i >= n:
+                            return n
+                        line = lines[i]
+                        m = len(line)
+                        rk = 0
+                    continue
+            ch = line[k]
+            if ch == '"':
+                k += 1
+                while True:
+                    while k < m:
+                        if line[k] == "\\":
+                            k += 2
+                            continue
+                        if line[k] == '"':
+                            k += 1
+                            break
+                        k += 1
+                    else:
+                        i += 1
+                        if i >= n:
+                            return n
+                        line = lines[i]
+                        m = len(line)
+                        k = 0
+                        continue
+                    break
+                continue
+            if ch == "'" and k + 1 < m:
+                # Distinguish char literal ('a', '\'', '\n') from lifetime ('a, 'static).
+                if line[k + 1] == "\\" and k + 3 < m:
+                    end_q = line.find("'", k + 2)
+                    if end_q != -1 and end_q - k <= 8:
+                        k = end_q + 1
+                        continue
+                elif k + 2 < m and line[k + 2] == "'":
+                    k += 3
+                    continue
+            if ch == "{":
+                depth += 1
+                seen_open = True
+            elif ch == "}":
+                if seen_open:
+                    depth -= 1
+                    if depth == 0:
+                        return i + 1
+            k += 1
+        i += 1
+    return n
+
+
+def count_rust_prod_loc(path: str) -> int:
+    with open(path, "r", encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    # Skip `#[cfg(test)] mod <name> { ... }` blocks by balanced brace depth (never
+    # truncating the remainder of the file) and skip single-line `#[cfg(test)] mod tests;`
+    # declarations so test-only items don't inflate or bypass prod LOC counting.
+    prod_lines = 0
+    i = 0
+    n = len(lines)
+    while i < n:
+        if cfg_test_attr_re.match(lines[i]):
+            j = i + 1
+            while j < n and (
+                not lines[j].strip()
+                or lines[j].lstrip().startswith("//")
+                or lines[j].lstrip().startswith("#[")
+            ):
+                j += 1
+            if j < n and inline_mod_re.match(lines[j]):
+                i = skip_brace_block(lines, j)
+                continue
+            if j < n and external_mod_re.match(lines[j]):
+                i = j + 1
+                continue
+        prod_lines += 1
+        i += 1
+    return prod_lines
+
+
+root_dir = "desktop/src-tauri/src"
+if not os.path.isdir(root_dir):
+    print(f"FAIL: Rust source root '{root_dir}' not found.", file=sys.stderr)
+    sys.exit(1)
+
+violations = []
+tightenable = []
+seen = set()
+total_files = 0
+
+for cur_root, _, files in os.walk(root_dir):
+    for fname in sorted(files):
+        if not fname.endswith(".rs"):
+            continue
+        if fname == "tests.rs" or fname.endswith("_test.rs") or fname.endswith("_tests.rs"):
+            continue
+        rel = os.path.relpath(os.path.join(cur_root, fname), ".").replace(os.sep, "/")
+        seen.add(rel)
+        total_files += 1
+        loc = count_rust_prod_loc(rel)
+        cap = RUST_LOC_RATCHET.get(rel, DEFAULT_MAX_PROD_LOC)
+        if loc > cap:
+            violations.append((rel, loc, cap))
+        elif rel in RUST_LOC_RATCHET:
+            if loc <= DEFAULT_MAX_PROD_LOC:
+                tightenable.append(f"{rel}: {loc} <= {DEFAULT_MAX_PROD_LOC} (remove from RUST_LOC_RATCHET)")
+            elif loc < cap:
+                tightenable.append(f"{rel}: {cap} -> {loc}")
+
+for stale in sorted(set(RUST_LOC_RATCHET) - seen):
+    violations.append((stale, -1, RUST_LOC_RATCHET[stale]))
+
+if total_files == 0:
+    print(f"FAIL: Rust LOC ratchet scanned 0 files under {root_dir}.", file=sys.stderr)
+    sys.exit(1)
+
+if violations:
+    print(
+        f"FAIL: Rust production file LOC ratchet violated (default max={DEFAULT_MAX_PROD_LOC}):",
+        file=sys.stderr,
+    )
+    for rel, loc, cap in sorted(violations):
+        if loc < 0:
+            print(f"  - {rel}: stale entry in RUST_LOC_RATCHET (file no longer exists)", file=sys.stderr)
+        else:
+            print(
+                f"  - {rel}: {loc} prod LOC > cap={cap} (split into focused submodules)",
+                file=sys.stderr,
+            )
+    sys.exit(1)
+
+print(
+    f"OK: Rust production file LOC within ratchet ({total_files} prod files checked; "
+    f"default max={DEFAULT_MAX_PROD_LOC}, grandfathered={len(RUST_LOC_RATCHET)})"
+)
+if tightenable:
+    print("INFO: Rust LOC ratchet can be tightened for:")
+    for item in tightenable:
+        print(f"  - {item}")
 PYEOF
 
 echo "All architecture, duplication & dead-code guardrails passed."
