@@ -817,6 +817,21 @@ func TestIsLoopbackListenAddrAndFormatPeerEndpointsPriority(t *testing.T) {
 	if len(noTSEps) != 1 || noTSEps[0] != "127.0.0.1:17331" {
 		t.Fatalf("FormatPeerEndpoints(loopback no-TS) = %v, want [127.0.0.1:17331]", noTSEps)
 	}
+
+	// Pure loopback listener without Tailscale and with empty/non-loopback LAN falls back to bound loopback peer_listen.
+	pureLBEps := FormatPeerEndpoints("127.0.0.1:45678", "", nil, []string{"172.17.0.1", "192.168.1.50"})
+	if len(pureLBEps) != 1 || pureLBEps[0] != "127.0.0.1:45678" {
+		t.Fatalf("FormatPeerEndpoints(pure loopback no-TS) = %v, want [127.0.0.1:45678]", pureLBEps)
+	}
+	pureLBEmpty := FormatPeerEndpoints("[::1]:45678", "", nil, nil)
+	if len(pureLBEmpty) != 1 || pureLBEmpty[0] != "[::1]:45678" {
+		t.Fatalf("FormatPeerEndpoints(pure IPv6 loopback) = %v, want [[::1]:45678]", pureLBEmpty)
+	}
+	// Never emit invalid port 0 for unbound loopback addresses.
+	unboundLB := FormatPeerEndpoints("127.0.0.1:0", "", nil, nil)
+	if len(unboundLB) != 0 {
+		t.Fatalf("FormatPeerEndpoints(127.0.0.1:0) = %v, want []", unboundLB)
+	}
 }
 
 func TestBindMulticastSendInterfaceLoopback(t *testing.T) {

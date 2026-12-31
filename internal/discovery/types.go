@@ -208,5 +208,13 @@ func FormatPeerEndpoints(listenAddr, tailscaleDNS string, tailscaleIPs, lanAddre
 		seen[ep] = struct{}{}
 		out = append(out, ep)
 	}
+	// Pure loopback / sandbox listener without Tailscale or explicit loopback LAN entries:
+	// fall back to the bound loopback peer_listen endpoint (never emitting port 0 or
+	// external LAN/bridge IPs) so local pairing UI/QR remains functional in loopback-only environments.
+	if len(out) == 0 && loopbackListen && ExtractPeerPort(listenAddr) > 0 {
+		if host, p, err := net.SplitHostPort(strings.TrimSpace(listenAddr)); err == nil && strings.TrimSpace(host) != "" && strings.TrimSpace(p) != "" {
+			out = append(out, net.JoinHostPort(strings.TrimSpace(host), strings.TrimSpace(p)))
+		}
+	}
 	return out
 }
