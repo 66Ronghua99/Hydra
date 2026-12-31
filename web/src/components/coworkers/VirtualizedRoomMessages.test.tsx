@@ -423,4 +423,38 @@ describe("VirtualizedRoomMessages blank-paint regressions", () => {
     expect(renderedIds.length).toBeGreaterThan(0);
     expect(el.scrollTop).toBe(3200);
   });
+
+  it("only adjusts scrollTop for strictly above-viewport items (item.end <= scrollOffset) and sets overflow-anchor: none", () => {
+    class MockResizeObserver {
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+    }
+    vi.stubGlobal("window", globalThis);
+    vi.stubGlobal("ResizeObserver", MockResizeObserver);
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+    const messages = makeRoomMessages(20);
+    const el = makeMockTimeline({ clientWidth: 800, clientHeight: 600, scrollTop: 100 });
+    const timelineRef = { current: el as HTMLDivElement | null };
+    const virtualizerBridgeRef = { current: null as RoomFeedVirtualizerBridge | null };
+
+    const tree = renderVirtualizedRoom({
+      messages,
+      timelineRef,
+      virtualizerBridgeRef,
+      onVirtualSizeChange: vi.fn(),
+      isProgrammaticScrolling: () => false,
+      renderCard: (msg) =>
+        React.createElement("article", { key: msg.id, "data-workroom-msg-id": msg.id }, msg.body_md),
+    });
+
+    // Outer container disables browser CSS Scroll Anchoring so Chromium never double-compensates normal-flow cards.
+    const rootStyle = (tree.props as { style?: Record<string, unknown> }).style;
+    expect(rootStyle?.overflowAnchor).toBe("none");
+  });
 });

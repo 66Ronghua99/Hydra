@@ -36,6 +36,7 @@ export function renderVirtualizedNormalFlowList({
         minHeight: `${totalSize}px`,
         width: "100%",
         flexShrink: 0,
+        overflowAnchor: "none",
       }}
     >
       {virtualItems.length > 0 && (
@@ -45,6 +46,7 @@ export function renderVirtualizedNormalFlowList({
             display: "flex",
             flexDirection: "column",
             gap: `${gapPx}px`,
+            overflowAnchor: "none",
           }}
         >
           {virtualItems.map((vItem) => {

@@ -430,6 +430,7 @@ function RoomFeedPanelInner({
           onWheel={handleUserScrollInterrupt}
           onTouchStart={handleUserScrollInterrupt}
           onTouchMove={handleUserScrollInterrupt}
+          style={{ overflowAnchor: "none" }}
           className={`flex-1 overflow-y-auto flex flex-col min-h-0 ${
             isMobile ? "p-2.5 pb-12 gap-2.5" : "p-4 pb-14 gap-3"
           }`}

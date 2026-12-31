@@ -88,13 +88,15 @@ export function VirtualizedRoomMessages({
     count: messages.length,
   });
 
-  // Compensate scrollTop when above-viewport cards expand/collapse while reading
-  // scrolled-up history. Never fight active programmatic jumps (@owner ^/v, #ref,
-  // Latest) or sticky-bottom follow, otherwise measuring variable-height cards
-  // aborts jumps and desyncs scrollOffset.
+  // Compensate scrollTop only for cards strictly ABOVE the visible viewport
+  // (`item.end <= scrollOffset`) while reading scrolled-up history. Skipping
+  // fold-spanning cards (`item.start < scrollOffset < item.end`) avoids yanking
+  // the user's current reading position when a partially visible card resizes at
+  // its bottom edge, and `isProgrammaticScrolling()` ensures jumps/sticky-bottom
+  // never fight item measurements.
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
     if (isProgrammaticScrolling?.()) return false;
-    return item.start < (instance.scrollOffset ?? 0);
+    return item.end <= (instance.scrollOffset ?? 0);
   };
 
   virtualizerBridgeRef.current = {

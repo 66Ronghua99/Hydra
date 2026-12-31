@@ -92,12 +92,12 @@ function VirtualizedSessionMessages({
     count: messages.length,
   });
 
-  // Preserve viewport stability when items above the current scroll offset expand/collapse
-  // while reading scrolled-up history. Never adjust scrollTop backwards while sticky-following
-  // the bottom or executing programmatic turn jumps.
+  // Preserve viewport stability when items strictly above the visible viewport
+  // (`item.end <= scrollOffset`) expand/collapse while reading scrolled-up history.
+  // Never adjust for fold-spanning items or while sticky-following / jumping.
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
     if (isStickyFollowingBottom?.()) return false;
-    return item.start < (instance.scrollOffset ?? 0);
+    return item.end <= (instance.scrollOffset ?? 0);
   };
 
   if (virtualizerBridgeRef) {
@@ -627,6 +627,7 @@ function SessionMessageListInner({
         onScroll={onScroll}
         onWheel={onUserScrollInterrupt}
         onTouchMove={onUserScrollInterrupt}
+        style={{ overflowAnchor: "none" }}
         className={`h-full overflow-y-auto px-3 py-4 md:px-6 md:py-6 ${
           turnJumpItems.length >= 2 ? "pr-8 md:pr-10" : ""
         }`}
