@@ -29,6 +29,9 @@ importers:
       expo:
         specifier: ~52.0.37
         version: 52.0.49(@babel/core@7.29.17)(@babel/preset-env@7.29.20(@babel/core@7.29.17))(react-native-webview@13.12.5(react-native@0.76.7(@babel/core@7.29.17)(@babel/preset-env@7.29.20(@babel/core@7.29.17))(@types/react@18.3.33)(react@18.3.1))(react@18.3.1))(react-native@0.76.7(@babel/core@7.29.17)(@babel/preset-env@7.29.20(@babel/core@7.29.17))(@types/react@18.3.33)(react@18.3.1))(react@18.3.1)
+      expo-asset:
+        specifier: ~11.0.5
+        version: 11.0.5(expo@52.0.49(@babel/core@7.29.17)(@babel/preset-env@7.29.20(@babel/core@7.29.17))(react-native-webview@13.12.5(react-native@0.76.7(@babel/core@7.29.17)(@babel/preset-env@7.29.20(@babel/core@7.29.17))(@types/react@18.3.33)(react@18.3.1))(react@18.3.1))(react-native@0.76.7(@babel/core@7.29.17)(@babel/preset-env@7.29.20(@babel/core@7.29.17))(@types/react@18.3.33)(react@18.3.1))(react@18.3.1))(react-native@0.76.7(@babel/core@7.29.17)(@babel/preset-env@7.29.20(@babel/core@7.29.17))(@types/react@18.3.33)(react@18.3.1))(react@18.3.1)
       expo-camera:
         specifier: ~16.0.16
         version: 16.0.18(expo@52.0.49(@babel/core@7.29.17)(@babel/preset-env@7.29.20(@babel/core@7.29.17))(react-native-webview@13.12.5(react-native@0.76.7(@babel/core@7.29.17)(@babel/preset-env@7.29.20(@babel/core@7.29.17))(@types/react@18.3.33)(react@18.3.1))(react@18.3.1))(react-native@0.76.7(@babel/core@7.29.17)(@babel/preset-env@7.29.20(@babel/core@7.29.17))(@types/react@18.3.33)(react@18.3.1))(react@18.3.1))(react-native@0.76.7(@babel/core@7.29.17)(@babel/preset-env@7.29.20(@babel/core@7.29.17))(@types/react@18.3.33)(react@18.3.1))(react@18.3.1)
