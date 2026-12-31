@@ -376,9 +376,11 @@ export function useSessionScrollNavigation({
       const bridge = virtualizerBridgeRef.current;
       const msgIdx = turnMessageIndexBySeqRef.current.get(seq);
       if (bridge && msgIdx !== undefined) {
-        // Cancel any prior jump's reconcile loop before starting the new target jump.
+        // Cancel any prior jump's reconcile loop before starting the new target jump,
+        // and sync virtualizer viewport in the same click turn to avoid WebKit 1-frame blank paint.
         bridge.cancelScroll?.();
         bridge.scrollToIndex(msgIdx, { align: "start" });
+        bridge.syncScrollOffset?.();
         if (jumpRefineRafRef.current !== null && typeof cancelAnimationFrame === "function") {
           cancelAnimationFrame(jumpRefineRafRef.current);
         }

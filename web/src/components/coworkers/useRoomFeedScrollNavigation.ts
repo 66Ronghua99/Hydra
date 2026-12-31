@@ -577,6 +577,10 @@ export function useRoomFeedScrollNavigation({
         };
         bridge.cancelScroll?.();
         bridge.scrollToIndex(targetIdx, { align: "start" });
+        // Synchronize virtualizer viewport immediately in the same click event turn
+        // so WebKit/WKWebView never paints a 1-frame blank flash between `el.scrollTop`
+        // mutation and the async `scroll` event.
+        bridge.syncScrollOffset?.();
         const scheduleRefine = () => {
           if (typeof requestAnimationFrame !== "function") {
             alignJumpTargetToStart(targetId, targetRoomId);
