@@ -246,6 +246,10 @@ export interface CLILoginUpdatedEvent {
 }
 
 //////////
+// source: canonical.go
+
+
+//////////
 // source: coworker_message_ops_types.go
 
 /**

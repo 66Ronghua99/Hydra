@@ -102,6 +102,17 @@ jobs:
           run-go: ${{ needs.changes.outputs.run_go }}
           run-web: ${{ needs.changes.outputs.run_web }}
 
+      - name: Go bounded fuzzing gate
+        if: needs.changes.outputs.run_go == 'true'
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: |
+          set -euo pipefail
+          go test -run=^$ -fuzz=^FuzzParsePeerPairingURI$ -fuzztime=10s ./internal/protocol
+          go test -run=^$ -fuzz=^FuzzDecodeRawFileFrame$ -fuzztime=10s ./internal/protocol
+          go test -run=^$ -fuzz=^FuzzDecodeMediaStreamFrame$ -fuzztime=10s ./internal/protocol
+          go test -run=^$ -fuzz=^FuzzCanonicalWriteAndVerify$ -fuzztime=10s ./internal/agent/guard
+
       - name: Go Windows cross-compile & vet gate
         if: needs.changes.outputs.run_go == 'true'
         env:
