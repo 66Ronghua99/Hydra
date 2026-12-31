@@ -54,6 +54,7 @@ export const FLEET_CONNECTED_SAFETY_RECONCILE_MS = 5 * 60_000;
 export interface FleetSyncSessionDeps {
   client: Pick<HydraClient, "loadCachedSnapshot" | "connectWS"> & {
     isWSConnected?: () => boolean;
+    reconnectNow?: (opts?: { force?: boolean; staleAfterMs?: number }) => boolean;
   };
   getSessions: () => Record<string, SessionSummary[]>;
   applyCachedSnapshot: (cached: {
@@ -226,8 +227,16 @@ export function startFleetSyncSession(deps: FleetSyncSessionDeps): () => void {
     if (document.visibilityState === "visible") {
       const awayMs = hiddenAt !== null ? Math.max(0, nowFn() - hiddenAt) : Infinity;
       hiddenAt = null;
+      const reconnecting =
+        typeof deps.client.reconnectNow === "function"
+          ? deps.client.reconnectNow({
+              force: awayMs >= minAwayMs,
+              staleAfterMs: minAwayMs,
+            })
+          : false;
       const wsConnected =
-        typeof deps.client.isWSConnected === "function" ? deps.client.isWSConnected() : false;
+        !reconnecting &&
+        (typeof deps.client.isWSConnected === "function" ? deps.client.isWSConnected() : false);
       if (wsConnected && awayMs < minAwayMs) {
         return;
       }
@@ -235,6 +244,7 @@ export function startFleetSyncSession(deps: FleetSyncSessionDeps): () => void {
     }
   };
   const onOnline = () => {
+    deps.client.reconnectNow?.({ force: true });
     triggerFullResync();
   };
   if (typeof document !== "undefined") {

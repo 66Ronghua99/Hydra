@@ -392,7 +392,10 @@ export function CoworkersModalsHost({
           machine={activeMachine}
           machineId={activeMachineId}
           projectPath={inlineFileModal.projectPath}
+          isExternal={inlineFileModal.isExternal}
           workroomId={selectedWorkroom?.id}
+          workroomMounts={selectedWorkroom?.workspaces}
+          workroomArchived={selectedWorkroom?.status === "archived"}
           mountAccess={
             selectedWorkroom?.status === "archived" ||
             selectedWorkroom?.workspaces?.find(

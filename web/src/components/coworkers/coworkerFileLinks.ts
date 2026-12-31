@@ -1,5 +1,6 @@
 import {
   isAbsoluteFilePath,
+  isHomeRelativeFilePath,
   type ParsedFileLink,
   type WorkroomSummary,
   type WorkroomWorkspaceMount,
@@ -9,7 +10,10 @@ import {
   resolveEffectiveWorkspacePath,
 } from "../../lib/workroomState.js";
 import { normalizeDirPath, pathBaseName } from "../../utils/pathUtils.js";
-import type { SearchableFileRoot } from "../../utils/resolveProjectFileLink.js";
+import {
+  splitExternalFileTarget,
+  type SearchableFileRoot,
+} from "../../utils/resolveProjectFileLink.js";
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const TRAVERSAL_RE = /(^|[\\/])\.\.([\\/]|$)/;
@@ -98,7 +102,22 @@ export function resolveWorkroomFileTarget(
 
   const workspaces = workroom.workspaces ?? [];
 
-  // 1. Absolute path resolution
+  // 1. Home-relative (`~/...`) external path resolution
+  if (isHomeRelativeFilePath(rawPath)) {
+    const split = splitExternalFileTarget(rawPath);
+    if (!split) {
+      return { ok: false, reason: "invalid_path" };
+    }
+    return {
+      ok: true,
+      projectPath: split.projectPath,
+      filePath: split.filePath,
+      projectName: split.projectName,
+      source: "absolute",
+    };
+  }
+
+  // 2. Absolute path resolution
   if (isAbsoluteFilePath(rawPath)) {
     interface CandidateRoot {
       root: string;
@@ -112,10 +131,12 @@ export function resolveWorkroomFileTarget(
       if (effectivePath) {
         candidates.push({ root: effectivePath, effectivePath, ws });
       }
+      // Preserve explicit absolute paths pointing to the original repository instead of
+      // silently rewriting them into the isolated git worktree path.
       if (origPath && origPath !== effectivePath) {
         candidates.push({
           root: origPath,
-          effectivePath: effectivePath || origPath,
+          effectivePath: origPath,
           ws,
         });
       }

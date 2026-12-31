@@ -353,7 +353,9 @@ describe("DirectPeerClient (/ws/peer handshake, RPC, signing, HYB1, failover)", 
     expect(events).toHaveLength(1);
     expect(events[0].action).toBe(P2P.EventSessionQueueUpdated);
 
-    // 5. HYB1 multi-chunk PDF reassembly
+    // 5. HYB1 multi-chunk PDF reassembly & 64 MiB alignment
+    expect(P2P.MaxRawFilePayloadBytes).toBe(64 * 1024 * 1024);
+    expect(P2P.MaxRawFileChunks).toBe(4096);
     const rawPromise = client.requestRawFile({
       project_path: "/repo",
       path: "spec.pdf",

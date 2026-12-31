@@ -1,7 +1,7 @@
 import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  isAbsoluteFilePath,
+  isExternalFilePath,
   type ContentMessage,
   type HydraClient,
   type ParsedFileLink,
@@ -90,7 +90,7 @@ export function useSessionFileLinks({
       if (
         (delegateFileLinkResolution && onOpenFileLinkTabRef.current) ||
         !session.project_path ||
-        isAbsoluteFilePath(link.path)
+        isExternalFilePath(link.path)
       ) {
         fileLinkResolveSeqRef.current += 1;
         setFileLinkCandidates(null);

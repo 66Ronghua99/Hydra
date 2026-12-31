@@ -5,6 +5,7 @@ import {
   formatFileSize,
   getFileBasename,
   PREVIEWABLE_VIDEO_MIMES,
+  triggerBlobDownload,
 } from "../utils/mediaPreview.js";
 import { useTranslation, type TranslateFn } from "../i18n/index.js";
 import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
@@ -32,6 +33,51 @@ export interface ReadyVideoStream {
 }
 
 export const MEDIA_TICKET_REFRESH_MARGIN_SEC = 60;
+export const MAX_VIDEO_PLAYBACK_RENEWAL_ATTEMPTS = 1;
+
+export interface VideoPlaybackRenewalController {
+  /** Attempts to reserve a renewal slot for the current load cycle; returns false if already in-flight or exhausted. */
+  tryBegin: () => boolean;
+  /** Marks the in-flight renewal request finished without resetting the per-load attempt cap. */
+  endInFlight: () => void;
+  /** Resets the per-load attempt cap once `<video>` confirms metadata loaded cleanly. */
+  markLoadedMetadata: () => void;
+  /** Full reset for a new file/probe/manual retry. */
+  reset: () => void;
+  /** Current number of renewal attempts consumed since the last successful metadata load. */
+  getAttempts: () => number;
+}
+
+export function createVideoPlaybackRenewalController(
+  maxAttempts: number = MAX_VIDEO_PLAYBACK_RENEWAL_ATTEMPTS
+): VideoPlaybackRenewalController {
+  let inFlight = false;
+  let attemptsSinceLastLoad = 0;
+
+  return {
+    tryBegin() {
+      if (inFlight || attemptsSinceLastLoad >= maxAttempts) {
+        return false;
+      }
+      inFlight = true;
+      attemptsSinceLastLoad += 1;
+      return true;
+    },
+    endInFlight() {
+      inFlight = false;
+    },
+    markLoadedMetadata() {
+      attemptsSinceLastLoad = 0;
+    },
+    reset() {
+      inFlight = false;
+      attemptsSinceLastLoad = 0;
+    },
+    getAttempts() {
+      return attemptsSinceLastLoad;
+    },
+  };
+}
 
 export function isMediaTicketExpiringSoon(
   expiresAtUnixSec: number,
@@ -168,6 +214,31 @@ export async function probeVideoStreamSource(params: {
   }
 }
 
+export interface VideoPlaybackResumeState {
+  currentTime: number;
+  shouldPlay: boolean;
+}
+
+export async function renewExpiredVideoStream(params: {
+  client: Pick<HydraClient, "createMediaStreamTicket" | "buildMediaStreamUrl">;
+  machineId: string;
+  projectPath: string;
+  filePath: string;
+  prev: ReadyVideoStream;
+}): Promise<ReadyVideoStream | null> {
+  const { client, machineId, projectPath, filePath, prev } = params;
+  const res = await client.createMediaStreamTicket(machineId, projectPath, filePath);
+  if (res.status !== "ok") {
+    return null;
+  }
+  return {
+    ...prev,
+    streamUrl: client.buildMediaStreamUrl(machineId, res.ticket),
+    downloadUrl: client.buildMediaStreamUrl(machineId, res.ticket, { download: true }),
+    expiresAt: res.expiresAt,
+  };
+}
+
 export interface VideoFilePreviewViewProps {
   filePath: string;
   loading: boolean;
@@ -178,6 +249,7 @@ export interface VideoFilePreviewViewProps {
   onRetry: () => void;
   onLoadedMetadata: () => void;
   onPlaybackError: () => void;
+  onPlayStateChange?: (playing: boolean) => void;
   onDownloadClick?: (e: React.MouseEvent<HTMLAnchorElement>) => void;
 }
 
@@ -191,6 +263,7 @@ export function VideoFilePreviewView({
   onRetry,
   onLoadedMetadata,
   onPlaybackError,
+  onPlayStateChange,
   onDownloadClick,
 }: VideoFilePreviewViewProps) {
   const { t } = useTranslation();
@@ -297,6 +370,8 @@ export function VideoFilePreviewView({
           controls
           playsInline
           preload="metadata"
+          onPlay={() => onPlayStateChange?.(true)}
+          onPause={() => onPlayStateChange?.(false)}
           onLoadedMetadata={onLoadedMetadata}
           onError={onPlaybackError}
           className="max-h-full max-w-full w-full h-full object-contain rounded"
@@ -324,6 +399,11 @@ export function VideoFilePreview({
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const refreshingDownloadRef = useRef(false);
+  const playbackRenewalRef = useRef<VideoPlaybackRenewalController>(
+    createVideoPlaybackRenewalController()
+  );
+  const resumeStateRef = useRef<VideoPlaybackResumeState | null>(null);
+  const wasPlayingRef = useRef(false);
   const unmountedRef = useRef(false);
   const onMetadataLoadedRef = useRef(onMetadataLoaded);
   onMetadataLoadedRef.current = onMetadataLoaded;
@@ -351,6 +431,9 @@ export function VideoFilePreview({
     setReady(null);
     setProbeError("");
     setPlaybackError(false);
+    playbackRenewalRef.current.reset();
+    resumeStateRef.current = null;
+    wasPlayingRef.current = false;
 
     void probeVideoStreamSource({
       client,
@@ -387,8 +470,83 @@ export function VideoFilePreview({
     };
   }, [client, machineId, projectPath, filePath, reloadToken, localRetry]);
 
+  const handleLoadedMetadata = () => {
+    setPlaybackError(false);
+    playbackRenewalRef.current.markLoadedMetadata();
+    const pendingResume = resumeStateRef.current;
+    const el = videoRef.current;
+    if (pendingResume && el) {
+      resumeStateRef.current = null;
+      if (Number.isFinite(pendingResume.currentTime) && pendingResume.currentTime > 0) {
+        try {
+          el.currentTime = pendingResume.currentTime;
+        } catch {
+          // ignore seek failure if duration is unavailable
+        }
+      }
+      if (pendingResume.shouldPlay) {
+        void Promise.resolve(el.play?.()).catch(() => {});
+      }
+    }
+  };
+
+  const handlePlaybackError = () => {
+    if (!ready) {
+      setPlaybackError(true);
+      return;
+    }
+    // Auto-renew an expired media ticket at most once per load/successful-playback cycle
+    // (bounded across newly minted URLs so corrupt files or unsupported codecs never loop).
+    if (!playbackRenewalRef.current.tryBegin()) {
+      setPlaybackError(true);
+      return;
+    }
+    const el = videoRef.current;
+    const savedTime = el && Number.isFinite(el.currentTime) ? el.currentTime : 0;
+    const shouldPlay = Boolean((el && !el.paused) || wasPlayingRef.current);
+
+    void renewExpiredVideoStream({
+      client,
+      machineId,
+      projectPath,
+      filePath,
+      prev: ready,
+    })
+      .then((fresh) => {
+        if (unmountedRef.current) return;
+        if (!fresh) {
+          setPlaybackError(true);
+          return;
+        }
+        resumeStateRef.current = { currentTime: savedTime, shouldPlay };
+        setPlaybackError(false);
+        setReady(fresh);
+      })
+      .catch(() => {
+        if (!unmountedRef.current) {
+          setPlaybackError(true);
+        }
+      })
+      .finally(() => {
+        playbackRenewalRef.current.endInFlight();
+      });
+  };
+
   const handleDownloadClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
-    if (!ready || !isMediaTicketExpiringSoon(ready.expiresAt)) {
+    if (!ready) return;
+    const hasMobileBridge =
+      typeof window !== "undefined" &&
+      typeof (
+        window as Window & {
+          __HYDRA_MOBILE_BRIDGE__?: { downloadUrl?: unknown };
+        }
+      ).__HYDRA_MOBILE_BRIDGE__?.downloadUrl === "function";
+
+    if (!isMediaTicketExpiringSoon(ready.expiresAt)) {
+      if (hasMobileBridge) {
+        e.preventDefault();
+        triggerBlobDownload(ready.downloadUrl, filePath);
+      }
       return;
     }
     e.preventDefault();
@@ -418,19 +576,7 @@ export function VideoFilePreview({
               }
             : prev
         );
-        if (typeof document !== "undefined") {
-          const anchor = document.createElement("a");
-          anchor.href = freshDownloadUrl;
-          anchor.download = getFileBasename(filePath);
-          anchor.rel = "noopener noreferrer";
-          anchor.style.display = "none";
-          document.body.appendChild(anchor);
-          try {
-            anchor.click();
-          } finally {
-            anchor.remove();
-          }
-        }
+        triggerBlobDownload(freshDownloadUrl, filePath);
       })
       .finally(() => {
         refreshingDownloadRef.current = false;
@@ -446,8 +592,11 @@ export function VideoFilePreview({
       playbackError={playbackError}
       videoRef={videoRef}
       onRetry={() => setLocalRetry((n) => n + 1)}
-      onLoadedMetadata={() => setPlaybackError(false)}
-      onPlaybackError={() => setPlaybackError(true)}
+      onLoadedMetadata={handleLoadedMetadata}
+      onPlaybackError={handlePlaybackError}
+      onPlayStateChange={(playing) => {
+        wasPlayingRef.current = playing;
+      }}
       onDownloadClick={handleDownloadClick}
     />
   );

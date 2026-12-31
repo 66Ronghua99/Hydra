@@ -1,5 +1,15 @@
-import type { SessionSummary, WorkroomWorkspaceMount } from "@hydra/protocol";
+import {
+  isExternalFilePath,
+  isHomeRelativeFilePath,
+  type ParsedFileLink,
+  type SessionSummary,
+  type WorkroomWorkspaceMount,
+} from "@hydra/protocol";
 import { pathBaseName } from "../utils/pathUtils.js";
+import {
+  EXTERNAL_FILE_PROJECT_MARKER,
+  splitExternalFileTarget,
+} from "../utils/resolveProjectFileLink.js";
 import type {
   ActiveProjectContext,
   CoworkersContextSnapshot,
@@ -713,9 +723,59 @@ export function closeWorkbenchTabsForRemovedMachines(
   return next;
 }
 
+export function isExternalFileTab(tab: WorkbenchTab | null | undefined): boolean {
+  if (!tab || tab.kind !== "file") return false;
+  return (
+    tab.projectName === EXTERNAL_FILE_PROJECT_MARKER ||
+    isExternalFilePath(tab.filePath) ||
+    isHomeRelativeFilePath(tab.projectPath) ||
+    tab.projectPath.trim() === "~"
+  );
+}
+
+/**
+ * Resolves a clicked file link inside a session or file tab into the target project
+ * context and relative file path, splitting external absolute or `~/...` paths into
+ * their true parent directory with `EXTERNAL_FILE_PROJECT_MARKER`.
+ */
+export function resolveWorkbenchFileLinkTarget(
+  baseProj: ActiveProjectContext,
+  link: ParsedFileLink
+): { proj: ActiveProjectContext; relPath: string } {
+  if (isExternalFilePath(link.path) || link.isExternal) {
+    const split = splitExternalFileTarget(link.path);
+    if (split) {
+      return {
+        proj: {
+          machineId: baseProj.machineId,
+          projectName: EXTERNAL_FILE_PROJECT_MARKER,
+          projectPath: split.projectPath,
+        },
+        relPath: split.filePath,
+      };
+    }
+    return {
+      proj: {
+        machineId: baseProj.machineId,
+        projectName: EXTERNAL_FILE_PROJECT_MARKER,
+        projectPath: baseProj.projectPath,
+      },
+      relPath: link.path,
+    };
+  }
+  return { proj: baseProj, relPath: link.path };
+}
+
+function isNonProjectContextTab(tab: WorkbenchTab | null | undefined): boolean {
+  return Boolean(
+    tab &&
+      (tab.kind === "inbox" || tab.kind === "tasks" || isExternalFileTab(tab))
+  );
+}
+
 /**
  * Resolves the active `CoworkersContextSnapshot` for the currently focused workbench tab
- * (or sibling split pane's `coworkers` tab when an `inbox`/`tasks` tab is focused),
+ * (or sibling split pane's `coworkers` tab when an `inbox`/`tasks`/external-file tab is focused),
  * isolating multiple mounted per-machine `CoworkersView` tabs cleanly.
  */
 export function resolveCoworkersContextForWorkbench(
@@ -740,10 +800,7 @@ export function resolveCoworkersContextForWorkbench(
   if (focusedTab?.kind === "coworkers") {
     return lookup(focusedTab);
   }
-  if (
-    (focusedTab?.kind === "inbox" || focusedTab?.kind === "tasks") &&
-    state.panes.length > 1
-  ) {
+  if (isNonProjectContextTab(focusedTab) && state.panes.length > 1) {
     for (const pane of state.panes) {
       if (pane.id === state.activePaneId) continue;
       const siblingTab = pane.tabs.find((t) => t.id === pane.activeTabId);
@@ -757,7 +814,13 @@ export function resolveCoworkersContextForWorkbench(
 function projectContextFromTab(
   tab: WorkbenchTab | null | undefined
 ): ActiveProjectContext | null {
-  if (!tab || tab.kind === "inbox" || tab.kind === "tasks" || tab.kind === "coworkers") {
+  if (
+    !tab ||
+    tab.kind === "inbox" ||
+    tab.kind === "tasks" ||
+    tab.kind === "coworkers" ||
+    isExternalFileTab(tab)
+  ) {
     return null;
   }
   if (!tab.projectPath) return null;
@@ -985,10 +1048,7 @@ export function computeWorkbenchFocusContextKey(
     coworkersPart = coworkersCtx
       ? `${coworkersCtx.subView}:${coworkersCtx.roomId ?? ""}`
       : "none";
-  } else if (
-    (focusedTab?.kind === "inbox" || focusedTab?.kind === "tasks") &&
-    state.panes.length > 1
-  ) {
+  } else if (isNonProjectContextTab(focusedTab) && state.panes.length > 1) {
     const siblingPane = state.panes.find((p) => p.id !== state.activePaneId);
     const siblingTab = siblingPane?.tabs.find((t) => t.id === siblingPane.activeTabId);
     if (siblingTab?.kind === "coworkers") {
@@ -1010,7 +1070,7 @@ export function resolveRightFileTreeState(opts: {
   const focusedTab = getActiveTab(state);
 
   let auto: TabAutoResolution;
-  if (focusedTab?.kind === "inbox" || focusedTab?.kind === "tasks") {
+  if (isNonProjectContextTab(focusedTab)) {
     auto = {
       project: null,
       source: null,

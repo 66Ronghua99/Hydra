@@ -8,8 +8,10 @@ import { FileLinkCandidatesModal } from "../FileLinkCandidatesModal.js";
 import {
   extractContextHintPaths,
   isLikelySecretRelativePath,
+  joinDisplayFilePath,
   matchesRelativePathSuffix,
   resolveProjectFileLink,
+  splitExternalFileTarget,
 } from "../../utils/resolveProjectFileLink.js";
 import { I18nProvider, translate, type TranslateFn } from "../../i18n/index.js";
 
@@ -158,12 +160,12 @@ describe("resolveWorkroomFileTarget", () => {
       ],
     });
 
-    // Matches longest prefix (sub-web original path) and routes to its effective worktree path
+    // Preserves explicit absolute path pointing to original repo (never silently rewrites to worktree)
     expect(
       resolveWorkroomFileTarget({ path: "/Users/dev/codes/mono/web/src/App.tsx" }, room)
     ).toEqual({
       ok: true,
-      projectPath: "/Users/dev/codes/mono/.hydra/wt-web",
+      projectPath: "/Users/dev/codes/mono/web",
       filePath: "src/App.tsx",
       projectName: "Web",
       workspaceId: "sub-web",
@@ -183,6 +185,17 @@ describe("resolveWorkroomFileTarget", () => {
       projectName: "Web",
       workspaceId: "sub-web",
       source: "workspace",
+    });
+
+    // Resolves ~/... home-relative paths as external targets without attaching to workspace
+    expect(
+      resolveWorkroomFileTarget({ path: "~/.gemini/antigravity/plan.md" }, room)
+    ).toEqual({
+      ok: true,
+      projectPath: "~/.gemini/antigravity",
+      filePath: "plan.md",
+      projectName: "antigravity",
+      source: "absolute",
     });
   });
 
@@ -538,11 +551,43 @@ describe("resolveProjectFileLink & FileLinkCandidatesModal", () => {
     expect(isLikelySecretRelativePath(".env")).toBe(true);
     expect(isLikelySecretRelativePath("episodes/ep01/.env.local")).toBe(true);
     expect(isLikelySecretRelativePath("certs/server.key")).toBe(true);
-    expect(isLikelySecretRelativePath("episodes/credentials/token.yaml")).toBe(true);
+    expect(isLikelySecretRelativePath("credentials.json")).toBe(true);
+    expect(isLikelySecretRelativePath("episodes/credentials/token.yaml")).toBe(false);
+    expect(isLikelySecretRelativePath(".env.example")).toBe(false);
+    expect(isLikelySecretRelativePath("deploy/.env.sample")).toBe(false);
+    expect(isLikelySecretRelativePath(".env.template")).toBe(false);
+    expect(isLikelySecretRelativePath(".env.dist")).toBe(false);
+    expect(isLikelySecretRelativePath(".env.schema")).toBe(false);
     expect(isLikelySecretRelativePath(".my.cnf")).toBe(true);
     expect(isLikelySecretRelativePath(".git/config")).toBe(true);
     expect(isLikelySecretRelativePath("sub/.git/config")).toBe(true);
     expect(isLikelySecretRelativePath("episodes/ep01/script-v1.md")).toBe(false);
+
+    expect(splitExternalFileTarget("~/.gemini/plan.md")).toEqual({
+      projectPath: "~/.gemini",
+      filePath: "plan.md",
+      fullPath: "~/.gemini/plan.md",
+      projectName: ".gemini",
+      isHomeRelative: true,
+    });
+    expect(splitExternalFileTarget("~/notes.md")).toEqual({
+      projectPath: "~",
+      filePath: "notes.md",
+      fullPath: "~/notes.md",
+      projectName: "~",
+      isHomeRelative: true,
+    });
+    expect(splitExternalFileTarget("/Users/cory/docs/spec.pdf")).toEqual({
+      projectPath: "/Users/cory/docs",
+      filePath: "spec.pdf",
+      fullPath: "/Users/cory/docs/spec.pdf",
+      projectName: "docs",
+      isHomeRelative: false,
+    });
+    expect(splitExternalFileTarget("/a.txt")).toBeNull();
+    expect(splitExternalFileTarget("src/App.tsx")).toBeNull();
+    expect(joinDisplayFilePath("~/.gemini", "plan.md")).toBe("~/.gemini/plan.md");
+    expect(joinDisplayFilePath("/Users/cory/docs", "spec.pdf")).toBe("/Users/cory/docs/spec.pdf");
   });
 
   it("resolves unique subdir/cross-workspace matches, flags duplicates with context-hint boost, and guards secret/missing paths", async () => {

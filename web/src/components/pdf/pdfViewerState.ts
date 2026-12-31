@@ -6,12 +6,24 @@ export const PDF_ZOOM_MAX = 2.5;
 export const PDF_ZOOM_STEP = 0.25;
 export const PDF_ZOOM_DEFAULT = 1;
 
-/** Cap HiDPI backing store at 2x and 8.4 MP per page to prevent OOM on older tablets. */
+/** Cap HiDPI backing store at 2x and 8.4 MP per page (4.2 MP on mobile viewports) to prevent OOM. */
 export const PDF_MAX_DPR = 2;
 export const PDF_MAX_CANVAS_PIXELS = 8_388_608;
+export const PDF_MOBILE_VIEWPORT_BREAKPOINT_PX = 768;
+export const PDF_MOBILE_MAX_CANVAS_PIXELS = 4_194_304;
 export const PDF_RENDER_BUFFER_PAGES = 1;
+export const PDF_MOBILE_RENDER_BUFFER_PAGES = 0;
+export const PDF_MOBILE_MAX_CONCURRENT_PAGES = 2;
 /** Hard cap on inline rendered page nodes to prevent DOM / IntersectionObserver amplification DoS. */
 export const PDF_MAX_INLINE_PAGES = 500;
+
+export function isMobilePdfViewport(containerWidthPx: number): boolean {
+  return (
+    Number.isFinite(containerWidthPx) &&
+    containerWidthPx > 0 &&
+    containerWidthPx < PDF_MOBILE_VIEWPORT_BREAKPOINT_PX
+  );
+}
 
 export const PDF_DEFAULT_CONTAINER_WIDTH_PX = 640;
 export const PDF_CONTAINER_HORIZONTAL_PADDING_PX = 24;
@@ -60,6 +72,7 @@ export function computePdfPageRenderMetrics(opts: {
   containerWidthPx: number;
   zoomScale: number;
   devicePixelRatio?: number;
+  isMobile?: boolean;
 }): PdfPageRenderMetrics {
   const safeWidthPt =
     opts.pageWidthPt > 0 && Number.isFinite(opts.pageWidthPt) ? opts.pageWidthPt : 612;
@@ -69,6 +82,8 @@ export function computePdfPageRenderMetrics(opts: {
     opts.containerWidthPx > 0 && Number.isFinite(opts.containerWidthPx)
       ? opts.containerWidthPx
       : PDF_DEFAULT_CONTAINER_WIDTH_PX;
+  const mobile = opts.isMobile ?? isMobilePdfViewport(rawContainer);
+  const maxCanvasPixels = mobile ? PDF_MOBILE_MAX_CANVAS_PIXELS : PDF_MAX_CANVAS_PIXELS;
   const availableWidth = Math.max(
     PDF_MIN_DISPLAY_WIDTH_PX,
     rawContainer - PDF_CONTAINER_HORIZONTAL_PADDING_PX
@@ -88,10 +103,10 @@ export function computePdfPageRenderMetrics(opts: {
   let effectiveDpr = Math.min(PDF_MAX_DPR, Math.max(1, rawDpr));
 
   const rawPixels = cssWidth * effectiveDpr * (cssHeight * effectiveDpr);
-  if (rawPixels > PDF_MAX_CANVAS_PIXELS) {
+  if (rawPixels > maxCanvasPixels) {
     effectiveDpr = Math.max(
       0.5,
-      Math.sqrt(PDF_MAX_CANVAS_PIXELS / Math.max(1, cssWidth * cssHeight))
+      Math.sqrt(maxCanvasPixels / Math.max(1, cssWidth * cssHeight))
     );
   }
 
@@ -159,7 +174,8 @@ export function computeRenderedPageWindow(
   visiblePages: ReadonlySet<number>,
   activePage: number,
   numPages: number,
-  buffer = PDF_RENDER_BUFFER_PAGES
+  buffer = PDF_RENDER_BUFFER_PAGES,
+  maxConcurrentPages?: number
 ): Set<number> {
   const out = new Set<number>();
   if (numPages <= 0) return out;
@@ -176,6 +192,18 @@ export function computeRenderedPageWindow(
   }
   if (out.size === 0) {
     out.add(1);
+  }
+  if (
+    typeof maxConcurrentPages === "number" &&
+    Number.isFinite(maxConcurrentPages) &&
+    maxConcurrentPages >= 1 &&
+    out.size > maxConcurrentPages
+  ) {
+    const cap = Math.floor(maxConcurrentPages);
+    const prioritized = Array.from(out).sort(
+      (a, b) => Math.abs(a - activePage) - Math.abs(b - activePage) || a - b
+    );
+    return new Set(prioritized.slice(0, cap));
   }
   return out;
 }

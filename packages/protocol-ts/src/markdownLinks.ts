@@ -2,6 +2,8 @@ export interface ParsedFileLink {
   path: string;
   startLine?: number;
   endLine?: number;
+  isHomeRelative?: boolean;
+  isExternal?: boolean;
 }
 
 export type FileRefMediaKind = "pdf" | "image" | "video" | "markdown" | "code" | "text";
@@ -12,6 +14,8 @@ export interface ExtractedFileReference {
   dirHint: string;
   mediaKind: FileRefMediaKind;
   isAbsolute: boolean;
+  isHomeRelative?: boolean;
+  isExternal?: boolean;
 }
 
 export interface InlineFileLinkOptions {
@@ -263,6 +267,14 @@ const SENSITIVE_BASENAMES = new Set([
   ".pypirc",
 ]);
 
+const SAFE_ENV_TEMPLATE_BASENAMES = new Set([
+  ".env.example",
+  ".env.sample",
+  ".env.template",
+  ".env.dist",
+  ".env.schema",
+]);
+
 const CODE_EXTENSIONLESS_BASENAMES = new Set([
   "dockerfile",
   "makefile",
@@ -380,6 +392,23 @@ export function isAbsoluteFilePath(rawPath: string): boolean {
 }
 
 /**
+ * Reports whether rawPath is a home-relative tilde path (`~/...` or `~\...`).
+ */
+export function isHomeRelativeFilePath(rawPath: string): boolean {
+  if (!rawPath) return false;
+  const s = rawPath.trim();
+  return (s.startsWith("~/") || s.startsWith("~\\")) && s.length > 2;
+}
+
+/**
+ * Reports whether rawPath points outside the active project root as either an
+ * absolute filesystem path or a home-relative (`~/...`) path.
+ */
+export function isExternalFilePath(rawPath: string): boolean {
+  return isAbsoluteFilePath(rawPath) || isHomeRelativeFilePath(rawPath);
+}
+
+/**
  * Frontend defense-in-depth mirror of backend secret deny patterns.
  * Sensitive files are never promoted as inline file chips or referenced-file chips.
  */
@@ -388,6 +417,7 @@ export function isLikelySensitiveFilePath(rawPath: string): boolean {
   const base = getBasename(rawPath);
   if (!base) return false;
   const lower = base.toLowerCase();
+  if (SAFE_ENV_TEMPLATE_BASENAMES.has(lower)) return false;
   if (SENSITIVE_BASENAMES.has(lower)) return true;
   if (lower.startsWith(".env.")) return true;
   if (
@@ -515,7 +545,9 @@ export function parseProjectFileLink(
       return null;
     }
 
-    if (isAbsoluteFilePath(raw)) {
+    if (isHomeRelativeFilePath(raw)) {
+      raw = raw.replace(/^~\\/, "~/");
+    } else if (isAbsoluteFilePath(raw)) {
       raw = stripProjectPrefix(raw, projectPath);
     } else {
       raw = raw.replace(/^(\.\/)+/, "");
@@ -524,10 +556,20 @@ export function parseProjectFileLink(
 
   if (!raw || TRAVERSAL_SEGMENT_RE.test(raw)) return null;
 
+  const isHomeRelative = isHomeRelativeFilePath(raw);
+  const isExternal = isHomeRelative || isAbsoluteFilePath(raw);
+  const link: ParsedFileLink = { path: raw };
   if (startLine !== undefined) {
-    return { path: raw, startLine, endLine: endLine ?? startLine };
+    link.startLine = startLine;
+    link.endLine = endLine ?? startLine;
   }
-  return { path: raw };
+  if (isHomeRelative) {
+    link.isHomeRelative = true;
+  }
+  if (isExternal) {
+    link.isExternal = true;
+  }
+  return link;
 }
 
 function hasPathSeparator(p: string): boolean {
@@ -610,8 +652,7 @@ export function parseInlineCodeFileLink(
     raw.startsWith("//") ||
     raw.startsWith("#") ||
     raw.startsWith("@") ||
-    raw.startsWith("-") ||
-    raw.startsWith("~/")
+    raw.startsWith("-")
   ) {
     return null;
   }
@@ -697,7 +738,9 @@ export function parseInlineCodeFileLink(
 
   const allowRelative = opts?.allowRelative ?? true;
   const isAbs = isAbsoluteFilePath(candidate);
-  if (!isAbs && !allowRelative) return null;
+  const isHome = isHomeRelativeFilePath(candidate);
+  const isExtInput = isAbs || isHome;
+  if (!isExtInput && !allowRelative) return null;
 
   if (hasPathSeparator(candidate)) {
     if (!matchesRuleA(candidate)) return null;
@@ -707,17 +750,29 @@ export function parseInlineCodeFileLink(
   }
 
   let finalPath = candidate;
-  if (isAbs) {
+  if (isHome) {
+    finalPath = finalPath.replace(/^~\\/, "~/");
+  } else if (isAbs) {
     finalPath = stripProjectPrefix(finalPath, projectPath);
   } else {
     finalPath = finalPath.replace(/^(\.\/)+/, "");
   }
   if (!finalPath || TRAVERSAL_SEGMENT_RE.test(finalPath)) return null;
 
+  const isHomeResult = isHomeRelativeFilePath(finalPath);
+  const isExternalResult = isHomeResult || isAbsoluteFilePath(finalPath);
+  const link: ParsedFileLink = { path: finalPath };
   if (startLine !== undefined) {
-    return { path: finalPath, startLine, endLine: endLine ?? startLine };
+    link.startLine = startLine;
+    link.endLine = endLine ?? startLine;
   }
-  return { path: finalPath };
+  if (isHomeResult) {
+    link.isHomeRelative = true;
+  }
+  if (isExternalResult) {
+    link.isExternal = true;
+  }
+  return link;
 }
 
 function decodePercentSequencesForValidation(raw: string): string {
@@ -832,12 +887,22 @@ function overlapsSortedSpans(
   return false;
 }
 
-function formatDirHint(rawPath: string, isAbs: boolean): string {
+function formatDirHint(rawPath: string, isAbs: boolean, isHome: boolean): string {
   const normalized = rawPath.replace(/\\/g, "/").replace(/\/+$/, "");
   const lastSlash = normalized.lastIndexOf("/");
   if (lastSlash < 0) return "";
   const parent = normalized.slice(0, lastSlash);
   if (!parent) return "";
+
+  if (isHome) {
+    if (parent === "~") return "~";
+    const afterTilde = parent.slice(2).split("/").filter(Boolean);
+    if (afterTilde.length === 0) return "~";
+    if (afterTilde.length > 2) {
+      return `~/.../${afterTilde.slice(-2).join("/")}`;
+    }
+    return `~/${afterTilde.join("/")}`;
+  }
 
   if (isAbs) {
     if (WINDOWS_DRIVE_RE.test(normalized)) {
@@ -903,6 +968,8 @@ function stripAttachedNonAsciiPrefix(token: string): string {
   if (
     rest.startsWith("/") ||
     rest.startsWith("./") ||
+    rest.startsWith("~/") ||
+    rest.startsWith("~\\") ||
     WINDOWS_DRIVE_RE.test(rest) ||
     hasPathSeparator(rest)
   ) {
@@ -1173,7 +1240,7 @@ export function extractMessageFileReferences(
     const parsed = parseProjectFileLink(item.href, projectPath);
     if (!parsed) continue;
     if (isLikelySensitiveFilePath(parsed.path)) continue;
-    if (!isAbsoluteFilePath(parsed.path) && !allowRelative) continue;
+    if (!isExternalFilePath(parsed.path) && !allowRelative) continue;
     candidates.push({ offset: item.start, link: parsed });
   }
 
@@ -1275,12 +1342,16 @@ export function extractMessageFileReferences(
     }
 
     const isAbs = isAbsoluteFilePath(cand.link.path);
+    const isHome = isHomeRelativeFilePath(cand.link.path);
+    const isExt = isAbs || isHome;
     const ref: ExtractedFileReference = {
       link: cand.link,
       displayName: getBasename(cand.link.path),
-      dirHint: formatDirHint(cand.link.path, isAbs),
+      dirHint: formatDirHint(cand.link.path, isAbs, isHome),
       mediaKind: classifyFileRefKind(cand.link.path),
       isAbsolute: isAbs,
+      ...(isHome ? { isHomeRelative: true } : {}),
+      ...(isExt ? { isExternal: true } : {}),
     };
     indexByKey.set(key, out.length);
     out.push(ref);

@@ -230,11 +230,29 @@ export function getFileBasename(filePath: string): string {
   return segments.length > 0 ? segments[segments.length - 1] : "download";
 }
 
+export interface HydraMobileBridge {
+  downloadUrl?: (url: string, filename: string) => void | boolean;
+}
+
+type HydraMobileBridgeWindow = Window & {
+  __HYDRA_MOBILE_BRIDGE__?: HydraMobileBridge;
+};
+
 export function triggerBlobDownload(blobUrl: string, filePath: string): void {
+  const filename = getFileBasename(filePath);
+  if (typeof window !== "undefined") {
+    const bridge = (window as HydraMobileBridgeWindow).__HYDRA_MOBILE_BRIDGE__;
+    if (typeof bridge?.downloadUrl === "function") {
+      const handled = bridge.downloadUrl(blobUrl, filename);
+      if (handled !== false) {
+        return;
+      }
+    }
+  }
   if (typeof document === "undefined") return;
   const anchor = document.createElement("a");
   anchor.href = blobUrl;
-  anchor.download = getFileBasename(filePath);
+  anchor.download = filename;
   anchor.rel = "noopener noreferrer";
   anchor.style.display = "none";
   document.body.appendChild(anchor);

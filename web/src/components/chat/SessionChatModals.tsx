@@ -1,10 +1,11 @@
-import type {
-  ContentMessage,
-  HydraClient,
-  MachineInfo,
-  ParsedFileLink,
-  SessionSummary,
-  WriteSigner,
+import {
+  isExternalFilePath,
+  type ContentMessage,
+  type HydraClient,
+  type MachineInfo,
+  type ParsedFileLink,
+  type SessionSummary,
+  type WriteSigner,
 } from "@hydra/protocol";
 import { FileViewerModal } from "../FileViewerModal.js";
 import {
@@ -13,7 +14,10 @@ import {
 } from "../FileLinkCandidatesModal.js";
 import { GitDiffModal } from "../GitDiffModal.js";
 import { RewindSessionModal, type RewindConfirmOptions } from "../RewindSessionModal.js";
-import type { FileLinkCandidate } from "../../utils/resolveProjectFileLink.js";
+import {
+  splitExternalFileTarget,
+  type FileLinkCandidate,
+} from "../../utils/resolveProjectFileLink.js";
 
 export interface SessionChatModalsProps {
   client: HydraClient;
@@ -28,6 +32,7 @@ export interface SessionChatModalsProps {
   rewindBusy: boolean;
   rewindErr: string;
   onRequestUnlock: () => void;
+  onAttachToChat?: (filePath: string, startLine?: number, endLine?: number) => void;
   onCloseFileModal: () => void;
   onSelectFileLinkCandidate: (candidate: FileLinkCandidate, link: ParsedFileLink) => void;
   onCloseFileLinkCandidates: () => void;
@@ -49,6 +54,7 @@ export function SessionChatModals({
   rewindBusy,
   rewindErr,
   onRequestUnlock,
+  onAttachToChat,
   onCloseFileModal,
   onSelectFileLinkCandidate,
   onCloseFileLinkCandidates,
@@ -56,6 +62,14 @@ export function SessionChatModals({
   onCloseRewind,
   onConfirmRewind,
 }: SessionChatModalsProps) {
+  const rawModalPath = fileModal?.path ?? "";
+  const isExternalModalPath = Boolean(
+    rawModalPath && (isExternalFilePath(rawModalPath) || ("isExternal" in (fileModal ?? {}) && (fileModal as ParsedFileLink).isExternal))
+  );
+  const externalSplit = isExternalModalPath ? splitExternalFileTarget(rawModalPath) : null;
+  const resolvedModalProjectPath = externalSplit?.projectPath ?? session.project_path;
+  const resolvedModalInitialPath = externalSplit?.filePath ?? fileModal?.path;
+
   return (
     <>
       {fileModal && (
@@ -64,10 +78,12 @@ export function SessionChatModals({
           vault={vault}
           machine={machine}
           machineId={session.machine_id}
-          projectPath={session.project_path}
-          initialPath={fileModal.path}
+          projectPath={resolvedModalProjectPath}
+          initialPath={resolvedModalInitialPath}
+          isExternal={isExternalModalPath}
           highlightStart={"startLine" in fileModal ? fileModal.startLine : undefined}
           highlightEnd={"endLine" in fileModal ? fileModal.endLine : undefined}
+          onAttachToChat={onAttachToChat}
           onRequestUnlock={onRequestUnlock}
           onClose={onCloseFileModal}
         />

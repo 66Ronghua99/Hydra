@@ -1,5 +1,7 @@
 import type { MachineInfo, SessionSummary } from "@hydra/protocol";
 import type { PaneId, WorkbenchTab } from "../workbench/types.js";
+import { isExternalFileTab } from "../workbench/workbenchState.js";
+import { joinDisplayFilePath } from "../utils/resolveProjectFileLink.js";
 import { translate, type Locale, type MessageKey } from "../i18n/index.js";
 
 const PANE_LABEL_KEYS: Record<PaneId, MessageKey> = {
@@ -350,18 +352,24 @@ export function buildWorkbenchTabTooltipData(
   }
 
   if (tab.kind === "file") {
-    let formattedFilePath = tab.filePath;
+    const isExt = isExternalFileTab(tab);
+    const displayBasePath = isExt
+      ? joinDisplayFilePath(tab.projectPath, tab.filePath)
+      : tab.filePath;
+    let formattedFilePath = displayBasePath;
     if (tab.highlightStart !== undefined) {
       formattedFilePath =
         tab.highlightEnd !== undefined && tab.highlightEnd !== tab.highlightStart
-          ? `${tab.filePath}:L${tab.highlightStart}-L${tab.highlightEnd}`
-          : `${tab.filePath}:L${tab.highlightStart}`;
+          ? `${displayBasePath}:L${tab.highlightStart}-L${tab.highlightEnd}`
+          : `${displayBasePath}:L${tab.highlightStart}`;
     }
     return {
       kind: tab.kind,
       title,
       ...baseMachine,
-      projectName: tab.projectName || undefined,
+      projectName: isExt
+        ? translate(locale, "files.externalPathBadge")
+        : tab.projectName || undefined,
       projectPath: tab.projectPath || undefined,
       filePath: formattedFilePath,
       dragHint,

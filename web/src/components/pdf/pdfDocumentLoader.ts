@@ -32,10 +32,14 @@ export function isRenderingCancelledError(err: unknown): boolean {
 /** Cap individual embedded raster images decoded inside the PDF.js worker to 16 MP. */
 export const PDF_MAX_WORKER_IMAGE_PIXELS = 16_777_216;
 
+/** Same-origin static PDF.js CMap and standard font asset roots copied at build time. */
+export const PDF_CMAP_URL = "/cmaps/";
+export const PDF_STANDARD_FONT_DATA_URL = "/standard_fonts/";
+
 /**
  * Isolated pdfjs-dist/legacy engine adapter. Keeps worker URL, strict CSP flags
- * (`isEvalSupported: false`), offline font settings, worker image pixel cap, and
- * older Chromium workarounds encapsulated in a single module so future engine
+ * (`isEvalSupported: false`), self-hosted CMaps/standard fonts, worker image pixel cap,
+ * and older Chromium workarounds encapsulated in a single module so future engine
  * upgrades touch only this file.
  */
 export const defaultPdfDocumentLoader: PdfDocumentLoader = {
@@ -44,6 +48,10 @@ export const defaultPdfDocumentLoader: PdfDocumentLoader = {
       data,
       // Strict CSP compliance: never invoke eval/new Function inside pdf.js.
       isEvalSupported: false,
+      // Same-origin bundled CMaps + standard fonts prevent CJK / unembedded-font blank pages.
+      cMapUrl: PDF_CMAP_URL,
+      cMapPacked: true,
+      standardFontDataUrl: PDF_STANDARD_FONT_DATA_URL,
       // Keep rendering fully offline with local system font fallbacks (zero CDN requests).
       useSystemFonts: true,
       // Avoid older Android Chromium OffscreenCanvas 2D bugs inside Web Workers.

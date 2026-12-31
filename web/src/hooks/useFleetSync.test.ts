@@ -1172,4 +1172,79 @@ describe("PR-2 visibilitychange debounce & M1 cold-start parallelization", () =>
     expect(scheduleRefresh).not.toHaveBeenCalled();
     stop();
   });
+
+  it("immediately calls client.reconnectNow() on visibilitychange (visible) and online events", () => {
+    const reconnectNow = vi.fn().mockReturnValue(true);
+    const refreshAll = vi.fn().mockResolvedValue(true);
+    const incrementSyncGeneration = vi.fn();
+    let nowMs = 1_000_000;
+    const docListeners = new Map<string, Set<() => void>>();
+    const winListeners = new Map<string, Set<() => void>>();
+    const fakeDoc = {
+      visibilityState: "visible",
+      addEventListener: vi.fn((ev: string, fn: () => void) => {
+        if (!docListeners.has(ev)) docListeners.set(ev, new Set());
+        docListeners.get(ev)!.add(fn);
+      }),
+      removeEventListener: vi.fn((ev: string, fn: () => void) => {
+        docListeners.get(ev)?.delete(fn);
+      }),
+    };
+    const fakeWin = {
+      addEventListener: vi.fn((ev: string, fn: () => void) => {
+        if (!winListeners.has(ev)) winListeners.set(ev, new Set());
+        winListeners.get(ev)!.add(fn);
+      }),
+      removeEventListener: vi.fn((ev: string, fn: () => void) => {
+        winListeners.get(ev)?.delete(fn);
+      }),
+    };
+    const origDoc = (globalThis as Record<string, unknown>).document;
+    const origWin = (globalThis as Record<string, unknown>).window;
+    Object.defineProperty(globalThis, "document", { value: fakeDoc, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "window", { value: fakeWin, configurable: true, writable: true });
+    try {
+      const stop = startFleetSyncSession({
+        client: {
+          loadCachedSnapshot: vi.fn().mockResolvedValue(null),
+          connectWS: () => () => {},
+          isWSConnected: () => true,
+          reconnectNow,
+        },
+        getSessions: () => ({}),
+        applyCachedSnapshot: vi.fn(),
+        refreshAll,
+        scheduleRefresh: vi.fn(),
+        incrementSyncGeneration,
+        applySessionUpdatedEvent: vi.fn().mockReturnValue(false),
+        applyMachineStatusEvent: vi.fn().mockReturnValue(false),
+        applySessionQueueUpdatedEvent: vi.fn(),
+        handleSessionRebound: vi.fn(),
+        onStopCleanup: vi.fn(),
+        now: () => nowMs,
+      });
+
+      // Go hidden -> return visible after 20s -> forces immediate reconnectNow
+      fakeDoc.visibilityState = "hidden";
+      docListeners.get("visibilitychange")?.forEach((fn) => fn());
+      nowMs += VISIBILITY_RESYNC_MIN_AWAY_MS + 5_000;
+      fakeDoc.visibilityState = "visible";
+      docListeners.get("visibilitychange")?.forEach((fn) => fn());
+      expect(reconnectNow).toHaveBeenCalledWith({
+        force: true,
+        staleAfterMs: VISIBILITY_RESYNC_MIN_AWAY_MS,
+      });
+      expect(incrementSyncGeneration).toHaveBeenCalledTimes(1);
+
+      // Network online event -> forces immediate reconnectNow({ force: true })
+      winListeners.get("online")?.forEach((fn) => fn());
+      expect(reconnectNow).toHaveBeenLastCalledWith({ force: true });
+      expect(incrementSyncGeneration).toHaveBeenCalledTimes(2);
+
+      stop();
+    } finally {
+      Object.defineProperty(globalThis, "document", { value: origDoc, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "window", { value: origWin, configurable: true, writable: true });
+    }
+  });
 });

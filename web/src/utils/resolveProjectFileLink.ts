@@ -1,14 +1,29 @@
 import {
   ActionFileSearch,
   extractMessageFileReferences,
+  isAbsoluteFilePath,
+  isHomeRelativeFilePath,
   type FileSearchResponse,
   type HydraClient,
   type ParsedFileLink,
 } from "@hydra/protocol";
+import { pathBaseName } from "./pathUtils.js";
 
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const TRAVERSAL_RE = /(^|[\\/])\.\.([\\/]|$)/;
 const WINDOWS_DRIVE_RE = /^[a-zA-Z]:[\\/]/;
+const WINDOWS_ROOT_RE = /^[a-zA-Z]:[\\/]?$/;
+
+/** Sentinel `projectName` used on file tabs opened from outside any mounted project root. */
+export const EXTERNAL_FILE_PROJECT_MARKER = "__hydra_external__";
+
+const SAFE_ENV_TEMPLATE_BASENAMES = new Set([
+  ".env.example",
+  ".env.sample",
+  ".env.template",
+  ".env.dist",
+  ".env.schema",
+]);
 
 const SECRET_BASENAME_RES: ReadonlyArray<RegExp> = [
   /^\.env(\..+)?$/i,
@@ -42,8 +57,87 @@ const SECRET_DIR_SEGMENTS = new Set([
   ".omp",
   ".kimi-code",
   ".qwen",
-  "credentials",
 ]);
+
+export interface SplitExternalFileTarget {
+  projectPath: string;
+  filePath: string;
+  fullPath: string;
+  projectName: string;
+  isHomeRelative: boolean;
+}
+
+/**
+ * Splits an external absolute (`/abs/dir/file.md`, `C:\dir\file.md`) or home-relative
+ * (`~/.gemini/plan.md`, `~/notes.md`) path into its real parent directory (`projectPath`)
+ * and filename (`filePath`) so it is never crammed under the active session's project root.
+ * Returns null for invalid paths, traversal segments, or bare filesystem roots (`/` / `C:\`).
+ */
+export function splitExternalFileTarget(rawPath: string): SplitExternalFileTarget | null {
+  const trimmed = rawPath?.trim() ?? "";
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed) || TRAVERSAL_RE.test(trimmed)) {
+    return null;
+  }
+
+  if (isHomeRelativeFilePath(trimmed)) {
+    const normalized = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
+    const lastSep = normalized.lastIndexOf("/");
+    if (lastSep < 1) return null;
+    const dir = normalized.slice(0, lastSep);
+    const base = normalized.slice(lastSep + 1);
+    if (!dir || !base || base === "." || base === "..") return null;
+    return {
+      projectPath: dir,
+      filePath: base,
+      fullPath: normalized,
+      projectName: dir === "~" ? "~" : pathBaseName(dir, dir) || dir,
+      isHomeRelative: true,
+    };
+  }
+
+  if (!isAbsoluteFilePath(trimmed)) {
+    return null;
+  }
+
+  const winStyle = trimmed.includes("\\") && !trimmed.includes("/");
+  const cleaned = trimmed.replace(/[\\/]+$/, "");
+  const lastSep = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf("\\"));
+  if (lastSep < 0) return null;
+  const base = cleaned.slice(lastSep + 1);
+  if (!base || base === "." || base === "..") return null;
+  const dirPart = lastSep === 0 ? "/" : cleaned.slice(0, lastSep);
+  const dir = /^[a-zA-Z]:$/.test(dirPart)
+    ? (winStyle ? `${dirPart}\\` : `${dirPart}/`)
+    : dirPart;
+  if (!dir || dir === "/" || WINDOWS_ROOT_RE.test(dir)) {
+    return null;
+  }
+  return {
+    projectPath: dir,
+    filePath: base,
+    fullPath: cleaned,
+    projectName: pathBaseName(dir, dir) || dir,
+    isHomeRelative: false,
+  };
+}
+
+/**
+ * Formats the full display path for a file given its parent root (`projectPath`) and `filePath`.
+ */
+export function joinDisplayFilePath(projectPath: string, filePath: string): string {
+  const cleanFile = filePath.trim();
+  if (!cleanFile) return projectPath.trim();
+  if (isAbsoluteFilePath(cleanFile) || isHomeRelativeFilePath(cleanFile)) {
+    return cleanFile;
+  }
+  const cleanRoot = projectPath.trim();
+  if (!cleanRoot) return cleanFile;
+  const sep = cleanRoot.includes("\\") && !cleanRoot.includes("/") ? "\\" : "/";
+  const trimmedRoot = cleanRoot.replace(/[\\/]+$/, "");
+  const trimmedFile = cleanFile.replace(/^[\\/]+/, "");
+  if (!trimmedRoot) return `${sep}${trimmedFile}`;
+  return `${trimmedRoot}${sep}${trimmedFile}`;
+}
 
 export const FILE_LINK_SEARCH_LIMIT = 50;
 
@@ -114,11 +208,17 @@ export function isLikelySecretRelativePath(relPath: string): boolean {
   const segments = norm.split("/");
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!;
-    if (SECRET_DIR_SEGMENTS.has(seg.toLowerCase())) {
+    const lowerSeg = seg.toLowerCase();
+    if (SECRET_DIR_SEGMENTS.has(lowerSeg)) {
       return true;
     }
-    if (i === segments.length - 1 && SECRET_BASENAME_RES.some((re) => re.test(seg))) {
-      return true;
+    if (i === segments.length - 1) {
+      if (SAFE_ENV_TEMPLATE_BASENAMES.has(lowerSeg)) {
+        return false;
+      }
+      if (SECRET_BASENAME_RES.some((re) => re.test(seg))) {
+        return true;
+      }
     }
   }
   return false;

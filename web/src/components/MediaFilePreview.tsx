@@ -1,4 +1,4 @@
-import React, { Suspense, useEffect, useState } from "react";
+import React, { Suspense, useEffect, useRef, useState } from "react";
 import { Download, Loader2, Maximize2, Minimize2 } from "lucide-react";
 import type { FileContentResponse } from "@hydra/protocol";
 import {
@@ -11,6 +11,10 @@ import {
 import { fileBlobCache } from "../cache/fileBlobCache.js";
 import { DEFAULT_LOCALE, translate, useTranslation, type Locale } from "../i18n/index.js";
 import type { PdfCanvasViewerProps } from "./pdf/PdfCanvasViewer.js";
+import { attachPinchZoomAndPan } from "./MediaFilePreviewGestures.js";
+
+const IMAGE_PINCH_ZOOM_MIN = 1;
+const IMAGE_PINCH_ZOOM_MAX = 4;
 
 const LazyPdfCanvasViewer = React.lazy(() =>
   import("./pdf/PdfCanvasViewer.js").then((m) => ({ default: m.PdfCanvasViewer }))
@@ -48,8 +52,10 @@ export interface MediaFilePreviewViewProps {
   decodeErr: string;
   imgLoadErr: boolean;
   zoomMode: ImageZoomMode;
+  zoomScale?: number;
   naturalSize: ImageDimensions | null;
   onZoomChange: (mode: ImageZoomMode) => void;
+  onZoomScaleChange?: (scale: number) => void;
   onImageLoad: (size: ImageDimensions) => void;
   onImageError: () => void;
   onDownload: () => void;
@@ -113,8 +119,10 @@ export function MediaFilePreviewView({
   decodeErr,
   imgLoadErr,
   zoomMode,
+  zoomScale = 1,
   naturalSize,
   onZoomChange,
+  onZoomScaleChange,
   onImageLoad,
   onImageError,
   onDownload,
@@ -124,6 +132,25 @@ export function MediaFilePreviewView({
   const { t } = useTranslation();
   const basename = getFileBasename(filePath);
   const formattedSize = formatFileSize(file.size);
+  const imgViewportRef = useRef<HTMLDivElement | null>(null);
+  const zoomScaleRef = useRef(zoomScale);
+  zoomScaleRef.current = zoomScale;
+  const zoomModeRef = useRef(zoomMode);
+  zoomModeRef.current = zoomMode;
+  const onZoomScaleChangeRef = useRef(onZoomScaleChange);
+  onZoomScaleChangeRef.current = onZoomScaleChange;
+
+  useEffect(() => {
+    const el = imgViewportRef.current;
+    if (!el || kind === "pdf" || !onZoomScaleChangeRef.current) return;
+    return attachPinchZoomAndPan(el, {
+      minZoom: IMAGE_PINCH_ZOOM_MIN,
+      maxZoom: IMAGE_PINCH_ZOOM_MAX,
+      getZoom: () => zoomScaleRef.current,
+      setZoom: (next) => onZoomScaleChangeRef.current?.(next),
+      canPan: () => zoomModeRef.current === "actual" || zoomScaleRef.current > 1,
+    });
+  }, [kind, blobUrl]);
 
   if (decodeErr) {
     return (
@@ -229,8 +256,12 @@ export function MediaFilePreviewView({
       </div>
 
       <div
+        ref={imgViewportRef}
+        data-testid="media-image-viewport"
         className={`flex-1 min-h-0 overflow-auto p-4 bg-surface-subtle ${
-          zoomMode === "fit" ? "flex items-center justify-center" : "flex items-start justify-start"
+          zoomMode === "fit" && zoomScale <= 1
+            ? "flex items-center justify-center"
+            : "flex items-start justify-start"
         }`}
         style={CHECKERBOARD_STYLE}
       >
@@ -245,6 +276,21 @@ export function MediaFilePreviewView({
           <img
             src={blobUrl}
             alt={basename}
+            draggable={false}
+            style={
+              zoomScale > 1
+                ? zoomMode === "actual" && naturalSize
+                  ? {
+                      width: `${Math.round(naturalSize.width * zoomScale)}px`,
+                      height: `${Math.round(naturalSize.height * zoomScale)}px`,
+                    }
+                  : {
+                      width: `${Math.round(zoomScale * 100)}%`,
+                      maxWidth: "none",
+                      height: "auto",
+                    }
+                : undefined
+            }
             onLoad={(ev) => {
               const img = ev.currentTarget;
               if (img.naturalWidth > 0 && img.naturalHeight > 0) {
@@ -253,9 +299,9 @@ export function MediaFilePreviewView({
             }}
             onError={onImageError}
             className={
-              zoomMode === "fit"
-                ? "max-w-full max-h-full w-auto h-auto object-contain rounded shadow-sm"
-                : "max-w-none rounded shadow-sm"
+              zoomMode === "fit" && zoomScale <= 1
+                ? "max-w-full max-h-full w-auto h-auto object-contain rounded shadow-sm select-none"
+                : "max-w-none rounded shadow-sm select-none"
             }
           />
         ) : (
@@ -323,12 +369,14 @@ export function MediaFilePreview({
   const [localDecodeErr, setLocalDecodeErr] = useState("");
   const [imgLoadErr, setImgLoadErr] = useState(false);
   const [zoomMode, setZoomMode] = useState<ImageZoomMode>("fit");
+  const [zoomScale, setZoomScale] = useState(1);
   const [naturalSize, setNaturalSize] = useState<ImageDimensions | null>(null);
 
   useEffect(() => {
     setImgLoadErr(false);
     setNaturalSize(null);
     setZoomMode("fit");
+    setZoomScale(1);
 
     if (usesExternalCache) {
       setLocalBlobUrl(null);
@@ -381,8 +429,13 @@ export function MediaFilePreview({
       decodeErr={decodeErr}
       imgLoadErr={imgLoadErr}
       zoomMode={zoomMode}
+      zoomScale={zoomScale}
       naturalSize={naturalSize}
-      onZoomChange={setZoomMode}
+      onZoomChange={(mode) => {
+        setZoomMode(mode);
+        setZoomScale(1);
+      }}
+      onZoomScaleChange={setZoomScale}
       onImageLoad={setNaturalSize}
       onImageError={() => setImgLoadErr(true)}
       onDownload={handleDownload}

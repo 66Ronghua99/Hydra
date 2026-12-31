@@ -681,4 +681,64 @@ describe("openBlobUrlInNewTab (iOS Safari / PWA Bug A fix)", () => {
     expect(openSpy).toHaveBeenCalledTimes(1);
     expect(openSpy).toHaveBeenCalledWith("blob:https://hydra.local/same-origin-pdf", "_blank");
   });
+
+  it("prefers window.__HYDRA_MOBILE_BRIDGE__.downloadUrl in triggerBlobDownload before DOM anchor fallback", async () => {
+    const { triggerBlobDownload } = await import("../utils/mediaPreview.js");
+    const bridgeDownload = vi.fn(() => true);
+    const origWin = (globalThis as Record<string, unknown>).window;
+    const origDoc = (globalThis as Record<string, unknown>).document;
+    const createElementSpy = vi.fn();
+
+    Object.defineProperty(globalThis, "window", {
+      value: { __HYDRA_MOBILE_BRIDGE__: { downloadUrl: bridgeDownload } },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, "document", {
+      value: { createElement: createElementSpy },
+      configurable: true,
+      writable: true,
+    });
+    try {
+      triggerBlobDownload("blob:https://hydra.local/report", "docs/quarterly.pdf");
+      expect(bridgeDownload).toHaveBeenCalledWith("blob:https://hydra.local/report", "quarterly.pdf");
+      expect(createElementSpy).not.toHaveBeenCalled();
+
+      // Returning false falls back cleanly to browser <a download>
+      bridgeDownload.mockReturnValueOnce(false);
+      const clickSpy = vi.fn();
+      const removeSpy = vi.fn();
+      const anchor = {
+        href: "",
+        download: "",
+        rel: "",
+        style: { display: "" },
+        click: clickSpy,
+        remove: removeSpy,
+      };
+      Object.defineProperty(globalThis, "document", {
+        value: {
+          createElement: vi.fn(() => anchor),
+          body: { appendChild: vi.fn() },
+        },
+        configurable: true,
+        writable: true,
+      });
+      triggerBlobDownload("blob:https://hydra.local/fallback", "docs/quarterly.pdf");
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(anchor.download).toBe("quarterly.pdf");
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(globalThis, "window", {
+        value: origWin,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, "document", {
+        value: origDoc,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
 });
