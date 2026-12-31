@@ -330,7 +330,7 @@ export function MobileAppShell({
           data-testid="mobile-global-header"
           className="shrink-0 border-b border-line bg-surface/95 backdrop-blur-md pt-[env(safe-area-inset-top)] z-30 shadow-2xs"
         >
-          <div className="h-12 px-2.5 sm:px-3 flex items-center justify-between gap-1.5 sm:gap-2">
+          <div className="h-[47px] px-2.5 sm:px-3 flex items-center justify-between gap-1.5 sm:gap-2">
           <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
             <div className="flex items-center gap-1.5 shrink-0">
               <span
