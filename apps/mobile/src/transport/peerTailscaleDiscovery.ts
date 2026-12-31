@@ -1,8 +1,13 @@
-import type {
-  DiscoveredPeerRPCEntry,
-  DiscoverPeersRPCResponse,
+import {
+  validatePeerHostPort,
+  type DiscoveredPeerRPCEntry,
+  type DiscoverPeersRPCResponse,
 } from "@hydra/protocol/p2p";
 import type { PairedPeerRecord } from "../types/peer";
+
+const MAX_DISCOVERED_PEERS_PER_HOST = 64;
+const MAX_ADDRESSES_PER_PEER = 8;
+const MAX_METADATA_TEXT_LEN = 128;
 
 export interface PeerAssistedDiscoveredHost {
   machineId: string;
@@ -24,6 +29,15 @@ export interface PeerTailscaleDiscoveryResult {
   lanAvailable: boolean;
   queriedHostCount: number;
   errors: string[];
+}
+
+function sanitizeMetadataText(raw: string | undefined): string {
+  if (!raw) return "";
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, "").trim();
+  if (cleaned.length > MAX_METADATA_TEXT_LEN) {
+    return cleaned.slice(0, MAX_METADATA_TEXT_LEN);
+  }
+  return cleaned;
 }
 
 function addressPriority(addr: string): number {
@@ -50,31 +64,36 @@ function addressPriority(addr: string): number {
   return 4;
 }
 
-export function selectPreferredDiscoveryAddress(addresses: string[]): string {
-  const clean = Array.from(
-    new Set(addresses.map((a) => a.trim()).filter(Boolean))
-  );
-  if (clean.length === 0) return "";
-  clean.sort((a, b) => {
+function normalizeValidAddresses(
+  addresses: readonly string[],
+  limit: number = MAX_ADDRESSES_PER_PEER
+): string[] {
+  const seen = new Set<string>();
+  const valid: string[] = [];
+  for (const raw of addresses) {
+    if (typeof raw !== "string") continue;
+    try {
+      const normalized = validatePeerHostPort(raw);
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        valid.push(normalized);
+      }
+    } catch {
+      // Fail-closed: discard malformed, wildcard, scheme/path, CRLF, or invalid-port addresses.
+    }
+  }
+  valid.sort((a, b) => {
     const pa = addressPriority(a);
     const pb = addressPriority(b);
     if (pa !== pb) return pa - pb;
     return a.localeCompare(b);
   });
-  return clean[0] ?? "";
+  return valid.slice(0, limit);
 }
 
-function sortAddressesForMobile(addresses: string[]): string[] {
-  const clean = Array.from(
-    new Set(addresses.map((a) => a.trim()).filter(Boolean))
-  );
-  clean.sort((a, b) => {
-    const pa = addressPriority(a);
-    const pb = addressPriority(b);
-    if (pa !== pb) return pa - pb;
-    return a.localeCompare(b);
-  });
-  return clean;
+export function selectPreferredDiscoveryAddress(addresses: string[]): string {
+  const clean = normalizeValidAddresses(addresses);
+  return clean[0] ?? "";
 }
 
 export async function discoverTailscalePeersViaOnlineHosts(options: {
@@ -137,55 +156,68 @@ export async function discoverTailscalePeersViaOnlineHosts(options: {
     if (resp.tailscale_available) tailscaleAvailable = true;
     if (resp.lan_available) lanAvailable = true;
 
-    for (const peer of resp.peers ?? []) {
-      const machineId = (peer.machine_id ?? "").trim();
+    const hostPeers = (resp.peers ?? []).slice(0, MAX_DISCOVERED_PEERS_PER_HOST);
+    for (const peer of hostPeers) {
+      const machineId = sanitizeMetadataText(peer.machine_id);
       if (!machineId || pairedMachineIds.has(machineId)) {
         continue;
       }
-      const addresses = (peer.addresses ?? []).map((a) => a.trim()).filter(Boolean);
-      if (addresses.length === 0) {
+      const validAddresses = normalizeValidAddresses(
+        Array.isArray(peer.addresses) ? peer.addresses : []
+      );
+      if (validAddresses.length === 0) {
         continue;
       }
-      const pubkey = (peer.machine_pubkey ?? "").trim();
+      const pubkey = sanitizeMetadataText(peer.machine_pubkey);
       const key = `${machineId}\u0000${pubkey}`;
       const existing = merged.get(key);
       if (!existing) {
         merged.set(key, {
           entry: peer,
-          addresses: new Set(addresses),
-          sources: new Set((peer.sources ?? []).filter(Boolean)),
-          viaHostNames: new Set([host.name || host.machine_id]),
+          addresses: new Set(validAddresses),
+          sources: new Set(
+            (peer.sources ?? []).map((s) => sanitizeMetadataText(s)).filter(Boolean)
+          ),
+          viaHostNames: new Set([sanitizeMetadataText(host.name) || host.machine_id]),
           pairable: Boolean(peer.pairable),
         });
       } else {
-        for (const a of addresses) existing.addresses.add(a);
+        for (const a of validAddresses) existing.addresses.add(a);
         for (const s of peer.sources ?? []) {
-          if (s) existing.sources.add(s);
+          const cleanSource = sanitizeMetadataText(s);
+          if (cleanSource) existing.sources.add(cleanSource);
         }
-        existing.viaHostNames.add(host.name || host.machine_id);
+        existing.viaHostNames.add(sanitizeMetadataText(host.name) || host.machine_id);
         if (peer.pairable) existing.pairable = true;
-        if (!existing.entry.name && peer.name) existing.entry = peer;
+        if (!sanitizeMetadataText(existing.entry.name) && sanitizeMetadataText(peer.name)) {
+          existing.entry = peer;
+        }
       }
     }
   }
 
   const peers: PeerAssistedDiscoveredHost[] = [];
   for (const item of merged.values()) {
-    const sortedAddrs = sortAddressesForMobile(Array.from(item.addresses));
-    const preferredAddress = selectPreferredDiscoveryAddress(sortedAddrs);
+    const sortedAddrs = normalizeValidAddresses(
+      Array.from(item.addresses),
+      MAX_ADDRESSES_PER_PEER
+    );
+    const preferredAddress = sortedAddrs[0] ?? "";
     if (!preferredAddress) continue;
     const sources = Array.from(item.sources).sort((a, b) => {
       if (a === "tailscale" && b !== "tailscale") return -1;
       if (b === "tailscale" && a !== "tailscale") return 1;
       return a.localeCompare(b);
     });
+    const cleanMachineId = sanitizeMetadataText(item.entry.machine_id);
+    const cleanName = sanitizeMetadataText(item.entry.name) || cleanMachineId;
     peers.push({
-      machineId: item.entry.machine_id,
-      name: item.entry.name || item.entry.machine_id,
-      os: item.entry.os || "",
-      arch: item.entry.arch || "",
-      version: item.entry.version || "",
-      machinePubKey: item.entry.machine_pubkey || "",
+      machineId: cleanMachineId,
+      name: cleanName,
+      os: sanitizeMetadataText(item.entry.os),
+      arch: sanitizeMetadataText(item.entry.arch),
+      version: sanitizeMetadataText(item.entry.version),
+      machinePubKey: sanitizeMetadataText(item.entry.machine_pubkey),
       addresses: sortedAddrs,
       preferredAddress,
       sources,

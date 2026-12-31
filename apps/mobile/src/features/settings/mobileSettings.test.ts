@@ -437,6 +437,89 @@ describe("Mobile Settings & Diagnostics", () => {
         "100.100.1.2:7331",
       ])
     ).toBe("100.100.1.2:7331");
+
+    // Negative security checks: reject wildcard, scheme, path, CRLF, and out-of-range port addresses;
+    // cap per-host peer count (64) & per-peer address count (8); strip control chars from metadata.
+    expect(
+      selectPreferredDiscoveryAddress([
+        "0.0.0.0:7331",
+        "[::]:7331",
+        "https://evil.example:7331",
+        "100.64.0.1:7331/evil",
+        "100.64.0.1:0",
+        "100.64.0.1:7331\r\nX-Inject: 1",
+        "192.168.1.50:7331",
+      ])
+    ).toBe("192.168.1.50:7331");
+
+    expect(
+      selectPreferredDiscoveryAddress([
+        "0.0.0.0:7331",
+        "[::]:7331",
+        "https://evil.example:7331",
+        "100.64.0.1:7331/evil",
+        "100.64.0.1:0",
+      ])
+    ).toBe("");
+
+    const boundedRes = await discoverTailscalePeersViaOnlineHosts({
+      onlinePeers: [onlineHosts[0]!],
+      pairedMachineIds: pairedIds,
+      discoverFromHost: async () => ({
+        peers: [
+          {
+            machine_id: "m_only_bad",
+            name: "Bad-Host",
+            os: "linux",
+            arch: "amd64",
+            machine_pubkey: "pk-bad",
+            addresses: [
+              "0.0.0.0:7331",
+              "[::]:7331",
+              "https://evil.example:7331",
+              "100.64.0.1:7331/evil",
+              "100.64.0.1:0",
+            ],
+            sources: ["tailscale"],
+            pairable: true,
+          },
+          ...Array.from({ length: 70 }, (_, idx) => ({
+            machine_id: `m_flood_${String(idx).padStart(2, "0")}`,
+            name: `Host\r\n\u0007-${idx}`,
+            os: "linux\n",
+            arch: "amd64\t",
+            version: "v0.2.0\u001b",
+            machine_pubkey: `pk-flood-${idx}`,
+            addresses: [
+              "0.0.0.0:7331",
+              "100.64.0.1:7331/evil",
+              ...Array.from(
+                { length: 12 },
+                (_, a) => `100.64.${Math.floor(idx / 10)}.${10 + a}:7331`
+              ),
+            ],
+            sources: ["tailscale"],
+            pairable: true,
+          })),
+        ],
+        tailscale_available: true,
+        lan_available: false,
+        scanned_at: 1735500002,
+      }),
+    });
+
+    // Per-host cap is 64 (slice happens before drop of m_only_bad -> 63 valid peers).
+    expect(boundedRes.peers.some((p) => p.machineId === "m_only_bad")).toBe(false);
+    expect(boundedRes.peers.length).toBeLessThanOrEqual(64);
+    expect(boundedRes.peers.length).toBe(63);
+    const sample = boundedRes.peers[0]!;
+    expect(sample.addresses.length).toBe(8);
+    expect(sample.addresses).not.toContain("0.0.0.0:7331");
+    expect(sample.addresses).not.toContain("100.64.0.1:7331/evil");
+    expect(sample.name).not.toMatch(/[\u0000-\u001f\u007f]/);
+    expect(sample.os).toBe("linux");
+    expect(sample.arch).toBe("amd64");
+    expect(sample.version).toBe("v0.2.0");
   });
 
   it("maintains readable WCAG AA contrast on dark-mode disabled primary buttons", () => {
