@@ -3,9 +3,11 @@ import {
   DEFAULT_DARK_BG,
   DEFAULT_LIGHT_BG,
   buildDispatchBackScript,
+  buildEngineOriginWhitelist,
   buildMobileBridgeInitScript,
   buildResolveBridgeCallScript,
   isAllowedWebViewNavigationUrl,
+  isSameEngineOrigin,
   parseWebBridgeMessage,
   sanitizeThemeBackgroundColor,
 } from "./mobileWebBridge";
@@ -33,6 +35,22 @@ describe("mobileWebBridge", () => {
     expect(isAllowedWebViewNavigationUrl("javascript:alert(1)", base)).toBe("block");
     expect(isAllowedWebViewNavigationUrl("file:///etc/passwd", base)).toBe("block");
     expect(isAllowedWebViewNavigationUrl("data:text/html,<h1>x</h1>", base)).toBe("block");
+
+    // Strict origin check for WebView postMessage sender verification (blocks about:blank and port-prefix spoofs).
+    expect(isSameEngineOrigin(`${base}/`, base)).toBe(true);
+    expect(isSameEngineOrigin(`${base}/m/m1/s/s1`, base)).toBe(true);
+    expect(isSameEngineOrigin("about:blank", base)).toBe(false);
+    expect(isSameEngineOrigin("http://127.0.0.1:451230/", base)).toBe(false);
+    expect(isSameEngineOrigin("http://localhost:45123/", base)).toBe(false);
+    expect(isSameEngineOrigin("https://127.0.0.1:45123/", base)).toBe(false);
+    expect(isSameEngineOrigin(undefined, base)).toBe(false);
+
+    // Exact origin whitelist avoids port-prefix wildcard matching (:45123* matching :451234).
+    expect(buildEngineOriginWhitelist(base)).toEqual([
+      "http://127.0.0.1:45123",
+      "http://127.0.0.1:45123/*",
+      "about:blank",
+    ]);
   });
 
   it("parses and validates WebView -> Native bridge messages strictly", () => {
@@ -108,13 +126,45 @@ describe("mobileWebBridge", () => {
     expect(parseWebBridgeMessage(JSON.stringify({ type: "unknown" }))).toBeNull();
   });
 
-  it("generates valid init, resolve, and back-dispatch bridge scripts", () => {
+  it("generates valid init, resolve, and back-dispatch bridge scripts with isNativeMobile and downloadUrl normalization", () => {
     const initScript = buildMobileBridgeInitScript();
     expect(initScript).toContain("window.__HYDRA_MOBILE_BRIDGE__");
+    expect(initScript).toContain("isNativeMobile: true");
     expect(initScript).toContain("scanQR");
     expect(initScript).toContain("syncTheme");
     expect(initScript).toContain("downloadUrl");
     expect(initScript).toContain("window.__HYDRA_MOBILE_BRIDGE_BACK__");
+
+    // Execute generated init script against a mock window to verify runtime contract.
+    const posted: string[] = [];
+    const mockWindow: Record<string, unknown> = {
+      location: { origin: "http://127.0.0.1:45123" },
+      ReactNativeWebView: { postMessage: (data: string) => posted.push(data) },
+    };
+    const runner = new Function("window", initScript);
+    runner(mockWindow);
+
+    const bridge = mockWindow.__HYDRA_MOBILE_BRIDGE__ as {
+      isNativeMobile: boolean;
+      downloadUrl: (url: string, filename?: string) => boolean | Promise<boolean>;
+    };
+    expect(bridge.isNativeMobile).toBe(true);
+
+    // blob: and data: URLs return false synchronously (zero unhandled promise rejection).
+    expect(bridge.downloadUrl("blob:http://127.0.0.1:45123/abc", "img.png")).toBe(false);
+    expect(bridge.downloadUrl("data:text/plain,hello", "hello.txt")).toBe(false);
+    expect(posted).toHaveLength(0);
+
+    // Single-slash relative URLs resolve to exact loopback origin before posting to native.
+    const pending = bridge.downloadUrl("/api/machines/m1/files/raw?path=a.pdf", "a.pdf");
+    expect(pending).toBeInstanceOf(Promise);
+    expect(posted).toHaveLength(1);
+    const parsedMsg = parseWebBridgeMessage(posted[0]!);
+    expect(parsedMsg).toMatchObject({
+      type: "download_url",
+      url: "http://127.0.0.1:45123/api/machines/m1/files/raw?path=a.pdf",
+      filename: "a.pdf",
+    });
 
     const resolveScript = buildResolveBridgeCallScript("req_1", true, "hydra://pair?v=1");
     expect(resolveScript).toContain('"req_1"');

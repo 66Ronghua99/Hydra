@@ -52,6 +52,40 @@ export function sanitizeThemeBackgroundColor(
   return isDark ? DEFAULT_DARK_BG : DEFAULT_LIGHT_BG;
 }
 
+export function isSameEngineOrigin(
+  rawUrl: string | undefined | null,
+  engineBaseUrl: string
+): boolean {
+  if (typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed === "about:blank") return false;
+
+  let target: URL;
+  let base: URL;
+  try {
+    target = new URL(trimmed);
+    base = new URL(engineBaseUrl);
+  } catch {
+    return false;
+  }
+
+  return (
+    target.protocol === "http:" &&
+    target.hostname === "127.0.0.1" &&
+    base.protocol === "http:" &&
+    base.hostname === "127.0.0.1" &&
+    target.port !== "" &&
+    target.port === base.port &&
+    !target.username &&
+    !target.password
+  );
+}
+
+export function buildEngineOriginWhitelist(engineBaseUrl: string): string[] {
+  const clean = engineBaseUrl.replace(/\/+$/, "");
+  return [clean, `${clean}/*`, "about:blank"];
+}
+
 export function isAllowedWebViewNavigationUrl(
   rawUrl: string,
   engineBaseUrl: string
@@ -60,23 +94,15 @@ export function isAllowedWebViewNavigationUrl(
   if (!trimmed) return "block";
   if (trimmed === "about:blank") return "allow";
 
-  let target: URL;
-  let base: URL;
-  try {
-    target = new URL(trimmed);
-    base = new URL(engineBaseUrl);
-  } catch {
-    return "block";
+  if (isSameEngineOrigin(trimmed, engineBaseUrl)) {
+    return "allow";
   }
 
-  if (
-    target.protocol === "http:" &&
-    target.hostname === "127.0.0.1" &&
-    target.port === base.port &&
-    !target.username &&
-    !target.password
-  ) {
-    return "allow";
+  let target: URL;
+  try {
+    target = new URL(trimmed);
+  } catch {
+    return "block";
   }
 
   if (target.protocol === "https:" && !target.username && !target.password) {
@@ -207,6 +233,7 @@ export function buildMobileBridgeInitScript(): string {
   };
 
   window.__HYDRA_MOBILE_BRIDGE__ = {
+    isNativeMobile: true,
     scanQR: function () {
       return callNative("scan_qr");
     },
@@ -220,8 +247,21 @@ export function buildMobileBridgeInitScript(): string {
       });
     },
     downloadUrl: function (url, filename) {
+      if (typeof url !== "string") return false;
+      var trimmed = url.trim();
+      if (!trimmed || /^(?:blob|data):/i.test(trimmed)) {
+        return false;
+      }
+      var resolved = trimmed;
+      if (trimmed.charAt(0) === "/" && trimmed.charAt(1) !== "/") {
+        try {
+          resolved = new URL(trimmed, window.location.origin).href;
+        } catch (_) {
+          return false;
+        }
+      }
       return callNative("download_url", {
-        url: typeof url === "string" ? url : "",
+        url: resolved,
         filename: typeof filename === "string" ? filename : ""
       });
     }

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/66Ronghua99/Hydra/internal/hub/mobilebridge"
 )
@@ -37,7 +39,39 @@ func marshalJSON(v any) string {
 	if err != nil {
 		return `{"ok":false,"error":"failed to marshal response"}`
 	}
-	return string(b)
+	return escapeJSONNonASCII(string(b))
+}
+
+// escapeJSONNonASCII escapes all non-ASCII runes (including 4-byte supplementary
+// code points such as emoji via UTF-16 surrogate pairs) into \uXXXX sequences so
+// strings passed across JNI NewStringUTF are strictly 7-bit ASCII and never trip
+// Android ART CheckJNI's Modified UTF-8 validation.
+func escapeJSONNonASCII(s string) string {
+	hasNonASCII := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			hasNonASCII = true
+			break
+		}
+	}
+	if !hasNonASCII {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 16)
+	for _, r := range s {
+		if r < utf8.RuneSelf {
+			b.WriteByte(byte(r))
+			continue
+		}
+		if r <= 0xFFFF {
+			fmt.Fprintf(&b, `\u%04x`, r)
+			continue
+		}
+		r1, r2 := utf16.EncodeRune(r)
+		fmt.Fprintf(&b, `\u%04x\u%04x`, r1, r2)
+	}
+	return b.String()
 }
 
 func startJSON(dataDir, webDistDir, seedHex, controllerName string) string {

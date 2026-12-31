@@ -83,3 +83,25 @@ func TestMobileHubBridgeJSONLifecycleAndSeedValidation(t *testing.T) {
 		t.Fatalf("final stopJSON failed: %+v err=%v", st, err)
 	}
 }
+
+func TestMarshalJSONEscapesNonASCIIForAndroidJNI(t *testing.T) {
+	raw := marshalJSON(statusResponse{
+		OK:    false,
+		Error: "主机离线 🚀 café",
+	})
+	for i := 0; i < len(raw); i++ {
+		if raw[i] >= 0x80 {
+			t.Fatalf("marshalJSON emitted non-ASCII byte 0x%02x at offset %d: %q", raw[i], i, raw)
+		}
+	}
+	if !strings.Contains(raw, `\ud83d\ude80`) {
+		t.Fatalf("expected UTF-16 surrogate escape for emoji, got %s", raw)
+	}
+	var decoded statusResponse
+	if err := json.Unmarshal([]byte(raw), &decoded); err != nil {
+		t.Fatalf("json.Unmarshal round-trip failed: %v", err)
+	}
+	if decoded.Error != "主机离线 🚀 café" {
+		t.Fatalf("round-trip mismatch: got %q", decoded.Error)
+	}
+}

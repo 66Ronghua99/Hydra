@@ -2,8 +2,10 @@ package io.hydra.peertransport
 
 import android.content.Context
 import android.content.res.AssetManager
+import android.os.Build
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.file.Files
 
 /**
  * Extracts shared Web UI static assets from APK `assets/hydra-web/` once per
@@ -21,19 +23,30 @@ object WebAssetsExtractor {
     val assets = context.assets
     val manifestHash = readManifestHash(assets) ?: return ""
 
+    val cacheDirCanonical = context.cacheDir.canonicalPath
     val cacheBase = File(context.cacheDir, ASSET_ROOT)
+    ensureNotSymlinkUnder(cacheBase, cacheDirCanonical)
+
     val targetDir = File(cacheBase, manifestHash)
+    val cacheBaseCanonical = if (cacheBase.exists()) cacheBase.canonicalPath else File(cacheDirCanonical, ASSET_ROOT).absolutePath
+    ensureNotSymlinkUnder(targetDir, cacheBaseCanonical)
+
     val readyFile = File(targetDir, READY_SENTINEL)
     if (readyFile.isFile && File(targetDir, "index.html").isFile) {
       return targetDir.absolutePath
     }
 
     cacheBase.mkdirs()
+    ensureNotSymlinkUnder(cacheBase, cacheDirCanonical)
+    val verifiedCacheBaseCanonical = cacheBase.canonicalPath
+
     val tmpDir = File(cacheBase, "$manifestHash.tmp.${System.currentTimeMillis()}")
+    ensureNotSymlinkUnder(tmpDir, verifiedCacheBaseCanonical)
     if (tmpDir.exists()) {
       tmpDir.deleteRecursively()
     }
     tmpDir.mkdirs()
+    ensureNotSymlinkUnder(tmpDir, verifiedCacheBaseCanonical)
 
     try {
       copyAssetTree(assets, ASSET_ROOT, tmpDir, tmpDir.canonicalPath)
@@ -43,6 +56,7 @@ object WebAssetsExtractor {
       }
       File(tmpDir, READY_SENTINEL).writeText(manifestHash, Charsets.UTF_8)
 
+      ensureNotSymlinkUnder(targetDir, verifiedCacheBaseCanonical)
       if (targetDir.exists()) {
         targetDir.deleteRecursively()
       }
@@ -56,6 +70,18 @@ object WebAssetsExtractor {
     } catch (e: Exception) {
       tmpDir.deleteRecursively()
       throw e
+    }
+  }
+
+  private fun ensureNotSymlinkUnder(file: File, expectedParentCanonical: String) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Files.isSymbolicLink(file.toPath())) {
+      throw SecurityException("Refusing symlink under hydra-web cache: ${file.name}")
+    }
+    if (!file.exists()) return
+    val canonical = file.canonicalPath
+    val expectedExact = File(expectedParentCanonical, file.name).absolutePath
+    if (canonical != expectedExact) {
+      throw SecurityException("Refusing symlink under hydra-web cache: ${file.name}")
     }
   }
 

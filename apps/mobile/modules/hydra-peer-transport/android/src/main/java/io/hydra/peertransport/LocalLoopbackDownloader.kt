@@ -49,8 +49,19 @@ object LocalLoopbackDownloader {
     if (trimmed.isEmpty()) {
       throw IllegalArgumentException("Download URL must not be empty")
     }
+    if (trimmed.any { it.code < 0x20 || it.code == 0x7f }) {
+      throw SecurityException("Download URL must not contain control characters")
+    }
+    val normalized = if (trimmed.startsWith("/")) {
+      if (trimmed.startsWith("//")) {
+        throw SecurityException("Protocol-relative download URLs are not allowed")
+      }
+      "http://127.0.0.1:$allowedPort$trimmed"
+    } else {
+      trimmed
+    }
     val uri = try {
-      URI(trimmed)
+      URI(normalized)
     } catch (e: Exception) {
       throw IllegalArgumentException("Invalid download URL: ${e.message}")
     }

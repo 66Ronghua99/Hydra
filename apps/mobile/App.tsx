@@ -26,9 +26,11 @@ import { loadOrCreateControllerSeed } from "./src/security/controllerIdentity";
 import {
   DEFAULT_DARK_BG,
   buildDispatchBackScript,
+  buildEngineOriginWhitelist,
   buildMobileBridgeInitScript,
   buildResolveBridgeCallScript,
   isAllowedWebViewNavigationUrl,
+  isSameEngineOrigin,
   parseWebBridgeMessage,
 } from "./src/bridge/mobileWebBridge";
 import { QrScannerModal } from "./src/components/QrScannerModal";
@@ -161,72 +163,78 @@ function HydraMobileShell() {
     return () => sub.remove();
   }, [engineInfo, qrModalVisible]);
 
-  const handleWebViewMessage = useCallback((event: WebViewMessageEvent) => {
-    const msg = parseWebBridgeMessage(event.nativeEvent.data);
-    if (!msg) return;
+  const handleWebViewMessage = useCallback(
+    (event: WebViewMessageEvent) => {
+      if (!engineInfo || !isSameEngineOrigin(event.nativeEvent.url, engineInfo.baseUrl)) {
+        return;
+      }
+      const msg = parseWebBridgeMessage(event.nativeEvent.data);
+      if (!msg) return;
 
-    switch (msg.type) {
-      case "sync_theme": {
-        setShellTheme({
-          isDark: msg.isDark,
-          backgroundColor: msg.backgroundColor,
-        });
-        return;
-      }
-      case "scan_qr": {
-        if (pendingQrIdRef.current) {
-          webViewRef.current?.injectJavaScript(
-            buildResolveBridgeCallScript(pendingQrIdRef.current, true, null)
-          );
-        }
-        pendingQrIdRef.current = msg.id;
-        setQrModalVisible(true);
-        return;
-      }
-      case "download_url": {
-        const nativeEngine = getHydraMobileEngine();
-        if (!nativeEngine) {
-          webViewRef.current?.injectJavaScript(
-            buildResolveBridgeCallScript(
-              msg.id,
-              false,
-              "HydraMobileEngine native downloader unavailable"
-            )
-          );
+      switch (msg.type) {
+        case "sync_theme": {
+          setShellTheme({
+            isDark: msg.isDark,
+            backgroundColor: msg.backgroundColor,
+          });
           return;
         }
-        void nativeEngine
-          .downloadUrl(msg.url, msg.filename)
-          .then((ok) => {
+        case "scan_qr": {
+          if (pendingQrIdRef.current) {
             webViewRef.current?.injectJavaScript(
-              buildResolveBridgeCallScript(msg.id, true, Boolean(ok))
+              buildResolveBridgeCallScript(pendingQrIdRef.current, true, null)
             );
-          })
-          .catch((err) => {
-            const errMsg = err instanceof Error ? err.message : "Download failed";
-            webViewRef.current?.injectJavaScript(
-              buildResolveBridgeCallScript(msg.id, false, errMsg)
-            );
-          });
-        return;
-      }
-      case "back_result": {
-        const timer = pendingBackTimersRef.current.get(msg.id);
-        if (timer) {
-          clearTimeout(timer);
-          pendingBackTimersRef.current.delete(msg.id);
-        }
-        if (!msg.handled) {
-          if (canGoBackRef.current) {
-            webViewRef.current?.goBack();
-          } else {
-            BackHandler.exitApp();
           }
+          pendingQrIdRef.current = msg.id;
+          setQrModalVisible(true);
+          return;
         }
-        return;
+        case "download_url": {
+          const nativeEngine = getHydraMobileEngine();
+          if (!nativeEngine) {
+            webViewRef.current?.injectJavaScript(
+              buildResolveBridgeCallScript(
+                msg.id,
+                false,
+                "HydraMobileEngine native downloader unavailable"
+              )
+            );
+            return;
+          }
+          void nativeEngine
+            .downloadUrl(msg.url, msg.filename)
+            .then((ok) => {
+              webViewRef.current?.injectJavaScript(
+                buildResolveBridgeCallScript(msg.id, true, Boolean(ok))
+              );
+            })
+            .catch((err) => {
+              const errMsg = err instanceof Error ? err.message : "Download failed";
+              webViewRef.current?.injectJavaScript(
+                buildResolveBridgeCallScript(msg.id, false, errMsg)
+              );
+            });
+          return;
+        }
+        case "back_result": {
+          const timer = pendingBackTimersRef.current.get(msg.id);
+          if (timer) {
+            clearTimeout(timer);
+            pendingBackTimersRef.current.delete(msg.id);
+          }
+          if (!msg.handled) {
+            if (canGoBackRef.current) {
+              webViewRef.current?.goBack();
+            } else {
+              BackHandler.exitApp();
+            }
+          }
+          return;
+        }
       }
-    }
-  }, []);
+    },
+    [engineInfo]
+  );
 
   const handleQrCancel = useCallback(() => {
     const reqId = pendingQrIdRef.current;
@@ -305,7 +313,7 @@ function HydraMobileShell() {
           ref={webViewRef}
           source={{ uri: bootstrapUrl }}
           style={[styles.webview, { backgroundColor: shellTheme.backgroundColor }]}
-          originWhitelist={[`${engineInfo.baseUrl}*`, "about:blank"]}
+          originWhitelist={buildEngineOriginWhitelist(engineInfo.baseUrl)}
           injectedJavaScriptBeforeContentLoaded={injectedBridgeScript}
           onMessage={handleWebViewMessage}
           onNavigationStateChange={(navState) => {
