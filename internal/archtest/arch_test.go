@@ -78,7 +78,6 @@ var fileLOCRatchet = map[string]int{
 	"cmd/hydra/setup.go":                          1173,
 	"internal/agent/adapters/opencode/adapter.go": 860,
 	"internal/agent/checkpoint/manager.go":        878,
-	"internal/agent/config/discover.go":           952,
 	"internal/agent/files/write.go":               809,
 	"internal/agent/runtime/jsonrpc.go":           1137,
 	"internal/agent/skillsmgr/manager.go":         970,
