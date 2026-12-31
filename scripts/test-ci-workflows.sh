@@ -618,6 +618,10 @@ for wf_path in sys.argv[1:]:
         assert wf_bin_cmds == 1 and wf_meta_cmds == 1, (
             f"release.yml expected 1 binary & 1 metadata publish command, got bin={wf_bin_cmds}, meta={wf_meta_cmds}"
         )
+        assert "build-mobile-android:" in raw, "release.yml missing build-mobile-android job"
+        assert "dist/mobile-all/hydra-android.apk" in raw, "release.yml missing Phase 1 hydra-android.apk upload"
+        assert "dist/mobile-all/hydra-android.apk.sha256" in raw, "release.yml missing Phase 2 hydra-android.apk.sha256 upload"
+        assert "dist/mobile-all/mobile-builds.json" in raw, "release.yml missing Phase 2 mobile-builds.json upload"
     total_binary_cmds += wf_bin_cmds
     total_meta_cmds += wf_meta_cmds
 
