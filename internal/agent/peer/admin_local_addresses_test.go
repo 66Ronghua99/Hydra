@@ -90,6 +90,29 @@ func TestDiscoverLocalAddressesForwardsRootlessTailscaleSocketAndBin(t *testing.
 	if gotFallback.TailscaleDNS != "user-sys-521ge-tnrt.tail7733c9.ts.net" || len(gotFallback.TailscaleIPs) != 2 {
 		t.Fatalf("expected rootless fallback to succeed, got %+v", gotFallback)
 	}
+
+	// 3. When default socket hangs past the sub-timeout, rootless fallback still succeeds within localAddrProbeTimeout.
+	hungBin := filepath.Join(rootDir, "ts", "fake-tailscale-hung-default")
+	hungScript := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--socket=%s" ] && [ "$2" = "status" ] && [ "$3" = "--json" ]; then
+  printf '%%s\n' '{"BackendState":"Running","Self":{"HostName":"pro6000","DNSName":"user-sys-521ge-tnrt.tail7733c9.ts.net.","TailscaleIPs":["100.117.73.118"],"Online":true}}'
+  exit 0
+fi
+exec sleep 10
+`, sockPath)
+	if err := os.WriteFile(hungBin, []byte(hungScript), 0o700); err != nil {
+		t.Fatalf("write hungBin: %v", err)
+	}
+	splitCtx, splitCancel := context.WithTimeout(context.Background(), localAddrProbeTimeout)
+	defer splitCancel()
+	gotSplit := DiscoverLocalAddressesWithOptions(splitCtx, LocalAddressDiscoveryOptions{
+		TailscaleBin:            hungBin,
+		RootlessTailscaleSocket: sockPath,
+		SkipLAN:                 true,
+	})
+	if gotSplit.TailscaleDNS != "user-sys-521ge-tnrt.tail7733c9.ts.net" || len(gotSplit.TailscaleIPs) != 1 || gotSplit.TailscaleIPs[0] != "100.117.73.118" {
+		t.Fatalf("expected rootless fallback to succeed after hung default sub-timeout, got %+v", gotSplit)
+	}
 }
 
 func TestAdminStatusOmitsUnreachableLANWhenPeerListenIsLoopback(t *testing.T) {

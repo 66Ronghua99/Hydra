@@ -23,11 +23,12 @@ import (
 )
 
 const (
-	DefaultAdminSocketName = "peer-admin.sock"
-	maxAdminBodyBytes      = 16 << 10 // 16 KiB
-	defaultPairingWaitSec  = int(DefaultPairingTTL / time.Second)
-	maxPairingWaitSec      = int(MaxPairingTTL / time.Second)
-	localAddrProbeTimeout  = 1500 * time.Millisecond
+	DefaultAdminSocketName               = "peer-admin.sock"
+	maxAdminBodyBytes                    = 16 << 10 // 16 KiB
+	defaultPairingWaitSec                = int(DefaultPairingTTL / time.Second)
+	maxPairingWaitSec                    = int(MaxPairingTTL / time.Second)
+	localAddrProbeTimeout                = 5 * time.Second
+	defaultTailscaleFallbackSplitTimeout = 2 * time.Second
 )
 
 // LocalNetworkAddresses summarizes local Tailscale and LAN addresses reported
@@ -517,17 +518,28 @@ func DiscoverLocalAddressesWithOptions(ctx context.Context, opts LocalAddressDis
 		Bin:        strings.TrimSpace(opts.TailscaleBin),
 		SocketPath: strings.TrimSpace(opts.TailscaleSocket),
 	}
-	st, err := tsClient.Status(ctx)
-	if (err != nil || !hasUsableTailscaleStatus(st)) && tsClient.SocketPath == "" {
-		if fallback := strings.TrimSpace(opts.RootlessTailscaleSocket); fallback != "" && tailscale.ValidatePrivateSocketPath(fallback, true) == nil {
-			fbClient := tailscale.Client{
-				Bin:        tsClient.Bin,
-				SocketPath: fallback,
-			}
-			if fbSt, fbErr := fbClient.Status(ctx); fbErr == nil && hasUsableTailscaleStatus(fbSt) {
-				st = fbSt
-				err = nil
-			}
+	fallback := strings.TrimSpace(opts.RootlessTailscaleSocket)
+	hasValidFallback := tsClient.SocketPath == "" && fallback != "" && tailscale.ValidatePrivateSocketPath(fallback, true) == nil
+
+	primaryCtx := ctx
+	var primaryCancel context.CancelFunc
+	if hasValidFallback {
+		// Cap the default system socket probe so a hung system daemon still leaves
+		// ample budget in ctx to query the validated rootless Tailscale socket.
+		primaryCtx, primaryCancel = context.WithTimeout(ctx, defaultTailscaleFallbackSplitTimeout)
+	}
+	st, err := tsClient.Status(primaryCtx)
+	if primaryCancel != nil {
+		primaryCancel()
+	}
+	if (err != nil || !hasUsableTailscaleStatus(st)) && hasValidFallback {
+		fbClient := tailscale.Client{
+			Bin:        tsClient.Bin,
+			SocketPath: fallback,
+		}
+		if fbSt, fbErr := fbClient.Status(ctx); fbErr == nil && hasUsableTailscaleStatus(fbSt) {
+			st = fbSt
+			err = nil
 		}
 	}
 	if err == nil && hasUsableTailscaleStatus(st) {

@@ -74,7 +74,7 @@ export function AddDeviceModal({
   const discoverGateRef = useRef(createAbortableLatestGate());
   const probeGateRef = useRef(createAbortableLatestGate());
   const qrAbortRef = useRef<AbortController | null>(null);
-  const qrBusyRef = useRef(false);
+  const pairBusyRef = useRef(false);
 
   const storeInitialTab = useUiModalStore((s) => s.addDeviceInitialTab);
   const resolvedInitialTab = initialTab ?? storeInitialTab;
@@ -144,7 +144,7 @@ export function AddDeviceModal({
       probeGate.cancel();
       qrAbortRef.current?.abort();
       qrAbortRef.current = null;
-      qrBusyRef.current = false;
+      pairBusyRef.current = false;
     };
   }, []);
 
@@ -214,20 +214,20 @@ export function AddDeviceModal({
 
   const runQrPairing = useCallback(
     async (rawUri: string, targetErrorSetter: (msg: string) => void) => {
-      if (qrBusyRef.current || pairing) return;
-      qrBusyRef.current = true;
+      if (pairBusyRef.current) return;
+      pairBusyRef.current = true;
       try {
         await executeQrPairingLocked(rawUri, targetErrorSetter);
       } finally {
-        qrBusyRef.current = false;
+        pairBusyRef.current = false;
       }
     },
-    [executeQrPairingLocked, pairing]
+    [executeQrPairingLocked]
   );
 
   const handleNativeQrScan = async () => {
-    if (qrBusyRef.current || pairing) return;
-    qrBusyRef.current = true;
+    if (pairBusyRef.current) return;
+    pairBusyRef.current = true;
     setQrErr("");
     setManualErr("");
     setQrScanning(true);
@@ -239,7 +239,7 @@ export function AddDeviceModal({
       if (!mountedRef.current || !scanned) return;
       await executeQrPairingLocked(scanned, setQrErr);
     } finally {
-      qrBusyRef.current = false;
+      pairBusyRef.current = false;
       if (mountedRef.current) {
         setQrScanning(false);
         setQrProgress(null);
@@ -275,6 +275,8 @@ export function AddDeviceModal({
       return;
     }
     if (manualCodeDigits.length === 6) {
+      if (pairBusyRef.current) return;
+      pairBusyRef.current = true;
       cancelActiveProbe();
       setPairing(true);
       setManualErr("");
@@ -284,6 +286,7 @@ export function AddDeviceModal({
           addresses: [addr],
           code: manualCodeDigits,
         });
+        if (!mountedRef.current) return;
         await onPaired(res.peer);
         if (mountedRef.current) {
           onClose();
@@ -293,6 +296,7 @@ export function AddDeviceModal({
           setManualErr(mapPeerErrorToMessage(err, tRef.current));
         }
       } finally {
+        pairBusyRef.current = false;
         if (mountedRef.current) {
           setPairing(false);
         }
@@ -319,12 +323,13 @@ export function AddDeviceModal({
 
   const handlePairSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedPeer || codeDigits.length !== 6 || pairing) return;
+    if (!selectedPeer || codeDigits.length !== 6 || pairBusyRef.current) return;
     const primaryAddr = selectedAddress || selectedPeer.addresses[0] || manualAddress.trim();
     if (!primaryAddr) {
       setPairErr(tRef.current("desktopDevices.errInvalidAddress"));
       return;
     }
+    pairBusyRef.current = true;
     setPairing(true);
     setPairErr("");
     try {
@@ -334,6 +339,7 @@ export function AddDeviceModal({
           selectedPeer.addresses.length > 0 ? selectedPeer.addresses : [primaryAddr],
         code: codeDigits,
       });
+      if (!mountedRef.current) return;
       await onPaired(res.peer);
       if (mountedRef.current) {
         onClose();
@@ -343,6 +349,7 @@ export function AddDeviceModal({
         setPairErr(mapPeerErrorToMessage(err, tRef.current));
       }
     } finally {
+      pairBusyRef.current = false;
       if (mountedRef.current) {
         setPairing(false);
       }

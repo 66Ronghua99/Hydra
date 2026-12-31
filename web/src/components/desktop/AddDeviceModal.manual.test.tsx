@@ -254,6 +254,55 @@ describe("AddDeviceModal manual one-step address + 6-digit code pairing", () => 
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("enforces synchronous single-flight lock on same-tick double submit and skips onPaired if unmounted mid-flight", async () => {
+    let resolvePair!: (val: { peer: KnownPeerRecord }) => void;
+    const pairPeer = vi.fn().mockImplementation(
+      () =>
+        new Promise<{ peer: KnownPeerRecord }>((resolve) => {
+          resolvePair = resolve;
+        })
+    );
+    const client = { pairPeer, probePeer: vi.fn() } as unknown as HydraClient;
+    const onPaired = vi.fn();
+    const onClose = vi.fn();
+
+    const renderModal = () =>
+      renderWithHooks(() =>
+        AddDeviceModal({
+          client,
+          onPaired,
+          onClose,
+          initialDiscoverData: emptyDiscover,
+          initialTab: "manual",
+        })
+      );
+
+    let tree = renderModal();
+    (findByTestId(tree, "manual-address-input")!.props.onChange as (ev: {
+      target: { value: string };
+    }) => void)({ target: { value: "100.117.73.118:7331" } });
+    (findByTestId(tree, "manual-code-input")!.props.onChange as (ev: {
+      target: { value: string };
+    }) => void)({ target: { value: "482917" } });
+
+    tree = renderModal();
+    const form = findElement(tree, (el) => el.type === "form")!;
+    const submit = form.props.onSubmit as (ev: { preventDefault: () => void }) => void;
+
+    // Fire two submits synchronously in the exact same tick before React can re-render pairing=true.
+    submit({ preventDefault: () => {} });
+    submit({ preventDefault: () => {} });
+    expect(pairPeer).toHaveBeenCalledTimes(1);
+
+    // Unmount while pairPeer is still in flight; resolution must NOT call onPaired or onClose.
+    unmountHarness();
+    resolvePair({ peer: samplePairedPeer });
+    await flushMicrotasks();
+
+    expect(onPaired).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it("keeps two-step probe flow when 6-digit code is left blank", async () => {
     const pairPeer = vi.fn();
     const probePeer = vi.fn().mockResolvedValue({ peer: sampleProbedPeer });
