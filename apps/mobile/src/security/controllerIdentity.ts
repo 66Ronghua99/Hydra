@@ -29,6 +29,16 @@ export interface LoadControllerIdentityOptions {
 }
 
 let cachedDefaultSecureStore: SecureKVStore | null = null;
+let cachedActivePublicKeyBase64: string | null = null;
+
+/**
+ * Returns the active device's non-secret Ed25519 public key (base64) once
+ * initialized, for read-only fingerprint display in Settings & Diagnostics.
+ * Private seed material is NEVER cached or exposed here.
+ */
+export function getActiveControllerPublicKeyBase64(): string | null {
+  return cachedActivePublicKeyBase64;
+}
 
 async function getDefaultExpoSecureStore(): Promise<SecureKVStore> {
   if (cachedDefaultSecureStore) {
@@ -90,10 +100,13 @@ export async function loadOrCreateControllerIdentity(
     await store.setItemAsync(CONTROLLER_NAME_STORAGE_KEY, controllerName);
   }
 
+  const publicKeyBase64 = signer.getPublicKeyBase64();
+  cachedActivePublicKeyBase64 = publicKeyBase64;
+
   return {
     controllerId,
     controllerName,
-    publicKeyBase64: signer.getPublicKeyBase64(),
+    publicKeyBase64,
     signer,
   };
 }

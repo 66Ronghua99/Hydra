@@ -11,9 +11,11 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@babel/runtime": "^7.26.0",
     "@hydra/protocol": "workspace:*",
     "@react-native-async-storage/async-storage": "1.23.1",
     "expo": "~52.0.37",
+    "expo-asset": "~11.0.5",
     "expo-camera": "~16.0.16",
     "expo-secure-store": "~14.0.1",
     "expo-status-bar": "~2.0.1",

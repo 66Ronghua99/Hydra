@@ -72,6 +72,7 @@ Download **Hydra** (everything bundled, ready to use out of the box):
 - [macOS Apple Silicon (.dmg)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-darwin-arm64.dmg)
 - [Windows x64 (.exe)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-windows-amd64-setup.exe)
 - [Linux x64 (.deb)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-linux-amd64.deb)
+- [Android Direct P2P App (.apk — dev-latest)](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-android.apk) · [Android Guide →](docs/mobile-android.md)
 - [All releases & checksums](https://github.com/66Ronghua99/Hydra/releases)
 
 > [!NOTE]
@@ -100,6 +101,7 @@ If you want phone PWA access, push alerts, or a dedicated server behind Tailscal
 ## Documentation
 
 - [Getting Started](docs/getting-started.md) — Desktop P2P setup, pairing devices & headless Linux servers, in-app updates, and uninstall
+- [Hydra Mobile (Android)](docs/mobile-android.md) — Standalone P2P Android `.apk`, QR pairing over LAN/Tailscale, and release signing
 - [Bots & Workrooms](docs/bots-guide.md) — Parallel worktree Bot teams, verification gates, and approvals
 - [Shared Linux Servers](docs/shared-linux.md) — No-`sudo` setup, private networking, and least-privilege ACLs
 - [Security Model](docs/security.md) — P2P TLS pinning, local Ed25519 verification, Pure Relay Hub, and threat model

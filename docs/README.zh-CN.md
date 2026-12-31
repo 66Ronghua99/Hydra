@@ -72,6 +72,7 @@
 - [macOS Apple Silicon (.dmg)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-darwin-arm64.dmg)
 - [Windows x64 (.exe)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-windows-amd64-setup.exe)
 - [Linux x64 (.deb)](https://github.com/66Ronghua99/Hydra/releases/latest/download/hydra-linux-amd64.deb)
+- [Android 直连客户端 (.apk — dev-latest)](https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-android.apk) · [Android 上手指南 →](mobile-android.md)
 - [全部版本与校验文件](https://github.com/66Ronghua99/Hydra/releases)
 
 > [!NOTE]
@@ -100,6 +101,7 @@ hydra pair --wait
 ## 文档导航
 
 - [快速上手](getting-started.md) — 桌面端 P2P 安装、多机与无头 Linux 配对、应用内更新与安全卸载
+- [Hydra 移动端（Android）](mobile-android.md) — 独立直连 Android `.apk` 下载、局域网/Tailscale 扫码配对与签名发布指南
 - [Bot 团队与 Workrooms](bots-guide.md) — 并行 Worktree 自主开发、验证门禁与人工审批
 - [共享 Linux 服务器](shared-linux.md) — 无 `sudo` 接入、私有网络隔离与最小权限 ACL
 - [安全架构](security.md) — P2P TLS 证书钉扎、本地独立验签、纯内存 Hub 与威胁模型

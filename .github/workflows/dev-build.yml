@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       force_rebuild:
-        description: "Force rebuild all 4 targets regardless of dev-latest commit/asset state"
+        description: "Force rebuild all 5 targets regardless of dev-latest commit/asset state"
         default: false
         type: boolean
       core_unix:
@@ -43,6 +43,14 @@ on:
           - auto
           - "true"
           - "false"
+      mobile_android:
+        description: "Android P2P Mobile APK (hydra-android.apk)"
+        default: auto
+        type: choice
+        options:
+          - auto
+          - "true"
+          - "false"
       run_verification:
         description: "Run Go & TypeScript verification before publishing (already gated on PR CI)"
         default: false
@@ -67,6 +75,7 @@ jobs:
       desktop_darwin: ${{ steps.detect.outputs.desktop_darwin }}
       desktop_linux: ${{ steps.detect.outputs.desktop_linux }}
       desktop_windows: ${{ steps.detect.outputs.desktop_windows }}
+      mobile_android: ${{ steps.detect.outputs.mobile_android }}
       build_version: ${{ steps.detect.outputs.build_version }}
       build_time: ${{ steps.detect.outputs.build_time }}
       short_sha: ${{ steps.detect.outputs.short_sha }}
@@ -87,6 +96,7 @@ jobs:
           INPUT_DESKTOP_DARWIN: ${{ inputs.desktop_darwin || 'auto' }}
           INPUT_DESKTOP_LINUX: ${{ inputs.desktop_linux || 'auto' }}
           INPUT_DESKTOP_WINDOWS: ${{ inputs.desktop_windows || 'auto' }}
+          INPUT_MOBILE_ANDROID: ${{ inputs.mobile_android || 'auto' }}
           REPO_SLUG: ${{ github.repository }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -97,6 +107,7 @@ jobs:
           ASSETS_FILE="${META_DIR}/existing-assets.txt"
           MANIFEST_FILE="${META_DIR}/manifest.json"
           BUILDS_FILE="${META_DIR}/desktop-builds.json"
+          MOBILE_BUILDS_FILE="${META_DIR}/mobile-builds.json"
 
           gh release view dev-latest --repo "${REPO_SLUG}" --json assets --jq '.assets[].name' \
             > "${ASSETS_FILE}" 2>/dev/null || : > "${ASSETS_FILE}"
@@ -109,10 +120,15 @@ jobs:
             gh release download dev-latest --repo "${REPO_SLUG}" \
               --pattern desktop-builds.json --output "${BUILDS_FILE}" 2>/dev/null || rm -f "${BUILDS_FILE}"
           fi
+          if grep -Fxq "mobile-builds.json" "${ASSETS_FILE}"; then
+            gh release download dev-latest --repo "${REPO_SLUG}" \
+              --pattern mobile-builds.json --output "${MOBILE_BUILDS_FILE}" 2>/dev/null || rm -f "${MOBILE_BUILDS_FILE}"
+          fi
 
           EXISTING_ASSETS_FILE="${ASSETS_FILE}" \
           MANIFEST_JSON_PATH="${MANIFEST_FILE}" \
           DESKTOP_BUILDS_JSON_PATH="${BUILDS_FILE}" \
+          MOBILE_BUILDS_JSON_PATH="${MOBILE_BUILDS_FILE}" \
             ./scripts/dev-build-detect-changes.sh
 
   test:
@@ -821,4 +837,162 @@ jobs:
             --repo "${REPO_SLUG}" \
             dist/desktop-out/hydra-desktop-checksums.txt \
             dist/desktop-out/desktop-builds.json \
+            --clobber
+
+  build-mobile-android:
+    name: Build Hydra Mobile (android)
+    needs: [changes]
+    if: needs.changes.outputs.mobile_android == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.changes.outputs.commit_sha }}
+
+      - name: Setup Node & pnpm workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          setup-go: "false"
+          setup-node: "true"
+          install-deps: "true"
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Run protocol-ts and mobile TypeScript checks & unit tests
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: |
+          set -euo pipefail
+          pnpm --dir packages/protocol-ts test
+          pnpm --dir apps/mobile typecheck
+          pnpm --dir apps/mobile test
+
+      - name: Generate native Android project via Expo prebuild
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          CI: "1"
+        run: |
+          set -euo pipefail
+          pnpm --dir apps/mobile run prebuild:android
+
+      - name: Run Kotlin Ed25519 TLS-1.3 SPKI Pinning unit tests
+        working-directory: apps/mobile/android
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew :hydra-peer-transport:testDebugUnitTest --no-daemon
+
+      - name: Build & package standalone Hydra Android APK
+        env:
+          VERSION: ${{ needs.changes.outputs.build_version }}
+          SHORT_SHA: ${{ needs.changes.outputs.short_sha }}
+          BUILT_AT: ${{ needs.changes.outputs.build_time }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ./scripts/build-mobile-android.sh \
+            --out dist/mobile \
+            --version "${VERSION}" \
+            --commit "${SHORT_SHA}" \
+            --built-at "${BUILT_AT}"
+
+      - name: Upload Hydra Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hydra-mobile-android
+          path: dist/mobile/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-dev-mobile:
+    name: Publish dev-latest Mobile Android APK
+    needs: [changes, test, publish-dev, build-mobile-android]
+    if: >-
+      always() &&
+      !cancelled() &&
+      github.repository == '66Ronghua99/Hydra' &&
+      needs.changes.result == 'success' &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped') &&
+      (needs.publish-dev.result == 'success' || needs.publish-dev.result == 'skipped') &&
+      needs.build-mobile-android.result == 'success'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: dev-build-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Download Hydra Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: hydra-mobile-android
+          path: dist/mobile-in
+
+      - name: Verify Android APK SHA-256 & mobile-builds.json integrity
+        run: |
+          set -euo pipefail
+          python3 - dist/mobile-in <<'PYEOF'
+          import hashlib
+          import json
+          import os
+          import re
+          import sys
+
+          root = sys.argv[1]
+          apk = os.path.join(root, "hydra-android.apk")
+          sha_file = os.path.join(root, "hydra-android.apk.sha256")
+          meta_file = os.path.join(root, "mobile-builds.json")
+
+          for p in (apk, sha_file, meta_file):
+              if not os.path.isfile(p) or os.path.getsize(p) == 0:
+                  raise SystemExit(f"Missing or empty mobile artifact: {p}")
+
+          h = hashlib.sha256()
+          with open(apk, "rb") as fh:
+              while True:
+                  chunk = fh.read(1024 * 1024)
+                  if not chunk:
+                      break
+                  h.update(chunk)
+          actual_sha = h.hexdigest()
+
+          line = open(sha_file, "r", encoding="utf-8").read().strip()
+          m = re.match(r"^([0-9a-f]{64})  hydra-android\.apk$", line)
+          if not m or m.group(1) != actual_sha:
+              raise SystemExit(f"hydra-android.apk.sha256 mismatch: {line!r} vs {actual_sha}")
+
+          doc = json.load(open(meta_file, "r", encoding="utf-8"))
+          android = (doc.get("platforms") or {}).get("android") or {}
+          if doc.get("schema_version") != 1 or android.get("sha256") != actual_sha or android.get("asset") != "hydra-android.apk":
+              raise SystemExit(f"mobile-builds.json invariant violation: {doc!r}")
+          print(f"Verified hydra-android.apk sha256={actual_sha} signing_mode={android.get('signing_mode')}")
+          PYEOF
+
+      - name: Upload Hydra Android APK & metadata to dev-latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Two-phase upload: land APK binary before checksum & metadata files.
+          gh release upload dev-latest \
+            --repo "${REPO_SLUG}" \
+            dist/mobile-in/hydra-android.apk \
+            --clobber
+          gh release upload dev-latest \
+            --repo "${REPO_SLUG}" \
+            dist/mobile-in/hydra-android.apk.sha256 \
+            dist/mobile-in/mobile-builds.json \
             --clobber
