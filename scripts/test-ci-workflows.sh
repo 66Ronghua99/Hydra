@@ -634,7 +634,7 @@ pass "release_two_phase_upload_order"
 # ---------------------------------------------------------------------------
 SIGN_SCRIPT="${SCRIPT_DIR}/macos-sign-and-notarize.sh"
 OVERLAY_SCRIPT="${SCRIPT_DIR}/overlay-signed-core-darwin.sh"
-bash -n "${SIGN_SCRIPT}" "${OVERLAY_SCRIPT}"
+bash -n "${SIGN_SCRIPT}" "${OVERLAY_SCRIPT}" "${ROOT_DIR}/scripts/run-android-emulator-live-tls.sh"
 pass "macos_signing_scripts_bash_syntax"
 
 SIGN_TMP="${TMP_ROOT}/sign-tmp"

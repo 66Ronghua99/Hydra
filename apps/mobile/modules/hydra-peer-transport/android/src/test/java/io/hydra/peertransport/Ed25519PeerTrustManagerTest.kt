@@ -4,7 +4,9 @@ import org.bouncycastle.asn1.ASN1EncodableVector
 import org.bouncycastle.asn1.ASN1ObjectIdentifier
 import org.bouncycastle.asn1.DERBitString
 import org.bouncycastle.asn1.DERNull
+import org.bouncycastle.asn1.DEROctetString
 import org.bouncycastle.asn1.DERSequence
+import org.bouncycastle.asn1.DERTaggedObject
 import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.asn1.x509.AlgorithmIdentifier
 import org.bouncycastle.asn1.x509.Certificate
@@ -23,10 +25,13 @@ import org.junit.Test
 import java.math.BigInteger
 import java.security.KeyPair
 import java.security.KeyPairGenerator
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.Security
 import java.security.cert.CertificateException
+import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.security.spec.ECGenParameterSpec
 import java.util.Date
 import java.util.concurrent.atomic.AtomicReference
 
@@ -50,6 +55,73 @@ class Ed25519PeerTrustManagerTest {
       val gen = KeyPairGenerator.getInstance("RSA", BouncyCastleProvider.PROVIDER_NAME)
       gen.initialize(2048, SecureRandom())
       return gen.generateKeyPair()
+    }
+
+    private fun generateEcKeyPair(curve: String = "secp256r1"): KeyPair {
+      val gen = KeyPairGenerator.getInstance("EC", BouncyCastleProvider.PROVIDER_NAME)
+      gen.initialize(ECGenParameterSpec(curve), SecureRandom())
+      return gen.generateKeyPair()
+    }
+
+    private fun buildBindingPayload(
+      edKp: KeyPair,
+      ecSpkiDer: ByteArray,
+      version: Byte = Ed25519CertVerifier.HYDRA_IDENTITY_BINDING_VERSION
+    ): ByteArray {
+      val edPub = rawEd25519PubKey(edKp)
+      val spkiSha256 = MessageDigest.getInstance("SHA-256").digest(ecSpkiDer)
+      val domain = "hydra-peer-tls-binding-v1|".toByteArray(Charsets.US_ASCII)
+      val signMsg = ByteArray(domain.size + 32 + 32)
+      System.arraycopy(domain, 0, signMsg, 0, domain.size)
+      System.arraycopy(edPub, 0, signMsg, domain.size, 32)
+      System.arraycopy(spkiSha256, 0, signMsg, domain.size + 32, 32)
+
+      val signer = java.security.Signature.getInstance("Ed25519", BouncyCastleProvider.PROVIDER_NAME)
+      signer.initSign(edKp.private)
+      signer.update(signMsg)
+      val sig = signer.sign()
+      assertEquals(64, sig.size)
+
+      val out = ByteArray(Ed25519CertVerifier.HYDRA_IDENTITY_BINDING_BYTES)
+      out[0] = version
+      System.arraycopy(edPub, 0, out, 1, 32)
+      System.arraycopy(spkiSha256, 0, out, 33, 32)
+      System.arraycopy(sig, 0, out, 65, 64)
+      return out
+    }
+
+    private fun createBoundEcdsaCert(
+      ecKp: KeyPair,
+      bindingPayload: ByteArray?,
+      sigAlg: String = "SHA256withECDSA",
+      critical: Boolean = false,
+      serial: BigInteger = BigInteger(128, SecureRandom()).abs().add(BigInteger.ONE),
+      notBefore: Date = Date(System.currentTimeMillis() - 60_000L),
+      notAfter: Date = Date(System.currentTimeMillis() + 3_600_000L)
+    ): X509Certificate {
+      val subject = X500Name("CN=hydra-peer-ecdsa-test, O=Hydra P2P")
+      val builder = JcaX509v3CertificateBuilder(
+        subject,
+        serial,
+        notBefore,
+        notAfter,
+        subject,
+        ecKp.public
+      )
+      if (bindingPayload != null) {
+        builder.addExtension(
+          ASN1ObjectIdentifier(Ed25519CertVerifier.HYDRA_IDENTITY_BINDING_OID),
+          critical,
+          bindingPayload
+        )
+      }
+      val signer = JcaContentSignerBuilder(sigAlg)
+        .setProvider(BouncyCastleProvider.PROVIDER_NAME)
+        .build(ecKp.private)
+      val holder = builder.build(signer)
+      // Parse through platform default X.509 CertificateFactory to match Android Conscrypt behavior.
+      val cf = CertificateFactory.getInstance("X.509")
+      return cf.generateCertificate(holder.encoded.inputStream()) as X509Certificate
     }
 
     private fun rawEd25519PubKey(kp: KeyPair): ByteArray {
@@ -339,6 +411,210 @@ class Ed25519PeerTrustManagerTest {
     } finally {
       client.dispatcher.executorService.shutdown()
       client.connectionPool.evictAll()
+    }
+  }
+
+  @Test
+  fun validBoundEcdsaP256CertPassesPinnedAndUnpinnedAndSurvivesRestartRotation() {
+    val edKp = generateEd25519KeyPair()
+    val expectedEdPub = rawEd25519PubKey(edKp)
+
+    val ecKp1 = generateEcKeyPair("secp256r1")
+    val cert1 = createBoundEcdsaCert(ecKp1, buildBindingPayload(edKp, ecKp1.public.encoded))
+
+    val ecKp2 = generateEcKeyPair("secp256r1")
+    val cert2 = createBoundEcdsaCert(ecKp2, buildBindingPayload(edKp, ecKp2.public.encoded))
+
+    assertNotEquals(cert1.encoded.contentHashCode(), cert2.encoded.contentHashCode())
+
+    // Pinned mode accepts both initial and rotated ephemeral ECDSA P-256 certs bound to the same Ed25519 key.
+    val capturedPinned = AtomicReference<ByteArray?>(null)
+    val pinnedTm = Ed25519PeerTrustManager(expectedEdPub, onCapturedPubKey = { capturedPinned.set(it) })
+    pinnedTm.checkServerTrusted(arrayOf(cert1), "ECDHE_ECDSA")
+    assertArrayEquals(expectedEdPub, capturedPinned.get())
+    pinnedTm.checkServerTrusted(arrayOf(cert2), "ECDHE_ECDSA")
+    assertArrayEquals(expectedEdPub, capturedPinned.get())
+
+    // Unpinned extract mode yields the exact persistent 32-byte Ed25519 machine_pubkey for channel binding.
+    val capturedUnpinned = AtomicReference<ByteArray?>(null)
+    val unpinnedTm = Ed25519PeerTrustManager(expectedPubKey = null, onCapturedPubKey = { capturedUnpinned.set(it) })
+    unpinnedTm.checkServerTrusted(arrayOf(cert1), "ECDHE_ECDSA")
+    assertArrayEquals(expectedEdPub, capturedUnpinned.get())
+  }
+
+  @Test
+  fun boundEcdsaCertRejectsWrongPubKeySpkiMismatchTamperedSigBadVersionBadLenCriticalAndWrongCurve() {
+    val victimEdKp = generateEd25519KeyPair()
+    val victimEdPub = rawEd25519PubKey(victimEdKp)
+    val attackerEdKp = generateEd25519KeyPair()
+    val ecKp1 = generateEcKeyPair("secp256r1")
+    val ecKp2 = generateEcKeyPair("secp256r1")
+    val validPayload1 = buildBindingPayload(victimEdKp, ecKp1.public.encoded)
+    val pinnedTm = Ed25519PeerTrustManager(victimEdPub)
+
+    // 1. Plain ECDSA P-256 cert missing Hydra identity binding extension -> rejected.
+    val unboundCert = createBoundEcdsaCert(ecKp1, bindingPayload = null)
+    assertThrows(CertificateException::class.java) {
+      pinnedTm.checkServerTrusted(arrayOf(unboundCert), "ECDHE_ECDSA")
+    }
+
+    // 2. Valid ECDSA-bound cert for attacker's Ed25519 key -> rejected by pinned victim pubkey (MITM).
+    val attackerCert = createBoundEcdsaCert(ecKp1, buildBindingPayload(attackerEdKp, ecKp1.public.encoded))
+    assertThrows(CertificateException::class.java) {
+      pinnedTm.checkServerTrusted(arrayOf(attackerCert), "ECDHE_ECDSA")
+    }
+
+    // 3. Victim's valid binding payload copied onto attacker's ECDSA key -> SPKI SHA-256 mismatch rejected.
+    val swappedEcCert = createBoundEcdsaCert(ecKp2, validPayload1)
+    assertThrows(CertificateException::class.java) {
+      pinnedTm.checkServerTrusted(arrayOf(swappedEcCert), "ECDHE_ECDSA")
+    }
+
+    // 4. Tampered Ed25519 binding signature bit -> rejected.
+    val tamperedSig = validPayload1.copyOf()
+    tamperedSig[tamperedSig.size - 1] = (tamperedSig[tamperedSig.size - 1].toInt() xor 0x01).toByte()
+    val tamperedSigCert = createBoundEcdsaCert(ecKp1, tamperedSig)
+    assertThrows(CertificateException::class.java) {
+      pinnedTm.checkServerTrusted(arrayOf(tamperedSigCert), "ECDHE_ECDSA")
+    }
+
+    // 5. Unsupported version byte -> rejected.
+    val badVerPayload = buildBindingPayload(victimEdKp, ecKp1.public.encoded, version = 0x02)
+    val badVerCert = createBoundEcdsaCert(ecKp1, badVerPayload)
+    assertThrows(CertificateException::class.java) {
+      pinnedTm.checkServerTrusted(arrayOf(badVerCert), "ECDHE_ECDSA")
+    }
+
+    // 6. Wrong payload length (128 bytes) -> rejected.
+    val shortPayload = validPayload1.copyOf(128)
+    val shortCert = createBoundEcdsaCert(ecKp1, shortPayload)
+    assertThrows(CertificateException::class.java) {
+      pinnedTm.checkServerTrusted(arrayOf(shortCert), "ECDHE_ECDSA")
+    }
+
+    // 7. Critical binding extension -> rejected.
+    val critCert = createBoundEcdsaCert(ecKp1, validPayload1, critical = true)
+    assertThrows(CertificateException::class.java) {
+      pinnedTm.checkServerTrusted(arrayOf(critCert), "ECDHE_ECDSA")
+    }
+
+    // 8. Expired ECDSA-bound cert -> rejected.
+    val expiredCert = createBoundEcdsaCert(
+      ecKp1,
+      validPayload1,
+      notBefore = Date(System.currentTimeMillis() - 7_200_000L),
+      notAfter = Date(System.currentTimeMillis() - 60_000L)
+    )
+    assertThrows(CertificateException::class.java) {
+      pinnedTm.checkServerTrusted(arrayOf(expiredCert), "ECDHE_ECDSA")
+    }
+
+    // 9. P-384 ECDSA curve even with valid binding payload -> rejected (strict P-256).
+    val p384Kp = generateEcKeyPair("secp384r1")
+    val p384Cert = createBoundEcdsaCert(
+      p384Kp,
+      buildBindingPayload(victimEdKp, p384Kp.public.encoded),
+      sigAlg = "SHA384withECDSA"
+    )
+    assertThrows(CertificateException::class.java) {
+      pinnedTm.checkServerTrusted(arrayOf(p384Cert), "ECDHE_ECDSA")
+    }
+
+    // 10. Duplicate Hydra identity binding extension OID in raw DER TBSCertificate -> rejected fail-closed.
+    val validBoundCert = createBoundEcdsaCert(ecKp1, validPayload1)
+    val validBcCert = Certificate.getInstance(validBoundCert.encoded)
+    val origTbsSeq = validBcCert.tbsCertificate.toASN1Primitive() as org.bouncycastle.asn1.ASN1Sequence
+    val singleExtDer = DERSequence(
+      ASN1EncodableVector().apply {
+        add(ASN1ObjectIdentifier(Ed25519CertVerifier.HYDRA_IDENTITY_BINDING_OID))
+        add(DEROctetString(validPayload1))
+      }
+    )
+    val dupExtsTagged = DERTaggedObject(
+      true,
+      3,
+      DERSequence(
+        ASN1EncodableVector().apply {
+          add(singleExtDer)
+          add(singleExtDer)
+        }
+      )
+    )
+    val dupTbsVec = ASN1EncodableVector()
+    for (i in 0 until origTbsSeq.size() - 1) {
+      dupTbsVec.add(origTbsSeq.getObjectAt(i))
+    }
+    dupTbsVec.add(dupExtsTagged)
+    val dupTbsDer = DERSequence(dupTbsVec).getEncoded("DER")
+    val ecSigner = java.security.Signature.getInstance("SHA256withECDSA", BouncyCastleProvider.PROVIDER_NAME)
+    ecSigner.initSign(ecKp1.private)
+    ecSigner.update(dupTbsDer)
+    val dupSig = ecSigner.sign()
+    val dupCertDer = DERSequence(
+      ASN1EncodableVector().apply {
+        add(org.bouncycastle.asn1.ASN1Primitive.fromByteArray(dupTbsDer))
+        add(validBcCert.signatureAlgorithm)
+        add(DERBitString(dupSig))
+      }
+    ).getEncoded("DER")
+    val dupCert = object : X509Certificate() {
+      override fun getEncoded(): ByteArray = dupCertDer
+      override fun verify(key: java.security.PublicKey?) = validBoundCert.verify(key)
+      override fun verify(key: java.security.PublicKey?, sigProvider: String?) = validBoundCert.verify(key, sigProvider)
+      override fun toString(): String = validBoundCert.toString()
+      override fun getPublicKey(): java.security.PublicKey = validBoundCert.publicKey
+      override fun hasUnsupportedCriticalExtension(): Boolean = false
+      override fun getCriticalExtensionOIDs(): MutableSet<String> = mutableSetOf()
+      override fun getNonCriticalExtensionOIDs(): MutableSet<String> = validBoundCert.nonCriticalExtensionOIDs
+      override fun getExtensionValue(oid: String?): ByteArray? = validBoundCert.getExtensionValue(oid)
+      override fun checkValidity() = validBoundCert.checkValidity()
+      override fun checkValidity(date: Date?) = validBoundCert.checkValidity(date)
+      override fun getVersion(): Int = validBoundCert.version
+      override fun getSerialNumber(): BigInteger = validBoundCert.serialNumber
+      override fun getIssuerDN(): java.security.Principal = validBoundCert.issuerDN
+      override fun getSubjectDN(): java.security.Principal = validBoundCert.subjectDN
+      override fun getNotBefore(): Date = validBoundCert.notBefore
+      override fun getNotAfter(): Date = validBoundCert.notAfter
+      override fun getTBSCertificate(): ByteArray = dupTbsDer
+      override fun getSignature(): ByteArray = dupSig
+      override fun getSigAlgName(): String = validBoundCert.sigAlgName
+      override fun getSigAlgOID(): String = validBoundCert.sigAlgOID
+      override fun getSigAlgParams(): ByteArray? = validBoundCert.sigAlgParams
+      override fun getIssuerUniqueID(): BooleanArray? = validBoundCert.issuerUniqueID
+      override fun getSubjectUniqueID(): BooleanArray? = validBoundCert.subjectUniqueID
+      override fun getKeyUsage(): BooleanArray? = validBoundCert.keyUsage
+      override fun getBasicConstraints(): Int = validBoundCert.basicConstraints
+    }
+    assertThrows(CertificateException::class.java) {
+      pinnedTm.checkServerTrusted(arrayOf(dupCert), "ECDHE_ECDSA")
+    }
+  }
+
+  @Test
+  fun androidX509TrustManagerExtensionsThreeArgCheckServerTrustedSignatureAndBehavior() {
+    // Verify exact reflection signature required by Android 10+ X509TrustManagerExtensions / OkHttp 4.
+    val method = Ed25519PeerTrustManager::class.java.getMethod(
+      "checkServerTrusted",
+      Array<X509Certificate>::class.java,
+      String::class.java,
+      String::class.java
+    )
+    assertEquals(List::class.java, method.returnType)
+
+    val edKp = generateEd25519KeyPair()
+    val expectedPub = rawEd25519PubKey(edKp)
+    val ecKp = generateEcKeyPair("secp256r1")
+    val boundCert = createBoundEcdsaCert(ecKp, buildBindingPayload(edKp, ecKp.public.encoded))
+
+    val tm = Ed25519PeerTrustManager(expectedPub)
+    val cleaned = tm.checkServerTrusted(arrayOf(boundCert), "ECDHE_ECDSA", "10.0.2.2")
+    assertEquals(listOf(boundCert), cleaned)
+
+    // Wrong key must still fail closed on the 3-arg overload.
+    val otherEdKp = generateEd25519KeyPair()
+    val wrongTm = Ed25519PeerTrustManager(rawEd25519PubKey(otherEdKp))
+    assertThrows(CertificateException::class.java) {
+      wrongTm.checkServerTrusted(arrayOf(boundCert), "ECDHE_ECDSA", "10.0.2.2")
     }
   }
 }

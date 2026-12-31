@@ -5,9 +5,12 @@ on:
     paths:
       - "apps/mobile/**"
       - "packages/protocol-ts/**"
+      - "internal/agent/peer/**"
+      - "internal/discovery/**"
       - "pnpm-workspace.yaml"
       - "pnpm-lock.yaml"
       - "scripts/build-mobile-android.sh"
+      - "scripts/run-android-emulator-live-tls.sh"
       - ".github/workflows/mobile-android.yml"
   push:
     branches:
@@ -16,9 +19,12 @@ on:
     paths:
       - "apps/mobile/**"
       - "packages/protocol-ts/**"
+      - "internal/agent/peer/**"
+      - "internal/discovery/**"
       - "pnpm-workspace.yaml"
       - "pnpm-lock.yaml"
       - "scripts/build-mobile-android.sh"
+      - "scripts/run-android-emulator-live-tls.sh"
       - ".github/workflows/mobile-android.yml"
   workflow_dispatch:
 
@@ -91,3 +97,58 @@ jobs:
           path: dist/mobile/
           if-no-files-found: error
           retention-days: 14
+
+  android-emulator-live-tls:
+    name: Android Emulator Live TLS 1.3 ↔ Go agent-server
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go, Node & pnpm workspace
+        uses: ./.github/actions/setup-workspace
+        with:
+          setup-go: "true"
+          setup-node: "true"
+          install-deps: "true"
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Build real Go agent-server & prebuild native Android project
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          CI: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          go build -o bin/agent-server ./cmd/agent-server
+          pnpm --dir apps/mobile run prebuild:android
+          chmod +x apps/mobile/android/gradlew
+
+      - name: Enable KVM for hardware-accelerated Android Emulator
+        run: |
+          set -euo pipefail
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+          fi
+
+      - name: Run live Android Emulator Conscrypt TLS 1.3 ↔ Go agent-server instrumented tests
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          disable-animations: true
+          script: bash scripts/run-android-emulator-live-tls.sh
