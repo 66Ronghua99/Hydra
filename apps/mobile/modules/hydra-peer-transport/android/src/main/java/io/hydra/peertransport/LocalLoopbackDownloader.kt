@@ -95,6 +95,24 @@ object LocalLoopbackDownloader {
     }
   }
 
+  internal fun buildLoopbackDownloadRequest(
+    uri: URI,
+    allowedPort: Int,
+    cookies: String?
+  ): Request {
+    val origin = "http://127.0.0.1:$allowedPort"
+    val reqBuilder = Request.Builder()
+      .url(uri.toASCIIString())
+      .header("Origin", origin)
+      .header("Sec-Fetch-Site", "same-origin")
+      .header("X-Hydra-Fetch", "1")
+      .get()
+    if (!cookies.isNullOrBlank()) {
+      reqBuilder.header("Cookie", cookies)
+    }
+    return reqBuilder.build()
+  }
+
   fun downloadAndShare(
     context: Context,
     allowedPort: Int,
@@ -109,14 +127,9 @@ object LocalLoopbackDownloader {
       null
     }
 
-    val reqBuilder = Request.Builder()
-      .url(uri.toASCIIString())
-      .get()
-    if (!cookies.isNullOrBlank()) {
-      reqBuilder.header("Cookie", cookies)
-    }
+    val request = buildLoopbackDownloadRequest(uri, allowedPort, cookies)
 
-    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+    httpClient.newCall(request).execute().use { resp ->
       if (!resp.isSuccessful) {
         throw IOException("Loopback download failed with HTTP ${resp.code}")
       }

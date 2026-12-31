@@ -43,4 +43,21 @@ class LocalLoopbackDownloaderTest {
     assertEquals("photo.png", LocalLoopbackDownloader.sanitizeFilename(null, "/api/files/photo.png"))
     assertEquals("clean_name.log", LocalLoopbackDownloader.sanitizeFilename("clean\nname.log", null))
   }
+
+  @Test
+  fun buildLoopbackDownloadRequestSetsRequiredHydraFetchOriginAndCookieHeaders() {
+    val uri = LocalLoopbackDownloader.validateLoopbackDownloadUrl(
+      "http://127.0.0.1:41234/api/machines/m_1/files/raw?path=README.md",
+      41234
+    )
+    val req = LocalLoopbackDownloader.buildLoopbackDownloadRequest(
+      uri,
+      41234,
+      "hydra_desktop_session=abc123"
+    )
+    assertEquals("http://127.0.0.1:41234", req.header("Origin"))
+    assertEquals("same-origin", req.header("Sec-Fetch-Site"))
+    assertEquals("1", req.header("X-Hydra-Fetch"))
+    assertEquals("hydra_desktop_session=abc123", req.header("Cookie"))
+  }
 }
