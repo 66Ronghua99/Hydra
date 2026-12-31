@@ -27,7 +27,13 @@ function copyPdfJsAssets(targetDir: string): Plugin {
           }
           const srcBase = path.resolve(pdfJsRoot, dirName);
           const candidate = path.resolve(srcBase, rel);
-          if (!candidate.startsWith(srcBase + path.sep) || !fs.existsSync(candidate)) {
+          let isFile = false;
+          try {
+            isFile = fs.statSync(candidate).isFile();
+          } catch {
+            isFile = false;
+          }
+          if (!candidate.startsWith(srcBase + path.sep) || !isFile) {
             res.statusCode = 404;
             res.end();
             return;

@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { FolderPlus, Loader2, ShieldAlert } from "lucide-react";
 import {
   ActionGetMachineConfig,
@@ -150,6 +150,15 @@ export function FileViewerErrorBanner({
   const { t } = useTranslation();
   const [adding, setAdding] = useState(false);
   const [addErr, setAddErr] = useState("");
+  const addingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const fullPath = joinDisplayFilePath(projectPath, filePath);
   const parentDir = resolveAllowedRootCandidate(projectPath, filePath);
@@ -173,7 +182,8 @@ export function FileViewerErrorBanner({
   );
 
   const handleAddParentDir = async () => {
-    if (!vault || !canOneClickAdd || adding) return;
+    if (!vault || !canOneClickAdd || addingRef.current) return;
+    addingRef.current = true;
     setAdding(true);
     setAddErr("");
     try {
@@ -184,6 +194,7 @@ export function FileViewerErrorBanner({
         parentDir,
         onRequestUnlock,
       });
+      if (!mountedRef.current) return;
       if (!res.ok) {
         if (!res.locked) {
           setAddErr(res.error || t("files.external.addRootFailed"));
@@ -192,9 +203,14 @@ export function FileViewerErrorBanner({
       }
       onAllowedRootAdded();
     } catch (err) {
-      setAddErr(err instanceof Error ? err.message : t("files.external.addRootFailed"));
+      if (mountedRef.current) {
+        setAddErr(err instanceof Error ? err.message : t("files.external.addRootFailed"));
+      }
     } finally {
-      setAdding(false);
+      addingRef.current = false;
+      if (mountedRef.current) {
+        setAdding(false);
+      }
     }
   };
 

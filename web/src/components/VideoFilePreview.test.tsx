@@ -3,8 +3,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { HydraClient } from "@hydra/protocol";
 import {
+  MAX_VIDEO_PLAYBACK_RENEWAL_ATTEMPTS,
   MEDIA_TICKET_REFRESH_MARGIN_SEC,
   VideoFilePreviewView,
+  createVideoPlaybackRenewalController,
   isMediaTicketExpiringSoon,
   probeVideoStreamSource,
   renewExpiredVideoStream,
@@ -250,5 +252,75 @@ describe("VideoFilePreviewView", () => {
       mimeType: "video/mp4",
       size: 123456,
     });
+  });
+
+  it("strictly caps playback error renewal at 1 attempt per load cycle even when fresh random ticket URLs fail again, and resets only after loadedmetadata", async () => {
+    expect(MAX_VIDEO_PLAYBACK_RENEWAL_ATTEMPTS).toBe(1);
+    const ctrl = createVideoPlaybackRenewalController();
+    let ticketSeq = 0;
+    const createMediaStreamTicket = vi.fn(async () => ({
+      status: "ok" as const,
+      ticket: `tok_rand_${++ticketSeq}`,
+      expiresAt: 2_000_000_900,
+    }));
+    const client = createMockClient({ createMediaStreamTicket });
+
+    let stream = {
+      streamUrl: "/api/machines/m1/files/stream?ticket=tok_initial",
+      downloadUrl: "/api/machines/m1/files/stream?ticket=tok_initial&download=1",
+      expiresAt: 1_700_000_000,
+      mimeType: "video/mp4",
+      size: 512000,
+    };
+    let playbackErrorShown = false;
+
+    const triggerPlaybackError = async () => {
+      if (!ctrl.tryBegin()) {
+        playbackErrorShown = true;
+        return;
+      }
+      try {
+        const fresh = await renewExpiredVideoStream({
+          client,
+          machineId: "m1",
+          projectPath: "/repo",
+          filePath: "clips/corrupt-hevc.mov",
+          prev: stream,
+        });
+        if (!fresh) {
+          playbackErrorShown = true;
+          return;
+        }
+        stream = fresh;
+        playbackErrorShown = false;
+      } finally {
+        ctrl.endInFlight();
+      }
+    };
+
+    // 1st onError -> consumes the single renewal attempt and mints a fresh random URL
+    await triggerPlaybackError();
+    expect(createMediaStreamTicket).toHaveBeenCalledTimes(1);
+    expect(stream.streamUrl).toContain("tok_rand_1");
+    expect(playbackErrorShown).toBe(false);
+    expect(ctrl.getAttempts()).toBe(1);
+
+    // 2nd onError on the brand-new URL (e.g. corrupt file / unsupported HEVC codec) ->
+    // MUST NOT loop; stops immediately at 1 renewal and surfaces playback error!
+    await triggerPlaybackError();
+    expect(createMediaStreamTicket).toHaveBeenCalledTimes(1);
+    expect(playbackErrorShown).toBe(true);
+
+    // Subsequent onError calls remain terminated until loadedmetadata or reset()
+    await triggerPlaybackError();
+    expect(createMediaStreamTicket).toHaveBeenCalledTimes(1);
+
+    // Once metadata loads cleanly on a working video, a later expiry can renew once again
+    ctrl.markLoadedMetadata();
+    expect(ctrl.getAttempts()).toBe(0);
+    await triggerPlaybackError();
+    expect(createMediaStreamTicket).toHaveBeenCalledTimes(2);
+    expect(stream.streamUrl).toContain("tok_rand_2");
+    expect(playbackErrorShown).toBe(false);
   });
 });

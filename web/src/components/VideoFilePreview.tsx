@@ -33,6 +33,51 @@ export interface ReadyVideoStream {
 }
 
 export const MEDIA_TICKET_REFRESH_MARGIN_SEC = 60;
+export const MAX_VIDEO_PLAYBACK_RENEWAL_ATTEMPTS = 1;
+
+export interface VideoPlaybackRenewalController {
+  /** Attempts to reserve a renewal slot for the current load cycle; returns false if already in-flight or exhausted. */
+  tryBegin: () => boolean;
+  /** Marks the in-flight renewal request finished without resetting the per-load attempt cap. */
+  endInFlight: () => void;
+  /** Resets the per-load attempt cap once `<video>` confirms metadata loaded cleanly. */
+  markLoadedMetadata: () => void;
+  /** Full reset for a new file/probe/manual retry. */
+  reset: () => void;
+  /** Current number of renewal attempts consumed since the last successful metadata load. */
+  getAttempts: () => number;
+}
+
+export function createVideoPlaybackRenewalController(
+  maxAttempts: number = MAX_VIDEO_PLAYBACK_RENEWAL_ATTEMPTS
+): VideoPlaybackRenewalController {
+  let inFlight = false;
+  let attemptsSinceLastLoad = 0;
+
+  return {
+    tryBegin() {
+      if (inFlight || attemptsSinceLastLoad >= maxAttempts) {
+        return false;
+      }
+      inFlight = true;
+      attemptsSinceLastLoad += 1;
+      return true;
+    },
+    endInFlight() {
+      inFlight = false;
+    },
+    markLoadedMetadata() {
+      attemptsSinceLastLoad = 0;
+    },
+    reset() {
+      inFlight = false;
+      attemptsSinceLastLoad = 0;
+    },
+    getAttempts() {
+      return attemptsSinceLastLoad;
+    },
+  };
+}
 
 export function isMediaTicketExpiringSoon(
   expiresAtUnixSec: number,
@@ -354,8 +399,9 @@ export function VideoFilePreview({
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const refreshingDownloadRef = useRef(false);
-  const renewingPlaybackRef = useRef(false);
-  const renewedForStreamUrlRef = useRef<string | null>(null);
+  const playbackRenewalRef = useRef<VideoPlaybackRenewalController>(
+    createVideoPlaybackRenewalController()
+  );
   const resumeStateRef = useRef<VideoPlaybackResumeState | null>(null);
   const wasPlayingRef = useRef(false);
   const unmountedRef = useRef(false);
@@ -385,8 +431,7 @@ export function VideoFilePreview({
     setReady(null);
     setProbeError("");
     setPlaybackError(false);
-    renewingPlaybackRef.current = false;
-    renewedForStreamUrlRef.current = null;
+    playbackRenewalRef.current.reset();
     resumeStateRef.current = null;
     wasPlayingRef.current = false;
 
@@ -427,6 +472,7 @@ export function VideoFilePreview({
 
   const handleLoadedMetadata = () => {
     setPlaybackError(false);
+    playbackRenewalRef.current.markLoadedMetadata();
     const pendingResume = resumeStateRef.current;
     const el = videoRef.current;
     if (pendingResume && el) {
@@ -449,19 +495,16 @@ export function VideoFilePreview({
       setPlaybackError(true);
       return;
     }
-    // Auto-renew an expired media ticket once on <video> error (e.g. after a 15-min pause + seek)
-    // and seamlessly restore the saved playback position.
-    if (renewingPlaybackRef.current || renewedForStreamUrlRef.current === ready.streamUrl) {
+    // Auto-renew an expired media ticket at most once per load/successful-playback cycle
+    // (bounded across newly minted URLs so corrupt files or unsupported codecs never loop).
+    if (!playbackRenewalRef.current.tryBegin()) {
       setPlaybackError(true);
       return;
     }
-    const failingUrl = ready.streamUrl;
     const el = videoRef.current;
     const savedTime = el && Number.isFinite(el.currentTime) ? el.currentTime : 0;
     const shouldPlay = Boolean((el && !el.paused) || wasPlayingRef.current);
 
-    renewingPlaybackRef.current = true;
-    renewedForStreamUrlRef.current = failingUrl;
     void renewExpiredVideoStream({
       client,
       machineId,
@@ -485,7 +528,7 @@ export function VideoFilePreview({
         }
       })
       .finally(() => {
-        renewingPlaybackRef.current = false;
+        playbackRenewalRef.current.endInFlight();
       });
   };
 
