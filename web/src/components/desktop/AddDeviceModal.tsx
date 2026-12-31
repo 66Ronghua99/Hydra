@@ -8,6 +8,7 @@ import {
   Loader2,
   Monitor,
   Plus,
+  QrCode,
   RefreshCw,
   Server,
   Wifi,
@@ -28,6 +29,14 @@ import {
   mapPeerErrorToMessage,
   sanitizePairingCodeInput,
 } from "../../utils/desktopPeers.js";
+import {
+  QrPairingError,
+  hasNativeQRScan,
+  isHydraPairingUriInput,
+  pairPeerFromQrUri,
+  requestNativeQRScan,
+  type QrPairProgress,
+} from "../../utils/mobileBridge.js";
 
 export interface AddDeviceModalProps {
   client: HydraClient;
@@ -63,6 +72,8 @@ export function AddDeviceModal({
   const mountedRef = useRef(true);
   const discoverGateRef = useRef(createAbortableLatestGate());
   const probeGateRef = useRef(createAbortableLatestGate());
+  const qrAbortRef = useRef<AbortController | null>(null);
+  const qrBusyRef = useRef(false);
 
   const [tab, setTab] = useState<"discover" | "manual">(initialTab);
   const [discoverData, setDiscoverData] = useState<DiscoverPeersResponse | null>(
@@ -84,6 +95,12 @@ export function AddDeviceModal({
   const [codeDigits, setCodeDigits] = useState("");
   const [pairing, setPairing] = useState(false);
   const [pairErr, setPairErr] = useState("");
+
+  const [qrScanning, setQrScanning] = useState(false);
+  const [qrProgress, setQrProgress] = useState<QrPairProgress | null>(null);
+  const [qrErr, setQrErr] = useState("");
+  const nativeQrAvailable = hasNativeQRScan();
+  const isBusyPairing = pairing || qrScanning || qrProgress !== null;
 
   const cancelActiveProbe = useCallback(() => {
     probeGateRef.current.cancel();
@@ -120,6 +137,9 @@ export function AddDeviceModal({
       mountedRef.current = false;
       discoverGate.cancel();
       probeGate.cancel();
+      qrAbortRef.current?.abort();
+      qrAbortRef.current = null;
+      qrBusyRef.current = false;
     };
   }, []);
 
@@ -130,14 +150,97 @@ export function AddDeviceModal({
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape" && !pairing) {
+      if (ev.key === "Escape" && !isBusyPairing) {
         ev.preventDefault();
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose, pairing]);
+  }, [onClose, isBusyPairing]);
+
+  const mapQrPairingError = useCallback((err: unknown): string => {
+    if (err instanceof QrPairingError) {
+      if (err.kind === "pubkey_mismatch") {
+        return tRef.current("desktopDevices.qrPubKeyMismatch");
+      }
+      return tRef.current("desktopDevices.qrInvalidUri", { reason: err.message });
+    }
+    return mapPeerErrorToMessage(err, tRef.current);
+  }, []);
+
+  const executeQrPairingLocked = useCallback(
+    async (rawUri: string, targetErrorSetter: (msg: string) => void) => {
+      cancelActiveProbe();
+      targetErrorSetter("");
+      setQrErr("");
+      const controller = new AbortController();
+      qrAbortRef.current = controller;
+      try {
+        const result = await pairPeerFromQrUri(client, rawUri, {
+          signal: controller.signal,
+          onAttempt: (progress) => {
+            if (mountedRef.current) {
+              setQrProgress(progress);
+            }
+          },
+        });
+        if (!mountedRef.current || controller.signal.aborted) return;
+        await onPaired(result.peer);
+        if (mountedRef.current) {
+          onClose();
+        }
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") return;
+        if (mountedRef.current) {
+          targetErrorSetter(mapQrPairingError(err));
+        }
+      } finally {
+        if (qrAbortRef.current === controller) {
+          qrAbortRef.current = null;
+        }
+        if (mountedRef.current) {
+          setQrProgress(null);
+        }
+      }
+    },
+    [cancelActiveProbe, client, mapQrPairingError, onClose, onPaired]
+  );
+
+  const runQrPairing = useCallback(
+    async (rawUri: string, targetErrorSetter: (msg: string) => void) => {
+      if (qrBusyRef.current || pairing) return;
+      qrBusyRef.current = true;
+      try {
+        await executeQrPairingLocked(rawUri, targetErrorSetter);
+      } finally {
+        qrBusyRef.current = false;
+      }
+    },
+    [executeQrPairingLocked, pairing]
+  );
+
+  const handleNativeQrScan = async () => {
+    if (qrBusyRef.current || pairing) return;
+    qrBusyRef.current = true;
+    setQrErr("");
+    setManualErr("");
+    setQrScanning(true);
+    try {
+      const scanned = await requestNativeQRScan();
+      if (mountedRef.current) {
+        setQrScanning(false);
+      }
+      if (!mountedRef.current || !scanned) return;
+      await executeQrPairingLocked(scanned, setQrErr);
+    } finally {
+      qrBusyRef.current = false;
+      if (mountedRef.current) {
+        setQrScanning(false);
+        setQrProgress(null);
+      }
+    }
+  };
 
   const handleSelectTab = (nextTab: "discover" | "manual") => {
     if (nextTab !== "manual") {
@@ -157,7 +260,11 @@ export function AddDeviceModal({
   const handleProbeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const addr = manualAddress.trim();
-    if (!addr || probing) return;
+    if (!addr || probing || isBusyPairing) return;
+    if (isHydraPairingUriInput(addr)) {
+      await runQrPairing(addr, setManualErr);
+      return;
+    }
     const gate = probeGateRef.current;
     const { seq, signal } = gate.begin();
     setProbing(true);
@@ -244,7 +351,7 @@ export function AddDeviceModal({
       aria-modal="true"
       aria-label={t("desktopDevices.addDeviceTitle")}
       onClick={(e) => {
-        if (e.target === e.currentTarget && !pairing) onClose();
+        if (e.target === e.currentTarget && !isBusyPairing) onClose();
       }}
     >
       <div
@@ -266,7 +373,7 @@ export function AddDeviceModal({
           </div>
           <button
             type="button"
-            disabled={pairing}
+            disabled={isBusyPairing}
             onClick={onClose}
             aria-label={t("desktopDevices.closeAria")}
             className="h-7 w-7 inline-flex items-center justify-center rounded-lg border border-line text-fg-muted hover:bg-hover hover:text-fg disabled:opacity-40 transition shrink-0"
@@ -274,6 +381,69 @@ export function AddDeviceModal({
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
+
+        {!selectedPeer && nativeQrAvailable && (
+          <div className="px-5 pt-3 shrink-0">
+            <button
+              type="button"
+              data-testid="add-device-scan-qr-btn"
+              disabled={isBusyPairing}
+              onClick={() => void handleNativeQrScan()}
+              className="w-full rounded-xl bg-accent hover:bg-accent-hover disabled:opacity-50 px-4 py-3 text-left text-accent-fg shadow-xs transition flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="h-9 w-9 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
+                  {qrScanning || qrProgress ? (
+                    <Loader2 className="h-4.5 w-4.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <QrCode className="h-4.5 w-4.5" aria-hidden="true" />
+                  )}
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold leading-tight">
+                    {qrScanning
+                      ? t("desktopDevices.qrScanning")
+                      : t("desktopDevices.scanQrButton")}
+                  </div>
+                  <div className="mt-0.5 text-[11px] opacity-85 truncate">
+                    {t("desktopDevices.scanQrButtonDesc")}
+                  </div>
+                </div>
+              </div>
+            </button>
+          </div>
+        )}
+
+        {!selectedPeer && (qrProgress || qrErr) && (
+          <div className="px-5 pt-2.5 shrink-0 space-y-2">
+            {qrProgress && (
+              <div
+                data-testid="qr-pairing-status"
+                className="rounded-lg border border-accent-line/50 bg-accent-subtle px-3 py-2 text-xs text-accent-text flex items-center gap-2"
+              >
+                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
+                <span className="break-all">
+                  {t("desktopDevices.qrPairingAttempt", {
+                    name: qrProgress.peerName || t("desktopDevices.qrPairingFallbackName"),
+                    address: qrProgress.address,
+                    index: String(qrProgress.index),
+                    total: String(qrProgress.total),
+                  })}
+                </span>
+              </div>
+            )}
+            {qrErr && (
+              <div
+                role="alert"
+                data-testid="qr-pairing-error"
+                className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger flex items-start gap-2"
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                <span className="break-words">{qrErr}</span>
+              </div>
+            )}
+          </div>
+        )}
 
         {!selectedPeer && (
           <div className="px-5 pt-3 flex items-center justify-between gap-2 shrink-0">
@@ -595,12 +765,18 @@ export function AddDeviceModal({
                 <button
                   type="submit"
                   data-testid="manual-probe-btn"
-                  disabled={probing || manualAddress.trim().length === 0}
+                  disabled={probing || isBusyPairing || manualAddress.trim().length === 0}
                   className="h-8 inline-flex items-center gap-1.5 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-4 text-xs font-semibold text-accent-fg transition"
                 >
-                  {probing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  {(probing || qrProgress !== null) && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   <span>
-                    {probing ? t("desktopDevices.probing") : t("desktopDevices.probeButton")}
+                    {qrProgress
+                      ? t("desktopDevices.pairing")
+                      : probing
+                        ? t("desktopDevices.probing")
+                        : isHydraPairingUriInput(manualAddress)
+                          ? t("desktopDevices.pairConfirm")
+                          : t("desktopDevices.probeButton")}
                   </span>
                 </button>
               </div>

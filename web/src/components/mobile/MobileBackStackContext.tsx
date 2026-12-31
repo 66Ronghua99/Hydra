@@ -1,4 +1,8 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef } from "react";
+import {
+  registerNativeBackHandler,
+  type NativeBackWindow,
+} from "../../utils/mobileBridge.js";
 
 export const HYDRA_MOBILE_DEPTH_KEY = "__hydraMobileDepth";
 
@@ -23,7 +27,7 @@ export interface MobileBackLayerConfig {
   onBack: () => void;
 }
 
-export interface MobileBackStackWindow {
+export interface MobileBackStackWindow extends NativeBackWindow {
   history: Pick<History, "state" | "pushState" | "replaceState" | "go"> & {
     scrollRestoration?: ScrollRestoration;
   };
@@ -71,6 +75,7 @@ export interface MobileBackStackEngine {
   disable: () => void;
   register: (id: string, priority: number, onBackRef: React.MutableRefObject<() => void>) => void;
   unregister: (id: string) => void;
+  handleNativeBack: () => boolean;
   flushNow: () => void;
   getDebugState: () => {
     enabled: boolean;
@@ -97,6 +102,7 @@ export function createMobileBackStackEngine(
   let postBackReconcileTimer: ReturnType<typeof setTimeout> | null = null;
   let reconcileScheduled = false;
   let prevScrollRestoration: ScrollRestoration | null = null;
+  let unregisterNativeBack: (() => void) | null = null;
 
   const clearPendingGoTimer = () => {
     if (pendingGoTimer !== null && win) {
@@ -213,6 +219,17 @@ export function createMobileBackStackEngine(
     }
   };
 
+  const handleNativeBack = (): boolean => {
+    if (!enabled) return false;
+    const top = pickTopLayer();
+    if (!top) {
+      return false;
+    }
+    clearPostBackReconcileTimer();
+    top.onBackRef.current();
+    return true;
+  };
+
   const enable = () => {
     if (enabled) return;
     enabled = true;
@@ -235,6 +252,7 @@ export function createMobileBackStackEngine(
       initialized = true;
     }
     win.addEventListener("popstate", onPopState);
+    unregisterNativeBack = registerNativeBackHandler(handleNativeBack, win);
     scheduleReconcile();
   };
 
@@ -247,6 +265,10 @@ export function createMobileBackStackEngine(
     reconcileScheduled = false;
     clearPendingGoTimer();
     clearPostBackReconcileTimer();
+    if (unregisterNativeBack) {
+      unregisterNativeBack();
+      unregisterNativeBack = null;
+    }
     if (win) {
       win.removeEventListener("popstate", onPopState);
       if (prevScrollRestoration !== null && "scrollRestoration" in win.history) {
@@ -295,6 +317,7 @@ export function createMobileBackStackEngine(
     disable,
     register,
     unregister,
+    handleNativeBack,
     flushNow: reconcileNow,
     getDebugState: () => ({
       enabled,
