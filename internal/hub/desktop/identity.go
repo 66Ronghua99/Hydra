@@ -2,7 +2,9 @@ package desktop
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,6 +51,33 @@ func (id *Identity) Fingerprint() string {
 		return ""
 	}
 	return crypto.PublicKeyFingerprint(id.PublicKey)
+}
+
+// NewIdentityFromSeed builds an in-memory Identity from a 32-byte Ed25519
+// private seed supplied by a native host Keystore/Keychain without touching disk.
+// When controllerID is empty, a stable ID is derived deterministically from the
+// public key hash so paired peers recognize this controller across restarts.
+func NewIdentityFromSeed(seed []byte, controllerID, controllerName string) (*Identity, error) {
+	if len(seed) != ed25519.SeedSize {
+		return nil, fmt.Errorf("invalid controller private key seed length: %d", len(seed))
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	pub := priv.Public().(ed25519.PublicKey)
+	pubB64 := crypto.EncodePublicKey(pub)
+
+	ctrlID := strings.TrimSpace(controllerID)
+	if ctrlID == "" {
+		sum := sha256.Sum256(pub)
+		ctrlID = "ctrl_" + hex.EncodeToString(sum[:16])
+	}
+	name := normalizeControllerName(controllerName)
+	return &Identity{
+		ControllerID:   ctrlID,
+		ControllerName: name,
+		PublicKey:      pub,
+		PublicKeyB64:   pubB64,
+		PrivateKey:     priv,
+	}, nil
 }
 
 // LoadOrCreateIdentity loads <dataDir>/controller.key (0600) or silently

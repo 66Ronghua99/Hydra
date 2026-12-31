@@ -20,15 +20,20 @@ const (
 
 var headerSanitizer = strings.NewReplacer("\r", "", "\n", "")
 
+// NotifierStore provides read-only access to enabled push notifier records.
+type NotifierStore interface {
+	ListEnabledNotifiers() ([]store.NotifierRecord, error)
+}
+
 // Dispatcher delivers transient push notifications to configured providers
 // without persisting notification payloads to Hub storage.
 type Dispatcher struct {
-	store  *store.Store
+	store  NotifierStore
 	client *http.Client
 }
 
 // NewDispatcher creates a Dispatcher backed by st and an optional HTTP client.
-func NewDispatcher(st *store.Store, client *http.Client) *Dispatcher {
+func NewDispatcher(st NotifierStore, client *http.Client) *Dispatcher {
 	if client == nil {
 		client = &http.Client{Timeout: defaultHTTPTimeout}
 	}

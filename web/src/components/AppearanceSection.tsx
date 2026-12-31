@@ -2,32 +2,12 @@ import React, { useMemo } from "react";
 import { Check, Languages, Monitor, Moon, Palette, SlidersHorizontal, Sun } from "lucide-react";
 import { useTheme, type ThemeAppearance, type ThemeDefinition } from "../theme/index.js";
 import { useTranslation } from "../i18n/index.js";
+import {
+  AppearanceDisplayControls,
+  handleRadioGroupKeyDown,
+} from "./settings/AppearanceDisplayControls.js";
 
 const SWATCH_KEYS = ["canvas", "surface", "elevated", "accent", "text"] as const;
-
-function handleRadioGroupKeyDown(
-  e: React.KeyboardEvent<HTMLDivElement>,
-  count: number,
-  currentIndex: number,
-  onSelectIndex: (index: number) => void
-): void {
-  if (count <= 1) return;
-  let nextIndex: number | null = null;
-  if (e.key === "ArrowRight" || e.key === "ArrowDown") {
-    nextIndex = (currentIndex + 1) % count;
-  } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
-    nextIndex = (currentIndex - 1 + count) % count;
-  } else if (e.key === "Home") {
-    nextIndex = 0;
-  } else if (e.key === "End") {
-    nextIndex = count - 1;
-  }
-  if (nextIndex === null) return;
-  e.preventDefault();
-  onSelectIndex(nextIndex);
-  const radios = e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]');
-  radios[nextIndex]?.focus();
-}
 
 interface ThemePresetCardProps {
   theme: ThemeDefinition;
@@ -509,6 +489,8 @@ export function AppearanceSection() {
             </div>
           );
         })()}
+
+        <AppearanceDisplayControls />
       </div>
 
       {/* Section Footer */}

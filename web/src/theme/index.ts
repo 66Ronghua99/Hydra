@@ -11,17 +11,30 @@ export {
 } from "./registry.js";
 
 export {
+  APPEARANCE_STORAGE_KEY,
+  CODE_FONT_SIZES,
+  DEFAULT_APPEARANCE_DISPLAY_PREFERENCE,
   DEFAULT_THEME_PREFERENCE,
+  REDUCED_MOTION_MODES,
   THEME_STORAGE_KEY,
+  UI_DENSITIES,
+  UI_FONT_SIZES,
+  applyAppearanceDisplayToDocument,
   applyThemeToDocument,
+  loadAppearanceDisplayPreference,
   loadThemePreference,
+  notifyMobileThemeBridge,
   resolveEffectiveTheme,
+  sanitizeAppearanceDisplayPreference,
   sanitizeThemePreference,
+  saveAppearanceDisplayPreference,
   saveThemePreference,
+  type AppearanceDisplayPreference,
+  type CodeFontSize,
+  type ReducedMotionMode,
   type ThemePreference,
+  type UiDensity,
+  type UiFontSize,
 } from "./storage.js";
 
-export {
-  ThemeProvider,
-  useTheme,
-} from "./ThemeProvider.js";
+export { ThemeProvider, useTheme } from "./ThemeProvider.js";

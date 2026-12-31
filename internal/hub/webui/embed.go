@@ -13,9 +13,12 @@ import (
 //go:embed all:dist
 var distFS embed.FS
 
-// Options configures embedded Web UI HTTP serving behavior.
+// Options configures embedded or directory-backed Web UI HTTP serving behavior.
 type Options struct {
 	PublicURL string
+	// StaticFS overrides the embedded dist assets when non-nil (for example an
+	// *os.Root-backed fs.FS pointing at extracted mobile shared web assets).
+	StaticFS fs.FS
 }
 
 // ContentSecurityPolicy is the strict default CSP enforced when no --public-url is supplied.
@@ -76,12 +79,17 @@ func Handler() http.Handler {
 	return HandlerWithOptions(Options{})
 }
 
-// HandlerWithOptions serves the embedded Web UI assets with a strict CSP tailored
-// to opts.PublicURL (exact ws(s)://<public-host> connect-src without wildcards).
+// HandlerWithOptions serves Web UI assets (from opts.StaticFS when provided,
+// otherwise the embedded dist FS) with a strict CSP tailored to opts.PublicURL
+// (exact ws(s)://<public-host> connect-src without wildcards).
 func HandlerWithOptions(opts Options) http.Handler {
-	sub, err := fs.Sub(distFS, "dist")
-	if err != nil {
-		panic(err)
+	sub := opts.StaticFS
+	if sub == nil {
+		var err error
+		sub, err = fs.Sub(distFS, "dist")
+		if err != nil {
+			panic(err)
+		}
 	}
 	fileServer := http.FileServer(http.FS(sub))
 	cspHeader := BuildContentSecurityPolicy(opts.PublicURL)
