@@ -1,9 +1,11 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Code2,
   Columns2,
+  Download,
   Eye,
+  Link2,
   Loader2,
   Lock,
   Pencil,
@@ -12,6 +14,7 @@ import {
 import type { ParsedFileLink } from "@hydra/protocol";
 import { MarkdownContent } from "./MarkdownContent.js";
 import type { FileEditorViewMode } from "../hooks/useFileEditorSession.js";
+import { formatFileSize, triggerRawFileDownload } from "../utils/mediaPreview.js";
 import { useTranslation } from "../i18n/index.js";
 
 const LazyCodeMirrorEditor = React.lazy(() => import("./editor/CodeMirrorEditor.js"));
@@ -27,6 +30,129 @@ interface FileEditorModeButtonsProps {
   editDisabledReasonTitle?: string;
   onSelectPreview: () => void;
   onSelectMode: (mode: FileEditorViewMode) => void;
+}
+
+export function FileSymlinkBadge() {
+  const { t } = useTranslation();
+  return (
+    <span
+      data-testid="file-symlink-badge"
+      title={t("files.symlinkReadOnlyHint")}
+      className="inline-flex items-center gap-1 rounded border border-info-line bg-info-subtle px-1.5 py-0.25 text-[10px] font-medium text-info shrink-0"
+    >
+      <Link2 className="h-2.5 w-2.5 shrink-0" />
+      <span>{t("files.symlinkReadOnlyBadge")}</span>
+    </span>
+  );
+}
+
+interface FileDownloadButtonProps {
+  machineId: string;
+  projectPath: string;
+  filePath: string;
+  compact?: boolean;
+  prominent?: boolean;
+}
+
+export function FileDownloadButton({
+  machineId,
+  projectPath,
+  filePath,
+  compact = false,
+  prominent = false,
+}: FileDownloadButtonProps) {
+  const { t } = useTranslation();
+  const [downloading, setDownloading] = useState(false);
+  const downloadingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleClick = async () => {
+    if (downloadingRef.current) return;
+    downloadingRef.current = true;
+    setDownloading(true);
+    try {
+      await triggerRawFileDownload(machineId, projectPath, filePath);
+    } catch {
+      // Download errors fail cleanly without crashing the file viewer.
+    } finally {
+      downloadingRef.current = false;
+      if (mountedRef.current) {
+        setDownloading(false);
+      }
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      data-testid="file-download-btn"
+      disabled={downloading}
+      onClick={() => void handleClick()}
+      title={t("files.downloadFileTitle", { path: filePath })}
+      className={
+        prominent
+          ? "inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-hover px-3 py-1.5 text-xs font-medium text-fg disabled:opacity-50 transition"
+          : compact
+            ? "h-6 inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-50 transition"
+            : "h-7 inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2 text-xs text-fg-secondary hover:text-fg disabled:opacity-50 transition"
+      }
+    >
+      {downloading ? (
+        <Loader2 className={compact ? "h-3 w-3 animate-spin" : "h-3.5 w-3.5 animate-spin"} />
+      ) : (
+        <Download className={compact ? "h-3 w-3" : "h-3.5 w-3.5"} />
+      )}
+      <span>{prominent ? t("files.downloadFile") : t("media.download")}</span>
+    </button>
+  );
+}
+
+interface FileUnsupportedBinaryCardProps {
+  machineId: string;
+  projectPath: string;
+  filePath: string;
+  mimeType?: string;
+  size?: number;
+  message?: string;
+}
+
+export function FileUnsupportedBinaryCard({
+  machineId,
+  projectPath,
+  filePath,
+  mimeType,
+  size,
+  message,
+}: FileUnsupportedBinaryCardProps) {
+  const { t } = useTranslation();
+  return (
+    <div
+      role="alert"
+      data-testid="file-unsupported-binary-card"
+      className="rounded-lg border border-warning-line bg-warning-subtle p-3 text-xs text-warning space-y-2.5"
+    >
+      <p>
+        {message?.trim() ||
+          t("files.unsupportedBinary", {
+            mime: mimeType || t("files.unknownMime"),
+            size: formatFileSize(size ?? 0),
+          })}
+      </p>
+      <FileDownloadButton
+        machineId={machineId}
+        projectPath={projectPath}
+        filePath={filePath}
+        prominent
+      />
+    </div>
+  );
 }
 
 export function FileEditorModeButtons({

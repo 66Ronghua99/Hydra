@@ -12,8 +12,11 @@ import { ConfirmActionModal } from "./ConfirmActionModal.js";
 import {
   FileCodeMirrorSplitPane,
   FileConflictBanner,
+  FileDownloadButton,
   FileEditorModeButtons,
   FileEditorSaveButton,
+  FileSymlinkBadge,
+  FileUnsupportedBinaryCard,
 } from "./FileEditorSharedUI.js";
 import {
   FileViewerErrorBanner,
@@ -29,7 +32,12 @@ import {
 } from "./mobile/MobileBackStackContext.js";
 import { useFileEditorSession } from "../hooks/useFileEditorSession.js";
 import { useFileTreeCrud } from "../hooks/useFileTreeCrud.js";
-import { formatFileSize } from "../utils/mediaPreview.js";
+import {
+  canDownloadLoadedFile,
+  formatFileSize,
+  isSymlinkFileContent,
+  isUnsupportedBinaryReadError,
+} from "../utils/mediaPreview.js";
 import { joinDisplayFilePath } from "../utils/resolveProjectFileLink.js";
 import { useTranslation } from "../i18n/index.js";
 import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
@@ -288,11 +296,24 @@ export function FileViewerModal({
     onBack: handleBackDismissDiscard,
   });
 
+  const isSymlink = isSymlinkFileContent(activeFile);
+  const effectiveCanEditFile = writeGate.canEditFile && !isSymlink;
+  const effectiveEditDisabledReasonTitle = isSymlink
+    ? t("files.symlinkReadOnlyHint")
+    : editDisabledReasonTitle;
+  const effectiveIsEditing = isEditing && !isSymlink;
+  const canDownloadText =
+    canDownloadLoadedFile(activeFile, activeFileErr) &&
+    !loadingFile &&
+    !isVideoCandidate &&
+    !isBinaryMedia &&
+    !isUnsupportedBinary;
+
   const showRawLines =
     Boolean(activeFile) &&
     !isUnsupportedBinary &&
     !showMediaPreview &&
-    !isEditing &&
+    !effectiveIsEditing &&
     !showMarkdownPreviewOnly;
 
   const lineVirtualizer = useVirtualizer({
@@ -434,6 +455,7 @@ export function FileViewerModal({
             {t("files.title")}
           </button>
           {isExternal && <FileViewerExternalBadge />}
+          {isSymlink && <FileSymlinkBadge />}
           <span
             data-testid="modal-file-title"
             className="truncate font-mono text-xs text-fg min-w-0"
@@ -502,10 +524,10 @@ export function FileViewerModal({
                   testIdPrefix="modal-file"
                   isMarkdown={isMarkdown}
                   showMarkdownPreviewOnly={showMarkdownPreviewOnly}
-                  isEditing={isEditing}
-                  editMode={editMode}
-                  canEditFile={writeGate.canEditFile}
-                  editDisabledReasonTitle={editDisabledReasonTitle}
+                  isEditing={effectiveIsEditing}
+                  editMode={effectiveIsEditing ? editMode : isMarkdown ? "preview" : "view"}
+                  canEditFile={effectiveCanEditFile}
+                  editDisabledReasonTitle={effectiveEditDisabledReasonTitle}
                   onSelectPreview={() => {
                     setPreviewMode(true);
                     setEditMode("preview");
@@ -517,7 +539,7 @@ export function FileViewerModal({
               {!loadingFile &&
                 isPreviewableText &&
                 activeFile &&
-                (!canShowEditorControls || (!isMarkdown && !isEditing)) && (
+                (!canShowEditorControls || (!isMarkdown && !effectiveIsEditing)) && (
                   <button
                     type="button"
                     onClick={() => setPreviewMode((p) => !p)}
@@ -558,13 +580,21 @@ export function FileViewerModal({
                   </button>
                 )}
 
-              {canShowEditorControls && (isEditing || isDirty) && writeGate.canEditFile && (
+              {canShowEditorControls && (effectiveIsEditing || isDirty) && effectiveCanEditFile && (
                 <FileEditorSaveButton
                   testId="modal-file-save-btn"
                   saving={saving}
                   isDirty={isDirty}
                   vaultLocked={vaultLocked}
                   onSave={() => void executeSave()}
+                />
+              )}
+
+              {canDownloadText && selectedPath && (
+                <FileDownloadButton
+                  machineId={machineId}
+                  projectPath={activeProjectPath}
+                  filePath={selectedPath}
                 />
               )}
 
@@ -676,7 +706,7 @@ export function FileViewerModal({
         <main
           ref={mainScrollRef}
           className={`flex-1 min-h-0 bg-canvas flex flex-col ${
-            isVideoCandidate || showMediaPreview || isEditing
+            isVideoCandidate || showMediaPreview || effectiveIsEditing
               ? "overflow-hidden"
               : "overflow-auto p-3 md:p-5"
           }`}
@@ -710,22 +740,30 @@ export function FileViewerModal({
                   {saveErr}
                 </div>
               )}
-              {activeFileErr && (
-                <FileViewerErrorBanner
-                  client={client}
-                  vault={vault}
-                  machine={machine}
-                  machineId={machineId}
-                  projectPath={activeProjectPath}
-                  filePath={selectedPath}
-                  error={activeFileErr}
-                  errorTestId="file-viewer-error"
-                  onRequestUnlock={onRequestUnlock}
-                  onAllowedRootAdded={() =>
-                    openFileNow(selectedPath, activeHighlight, true, isEditing)
-                  }
-                />
-              )}
+              {activeFileErr &&
+                (isUnsupportedBinaryReadError(activeFileErr) ? (
+                  <FileUnsupportedBinaryCard
+                    machineId={machineId}
+                    projectPath={activeProjectPath}
+                    filePath={selectedPath}
+                    message={activeFileErr}
+                  />
+                ) : (
+                  <FileViewerErrorBanner
+                    client={client}
+                    vault={vault}
+                    machine={machine}
+                    machineId={machineId}
+                    projectPath={activeProjectPath}
+                    filePath={selectedPath}
+                    error={activeFileErr}
+                    errorTestId="file-viewer-error"
+                    onRequestUnlock={onRequestUnlock}
+                    onAllowedRootAdded={() =>
+                      openFileNow(selectedPath, activeHighlight, true, isEditing)
+                    }
+                  />
+                ))}
               {loadingFile && !activeFile && (
                 <p className="text-xs text-fg-muted">
                   {t("files.loadingFile", { path: selectedPath })}
@@ -746,16 +784,14 @@ export function FileViewerModal({
                     </div>
                   )}
                   {isUnsupportedBinary ? (
-                    <div
-                      role="alert"
-                      className="rounded-lg border border-warning-line bg-warning-subtle p-3 text-xs text-warning"
-                    >
-                      {t("files.unsupportedBinary", {
-                        mime: activeFile.mime_type || t("files.unknownMime"),
-                        size: formatFileSize(activeFile.size),
-                      })}
-                    </div>
-                  ) : !isEditing && showMediaPreview && mediaPreviewKind ? (
+                    <FileUnsupportedBinaryCard
+                      machineId={machineId}
+                      projectPath={activeProjectPath}
+                      filePath={selectedPath}
+                      mimeType={activeFile.mime_type}
+                      size={activeFile.size}
+                    />
+                  ) : !effectiveIsEditing && showMediaPreview && mediaPreviewKind ? (
                     <div className="flex-1 min-h-0 flex flex-col">
                       <MediaFilePreview
                         key={`${targetKey}:${mediaPreviewKind}`}
@@ -767,14 +803,14 @@ export function FileViewerModal({
                         machineId={machineId}
                       />
                     </div>
-                  ) : isEditing ? (
+                  ) : effectiveIsEditing ? (
                     <FileCodeMirrorSplitPane
                       value={draftContent}
                       filePath={selectedPath}
                       projectPath={activeProjectPath}
                       isMarkdown={isMarkdown}
                       isSplit={editMode === "split"}
-                      readOnly={!writeGate.canEditFile || saving}
+                      readOnly={!effectiveCanEditFile || saving}
                       onChange={setDraftContent}
                       onSave={() => void executeSave()}
                       onOpenFileLink={handlePreviewFileLink}

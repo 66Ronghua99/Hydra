@@ -741,4 +741,144 @@ describe("openBlobUrlInNewTab (iOS Safari / PWA Bug A fix)", () => {
       });
     }
   });
+
+  it("downloads any non-sensitive file via triggerRawFileDownload (native bridge first, X-Hydra-Fetch fallback, fail-closed on 403)", async () => {
+    const {
+      buildRawFileDownloadUrl,
+      isUnsupportedBinaryReadError,
+      sanitizeDownloadFilename,
+      triggerRawFileDownload,
+    } = await import("../utils/mediaPreview.js");
+
+    expect(sanitizeDownloadFilename("../../evil/\x00foo:bar*?.zip")).toBe("foo_bar__.zip");
+    expect(sanitizeDownloadFilename("..")).toBe("download");
+    expect(sanitizeDownloadFilename(".")).toBe("download");
+    expect(sanitizeDownloadFilename("\x00\x1f")).toBe("download");
+    expect(sanitizeDownloadFilename("a".repeat(250)).length).toBe(180);
+
+    expect(buildRawFileDownloadUrl("m 1", "/Users/dev/my repo", "dist/报告 1.zip")).toBe(
+      "/api/machines/m%201/files/raw?project_path=%2FUsers%2Fdev%2Fmy%20repo&path=dist%2F%E6%8A%A5%E5%91%8A%201.zip&download=1"
+    );
+
+    expect(
+      isUnsupportedBinaryReadError("ERR_BAD_REQUEST: binary files are not supported in read-only viewer")
+    ).toBe(true);
+    expect(isUnsupportedBinaryReadError("ERR_UNSUPPORTED_MEDIA: not binary media")).toBe(true);
+    expect(isUnsupportedBinaryReadError("ERR_PATH_FORBIDDEN: secret file .env blocked")).toBe(false);
+    expect(isUnsupportedBinaryReadError("HTTP 403 forbidden")).toBe(false);
+
+    const origWin = (globalThis as Record<string, unknown>).window;
+    const origDoc = (globalThis as Record<string, unknown>).document;
+    const origFetch = globalThis.fetch;
+    const origCreateObj = URL.createObjectURL;
+    const origRevokeObj = URL.revokeObjectURL;
+
+    const bridgeDownload = vi.fn(() => true);
+    const fetchMock = vi.fn();
+    Object.defineProperty(globalThis, "window", {
+      value: { __HYDRA_MOBILE_BRIDGE__: { downloadUrl: bridgeDownload } },
+      configurable: true,
+      writable: true,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      // 1. Native Android/WebView bridge takes precedence with zero fetch call
+      const viaBridge = await triggerRawFileDownload("m1", "/repo", "archives/report.zip");
+      expect(viaBridge).toBe(true);
+      expect(bridgeDownload).toHaveBeenCalledWith(
+        "/api/machines/m1/files/raw?project_path=%2Frepo&path=archives%2Freport.zip&download=1",
+        "report.zip"
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      // 2. When bridge returns false, falls back to same-origin fetch with X-Hydra-Fetch: 1 + Blob anchor
+      bridgeDownload.mockReturnValueOnce(false);
+      const clickSpy = vi.fn();
+      const removeSpy = vi.fn();
+      const anchor = {
+        href: "",
+        download: "",
+        rel: "",
+        style: { display: "" },
+        click: clickSpy,
+        remove: removeSpy,
+      };
+      Object.defineProperty(globalThis, "document", {
+        value: {
+          createElement: vi.fn(() => anchor),
+          body: { appendChild: vi.fn() },
+        },
+        configurable: true,
+        writable: true,
+      });
+      URL.createObjectURL = vi.fn(() => "blob:https://hydra.local/zip-1");
+      URL.revokeObjectURL = vi.fn();
+      fetchMock.mockResolvedValueOnce(
+        new Response(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), { status: 200 })
+      );
+
+      const viaBrowser = await triggerRawFileDownload("m1", "/repo", "archives/report.zip");
+      expect(viaBrowser).toBe(true);
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/machines/m1/files/raw?project_path=%2Frepo&path=archives%2Freport.zip&download=1",
+        expect.objectContaining({
+          method: "GET",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: { "X-Hydra-Fetch": "1" },
+        })
+      );
+      expect(anchor.href).toBe("blob:https://hydra.local/zip-1");
+      expect(anchor.download).toBe("report.zip");
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+
+      // 3. Native bridge throwing or returning Promise.resolve(false) safely degrades to fetch fallback
+      bridgeDownload.mockImplementationOnce(() => {
+        throw new Error("bridge crashed");
+      });
+      fetchMock.mockResolvedValueOnce(
+        new Response(new Uint8Array([0x50, 0x4b]), { status: 200 })
+      );
+      expect(
+        await triggerRawFileDownload("m1", "/repo", "archives/report.zip", "../bad\x07:name.zip")
+      ).toBe(true);
+      expect(anchor.download).toBe("bad_name.zip");
+      expect(clickSpy).toHaveBeenCalledTimes(2);
+
+      bridgeDownload.mockReturnValueOnce(Promise.resolve(false) as unknown as boolean);
+      fetchMock.mockResolvedValueOnce(
+        new Response(new Uint8Array([0x50, 0x4b]), { status: 200 })
+      );
+      expect(await triggerRawFileDownload("m1", "/repo", "archives/report.zip")).toBe(true);
+      expect(clickSpy).toHaveBeenCalledTimes(3);
+
+      // 4. Non-200 (403 Forbidden / 204) fails closed and never triggers a download click
+      bridgeDownload.mockReturnValueOnce(false);
+      fetchMock.mockResolvedValueOnce(new Response("forbidden", { status: 403 }));
+      const denied = await triggerRawFileDownload("m1", "/repo", ".env");
+      expect(denied).toBe(false);
+      expect(clickSpy).toHaveBeenCalledTimes(3);
+
+      bridgeDownload.mockReturnValueOnce(false);
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+      expect(await triggerRawFileDownload("m1", "/repo", "archives/empty.zip")).toBe(false);
+      expect(clickSpy).toHaveBeenCalledTimes(3);
+    } finally {
+      Object.defineProperty(globalThis, "window", {
+        value: origWin,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(globalThis, "document", {
+        value: origDoc,
+        configurable: true,
+        writable: true,
+      });
+      globalThis.fetch = origFetch;
+      URL.createObjectURL = origCreateObj;
+      URL.revokeObjectURL = origRevokeObj;
+    }
+  });
 });
