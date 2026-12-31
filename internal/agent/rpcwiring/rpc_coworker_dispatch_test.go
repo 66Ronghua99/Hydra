@@ -94,8 +94,8 @@ func TestRegisteredCapabilitiesParityAndUnknownAction(t *testing.T) {
 	if caps == nil {
 		t.Fatal("expected non-nil Capabilities")
 	}
-	if len(caps.ReadActions) != 49 {
-		t.Fatalf("registered read actions = %d, want 49: %v", len(caps.ReadActions), caps.ReadActions)
+	if len(caps.ReadActions) != 50 {
+		t.Fatalf("registered read actions = %d, want 50: %v", len(caps.ReadActions), caps.ReadActions)
 	}
 	if len(caps.WriteActions) != 104 {
 		t.Fatalf("registered write actions = %d, want 104: %v", len(caps.WriteActions), caps.WriteActions)
@@ -111,6 +111,7 @@ func TestRegisteredCapabilitiesParityAndUnknownAction(t *testing.T) {
 		}
 	}
 	wantTimeouts := map[string]int{
+		protocol.ActionDiscoverPeers:     20,
 		protocol.ActionFileTree:          50,
 		protocol.ActionFileRead:          65,
 		protocol.ActionFileDelete:        50,

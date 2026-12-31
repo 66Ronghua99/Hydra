@@ -10,6 +10,7 @@ import {
   TextInput,
   View,
 } from "react-native";
+import { useMobileLocale } from "../features/settings/MobileLocaleContext";
 import { theme } from "../theme";
 import { sanitizeSixDigitCode } from "../transport/pairingService";
 
@@ -28,6 +29,7 @@ export function ManualPairModal({
   onClose,
   onSubmit,
 }: ManualPairModalProps) {
+  const { t } = useMobileLocale();
   const [address, setAddress] = useState(initialAddress);
   const [code, setCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -55,7 +57,7 @@ export function ManualPairModal({
       setSubmitting(false);
       onClose();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Pairing failed.");
+      setErrorMsg(err instanceof Error ? err.message : t("manualPair.failed"));
       submittingRef.current = false;
       setSubmitting(false);
     }
@@ -77,27 +79,31 @@ export function ManualPairModal({
         <View style={styles.sheet}>
           <View style={styles.header}>
             <Text style={styles.title}>
-              {initialHostLabel ? `Pair with ${initialHostLabel}` : "Manual Pairing"}
+              {initialHostLabel
+                ? t("manualPair.titleWithHost", { name: initialHostLabel })
+                : t("manualPair.title")}
             </Text>
             <Pressable onPress={onClose} disabled={submitting} style={styles.closeBtn}>
-              <Text style={styles.closeText}>Cancel</Text>
+              <Text style={styles.closeText}>{t("manualPair.cancel")}</Text>
             </Pressable>
           </View>
 
-          <Text style={styles.label}>Host Address (Tailscale IP / DNS or LAN IP)</Text>
+          <Text style={styles.label}>{t("manualPair.addressLabel")}</Text>
           <TextInput
             value={address}
             onChangeText={setAddress}
-            placeholder="100.64.0.10:7331 or macbook.tailnet.ts.net"
+            placeholder={t("manualPair.addressPlaceholder")}
             placeholderTextColor={theme.textMuted}
             autoCapitalize="none"
             autoCorrect={false}
             editable={!submitting}
             style={styles.input}
           />
-          <Text style={styles.hint}>Default peer port 7331 is added automatically if omitted.</Text>
+          <Text style={styles.hint}>{t("manualPair.addressHint")}</Text>
 
-          <Text style={[styles.label, styles.labelSpacer]}>6-Digit Pairing Code</Text>
+          <Text style={[styles.label, styles.labelSpacer]}>
+            {t("manualPair.codeLabel")}
+          </Text>
           <TextInput
             value={code}
             onChangeText={(raw) => setCode(sanitizeSixDigitCode(raw))}
@@ -127,7 +133,15 @@ export function ManualPairModal({
             {submitting ? (
               <ActivityIndicator color={theme.bg} size="small" />
             ) : (
-              <Text style={styles.submitText}>Verify TLS & Pair</Text>
+              <Text
+                style={[
+                  styles.submitText,
+                  (submitting || !address.trim() || code.length !== 6) &&
+                    styles.submitTextDisabled,
+                ]}
+              >
+                {t("manualPair.submit")}
+              </Text>
             )}
           </Pressable>
         </View>
@@ -220,12 +234,17 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   submitDisabled: {
-    opacity: 0.45,
+    backgroundColor: theme.surfaceElevated,
+    borderWidth: 1,
+    borderColor: theme.border,
   },
   submitText: {
     fontSize: 15,
     fontWeight: "700",
     color: theme.bg,
+  },
+  submitTextDisabled: {
+    color: theme.textSecondary,
   },
   pressed: {
     opacity: 0.8,

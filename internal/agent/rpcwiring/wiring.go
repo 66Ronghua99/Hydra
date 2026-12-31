@@ -16,6 +16,7 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/agent/sysconfig"
 	"github.com/66Ronghua99/Hydra/internal/agent/taskhub"
 	"github.com/66Ronghua99/Hydra/internal/agent/tmux"
+	"github.com/66Ronghua99/Hydra/internal/discovery"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 	"github.com/66Ronghua99/Hydra/internal/updater"
 )
@@ -23,6 +24,7 @@ import (
 const (
 	fileTreeTimeout       = 45 * time.Second
 	fileReadTimeout       = 60 * time.Second
+	peerDiscoverTimeout   = 15 * time.Second
 	refreshAccountTimeout = 60 * time.Second
 	aiDraftTimeout        = 120 * time.Second
 	selfUpdateTimeout     = 6 * time.Minute
@@ -94,6 +96,7 @@ type Dependencies struct {
 	ClaudeProfiles     ClaudeProfilesService
 	ClaudeRecycleIdle  func(ctx context.Context, agentType string) (bool, int)
 	ActiveSessionCount func() int
+	PeerDiscovery      func(ctx context.Context, refresh bool) protocol.DiscoverPeersRPCResponse
 }
 
 // Dispatcher owns domain service references and registers all read and signed
@@ -121,7 +124,9 @@ type Dispatcher struct {
 	apiKeyRecycleIdle  func(ctx context.Context, agentType string) (bool, int)
 	claudeProfiles     ClaudeProfilesService
 	claudeRecycleIdle  func(ctx context.Context, agentType string) (bool, int)
-	activeSessionCount func() int
+	activeSessionCount      func() int
+	peerDiscovery           func(ctx context.Context, refresh bool) protocol.DiscoverPeersRPCResponse
+	defaultPeerDiscoveryEng *discovery.Engine
 }
 
 // RegisterAll binds all agent-server domain RPCs onto tc via its RPCHandlerRegistry.
@@ -148,6 +153,7 @@ func RegisterAll(tc *client.TunnelClient, deps Dependencies) *Dispatcher {
 		claudeProfiles:     deps.ClaudeProfiles,
 		claudeRecycleIdle:  deps.ClaudeRecycleIdle,
 		activeSessionCount: deps.ActiveSessionCount,
+		peerDiscovery:      deps.PeerDiscovery,
 	}
 	d.registerAllHandlers(tc)
 	return d
@@ -179,6 +185,13 @@ func (d *Dispatcher) SetMachineName(name string) {
 func (d *Dispatcher) SetUpdater(upd SelfUpdater) {
 	d.mu.Lock()
 	d.updater = upd
+	d.mu.Unlock()
+}
+
+// SetPeerDiscovery overrides the read-only peer-assisted discovery handler (used for tests & agent-server wiring).
+func (d *Dispatcher) SetPeerDiscovery(fn func(ctx context.Context, refresh bool) protocol.DiscoverPeersRPCResponse) {
+	d.mu.Lock()
+	d.peerDiscovery = fn
 	d.mu.Unlock()
 }
 

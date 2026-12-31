@@ -8,6 +8,7 @@ import {
   View,
 } from "react-native";
 import { CameraView, useCameraPermissions, type BarcodeScanningResult } from "expo-camera";
+import { useMobileLocale } from "../features/settings/MobileLocaleContext";
 import { theme } from "../theme";
 
 export interface QrScannerModalProps {
@@ -17,6 +18,7 @@ export interface QrScannerModalProps {
 }
 
 export function QrScannerModal({ visible, onClose, onScannedUri }: QrScannerModalProps) {
+  const { t } = useMobileLocale();
   const [permission, requestPermission] = useCameraPermissions();
   const [pairing, setPairing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -41,7 +43,7 @@ export function QrScannerModal({ visible, onClose, onScannedUri }: QrScannerModa
       await onScannedUri(raw);
       onClose();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "Pairing failed.");
+      setErrorMsg(err instanceof Error ? err.message : t("qrScanner.failed"));
       setPairing(false);
     }
   };
@@ -50,9 +52,9 @@ export function QrScannerModal({ visible, onClose, onScannedUri }: QrScannerModa
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
       <View style={styles.root}>
         <View style={styles.header}>
-          <Text style={styles.title}>Scan Pairing QR</Text>
+          <Text style={styles.title}>{t("qrScanner.title")}</Text>
           <Pressable onPress={onClose} style={styles.closeBtn}>
-            <Text style={styles.closeText}>Close</Text>
+            <Text style={styles.closeText}>{t("qrScanner.close")}</Text>
           </Pressable>
         </View>
 
@@ -62,11 +64,9 @@ export function QrScannerModal({ visible, onClose, onScannedUri }: QrScannerModa
           </View>
         ) : !permission.granted ? (
           <View style={styles.center}>
-            <Text style={styles.helperText}>
-              Camera access is required to scan the Hydra pairing QR code shown on your desktop app or CLI (`hydra pair`).
-            </Text>
+            <Text style={styles.helperText}>{t("qrScanner.cameraReason")}</Text>
             <Pressable onPress={() => void requestPermission()} style={styles.primaryBtn}>
-              <Text style={styles.primaryBtnText}>Allow Camera</Text>
+              <Text style={styles.primaryBtnText}>{t("qrScanner.allowCamera")}</Text>
             </Pressable>
           </View>
         ) : (
@@ -79,13 +79,11 @@ export function QrScannerModal({ visible, onClose, onScannedUri }: QrScannerModa
             />
             <View style={styles.overlay}>
               <View style={styles.reticle} />
-              <Text style={styles.hint}>
-                Point at the QR code on Hydra Desktop or `hydra pair`
-              </Text>
+              <Text style={styles.hint}>{t("qrScanner.hint")}</Text>
               {pairing && (
                 <View style={styles.statusBanner}>
                   <ActivityIndicator color={theme.accent} size="small" />
-                  <Text style={styles.statusText}>Pinning Ed25519 key & pairing...</Text>
+                  <Text style={styles.statusText}>{t("qrScanner.pairing")}</Text>
                 </View>
               )}
               {errorMsg && (
@@ -98,7 +96,7 @@ export function QrScannerModal({ visible, onClose, onScannedUri }: QrScannerModa
                     }}
                     style={styles.retryBtn}
                   >
-                    <Text style={styles.retryText}>Scan Again</Text>
+                    <Text style={styles.retryText}>{t("qrScanner.scanAgain")}</Text>
                   </Pressable>
                 </View>
               )}

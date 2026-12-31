@@ -13,6 +13,7 @@ import {
 } from "react-native";
 import type { WorkroomMember, WorkroomMessage, WorkroomSummary } from "@hydra/protocol/p2p";
 import { theme } from "../../theme";
+import { useMobileLocale } from "../settings/MobileLocaleContext";
 import {
   applyMentionSuggestion,
   computeMemberContextPercent,
@@ -97,6 +98,7 @@ export function WorkroomChatScreen({
   onSendMessage,
   onOpenFiles,
 }: WorkroomChatScreenProps) {
+  const { t } = useMobileLocale();
   const [draft, setDraft] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
   const submittingRef = useRef(false);
@@ -148,7 +150,9 @@ export function WorkroomChatScreen({
       }
     } catch (err) {
       if (mountedRef.current) {
-        setLocalError(err instanceof Error ? err.message : "Failed to send message.");
+        setLocalError(
+          err instanceof Error ? err.message : t("workroomChat.sendFailed")
+        );
       }
     } finally {
       submittingRef.current = false;
@@ -178,7 +182,7 @@ export function WorkroomChatScreen({
         <View style={[styles.msgBubble, isOwner ? styles.ownerBubble : styles.peerBubble]}>
           <View style={styles.msgHeader}>
             <Text style={[styles.senderLabel, isOwner && styles.ownerSender]} numberOfLines={1}>
-              {isOwner ? "You" : `@${item.sender_id}`}
+              {isOwner ? t("workroomChat.you") : `@${item.sender_id}`}
             </Text>
             {item.recipients && item.recipients.length > 0 && (
               <Text style={styles.recipientsLabel} numberOfLines={1}>
@@ -215,16 +219,18 @@ export function WorkroomChatScreen({
       {/* Header */}
       <View style={styles.header}>
         <Pressable onPress={onBack} style={({ pressed }) => [styles.backBtn, pressed && styles.pressed]}>
-          <Text style={styles.backText}>← Back</Text>
+          <Text style={styles.backText}>{t("workroomChat.back")}</Text>
         </Pressable>
         <View style={styles.headerCenter}>
           <View style={styles.titleRow}>
             <Text style={styles.title} numberOfLines={1}>
-              {workroom?.title || "Workroom"}
+              {workroom?.title || t("workroomChat.fallbackTitle")}
             </Text>
             {workroom?.needs_owner_attention && (
               <View style={styles.needsYouPill}>
-                <Text style={styles.needsYouText}>Needs You</Text>
+                <Text style={styles.needsYouText}>
+                  {t("workroomChat.needsYou")}
+                </Text>
               </View>
             )}
           </View>
@@ -237,7 +243,7 @@ export function WorkroomChatScreen({
             onPress={() => onOpenFiles(machineId, primaryWorkspace, workroom?.title)}
             style={({ pressed }) => [styles.filesBtn, pressed && styles.pressed]}
           >
-            <Text style={styles.filesBtnText}>Files</Text>
+            <Text style={styles.filesBtnText}>{t("workroomChat.files")}</Text>
           </Pressable>
         )}
       </View>
@@ -293,7 +299,7 @@ export function WorkroomChatScreen({
       {loadingRoom && messages.length === 0 ? (
         <View style={styles.center}>
           <ActivityIndicator color={theme.accent} />
-          <Text style={styles.loadingText}>Loading workroom messages...</Text>
+          <Text style={styles.loadingText}>{t("workroomChat.loading")}</Text>
         </View>
       ) : (
         <FlatList
@@ -312,14 +318,16 @@ export function WorkroomChatScreen({
                 {loadingOlder ? (
                   <ActivityIndicator color={theme.accent} size="small" />
                 ) : (
-                  <Text style={styles.loadMoreText}>Load earlier messages</Text>
+                  <Text style={styles.loadMoreText}>
+                    {t("workroomChat.loadEarlier")}
+                  </Text>
                 )}
               </Pressable>
             ) : null
           }
           ListEmptyComponent={
             <View style={styles.center}>
-              <Text style={styles.emptyText}>No messages in this workroom yet.</Text>
+              <Text style={styles.emptyText}>{t("workroomChat.empty")}</Text>
             </View>
           }
         />
@@ -360,7 +368,7 @@ export function WorkroomChatScreen({
           <TextInput
             value={draft}
             onChangeText={setDraft}
-            placeholder="Message workroom (tap @ above to mention)..."
+            placeholder={t("workroomChat.placeholder")}
             placeholderTextColor={theme.textMuted}
             multiline
             editable={!sending}
@@ -378,7 +386,14 @@ export function WorkroomChatScreen({
             {sending ? (
               <ActivityIndicator color={theme.bg} size="small" />
             ) : (
-              <Text style={styles.sendBtnText}>Send</Text>
+              <Text
+                style={[
+                  styles.sendBtnText,
+                  (sending || !draft.trim()) && styles.sendBtnTextDisabled,
+                ]}
+              >
+                {t("workroomChat.send")}
+              </Text>
             )}
           </Pressable>
         </View>
@@ -689,12 +704,17 @@ const styles = StyleSheet.create({
     justifyContent: "center",
   },
   sendBtnDisabled: {
-    opacity: 0.45,
+    backgroundColor: theme.surfaceElevated,
+    borderWidth: 1,
+    borderColor: theme.border,
   },
   sendBtnText: {
     fontSize: 14,
     fontWeight: "700",
     color: theme.bg,
+  },
+  sendBtnTextDisabled: {
+    color: theme.textSecondary,
   },
   pressed: {
     opacity: 0.78,

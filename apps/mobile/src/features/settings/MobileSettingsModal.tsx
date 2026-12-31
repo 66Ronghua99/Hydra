@@ -12,11 +12,11 @@ import { theme } from "../../theme";
 import type { PairedPeerRecord, PeerRuntimeSnapshot } from "../../types/peer";
 import {
   MOBILE_APP_VERSION,
-  MobilePreferencesStore,
   buildSanitizedDiagnosticsSummary,
   getSettingsCopy,
   type MobileLocale,
 } from "./mobileSettings";
+import { useMobileLocale } from "./MobileLocaleContext";
 
 export interface MobileSettingsModalProps {
   visible: boolean;
@@ -37,12 +37,7 @@ export function MobileSettingsModal({
   onReconnectAll,
   onClose,
 }: MobileSettingsModalProps) {
-  const prefsStoreRef = useRef<MobilePreferencesStore | null>(null);
-  if (!prefsStoreRef.current) {
-    prefsStoreRef.current = new MobilePreferencesStore();
-  }
-
-  const [locale, setLocale] = useState<MobileLocale>("en");
+  const { locale, setLocale } = useMobileLocale();
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [showPreview, setShowPreview] = useState(false);
   const mountedRef = useRef(true);
@@ -51,18 +46,6 @@ export function MobileSettingsModal({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    void prefsStoreRef.current!.load().then((prefs) => {
-      if (!cancelled) {
-        setLocale(prefs.locale);
-      }
-    });
-    return () => {
-      cancelled = true;
     };
   }, []);
 
@@ -90,7 +73,6 @@ export function MobileSettingsModal({
 
   const handleChangeLocale = (nextLocale: MobileLocale) => {
     setLocale(nextLocale);
-    void prefsStoreRef.current!.setLocale(nextLocale);
   };
 
   const handleReconnectAll = () => {
@@ -191,11 +173,18 @@ export function MobileSettingsModal({
                   onPress={handleReconnectAll}
                   style={({ pressed }) => [
                     styles.primaryBtn,
-                    peers.length === 0 && styles.disabled,
+                    peers.length === 0 && styles.primaryBtnDisabled,
                     pressed && styles.pressed,
                   ]}
                 >
-                  <Text style={styles.primaryBtnText}>{copy.reconnectAllBtn}</Text>
+                  <Text
+                    style={[
+                      styles.primaryBtnText,
+                      peers.length === 0 && styles.primaryBtnTextDisabled,
+                    ]}
+                  >
+                    {copy.reconnectAllBtn}
+                  </Text>
                 </Pressable>
 
                 <Pressable
@@ -391,10 +380,18 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     paddingHorizontal: 14,
   },
+  primaryBtnDisabled: {
+    backgroundColor: theme.surfaceElevated,
+    borderWidth: 1,
+    borderColor: theme.border,
+  },
   primaryBtnText: {
     fontSize: 13.5,
     fontWeight: "800",
     color: theme.bg,
+  },
+  primaryBtnTextDisabled: {
+    color: theme.textSecondary,
   },
   secondaryBtn: {
     minHeight: 42,
@@ -469,9 +466,6 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 18,
     color: theme.textMuted,
-  },
-  disabled: {
-    opacity: 0.45,
   },
   pressed: {
     opacity: 0.78,

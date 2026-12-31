@@ -1093,6 +1093,10 @@
       {
         "name": "ActionPreviewWorkroomGroupSync",
         "value": "preview_workroom_group_sync"
+      },
+      {
+        "name": "ActionDiscoverPeers",
+        "value": "discover_peers"
       }
     ],
     "events": [

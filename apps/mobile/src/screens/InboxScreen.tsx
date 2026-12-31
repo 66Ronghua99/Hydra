@@ -20,6 +20,7 @@ import {
 } from "@hydra/protocol/p2p";
 import { HumanFormCard } from "../components/HumanFormCard";
 import { InteractionCard } from "../components/InteractionCard";
+import { useMobileLocale } from "../features/settings/MobileLocaleContext";
 import {
   buildMobileRuntimeInteractionResolvePayload,
   createSingleFlightLock,
@@ -58,6 +59,7 @@ function GenericTaskAskActions({
   readonly,
   onResolve,
 }: GenericTaskAskActionsProps) {
+  const { t } = useMobileLocale();
   const [replyText, setReplyText] = useState("");
   const [busy, setBusy] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -83,7 +85,7 @@ function GenericTaskAskActions({
       if (mountedRef.current) setReplyText("");
     } catch (err) {
       if (mountedRef.current) {
-        setErrMsg(err instanceof Error ? err.message : "Action failed.");
+        setErrMsg(err instanceof Error ? err.message : t("inbox.actionFailed"));
       }
     } finally {
       if (mountedRef.current) setBusy(false);
@@ -101,14 +103,16 @@ function GenericTaskAskActions({
         editable={!disabled}
         value={replyText}
         onChangeText={setReplyText}
-        placeholder={isQuestion ? "Type your reply..." : "Optional note..."}
+        placeholder={
+          isQuestion ? t("inbox.replyPlaceholder") : t("inbox.notePlaceholder")
+        }
         placeholderTextColor={theme.textMuted}
         style={styles.replyInput}
       />
 
       {errMsg ? <Text style={styles.errorText}>{errMsg}</Text> : null}
       {readonly ? (
-        <Text style={styles.readonlyNote}>Read-only host: actions disabled.</Text>
+        <Text style={styles.readonlyNote}>{t("inbox.readonlyNote")}</Text>
       ) : null}
 
       <View style={styles.askBtnRow}>
@@ -128,7 +132,7 @@ function GenericTaskAskActions({
                 (disabled || !replyText.trim()) && styles.disabled,
               ]}
             >
-              <Text style={styles.approveBtnText}>Reply</Text>
+              <Text style={styles.approveBtnText}>{t("inbox.reply")}</Text>
             </Pressable>
             <Pressable
               disabled={disabled}
@@ -141,7 +145,7 @@ function GenericTaskAskActions({
               }
               style={[styles.rejectBtn, disabled && styles.disabled]}
             >
-              <Text style={styles.rejectBtnText}>Cancel</Text>
+              <Text style={styles.rejectBtnText}>{t("inbox.cancel")}</Text>
             </Pressable>
           </>
         ) : (
@@ -157,7 +161,7 @@ function GenericTaskAskActions({
               }
               style={[styles.approveBtn, disabled && styles.disabled]}
             >
-              <Text style={styles.approveBtnText}>Approve</Text>
+              <Text style={styles.approveBtnText}>{t("inbox.approve")}</Text>
             </Pressable>
             <Pressable
               disabled={disabled}
@@ -170,7 +174,7 @@ function GenericTaskAskActions({
               }
               style={[styles.rejectBtn, disabled && styles.disabled]}
             >
-              <Text style={styles.rejectBtnText}>Reject</Text>
+              <Text style={styles.rejectBtnText}>{t("inbox.reject")}</Text>
             </Pressable>
           </>
         )}
@@ -191,6 +195,7 @@ export function InboxScreen({
   onOpenWorkroom,
   onGoToMachines,
 }: InboxScreenProps) {
+  const { t } = useMobileLocale();
   const handleSessionInteraction = async (
     item: Extract<InboxItem, { kind: "session_interaction" }>,
     answer: MobileInteractionAnswer
@@ -236,7 +241,7 @@ export function InboxScreen({
               onPress={() => onOpenSession(item.session)}
               style={styles.jumpPill}
             >
-              <Text style={styles.jumpPillText}>Open Chat</Text>
+              <Text style={styles.jumpPillText}>{t("inbox.openChat")}</Text>
             </Pressable>
           </View>
           <InteractionCard
@@ -316,15 +321,16 @@ export function InboxScreen({
           {item.workroom.title}
         </Text>
         <Text style={styles.askPrompt} numberOfLines={2}>
-          {item.workroom.goal ||
-            "Workroom requires your attention. Tap to open Workrooms."}
+          {item.workroom.goal || t("inbox.workroomAttention")}
         </Text>
         <View style={styles.workroomFooter}>
           <Text style={styles.metaText}>
-            {item.workroom.members.length} coworker(s) ·{" "}
-            {item.workroom.message_count} msg(s)
+            {t("inbox.workroomStats", {
+              members: item.workroom.members.length,
+              messages: item.workroom.message_count,
+            })}
           </Text>
-          <Text style={styles.jumpPillText}>Open Workroom →</Text>
+          <Text style={styles.jumpPillText}>{t("inbox.openWorkroom")}</Text>
         </View>
       </Pressable>
     );
@@ -334,13 +340,16 @@ export function InboxScreen({
     <View style={styles.root}>
       <View style={styles.topBar}>
         <View>
-          <Text style={styles.heading}>Inbox</Text>
+          <Text style={styles.heading}>{t("inbox.heading")}</Text>
           <Text style={styles.subheading}>
             {items.length > 0
-              ? `${items.length} item(s) waiting for you across ${onlinePeerCount} host(s)`
+              ? t("inbox.subheadingPending", {
+                  items: items.length,
+                  hosts: onlinePeerCount,
+                })
               : onlinePeerCount > 0
-                ? `All clear across ${onlinePeerCount} online host(s)`
-                : "Needs You approvals, forms & mentions"}
+                ? t("inbox.subheadingClear", { hosts: onlinePeerCount })
+                : t("inbox.subheadingIdle")}
           </Text>
         </View>
       </View>
@@ -348,12 +357,10 @@ export function InboxScreen({
       {pairedPeerCount === 0 ? (
         <View style={styles.emptyWrap}>
           <View style={styles.emptyCard}>
-            <Text style={styles.emptyTitle}>No machines paired</Text>
-            <Text style={styles.emptyDesc}>
-              Pair your Mac, Windows, or Linux Hydra hosts to approve agent actions and submit forms from one hand.
-            </Text>
+            <Text style={styles.emptyTitle}>{t("inbox.noMachinesTitle")}</Text>
+            <Text style={styles.emptyDesc}>{t("inbox.noMachinesDesc")}</Text>
             <Pressable onPress={onGoToMachines} style={styles.emptyBtn}>
-              <Text style={styles.emptyBtnText}>Pair a Machine</Text>
+              <Text style={styles.emptyBtnText}>{t("inbox.pairMachine")}</Text>
             </Pressable>
           </View>
         </View>
@@ -376,10 +383,8 @@ export function InboxScreen({
           }
           ListEmptyComponent={
             <View style={styles.emptyCard}>
-              <Text style={styles.emptyTitle}>You're all caught up</Text>
-              <Text style={styles.emptyDesc}>
-                Pending approvals, TaskHub human forms, and Workroom @owner escalations from your online machines will appear here in real time.
-              </Text>
+              <Text style={styles.emptyTitle}>{t("inbox.caughtUpTitle")}</Text>
+              <Text style={styles.emptyDesc}>{t("inbox.caughtUpDesc")}</Text>
             </View>
           }
         />

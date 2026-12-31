@@ -5,6 +5,7 @@ import {
   ChevronRight,
   KeyRound,
   Palette,
+  QrCode,
   Server,
   Settings,
   Smartphone,
@@ -47,7 +48,7 @@ import { useTranslation } from "../i18n/index.js";
 
 import { useAuthVaultStore } from "../stores/authVaultStore.js";
 import { useFleetStore } from "../stores/fleetStore.js";
-import type { SettingsSection } from "../stores/uiModalStore.js";
+import { useUiModalStore, type SettingsSection } from "../stores/uiModalStore.js";
 
 export type { SettingsSection };
 
@@ -223,6 +224,11 @@ export function SettingsModal({
   const handleBackToMobileIndex = useCallback(() => {
     setMobileView("index");
   }, []);
+
+  const handleOpenPairPhoneQr = useCallback(() => {
+    onClose();
+    useUiModalStore.getState().setPairThisDeviceModalOpen(true);
+  }, [onClose]);
 
   useMobileBackLayer({
     id: "settings-modal:index",
@@ -482,6 +488,27 @@ export function SettingsModal({
                     </button>
                   );
                 })}
+                {isDesktopLocal && (
+                  <button
+                    type="button"
+                    data-testid="mobile-settings-pair-phone-qr-btn"
+                    onClick={handleOpenPairPhoneQr}
+                    className="w-full min-h-[56px] flex items-center justify-between gap-3 rounded-xl border border-accent-line/60 bg-accent-subtle/50 hover:bg-accent-subtle px-3.5 py-2.5 text-left transition"
+                  >
+                    <span className="h-9 w-9 rounded-lg border border-accent-line/60 bg-surface inline-flex items-center justify-center shrink-0 text-accent-text">
+                      <QrCode className="h-4 w-4 shrink-0" />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-sm font-semibold text-fg truncate">
+                        {t("desktopDevices.pairPhoneShowQr")}
+                      </span>
+                      <span className="block text-[11.5px] text-fg-muted truncate">
+                        {t("desktopDevices.pairPhoneShowQrDesc")}
+                      </span>
+                    </span>
+                    <ChevronRight className="h-4 w-4 text-accent-text shrink-0" />
+                  </button>
+                )}
               </div>
             </>
           ) : (
@@ -580,6 +607,19 @@ export function SettingsModal({
                     </button>
                   );
                 })}
+                {isDesktopLocal && (
+                  <div className="mt-2 pt-2 border-t border-line-subtle">
+                    <button
+                      type="button"
+                      data-testid="settings-pair-phone-qr-btn"
+                      onClick={handleOpenPairPhoneQr}
+                      className="w-full flex items-center gap-2 rounded-lg border border-accent-line/60 bg-accent-subtle/60 hover:bg-accent-subtle px-3 py-2 text-xs font-semibold text-accent-text transition text-left"
+                    >
+                      <QrCode className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">{t("desktopDevices.pairPhoneShowQr")}</span>
+                    </button>
+                  </div>
+                )}
               </nav>
 
               <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">

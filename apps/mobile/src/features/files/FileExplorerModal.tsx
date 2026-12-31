@@ -12,6 +12,7 @@ import {
 import type { FileTreeEntry } from "@hydra/protocol/p2p";
 import { theme } from "../../theme";
 import type { MobilePeerBridge } from "../peerBridge";
+import { useMobileLocale } from "../settings/MobileLocaleContext";
 import { CodeDiffViewer } from "./CodeDiffViewer";
 import {
   MobileFileService,
@@ -44,6 +45,9 @@ export function FileExplorerModal({
   initialMode = "files",
   onClose,
 }: FileExplorerModalProps) {
+  const { t } = useMobileLocale();
+  const tRef = useRef(t);
+  tRef.current = t;
   const service = useMemo(() => new MobileFileService(bridge), [bridge]);
 
   const [mode, setMode] = useState<"files" | "diff">(initialMode);
@@ -69,7 +73,9 @@ export function FileExplorerModal({
       } catch (err) {
         if (seq !== reqSeqRef.current) return;
         setEntries([]);
-        setErrorMsg(err instanceof Error ? err.message : "Failed to load directory.");
+        setErrorMsg(
+          err instanceof Error ? err.message : tRef.current("files.errLoadDir")
+        );
       } finally {
         if (seq === reqSeqRef.current) setLoading(false);
       }
@@ -88,7 +94,9 @@ export function FileExplorerModal({
     } catch (err) {
       if (seq !== reqSeqRef.current) return;
       setDiffResult(null);
-      setErrorMsg(err instanceof Error ? err.message : "Failed to load Git diff.");
+      setErrorMsg(
+        err instanceof Error ? err.message : tRef.current("files.errLoadDiff")
+      );
     } finally {
       if (seq === reqSeqRef.current) setLoading(false);
     }
@@ -109,7 +117,9 @@ export function FileExplorerModal({
         setSelectedFile(fileRes);
       } catch (err) {
         if (seq !== reqSeqRef.current) return;
-        setErrorMsg(err instanceof Error ? err.message : "Failed to read file.");
+        setErrorMsg(
+          err instanceof Error ? err.message : tRef.current("files.errReadFile")
+        );
       } finally {
         if (seq === reqSeqRef.current) setLoading(false);
       }
@@ -165,14 +175,14 @@ export function FileExplorerModal({
         <View style={styles.header}>
           <View style={styles.headerLeft}>
             <Text style={styles.title} numberOfLines={1}>
-              {title || "Project Explorer"}
+              {title || t("files.fallbackTitle")}
             </Text>
             <Text style={styles.subtitle} numberOfLines={1}>
-              {projectPath} · Read-Only
+              {projectPath} · {t("files.readonlySuffix")}
             </Text>
           </View>
           <Pressable onPress={onClose} style={({ pressed }) => [styles.closeBtn, pressed && styles.pressed]}>
-            <Text style={styles.closeText}>Close</Text>
+            <Text style={styles.closeText}>{t("files.close")}</Text>
           </Pressable>
         </View>
 
@@ -183,7 +193,7 @@ export function FileExplorerModal({
             style={[styles.modePill, mode === "files" && styles.modePillActive]}
           >
             <Text style={[styles.modeText, mode === "files" && styles.modeTextActive]}>
-              Files
+              {t("files.tabFiles")}
             </Text>
           </Pressable>
           <Pressable
@@ -191,7 +201,7 @@ export function FileExplorerModal({
             style={[styles.modePill, mode === "diff" && styles.modePillActive]}
           >
             <Text style={[styles.modeText, mode === "diff" && styles.modeTextActive]}>
-              Git Diff
+              {t("files.tabDiff")}
             </Text>
           </Pressable>
           <Pressable
@@ -206,7 +216,7 @@ export function FileExplorerModal({
             }}
             style={styles.refreshBtn}
           >
-            <Text style={styles.refreshText}>Refresh</Text>
+            <Text style={styles.refreshText}>{t("files.refresh")}</Text>
           </Pressable>
         </View>
 
@@ -219,7 +229,9 @@ export function FileExplorerModal({
                 style={({ pressed }) => [styles.backFolderBtn, pressed && styles.pressed]}
               >
                 <Text style={styles.backFolderText}>
-                  ← Back to {relDir ? `/${relDir}` : "root"}
+                  {t("files.backToDir", {
+                    dir: relDir ? `/${relDir}` : t("files.root"),
+                  })}
                 </Text>
               </Pressable>
             ) : (
@@ -229,7 +241,9 @@ export function FileExplorerModal({
                 contentContainerStyle={styles.breadcrumbScroll}
               >
                 <Pressable onPress={() => void loadDirectory("")} style={styles.crumbItem}>
-                  <Text style={[styles.crumbText, !relDir && styles.crumbActive]}>root</Text>
+                  <Text style={[styles.crumbText, !relDir && styles.crumbActive]}>
+                    {t("files.root")}
+                  </Text>
                 </Pressable>
                 {breadcrumbs.map((crumb, idx) => {
                   const isLast = idx === breadcrumbs.length - 1;
@@ -262,7 +276,7 @@ export function FileExplorerModal({
         {loading ? (
           <View style={styles.center}>
             <ActivityIndicator color={theme.accent} />
-            <Text style={styles.loadingText}>Loading...</Text>
+            <Text style={styles.loadingText}>{t("files.loading")}</Text>
           </View>
         ) : mode === "diff" ? (
           <CodeDiffViewer mode="diff" diff={diffResult} />
@@ -290,7 +304,7 @@ export function FileExplorerModal({
             )}
             ListEmptyComponent={
               <View style={styles.center}>
-                <Text style={styles.loadingText}>Empty directory.</Text>
+                <Text style={styles.loadingText}>{t("files.emptyDir")}</Text>
               </View>
             }
           />

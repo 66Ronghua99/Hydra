@@ -11,6 +11,7 @@ import {
 } from "react-native";
 import { ActionListSessions, type SessionSummary } from "@hydra/protocol/p2p";
 import { NewSessionModal } from "../components/NewSessionModal";
+import { useMobileLocale } from "../features/settings/MobileLocaleContext";
 import type { PeerConnectionManager } from "../state/peerConnectionManager";
 import {
   createMonotonicRequestTracker,
@@ -45,6 +46,7 @@ export function SessionsScreen({
   onSelectSession,
   onGoToMachines,
 }: SessionsScreenProps) {
+  const { t } = useMobileLocale();
   const [selectedMachine, setSelectedMachine] = useState<string | "all">("all");
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -203,11 +205,14 @@ export function SessionsScreen({
     <View style={styles.root}>
       <View style={styles.topBar}>
         <View>
-          <Text style={styles.heading}>Sessions</Text>
+          <Text style={styles.heading}>{t("sessions.heading")}</Text>
           <Text style={styles.subheading}>
             {onlinePeers.length > 0
-              ? `${sessions.length} session(s) across ${onlinePeers.length} online host(s)`
-              : "No paired hosts online"}
+              ? t("sessions.subheadingOnline", {
+                  sessions: sessions.length,
+                  hosts: onlinePeers.length,
+                })
+              : t("sessions.subheadingOffline")}
           </Text>
         </View>
         <Pressable
@@ -215,11 +220,18 @@ export function SessionsScreen({
           onPress={() => setNewModalOpen(true)}
           style={({ pressed }) => [
             styles.newBtn,
-            onlinePeers.length === 0 && styles.disabled,
+            onlinePeers.length === 0 && styles.newBtnDisabled,
             pressed && styles.pressed,
           ]}
         >
-          <Text style={styles.newBtnText}>+ New</Text>
+          <Text
+            style={[
+              styles.newBtnText,
+              onlinePeers.length === 0 && styles.newBtnTextDisabled,
+            ]}
+          >
+            {t("sessions.newBtn")}
+          </Text>
         </Pressable>
       </View>
 
@@ -243,7 +255,7 @@ export function SessionsScreen({
                   selectedMachine === "all" && styles.chipTextActive,
                 ]}
               >
-                All ({sessions.length})
+                {t("sessions.allChip", { count: sessions.length })}
               </Text>
             </Pressable>
             {onlinePeers.map((peer) => {
@@ -264,7 +276,7 @@ export function SessionsScreen({
                     numberOfLines={1}
                   >
                     {peer.name} ({countByMachine[peer.machine_id] ?? 0})
-                    {ro ? " · RO" : ""}
+                    {ro ? t("sessions.roSuffix") : ""}
                   </Text>
                 </Pressable>
               );
@@ -276,24 +288,22 @@ export function SessionsScreen({
       {peers.length === 0 ? (
         <View style={styles.emptyWrap}>
           <View style={styles.emptyCard}>
-            <Text style={styles.emptyTitle}>No machines paired</Text>
-            <Text style={styles.emptyDesc}>
-              Pair a Hydra host via QR or Tailscale address to browse and control live coding sessions.
-            </Text>
+            <Text style={styles.emptyTitle}>{t("sessions.noMachinesTitle")}</Text>
+            <Text style={styles.emptyDesc}>{t("sessions.noMachinesDesc")}</Text>
             <Pressable onPress={onGoToMachines} style={styles.emptyBtn}>
-              <Text style={styles.emptyBtnText}>Go to Machines</Text>
+              <Text style={styles.emptyBtnText}>{t("sessions.goToMachines")}</Text>
             </Pressable>
           </View>
         </View>
       ) : onlinePeers.length === 0 ? (
         <View style={styles.emptyWrap}>
           <View style={styles.emptyCard}>
-            <Text style={styles.emptyTitle}>Waiting for paired hosts</Text>
+            <Text style={styles.emptyTitle}>{t("sessions.waitingTitle")}</Text>
             <Text style={styles.emptyDesc}>
-              {peers.length} paired host(s) are currently reconnecting. Pull down or check Machines tab.
+              {t("sessions.waitingDesc", { count: peers.length })}
             </Text>
             <Pressable onPress={onGoToMachines} style={styles.emptyBtn}>
-              <Text style={styles.emptyBtnText}>Open Machines</Text>
+              <Text style={styles.emptyBtnText}>{t("sessions.openMachines")}</Text>
             </Pressable>
           </View>
         </View>
@@ -343,11 +353,13 @@ export function SessionsScreen({
                     </Text>
                     {pendingCount > 0 ? (
                       <Text style={styles.pendingPill}>
-                        {pendingCount} approval
+                        {t("sessions.approvalCount", { count: pendingCount })}
                       </Text>
                     ) : null}
                     {item.has_unread ? (
-                      <Text style={styles.unreadPill}>NEW</Text>
+                      <Text style={styles.unreadPill}>
+                        {t("sessions.unreadBadge")}
+                      </Text>
                     ) : null}
                   </View>
                   {rel ? <Text style={styles.timeText}>{rel}</Text> : null}
@@ -371,10 +383,8 @@ export function SessionsScreen({
           }}
           ListEmptyComponent={
             <View style={styles.emptyCard}>
-              <Text style={styles.emptyTitle}>No sessions yet</Text>
-              <Text style={styles.emptyDesc}>
-                Tap "+ New" above to launch an interactive Claude, Codex, AGY, OMP, or Kimi session directly over P2P.
-              </Text>
+              <Text style={styles.emptyTitle}>{t("sessions.emptyTitle")}</Text>
+              <Text style={styles.emptyDesc}>{t("sessions.emptyDesc")}</Text>
             </View>
           }
         />
@@ -431,10 +441,18 @@ const styles = StyleSheet.create({
     backgroundColor: theme.accent,
     justifyContent: "center",
   },
+  newBtnDisabled: {
+    backgroundColor: theme.surfaceElevated,
+    borderWidth: 1,
+    borderColor: theme.border,
+  },
   newBtnText: {
     fontSize: 13,
     fontWeight: "800",
     color: theme.bg,
+  },
+  newBtnTextDisabled: {
+    color: theme.textSecondary,
   },
   chipsBar: {
     borderBottomWidth: 1,

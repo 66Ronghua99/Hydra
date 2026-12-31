@@ -12,7 +12,18 @@ import {
   loadOrCreateControllerIdentity,
 } from "../../security/controllerIdentity";
 import type { PlainKVStore } from "../../storage/peerStore";
+import { theme } from "../../theme";
+import {
+  discoverTailscalePeersViaOnlineHosts,
+  selectPreferredDiscoveryAddress,
+} from "../../transport/peerTailscaleDiscovery";
 import type { PairedPeerRecord, PeerRuntimeSnapshot } from "../../types/peer";
+import {
+  EN_MOBILE_MESSAGES,
+  ZH_CN_MOBILE_MESSAGES,
+  translateMobile,
+  type MobileMessageKey,
+} from "./mobileI18n";
 import {
   MOBILE_APP_VERSION,
   MobilePreferencesStore,
@@ -270,5 +281,177 @@ describe("Mobile Settings & Diagnostics", () => {
     // Corrupt storage falls back cleanly to English
     map.set("hydra.mobile.preferences.v1", "{bad-json");
     expect(await prefs.load()).toEqual({ locale: "en" });
+  });
+
+  it("provides complete EN and zh-CN translations across all 4 tabs and modals with interpolation", () => {
+    const enKeys = Object.keys(EN_MOBILE_MESSAGES) as MobileMessageKey[];
+    const zhKeys = Object.keys(ZH_CN_MOBILE_MESSAGES) as MobileMessageKey[];
+    expect(zhKeys.sort()).toEqual(enKeys.slice().sort());
+
+    for (const key of enKeys) {
+      expect(EN_MOBILE_MESSAGES[key].trim().length).toBeGreaterThan(0);
+      expect(ZH_CN_MOBILE_MESSAGES[key].trim().length).toBeGreaterThan(0);
+    }
+
+    // All 4 tabs switch cleanly between EN and zh-CN
+    expect(translateMobile("en", "tabs.inbox")).toBe("Inbox");
+    expect(translateMobile("en", "tabs.sessions")).toBe("Sessions");
+    expect(translateMobile("en", "tabs.workrooms")).toBe("Workrooms");
+    expect(translateMobile("en", "tabs.machines")).toBe("Machines");
+
+    expect(translateMobile("zh-CN", "tabs.inbox")).toBe("待办");
+    expect(translateMobile("zh-CN", "tabs.sessions")).toBe("会话");
+    expect(translateMobile("zh-CN", "tabs.workrooms")).toBe("工作间");
+    expect(translateMobile("zh-CN", "tabs.machines")).toBe("主机");
+
+    // Interpolation & Tailscale guidance strings
+    expect(
+      translateMobile("zh-CN", "machines.pairedHosts", { count: 2 })
+    ).toBe("已配对主机 (2)");
+    expect(
+      translateMobile("zh-CN", "machines.tailscaleNoOnlineDesc")
+    ).toContain("扫码配对");
+    expect(
+      translateMobile("en", "machines.tailscaleNoOnlineDesc")
+    ).toContain("Scan QR");
+  });
+
+  it("discovers unpaired Tailscale peers via online paired hosts, deduplicates safely, and prioritizes Tailscale addresses", async () => {
+    const onlineHosts: PairedPeerRecord[] = [
+      {
+        machine_id: "m_mac",
+        name: "MacBook-Pro",
+        os: "darwin",
+        machine_pubkey: "pk-mac",
+        addresses: ["100.64.0.10:7331"],
+        paired_at: 1700000000,
+      },
+      {
+        machine_id: "m_linux",
+        name: "Build-Server",
+        os: "linux",
+        machine_pubkey: "pk-linux",
+        addresses: ["100.64.0.11:7331"],
+        paired_at: 1700000001,
+      },
+    ];
+    const pairedIds = new Set(["m_mac", "m_linux"]);
+
+    // 0 online hosts returns clean empty result with zero RPCs
+    const emptyRes = await discoverTailscalePeersViaOnlineHosts({
+      onlinePeers: [],
+      pairedMachineIds: pairedIds,
+      discoverFromHost: async () => {
+        throw new Error("should not be called");
+      },
+    });
+    expect(emptyRes.queriedHostCount).toBe(0);
+    expect(emptyRes.peers).toEqual([]);
+
+    // Online hosts merge identical (machine_id, machine_pubkey) peers, filter already-paired hosts,
+    // and separate spoofing attempts with a different pubkey.
+    const res = await discoverTailscalePeersViaOnlineHosts({
+      onlinePeers: onlineHosts,
+      pairedMachineIds: pairedIds,
+      discoverFromHost: async (mid) => {
+        if (mid === "m_mac") {
+          return {
+            peers: [
+              {
+                machine_id: "m_linux",
+                name: "Build-Server",
+                os: "linux",
+                arch: "amd64",
+                machine_pubkey: "pk-linux",
+                addresses: ["100.64.0.11:7331"],
+                sources: ["tailscale"],
+                pairable: true,
+              },
+              {
+                machine_id: "m_gpu",
+                name: "GPU-Workstation",
+                os: "linux",
+                arch: "amd64",
+                machine_pubkey: "pk-gpu",
+                addresses: ["192.168.1.99:7331", "100.64.0.22:7331"],
+                sources: ["lan", "tailscale"],
+                pairable: false,
+              },
+            ],
+            tailscale_available: true,
+            lan_available: true,
+            scanned_at: 1735500000,
+          };
+        }
+        return {
+          peers: [
+            {
+              machine_id: "m_gpu",
+              name: "GPU-Workstation",
+              os: "linux",
+              arch: "amd64",
+              machine_pubkey: "pk-gpu",
+              addresses: ["gpu.tail123.ts.net:7331"],
+              sources: ["tailscale"],
+              pairable: true,
+            },
+            {
+              machine_id: "m_gpu",
+              name: "Spoof-GPU",
+              os: "linux",
+              arch: "amd64",
+              machine_pubkey: "pk-attacker",
+              addresses: ["192.168.1.250:7331"],
+              sources: ["lan"],
+              pairable: true,
+            },
+          ],
+          tailscale_available: true,
+          lan_available: true,
+          scanned_at: 1735500001,
+        };
+      },
+    });
+
+    expect(res.queriedHostCount).toBe(2);
+    expect(res.tailscaleAvailable).toBe(true);
+    expect(res.peers.map((p) => p.machineId)).toEqual(["m_gpu", "m_gpu"]);
+    // Legitimate Tailscale peer sorted first with merged viaHostNames and Tailscale IP preferred
+    const legit = res.peers[0]!;
+    expect(legit.machinePubKey).toBe("pk-gpu");
+    expect(legit.preferredAddress).toBe("100.64.0.22:7331");
+    expect(legit.addresses).toEqual([
+      "100.64.0.22:7331",
+      "gpu.tail123.ts.net:7331",
+      "192.168.1.99:7331",
+    ]);
+    expect(legit.pairable).toBe(true);
+    expect(legit.viaHostNames).toEqual(["Build-Server", "MacBook-Pro"]);
+    // Different pubkey is NEVER merged into legitimate Tailscale peer
+    expect(res.peers[1]!.machinePubKey).toBe("pk-attacker");
+    expect(
+      selectPreferredDiscoveryAddress([
+        "[fd7a::1]:7331",
+        "192.168.1.5:7331",
+        "host.tail.ts.net:7331",
+        "100.100.1.2:7331",
+      ])
+    ).toBe("100.100.1.2:7331");
+  });
+
+  it("maintains readable WCAG AA contrast on dark-mode disabled primary buttons", () => {
+    const parseHex = (hex: string) => {
+      const clean = hex.replace("#", "");
+      const r = parseInt(clean.slice(0, 2), 16) / 255;
+      const g = parseInt(clean.slice(2, 4), 16) / 255;
+      const b = parseInt(clean.slice(4, 6), 16) / 255;
+      const toLin = (c: number) =>
+        c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+    };
+    const lBg = parseHex(theme.surfaceElevated);
+    const lText = parseHex(theme.textSecondary);
+    const ratio = (Math.max(lBg, lText) + 0.05) / (Math.min(lBg, lText) + 0.05);
+    expect(ratio).toBeGreaterThanOrEqual(4.5);
   });
 });
