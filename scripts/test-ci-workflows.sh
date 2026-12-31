@@ -959,4 +959,10 @@ if "${OVERLAY_SCRIPT}" "${OV_SIGNED}" "${OV_TRAV_REL}" >/dev/null 2>&1; then
 fi
 pass "overlay_signed_core_darwin_rejects_traversal_filename"
 
+# ---------------------------------------------------------------------------
+# 7. Curated SemVer release notes resolution & workflow enforcement
+# ---------------------------------------------------------------------------
+bash "${SCRIPT_DIR}/test-release-notes.sh"
+pass "curated_release_notes_suite"
+
 echo "All ${PASS_COUNT} CI, Dev-Build & macOS signing workflow tests passed."

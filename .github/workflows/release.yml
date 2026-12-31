@@ -12,6 +12,11 @@ on:
         description: "Optional explicit SemVer tag (e.g. v0.2.0); leave blank to auto-compute"
         required: false
         type: string
+      allow_auto_notes:
+        description: "Allow fallback to auto-generated commit summary when docs/releases/<tag>.md is missing"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -481,6 +486,22 @@ jobs:
           echo "create_tag=${CREATE_TAG}" >> "${GITHUB_OUTPUT}"
           echo "skip=${SKIP}" >> "${GITHUB_OUTPUT}"
 
+      - name: Verify curated release notes exist
+        if: steps.tag.outputs.skip != 'true'
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          ALLOW_AUTO_NOTES: ${{ github.event.inputs.allow_auto_notes }}
+        run: |
+          set -euo pipefail
+          if [[ "${ALLOW_AUTO_NOTES}" == "true" ]]; then
+            echo "allow_auto_notes=true; skipping strict docs/releases/${TAG}.md requirement."
+            exit 0
+          fi
+          python3 ./scripts/lib/build-manifest.py \
+            --check-curated-notes \
+            --tag "${TAG}" \
+            --notes-dir docs/releases
+
       - name: Setup Go & Node workspace
         if: steps.tag.outputs.skip != 'true'
         uses: ./.github/actions/setup-workspace
@@ -490,14 +511,25 @@ jobs:
         env:
           TAG: ${{ steps.tag.outputs.tag }}
           REPO_SLUG: ${{ github.repository }}
+          ALLOW_AUTO_NOTES: ${{ github.event.inputs.allow_auto_notes }}
         run: |
           set -euo pipefail
-          ./scripts/build-release.sh \
-            --channel release \
-            --version "${TAG}" \
-            --tag "${TAG}" \
-            --repo "${REPO_SLUG}" \
-            --out dist/release
+          if [[ "${ALLOW_AUTO_NOTES}" != "true" ]]; then
+            ./scripts/build-release.sh \
+              --channel release \
+              --version "${TAG}" \
+              --tag "${TAG}" \
+              --repo "${REPO_SLUG}" \
+              --out dist/release \
+              --require-curated-notes
+          else
+            ./scripts/build-release.sh \
+              --channel release \
+              --version "${TAG}" \
+              --tag "${TAG}" \
+              --repo "${REPO_SLUG}" \
+              --out dist/release
+          fi
 
       - name: Download signed Core darwin-arm64 OTA artifact
         if: steps.tag.outputs.skip != 'true' && needs.build-desktop-darwin.outputs.signed_core_darwin == 'true'
