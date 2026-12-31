@@ -315,4 +315,61 @@ describe("VirtualizedRoomMessages blank-paint regressions", () => {
     expect(renderedIds).not.toContain(1);
     expect(renderedIds).not.toContain(64);
   });
+
+  it("renders normal-flow paddingTop wrapper without per-card absolute translateY and exposes cancelScroll/scrollToEnd on bridge", () => {
+    class MockResizeObserver {
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+    }
+    vi.stubGlobal("window", globalThis);
+    vi.stubGlobal("ResizeObserver", MockResizeObserver);
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+    const messages = makeRoomMessages(80);
+    const el = makeMockTimeline({ clientWidth: 800, clientHeight: 600, scrollTop: 4200 });
+    const timelineRef = { current: el as HTMLDivElement | null };
+    const virtualizerBridgeRef = { current: null as RoomFeedVirtualizerBridge | null };
+
+    const props: VirtualizedRoomMessagesProps = {
+      messages,
+      timelineRef,
+      virtualizerBridgeRef,
+      onVirtualSizeChange: vi.fn(),
+      isProgrammaticScrolling: () => true,
+      renderCard: (msg) =>
+        React.createElement("article", { key: msg.id, "data-workroom-msg-id": msg.id }, msg.body_md),
+    };
+
+    const tree = renderVirtualizedRoom(props);
+    expect(virtualizerBridgeRef.current?.cancelScroll).toBeTypeOf("function");
+    expect(virtualizerBridgeRef.current?.scrollToEnd).toBeTypeOf("function");
+
+    const rowWrappers = findElements(
+      tree,
+      (node) => typeof node.props["data-index"] === "number"
+    );
+    expect(rowWrappers.length).toBeGreaterThan(0);
+    // No per-card `position: absolute` or `transform: translateY(...)` (prevents WebKit tile eviction).
+    for (const wrapper of rowWrappers) {
+      const style = (wrapper.props.style ?? {}) as Record<string, unknown>;
+      expect(style.position).not.toBe("absolute");
+      expect(style.transform).toBeUndefined();
+    }
+
+    // Inner flex column wrapper uses positive `paddingTop` for mid-history offset.
+    const paddingWrappers = findElements(tree, (node) => {
+      const style = (node.props.style ?? {}) as Record<string, unknown>;
+      return typeof style.paddingTop === "string" && style.display === "flex";
+    });
+    expect(paddingWrappers).toHaveLength(1);
+    const padPx = Number.parseFloat(
+      String((paddingWrappers[0]!.props.style as Record<string, unknown>).paddingTop)
+    );
+    expect(padPx).toBeGreaterThan(0);
+  });
 });

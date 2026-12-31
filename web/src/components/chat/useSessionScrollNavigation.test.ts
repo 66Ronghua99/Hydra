@@ -606,4 +606,60 @@ describe("useSessionScrollNavigation", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("scrollToBottom('smooth', true) under virtualization uses cancelScroll + scrollToEnd('auto') + rAF settle instead of raw smooth scroll", () => {
+    const rafQueue: Array<() => void> = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      rafQueue.push(() => cb(0));
+      return rafQueue.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+
+    try {
+      const msgs = makeMessages(40);
+      const container = makeScrollContainer({ scrollHeight: 9000, scrollTop: 400, clientHeight: 600 });
+      const cancelScroll = vi.fn();
+      const scrollToEnd = vi.fn();
+      const syncScrollOffset = vi.fn();
+
+      const state = renderHook({
+        sessionKey: "m1:agy:latest-virt",
+        locale: "en",
+        messageState: { key: "m1:agy:latest-virt", list: msgs },
+        messages: msgs,
+        visibleOptimisticUserMsgs: [],
+        displayTail: [],
+        isVisible: true,
+      });
+      state.scrollContainerRef.current = container;
+      state.virtualizerBridgeRef.current = {
+        getVisibleIndexRange: () => ({ startIndex: 2, endIndex: 10 }),
+        scrollToIndex: vi.fn(),
+        scrollToEnd,
+        cancelScroll,
+        measure: vi.fn(),
+        syncScrollOffset,
+      };
+
+      state.handleUserScrollInterrupt({ deltaX: 0, deltaY: -120 } as React.WheelEvent<HTMLDivElement>);
+      cancelScroll.mockClear();
+      scrollToEnd.mockClear();
+      syncScrollOffset.mockClear();
+      container.scrollTo.mockClear();
+
+      state.scrollToBottom("smooth", true);
+      expect(container.scrollTo).not.toHaveBeenCalled();
+      expect(cancelScroll).toHaveBeenCalled();
+      expect(scrollToEnd).toHaveBeenCalledWith({ behavior: "auto" });
+      expect(container.scrollTop).toBe(9000);
+      expect(syncScrollOffset).toHaveBeenCalledWith({ cancelInFlightScroll: true });
+
+      // Tail expansion settled on rAF pass.
+      (container as unknown as { scrollHeight: number }).scrollHeight = 11200;
+      rafQueue.shift()?.();
+      expect(container.scrollTop).toBe(11200);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

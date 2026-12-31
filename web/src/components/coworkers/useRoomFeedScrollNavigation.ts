@@ -18,20 +18,19 @@ import {
   shouldShowFeedJumpBottom,
 } from "./roomFeedNavigation.js";
 import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
-import { restoreZeroedScrollTop } from "../../lib/useVirtualizerScrollSync.js";
+import {
+  restoreZeroedScrollTop,
+  type BaseVirtualizerBridge,
+} from "../../lib/useVirtualizerScrollSync.js";
 
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
-export interface RoomFeedVirtualizerBridge {
-  getVisibleIndexRange: () => { startIndex: number; endIndex: number } | null;
+const MAX_JUMP_REFINE_PASSES = 6;
+const MAX_BOTTOM_SETTLE_PASSES = 4;
+
+export interface RoomFeedVirtualizerBridge extends BaseVirtualizerBridge {
   getFirstVisibleAnchor: () => { msgId: number; offsetInItem: number } | null;
-  scrollToIndex: (
-    index: number,
-    opts?: { align?: "start" | "center" | "end" | "auto"; behavior?: "auto" | "smooth" }
-  ) => void;
-  measure: () => void;
-  syncScrollOffset?: () => void;
 }
 
 export interface UseRoomFeedScrollNavigationOptions {
@@ -64,6 +63,7 @@ export interface RoomFeedScrollNavigation {
   jumpToMessageById: (msgId: number) => boolean;
   resetForHistoryCollapse: () => void;
   notifyVirtualSizeChange: () => void;
+  isProgrammaticScrolling: () => boolean;
 }
 
 export function useRoomFeedScrollNavigation({
@@ -81,6 +81,7 @@ export function useRoomFeedScrollNavigation({
   const wasVisibleRef = useRef(effectiveVisible);
   const visibilityRestoreRafRef = useRef<number | null>(null);
   const jumpRefineRafRef = useRef<number | null>(null);
+  const bottomSettleRafRef = useRef<number | null>(null);
   const prependRefineRafRef = useRef<number | null>(null);
   const virtualizerBridgeRef = useRef<RoomFeedVirtualizerBridge | null>(null);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
@@ -102,6 +103,7 @@ export function useRoomFeedScrollNavigation({
     roomId: string;
     targetId: number;
     until: number;
+    passes: number;
   } | null>(null);
   const programmaticBottomScrollUntilRef = useRef<number>(0);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -142,6 +144,13 @@ export function useRoomFeedScrollNavigation({
     }
   }, []);
 
+  const clearBottomSettleRaf = useCallback(() => {
+    if (bottomSettleRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(bottomSettleRafRef.current);
+      bottomSettleRafRef.current = null;
+    }
+  }, []);
+
   const clearPendingJumpSettle = useCallback(() => {
     pendingJumpSettleRef.current = null;
     if (jumpRefineRafRef.current !== null && typeof cancelAnimationFrame === "function") {
@@ -157,6 +166,7 @@ export function useRoomFeedScrollNavigation({
       programmaticJumpUntilRef.current = 0;
       programmaticBottomScrollUntilRef.current = 0;
       clearPendingJumpSettle();
+      clearBottomSettleRaf();
       if (
         visibilityRestoreRafRef.current !== null &&
         typeof cancelAnimationFrame === "function"
@@ -170,7 +180,7 @@ export function useRoomFeedScrollNavigation({
       }
       clearHighlightTimer();
     };
-  }, [clearHighlightTimer, clearPendingJumpSettle]);
+  }, [clearBottomSettleRaf, clearHighlightTimer, clearPendingJumpSettle]);
 
   const ownerMessageIds = useMemo(
     () => getOwnerAddressedMessageIds(messages),
@@ -304,7 +314,10 @@ export function useRoomFeedScrollNavigation({
               ? Math.min(rawTargetTop, maxScrollTop)
               : rawTargetTop;
           if (Math.abs(container.scrollTop - clampedTargetTop) > 1) {
+            virtualizerBridgeRef.current?.cancelScroll?.();
             scrollContainerTo(container, clampedTargetTop, "instant");
+            virtualizerBridgeRef.current?.syncScrollOffset?.({ cancelInFlightScroll: true });
+          } else {
             virtualizerBridgeRef.current?.syncScrollOffset?.();
           }
           const nextMetrics = {
@@ -325,6 +338,7 @@ export function useRoomFeedScrollNavigation({
 
       const bridge = virtualizerBridgeRef.current;
       if (bridge) {
+        bridge.cancelScroll?.();
         bridge.scrollToIndex(targetIdx, { align: "start" });
         bridge.syncScrollOffset?.();
         syncViewportIndicators(false);
@@ -335,32 +349,93 @@ export function useRoomFeedScrollNavigation({
     [syncViewportIndicators]
   );
 
+  const scheduleBottomSettlePass = useCallback(
+    (targetRoomId: string, remainingPasses: number) => {
+      if (
+        remainingPasses <= 0 ||
+        typeof requestAnimationFrame !== "function"
+      ) {
+        return;
+      }
+      clearBottomSettleRaf();
+      bottomSettleRafRef.current = requestAnimationFrame(() => {
+        bottomSettleRafRef.current = null;
+        if (
+          unmountedRef.current ||
+          !effectiveVisibleRef.current ||
+          activeRoomIdRef.current !== targetRoomId ||
+          !isNearBottomRef.current ||
+          pendingJumpSettleRef.current !== null ||
+          prependAnchorRef.current !== null
+        ) {
+          return;
+        }
+        const el = timelineRef.current;
+        if (!el || el.clientHeight <= 0) return;
+        const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        if (distanceFromBottom > 1) {
+          virtualizerBridgeRef.current?.cancelScroll?.();
+          el.scrollTop = el.scrollHeight;
+          virtualizerBridgeRef.current?.syncScrollOffset?.({ cancelInFlightScroll: true });
+          lastKnownMetricsRef.current = {
+            roomId: targetRoomId,
+            scrollHeight: el.scrollHeight,
+            scrollTop: el.scrollTop,
+          };
+          if (wasVisibleRef.current) {
+            lastVisibleScrollTopRef.current = el.scrollTop;
+          }
+          scheduleBottomSettlePass(targetRoomId, remainingPasses - 1);
+          return;
+        }
+        virtualizerBridgeRef.current?.syncScrollOffset?.();
+      });
+    },
+    [clearBottomSettleRaf]
+  );
+
   const scrollToBottom = useCallback(
     (behavior: ScrollBehavior = "instant", userTriggered = false) => {
       clearPendingJumpSettle();
+      clearBottomSettleRaf();
       const el = timelineRef.current;
       if (!el || !effectiveVisibleRef.current) return;
+      const targetRoomId = activeRoomIdRef.current;
       if (userTriggered) {
         programmaticJumpUntilRef.current = 0;
         setActiveOwnerMsgId(null);
       }
-      programmaticBottomScrollUntilRef.current =
-        behavior === "smooth"
-          ? Date.now() + FEED_BOTTOM_SMOOTH_LOCK_MS
-          : Date.now() + 180;
       isNearBottomRef.current = true;
       setShowJumpBottom(false);
-      if (behavior === "instant" && virtualizerBridgeRef.current && messagesRef.current.length > 0) {
-        virtualizerBridgeRef.current.scrollToIndex(messagesRef.current.length - 1, {
-          align: "end",
-        });
+
+      const bridge = virtualizerBridgeRef.current;
+      if (bridge && messagesRef.current.length > 0) {
+        // Under virtualization with drastically variable card heights (44px–2500px),
+        // native `behavior: "smooth"` animates toward a stale estimated scrollHeight
+        // and stalls mid-way or drops WebKit compositor tiles. Use deterministic
+        // instant positioning + bounded rAF settle so tail measurement converges cleanly.
+        programmaticBottomScrollUntilRef.current = Date.now() + FEED_BOTTOM_SMOOTH_LOCK_MS;
+        bridge.cancelScroll?.();
+        if (bridge.scrollToEnd) {
+          bridge.scrollToEnd({ behavior: "auto" });
+        } else {
+          bridge.scrollToIndex(messagesRef.current.length - 1, { align: "end" });
+        }
+        scrollContainerTo(el, el.scrollHeight, "instant");
+        bridge.syncScrollOffset?.({ cancelInFlightScroll: true });
+        if (userTriggered) {
+          scheduleBottomSettlePass(targetRoomId, MAX_BOTTOM_SETTLE_PASSES);
+        }
+      } else {
+        programmaticBottomScrollUntilRef.current =
+          behavior === "smooth"
+            ? Date.now() + FEED_BOTTOM_SMOOTH_LOCK_MS
+            : Date.now() + 180;
+        scrollContainerTo(el, el.scrollHeight, behavior);
       }
-      scrollContainerTo(el, el.scrollHeight, behavior);
-      if (behavior === "instant") {
-        virtualizerBridgeRef.current?.syncScrollOffset?.();
-      }
+
       lastKnownMetricsRef.current = {
-        roomId: activeRoomIdRef.current,
+        roomId: targetRoomId,
         scrollHeight: el.scrollHeight,
         scrollTop: el.scrollTop,
       };
@@ -368,7 +443,7 @@ export function useRoomFeedScrollNavigation({
         lastVisibleScrollTopRef.current = el.scrollTop;
       }
     },
-    [clearPendingJumpSettle]
+    [clearBottomSettleRaf, clearPendingJumpSettle, scheduleBottomSettlePass]
   );
 
   // Re-pin to exact bottom when TanStack Virtual measures newly mounted tail
@@ -397,8 +472,9 @@ export function useRoomFeedScrollNavigation({
     if (!el || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distanceFromBottom > 1) {
+      virtualizerBridgeRef.current?.cancelScroll?.();
       el.scrollTop = el.scrollHeight;
-      virtualizerBridgeRef.current?.syncScrollOffset?.();
+      virtualizerBridgeRef.current?.syncScrollOffset?.({ cancelInFlightScroll: true });
       lastKnownMetricsRef.current = {
         roomId: activeRoomIdRef.current,
         scrollHeight: el.scrollHeight,
@@ -409,6 +485,17 @@ export function useRoomFeedScrollNavigation({
       }
     }
   }, [alignJumpTargetToStart]);
+
+  const isProgrammaticScrolling = useCallback(
+    () =>
+      isNearBottomRef.current ||
+      pendingOwnSendScrollRef.current ||
+      prependAnchorRef.current !== null ||
+      pendingJumpSettleRef.current !== null ||
+      Date.now() < programmaticBottomScrollUntilRef.current ||
+      Date.now() < programmaticJumpUntilRef.current,
+    []
+  );
 
   const markPendingOwnSendScroll = useCallback(() => {
     pendingOwnSendScrollRef.current = true;
@@ -427,6 +514,8 @@ export function useRoomFeedScrollNavigation({
         return;
       }
       clearPendingJumpSettle();
+      clearBottomSettleRaf();
+      virtualizerBridgeRef.current?.cancelScroll?.();
       programmaticJumpUntilRef.current = 0;
       programmaticBottomScrollUntilRef.current = 0;
       const el = timelineRef.current;
@@ -436,7 +525,7 @@ export function useRoomFeedScrollNavigation({
         setShowJumpBottom(shouldShowFeedJumpBottom(el, FEED_BOTTOM_STICKY_PX));
       }
     },
-    [clearPendingJumpSettle]
+    [clearBottomSettleRaf, clearPendingJumpSettle]
   );
 
   const handleLoadMoreClick = useCallback(() => {
@@ -465,6 +554,7 @@ export function useRoomFeedScrollNavigation({
       const targetRoomId = activeRoomIdRef.current;
       const now = Date.now();
       clearPendingJumpSettle();
+      clearBottomSettleRaf();
       programmaticBottomScrollUntilRef.current = 0;
       programmaticJumpUntilRef.current = now + OWNER_JUMP_PROGRAMMATIC_LOCK_MS;
 
@@ -483,9 +573,15 @@ export function useRoomFeedScrollNavigation({
           roomId: targetRoomId,
           targetId,
           until: now + OWNER_JUMP_SETTLE_MS,
+          passes: 0,
         };
+        bridge.cancelScroll?.();
         bridge.scrollToIndex(targetIdx, { align: "start" });
-        if (typeof requestAnimationFrame === "function") {
+        const scheduleRefine = () => {
+          if (typeof requestAnimationFrame !== "function") {
+            alignJumpTargetToStart(targetId, targetRoomId);
+            return;
+          }
           jumpRefineRafRef.current = requestAnimationFrame(() => {
             jumpRefineRafRef.current = null;
             const settle = pendingJumpSettleRef.current;
@@ -498,11 +594,18 @@ export function useRoomFeedScrollNavigation({
             ) {
               return;
             }
+            settle.passes += 1;
+            const hadNode =
+              Boolean(timelineRef.current && msgNodeRefs.current.get(targetId)) &&
+              (typeof timelineRef.current!.contains !== "function" ||
+                timelineRef.current!.contains(msgNodeRefs.current.get(targetId)!));
             alignJumpTargetToStart(targetId, targetRoomId);
+            if (!hadNode && settle.passes < MAX_JUMP_REFINE_PASSES && Date.now() < settle.until) {
+              scheduleRefine();
+            }
           });
-        } else {
-          alignJumpTargetToStart(targetId, targetRoomId);
-        }
+        };
+        scheduleRefine();
         return true;
       }
 
@@ -537,7 +640,7 @@ export function useRoomFeedScrollNavigation({
       }
       return true;
     },
-    [alignJumpTargetToStart, clearHighlightTimer, clearPendingJumpSettle]
+    [alignJumpTargetToStart, clearBottomSettleRaf, clearHighlightTimer, clearPendingJumpSettle]
   );
 
   const jumpToOwnerMessage = useCallback(
@@ -643,6 +746,7 @@ export function useRoomFeedScrollNavigation({
     if (roomChanged || epochAdvanced) {
       clearHighlightTimer();
       clearPendingJumpSettle();
+      clearBottomSettleRaf();
       setHighlightedOwnerMsgId(null);
       setActiveOwnerMsgId(null);
       setShowJumpBottom(false);
@@ -768,7 +872,7 @@ export function useRoomFeedScrollNavigation({
       firstId,
       lastId,
     };
-  }, [effectiveVisible, roomId, feedEpochMsgId, messages, clearHighlightTimer, clearPendingJumpSettle, scrollToBottom, syncViewportIndicators]);
+  }, [effectiveVisible, roomId, feedEpochMsgId, messages, clearBottomSettleRaf, clearHighlightTimer, clearPendingJumpSettle, scrollToBottom, syncViewportIndicators]);
 
   // Restore sticky bottom immediately when a keep-alive Workroom tab transitions hidden -> visible.
   useEffect(() => {
@@ -776,6 +880,7 @@ export function useRoomFeedScrollNavigation({
     wasVisibleRef.current = effectiveVisible;
     if (!effectiveVisible) {
       clearPendingJumpSettle();
+      clearBottomSettleRaf();
       programmaticJumpUntilRef.current = 0;
       if (
         visibilityRestoreRafRef.current !== null &&
@@ -806,7 +911,7 @@ export function useRoomFeedScrollNavigation({
         restore();
       }
     }
-  }, [effectiveVisible, clearPendingJumpSettle, scrollToBottom, syncViewportIndicators]);
+  }, [effectiveVisible, clearBottomSettleRaf, clearPendingJumpSettle, scrollToBottom, syncViewportIndicators]);
 
   // Recover virtualizer & scroll position when a hidden timeline (clientHeight === 0)
   // becomes visible (clientHeight > 0) without yanking scrolled-up readers to the bottom.
@@ -854,5 +959,6 @@ export function useRoomFeedScrollNavigation({
     jumpToMessageById,
     resetForHistoryCollapse,
     notifyVirtualSizeChange,
+    isProgrammaticScrolling,
   };
 }

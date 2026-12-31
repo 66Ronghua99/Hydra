@@ -19,7 +19,10 @@ function resolveWorkers(): number {
  * stays strictly Chromium-only (zero CI breakage when WebKit is not installed).
  */
 function isWebKitProjectRequested(): boolean {
-  if (process.env.HYDRA_E2E_WEBKIT === "1") {
+  if (
+    process.env.HYDRA_E2E_WEBKIT === "1" ||
+    process.env.PLAYWRIGHT_REAL_WEBKIT === "1"
+  ) {
     return true;
   }
   const argv = process.argv;
@@ -68,6 +71,7 @@ export default defineConfig({
             testMatch: [
               "**/chat-sync.spec.ts",
               "**/workroom-feed-nav.spec.ts",
+              "**/workroom-virtualizer-jump.spec.ts",
               "**/p2p-resilience-stress.spec.ts",
             ],
           },

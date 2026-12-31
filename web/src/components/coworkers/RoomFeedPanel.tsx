@@ -130,6 +130,7 @@ function RoomFeedPanelInner({
     jumpToMessageById,
     resetForHistoryCollapse,
     notifyVirtualSizeChange,
+    isProgrammaticScrolling,
   } = useRoomFeedScrollNavigation({
     roomId: workroom.id,
     feedEpochMsgId,
@@ -525,6 +526,7 @@ function RoomFeedPanelInner({
               timelineRef={timelineRef}
               virtualizerBridgeRef={virtualizerBridgeRef}
               onVirtualSizeChange={notifyVirtualSizeChange}
+              isProgrammaticScrolling={isProgrammaticScrolling}
               renderCard={renderMessageCard}
             />
           ) : (
