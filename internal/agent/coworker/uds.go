@@ -554,7 +554,7 @@ func (u *UDSServer) handleTalent(w http.ResponseWriter, r *http.Request) {
 		writeCoworkerUDSError(w, fmt.Errorf("%w: %v", ErrInvalidInput, err))
 		return
 	}
-	res, err := u.mgr.CoworkerTalentOp(auth.roomID, auth.coworkerID, req)
+	res, err := u.mgr.CoworkerTalentOp(r.Context(), auth.roomID, auth.coworkerID, req)
 	if err != nil {
 		writeCoworkerUDSError(w, err)
 		return
@@ -601,6 +601,9 @@ func writeCoworkerUDSError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrForbidden), errors.Is(err, ErrReadOnly), errors.Is(err, ErrUntrusted):
 		status = http.StatusForbidden
 		code = string(protocol.ErrUnauthorized)
+	case errors.Is(err, ErrRateLimited):
+		status = http.StatusTooManyRequests
+		code = "ERR_RATE_LIMITED"
 	case errors.Is(err, ErrConflict):
 		status = http.StatusConflict
 		code = string(protocol.ErrSessionBusy)

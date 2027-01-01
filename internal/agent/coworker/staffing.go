@@ -1,10 +1,12 @@
 package coworker
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/66Ronghua99/Hydra/internal/agent/clidesc"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
@@ -37,7 +39,7 @@ func (m *Manager) requireRoomLead(roomID, coworkerID string) (protocol.WorkroomS
 }
 
 // requireLeadStaffingWrite enforces Lead-only RBAC plus all three write gates:
-// machine control mode (!readOnly), non-archived room, and room.AllowLeadStaffing.
+// machine control mode (!readOnly), strictly active room status, and room.AllowLeadStaffing.
 func (m *Manager) requireLeadStaffingWrite(roomID, coworkerID, auditAction string) (protocol.WorkroomSummary, protocol.WorkroomMember, error) {
 	room, leadMem, err := m.requireRoomLead(roomID, coworkerID)
 	if err != nil {
@@ -48,9 +50,9 @@ func (m *Manager) requireLeadStaffingWrite(roomID, coworkerID, auditAction strin
 		m.recordStaffingAudit(auditAction, "rejected", fmt.Sprintf("room_id=%s actor=%s reason=readonly_mode", roomID, coworkerID))
 		return protocol.WorkroomSummary{}, protocol.WorkroomMember{}, fmt.Errorf("%w: machine is in read-only mode", ErrReadOnly)
 	}
-	if room.Status == WorkroomStatusArchived {
-		m.recordStaffingAudit(auditAction, "rejected", fmt.Sprintf("room_id=%s actor=%s reason=room_archived", roomID, coworkerID))
-		return protocol.WorkroomSummary{}, protocol.WorkroomMember{}, fmt.Errorf("%w: workroom %q is archived", ErrConflict, roomID)
+	if room.Status != WorkroomStatusActive {
+		m.recordStaffingAudit(auditAction, "rejected", fmt.Sprintf("room_id=%s actor=%s reason=room_not_active status=%s", roomID, coworkerID, room.Status))
+		return protocol.WorkroomSummary{}, protocol.WorkroomMember{}, fmt.Errorf("%w: workroom %q is %s; staffing writes require an active workroom", ErrConflict, roomID, room.Status)
 	}
 	if !room.AllowLeadStaffing {
 		m.recordStaffingAudit(auditAction, "rejected", fmt.Sprintf("room_id=%s actor=%s reason=lead_staffing_disabled", roomID, coworkerID))
@@ -59,12 +61,40 @@ func (m *Manager) requireLeadStaffingWrite(roomID, coworkerID, auditAction strin
 	return room, leadMem, nil
 }
 
-// effectiveLeadPermissionCeiling returns the Lead's effective CLI permission ceiling
-// and blueprint detail. Fails closed to PermissionReadOnly on blueprint load failure.
-func (m *Manager) effectiveLeadPermissionCeiling(roomID string, leadMember protocol.WorkroomMember) (string, protocol.CoworkerDetail) {
-	detail, err := m.loadMemberBlueprint(roomID, leadMember)
+func isMemberAllMountsRO(room protocol.WorkroomSummary, member protocol.WorkroomMember) bool {
+	if len(room.Workspaces) == 0 {
+		return false
+	}
+	for _, ws := range room.Workspaces {
+		if effectiveMemberMountAccess(ws, member) == WorkspaceAccessRW {
+			return false
+		}
+	}
+	return true
+}
+
+func areAccessMapMountsRO(room protocol.WorkroomSummary, access map[string]string) bool {
+	if len(room.Workspaces) == 0 {
+		return false
+	}
+	for _, ws := range room.Workspaces {
+		if ws.Access == WorkspaceAccessRW && access[ws.ID] == WorkspaceAccessRW {
+			return false
+		}
+	}
+	return true
+}
+
+// effectiveLeadPermissionCeiling returns the Lead's real effective CLI permission ceiling
+// after applying both workspace read-only downgrade and guard.AllowFullAccess(leadCLI).
+// Fails closed to PermissionReadOnly on blueprint load failure.
+func (m *Manager) effectiveLeadPermissionCeiling(room protocol.WorkroomSummary, leadMember protocol.WorkroomMember) (string, protocol.CoworkerDetail) {
+	detail, err := m.loadMemberBlueprint(room.ID, leadMember)
 	if err != nil {
 		return PermissionReadOnly, protocol.CoworkerDetail{}
+	}
+	if isMemberAllMountsRO(room, leadMember) {
+		return PermissionReadOnly, detail
 	}
 	perm, err := NormalizeCLIPermission(detail.Summary.Permissions.CLIPermission)
 	if err != nil {
@@ -76,9 +106,13 @@ func (m *Manager) effectiveLeadPermissionCeiling(roomID string, leadMember proto
 	return perm, detail
 }
 
-// validateCLIPermissionAgainstCeiling enforces that requested permission never exceeds
-// leadCeiling and never bypasses local allow_full_access policy for targetCLI.
-func (m *Manager) validateCLIPermissionAgainstCeiling(perm, targetCLI, leadCeiling string) error {
+// validateStaffingRuntimeAndPerm validates the full merged (cli, model, effort, agentMode, perm)
+// tuple against guard allowlists, Lead permission ceiling, target CLI AllowFullAccess,
+// and the read-only + privileged agent_mode mutual exclusion invariant.
+func (m *Manager) validateStaffingRuntimeAndPerm(cli, model, effort, agentMode, perm string, allMountsRO bool, leadCeiling string) error {
+	if err := m.validateRuntimeSpec(cli, model, effort, agentMode); err != nil {
+		return err
+	}
 	norm, err := NormalizeCLIPermission(perm)
 	if err != nil {
 		return err
@@ -86,17 +120,34 @@ func (m *Manager) validateCLIPermissionAgainstCeiling(perm, targetCLI, leadCeili
 	if permissionRank(norm) > permissionRank(leadCeiling) {
 		return fmt.Errorf("%w: cli_permission %q exceeds Room Lead ceiling %q", ErrForbidden, norm, leadCeiling)
 	}
-	if norm == PermissionFullAccess && m.guard != nil && !m.guard.AllowFullAccess(targetCLI) {
-		return fmt.Errorf("%w: full-access permission mode is disabled by local policy for CLI %q", ErrForbidden, targetCLI)
+	if norm == PermissionFullAccess && m.guard != nil && !m.guard.AllowFullAccess(cli) {
+		return fmt.Errorf("%w: full-access permission mode is disabled by local policy for CLI %q", ErrForbidden, cli)
+	}
+	if (norm == PermissionReadOnly || allMountsRO) && clidesc.IsPrivilegedAgentMode(cli, agentMode) {
+		return fmt.Errorf("%w: privileged agent_mode %q is not allowed with read-only permissions", ErrForbidden, agentMode)
+	}
+	return nil
+}
+
+// validateStaffingTextSecrets scans Lead-authored free-text fields (soul_md, description,
+// room_mandate) against deterministic secret patterns and active room/member tokens.
+func (m *Manager) validateStaffingTextSecrets(roomID, actorID, fieldName, content string) error {
+	if strings.TrimSpace(content) == "" {
+		return nil
+	}
+	roomToken, _ := m.store.GetWorkroomToken(roomID)
+	derivedToken := ""
+	if strings.TrimSpace(roomToken) != "" {
+		derivedToken = DeriveMemberToken(roomToken, actorID)
+	}
+	if rule, blocked := ScanMemorySecrets(content, roomToken, derivedToken); blocked {
+		return fmt.Errorf("%w: %s rejected by secret guard (rule: %s)", ErrInvalidInput, fieldName, rule)
 	}
 	return nil
 }
 
 // validateAndCapWorkspaceAccess validates requested workspace_access against room mounts
-// and strictly enforces that no mount exceeds min(ws.Access, effectiveMemberMountAccess(ws, leadMember)).
-// When existing != nil (member update), omitted mounts preserve existing access (capped at leadCeiling).
-// When existing == nil (spawn/invite), omitted mounts inherit leadCeiling explicitly so a ro-restricted
-// Lead can never escalate a spawned/invited member to rw by omitting workspace_access.
+// and strictly materializes every room mount, enforcing <= min(ws.Access, leadEff).
 func validateAndCapWorkspaceAccess(
 	room protocol.WorkroomSummary,
 	leadMember protocol.WorkroomMember,
@@ -164,8 +215,77 @@ func (m *Manager) maxSpawnsPerHourLimit() int {
 	return DefaultMaxSpawnsPerHour
 }
 
+func (m *Manager) maxLeadGlobalCoworkersLimit() int {
+	if m.maxLeadGlobalCoworkers > 0 {
+		return m.maxLeadGlobalCoworkers
+	}
+	return DefaultMaxLeadGlobalCoworkers
+}
+
+// checkLeadGlobalCapacityLocked enforces the machine-wide cap on Lead-created global
+// coworkers (default 64). Caller MUST hold m.groupSyncMu.
+func (m *Manager) checkLeadGlobalCapacityLocked() error {
+	globalItems, err := m.roster.ListScope("")
+	if err != nil {
+		return err
+	}
+	leadGlobalCount := 0
+	for _, c := range globalItems {
+		if isLeadCreatedBy(c.CreatedBy) {
+			leadGlobalCount++
+		}
+	}
+	limit := m.maxLeadGlobalCoworkersLimit()
+	if leadGlobalCount >= limit {
+		return fmt.Errorf("%w: machine limit for Lead-created global coworkers reached (%d)", ErrRateLimited, limit)
+	}
+	return nil
+}
+
+// checkGlobalCoworkerUnreferencedLocked verifies that a non-ephemeral global coworker
+// is not referenced by any non-archived workroom (other than excludeRoomID) AND not
+// referenced by any Work Group. Caller MUST hold m.groupSyncMu.
+func (m *Manager) checkGlobalCoworkerUnreferencedLocked(scopeRoot, id, excludeRoomID string) error {
+	activeRooms, err := m.store.ListNonArchivedRoomsForMember(scopeRoot, id)
+	if err != nil {
+		return err
+	}
+	var blockingRooms []string
+	for _, rid := range activeRooms {
+		if excludeRoomID != "" && rid == excludeRoomID {
+			continue
+		}
+		blockingRooms = append(blockingRooms, rid)
+	}
+	if len(blockingRooms) > 0 {
+		return fmt.Errorf("%w: global coworker %q is referenced by non-archived workroom(s): %s", ErrConflict, id, strings.Join(blockingRooms, ", "))
+	}
+	groups, err := m.store.ListGroupsForCoworker(scopeRoot, id)
+	if err != nil {
+		return err
+	}
+	if len(groups) > 0 {
+		return fmt.Errorf("%w: global coworker %q is referenced by Work Group(s): %s", ErrConflict, id, strings.Join(groups, ", "))
+	}
+	return nil
+}
+
+// resetMemberSessionOnPolicyChange tears down and archives a member's active CLI session
+// when permissions/mounts are tightened or runtime.cli is changed so the old long-lived
+// process never retains stale writableRoots or elevated capabilities.
+// Caller MUST NOT hold m.groupSyncMu.
+func (m *Manager) resetMemberSessionOnPolicyChange(ctx context.Context, roomID string, member protocol.WorkroomMember, reason string) {
+	if strings.TrimSpace(member.SessionID) == "" {
+		return
+	}
+	m.cancelAutoRotateForMember(roomID, member.CoworkerID)
+	m.teardownMemberRuntime(ctx, roomID, member)
+	_ = m.store.ArchiveActiveMemberSession(roomID, member.CoworkerID, reason)
+}
+
 // reserveSpawnQuota checks and reserves a Lead spawn slot under m.mu.
-// The returned refund function MUST be called if the spawn fails before committing.
+// Hourly buckets are keyed by roomID (never refunded by remove --destroy); the returned
+// refund function MUST be called only if spawn itself fails before committing.
 func (m *Manager) reserveSpawnQuota(roomID, leadID string) (func(), error) {
 	mk := memberKey{roomID: roomID, coworkerID: leadID}
 	now := m.nowTime()
@@ -182,7 +302,7 @@ func (m *Manager) reserveSpawnQuota(roomID, leadID string) (func(), error) {
 		st.spawnsInTurn = 0
 	}
 	if st.spawnsInTurn >= maxTurn {
-		return nil, fmt.Errorf("%w: spawn quota exceeded for current Lead turn (max %d per turn)", ErrConflict, maxTurn)
+		return nil, fmt.Errorf("%w: spawn quota exceeded for current Lead turn (max %d per turn)", ErrRateLimited, maxTurn)
 	}
 
 	roomTimes := m.roomSpawnTimes[roomID]
@@ -194,7 +314,7 @@ func (m *Manager) reserveSpawnQuota(roomID, leadID string) (func(), error) {
 	}
 	m.roomSpawnTimes[roomID] = pruned
 	if len(pruned) >= maxHour {
-		return nil, fmt.Errorf("%w: room hourly spawn quota exceeded (max %d per hour)", ErrConflict, maxHour)
+		return nil, fmt.Errorf("%w: room hourly spawn quota exceeded (max %d per hour)", ErrRateLimited, maxHour)
 	}
 
 	st.spawnsInTurn++

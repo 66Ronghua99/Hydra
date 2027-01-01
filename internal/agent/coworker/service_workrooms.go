@@ -102,6 +102,15 @@ func (m *Manager) GetWorkroom(_ context.Context, req protocol.GetWorkroomRequest
 // emits roster updates when any pending memory candidates were cascade-deleted.
 func (m *Manager) DeleteWorkroom(roomID string) error {
 	roomID = strings.TrimSpace(roomID)
+	m.cancelAutoRotateForRoom(roomID)
+	m.clearPendingRoomDeliveries(roomID)
+	if m.store != nil {
+		if existing, rerr := m.store.GetWorkroom(roomID); rerr == nil {
+			for _, mem := range existing.Members {
+				m.teardownMemberRuntime(context.Background(), roomID, mem)
+			}
+		}
+	}
 	var affectedScopes []string
 	if m.store != nil {
 		if pending, err := m.store.ListMemoryCandidates("", "", roomID, MemoryCandidateStatusPending); err == nil && len(pending) > 0 {
@@ -397,6 +406,7 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 		}
 	}
 
+	m.groupSyncMu.Lock()
 	room, err := m.store.CreateWorkroom(CreateWorkroomInput{
 		ID:                 roomID,
 		Title:              title,
@@ -414,16 +424,19 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 		AutoRotateOnIdle:   req.AutoRotateOnIdle,
 	})
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		cleanupWorktrees()
 		return nil, err
 	}
 	for _, lp := range linkedPlans {
 		if lerr := m.store.UpsertWorkroomGroupLink(room.ID, lp.group.ID, lp.syncMode, lp.group.Revision, lp.syncedMemberIDs); lerr != nil {
 			_ = m.store.DeleteWorkroom(room.ID)
+			m.groupSyncMu.Unlock()
 			cleanupWorktrees()
 			return nil, lerr
 		}
 	}
+	m.groupSyncMu.Unlock()
 	if len(linkedPlans) > 0 {
 		if hydrated, herr := m.store.GetWorkroom(room.ID); herr == nil {
 			room = hydrated

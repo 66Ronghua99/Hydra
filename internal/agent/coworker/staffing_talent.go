@@ -1,6 +1,7 @@
 package coworker
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -8,6 +9,7 @@ import (
 )
 
 // CoworkerTalentInput carries a POST /v1/coworker/talent request.
+// Room scope is strictly bound to the authenticated workroom (no client room_id field).
 type CoworkerTalentInput struct {
 	Action           string                        `json:"action"` // "list" | "show" | "update" | "delete"
 	Scope            string                        `json:"scope,omitempty"`
@@ -39,17 +41,24 @@ type TalentEntry struct {
 	TrustStatus   string                       `json:"trust_status,omitempty"`
 }
 
+// TalentDetail exposes blueprint summary and SOUL.md to the Room Lead without ever
+// leaking private MEMORY.md contents across rooms/coworkers.
+type TalentDetail struct {
+	Summary protocol.CoworkerSummary `json:"summary"`
+	SoulMD  string                   `json:"soul_md"`
+}
+
 // CoworkerTalentResult is returned by POST /v1/coworker/talent.
 type CoworkerTalentResult struct {
 	OK        bool                        `json:"ok"`
 	Coworkers []TalentEntry               `json:"coworkers,omitempty"`
 	Templates []protocol.CoworkerTemplate `json:"templates,omitempty"`
-	Coworker  *protocol.CoworkerDetail    `json:"coworker,omitempty"`
+	Coworker  *TalentDetail               `json:"coworker,omitempty"`
 	InRoom    *bool                       `json:"in_room,omitempty"`
 }
 
 // CoworkerTalentOp serves POST /v1/coworker/talent (strictly Lead-only).
-func (m *Manager) CoworkerTalentOp(roomID, coworkerID string, in CoworkerTalentInput) (CoworkerTalentResult, error) {
+func (m *Manager) CoworkerTalentOp(ctx context.Context, roomID, coworkerID string, in CoworkerTalentInput) (CoworkerTalentResult, error) {
 	action := strings.ToLower(strings.TrimSpace(in.Action))
 	if action == "" {
 		action = "list"
@@ -72,7 +81,7 @@ func (m *Manager) CoworkerTalentOp(roomID, coworkerID string, in CoworkerTalentI
 		if err != nil {
 			return CoworkerTalentResult{}, err
 		}
-		return m.talentUpdate(room, leadMem, in)
+		return m.talentUpdate(ctx, room, leadMem, in)
 	case "delete":
 		room, leadMem, err := m.requireLeadStaffingWrite(roomID, coworkerID, "coworker_talent_delete")
 		if err != nil {
@@ -93,6 +102,24 @@ func memberInRoomMatches(room protocol.WorkroomSummary, id, scopeRoot string, ep
 	return false
 }
 
+func toTalentEntry(room protocol.WorkroomSummary, c protocol.CoworkerSummary, ephemeral bool) TalentEntry {
+	return TalentEntry{
+		ID:            c.ID,
+		ScopeRoot:     c.ScopeRoot,
+		Name:          c.Name,
+		Title:         c.Title,
+		Description:   c.Description,
+		InRoom:        memberInRoomMatches(room, c.ID, c.ScopeRoot, ephemeral),
+		Ephemeral:     ephemeral,
+		CreatedBy:     c.CreatedBy,
+		OriginRoomID:  c.OriginRoomID,
+		Runtime:       c.Runtime,
+		CLIPermission: c.Permissions.CLIPermission,
+		SoulPreview:   c.SoulPreview,
+		TrustStatus:   c.TrustStatus,
+	}
+}
+
 func (m *Manager) talentList(room protocol.WorkroomSummary, in CoworkerTalentInput) (CoworkerTalentResult, error) {
 	scope := strings.ToLower(strings.TrimSpace(in.Scope))
 	if scope == "" {
@@ -106,46 +133,45 @@ func (m *Manager) talentList(room protocol.WorkroomSummary, in CoworkerTalentInp
 	if scope == "all" || scope == "global" {
 		globalItems, err := m.roster.ListScope("")
 		if err != nil {
-			return CoworkerTalentResult{}, err
+			return CoworkerTalentResult{}, fmt.Errorf("list global coworkers failed")
 		}
 		for _, c := range globalItems {
-			entries = append(entries, TalentEntry{
-				ID:            c.ID,
-				ScopeRoot:     c.ScopeRoot,
-				Name:          c.Name,
-				Title:         c.Title,
-				Description:   c.Description,
-				InRoom:        memberInRoomMatches(room, c.ID, c.ScopeRoot, false),
-				Ephemeral:     false,
-				CreatedBy:     c.CreatedBy,
-				OriginRoomID:  c.OriginRoomID,
-				Runtime:       c.Runtime,
-				CLIPermission: c.Permissions.CLIPermission,
-				SoulPreview:   c.SoulPreview,
-				TrustStatus:   c.TrustStatus,
-			})
+			entries = append(entries, toTalentEntry(room, c, false))
+		}
+		// In scope=all, also expose trusted repo-local coworkers whose scope matches
+		// a mounted workspace of this workroom (never untrusted or foreign repos).
+		if scope == "all" {
+			seenRoots := make(map[string]struct{}, len(room.Workspaces))
+			for _, ws := range room.Workspaces {
+				root := strings.TrimSpace(ws.Path)
+				if root == "" {
+					continue
+				}
+				key := canonicalScopeKey(root)
+				if _, dup := seenRoots[key]; dup {
+					continue
+				}
+				seenRoots[key] = struct{}{}
+				repoItems, rerr := m.roster.ListScope(root)
+				if rerr != nil {
+					continue
+				}
+				for _, c := range repoItems {
+					if c.TrustStatus != TrustStatusTrusted {
+						continue
+					}
+					entries = append(entries, toTalentEntry(room, c, false))
+				}
+			}
 		}
 	}
 	if scope == "all" || scope == "room" {
 		roomItems, err := m.roster.ListRoomCoworkers(room.ID)
 		if err != nil {
-			return CoworkerTalentResult{}, err
+			return CoworkerTalentResult{}, fmt.Errorf("list room coworkers failed")
 		}
 		for _, c := range roomItems {
-			entries = append(entries, TalentEntry{
-				ID:            c.ID,
-				Name:          c.Name,
-				Title:         c.Title,
-				Description:   c.Description,
-				InRoom:        memberInRoomMatches(room, c.ID, "", true),
-				Ephemeral:     true,
-				CreatedBy:     c.CreatedBy,
-				OriginRoomID:  c.OriginRoomID,
-				Runtime:       c.Runtime,
-				CLIPermission: c.Permissions.CLIPermission,
-				SoulPreview:   c.SoulPreview,
-				TrustStatus:   c.TrustStatus,
-			})
+			entries = append(entries, toTalentEntry(room, c, true))
 		}
 	}
 
@@ -159,6 +185,9 @@ func (m *Manager) talentList(room protocol.WorkroomSummary, in CoworkerTalentInp
 	return res, nil
 }
 
+// resolveTalentBlueprint resolves a coworker blueprint strictly honoring scope without
+// silent cross-scope fallback: if scope is empty/"all" and the same ID exists in both
+// room and global scope, it fails closed with ErrConflict requiring an explicit scope.
 func (m *Manager) resolveTalentBlueprint(room protocol.WorkroomSummary, scope, scopeRoot, id string) (protocol.CoworkerDetail, bool, error) {
 	if err := ValidateCoworkerID(id); err != nil {
 		return protocol.CoworkerDetail{}, false, err
@@ -175,11 +204,18 @@ func (m *Manager) resolveTalentBlueprint(room protocol.WorkroomSummary, scope, s
 		detail, err := m.roster.Get(scopeRoot, id)
 		return detail, false, err
 	}
-	if detail, err := m.roster.GetRoomCoworker(room.ID, id); err == nil {
-		return detail, true, nil
+	roomDetail, roomErr := m.roster.GetRoomCoworker(room.ID, id)
+	globalDetail, globalErr := m.roster.Get("", id)
+	if roomErr == nil && globalErr == nil {
+		return protocol.CoworkerDetail{}, false, fmt.Errorf("%w: coworker %q exists in both room and global scope; specify explicit scope=room or scope=global", ErrConflict, id)
 	}
-	detail, err := m.roster.Get("", id)
-	return detail, false, err
+	if roomErr == nil {
+		return roomDetail, true, nil
+	}
+	if globalErr == nil {
+		return globalDetail, false, nil
+	}
+	return protocol.CoworkerDetail{}, false, globalErr
 }
 
 func (m *Manager) talentShow(room protocol.WorkroomSummary, in CoworkerTalentInput) (CoworkerTalentResult, error) {
@@ -188,28 +224,64 @@ func (m *Manager) talentShow(room protocol.WorkroomSummary, in CoworkerTalentInp
 	if err != nil {
 		return CoworkerTalentResult{}, err
 	}
+	// If repo-local, ensure it belongs to this room's mounted workspace and is trusted.
+	if !isRoomScoped && strings.TrimSpace(detail.Summary.ScopeRoot) != "" {
+		wsKeys := buildRoomWorkspaceScopeKeys(room.Workspaces)
+		if _, ok := wsKeys[canonicalScopeKey(detail.Summary.ScopeRoot)]; !ok {
+			return CoworkerTalentResult{}, fmt.Errorf("%w: repo-local coworker %q is outside this workroom's workspaces", ErrForbidden, id)
+		}
+	}
 	inRoom := memberInRoomMatches(room, detail.Summary.ID, detail.Summary.ScopeRoot, isRoomScoped)
 	return CoworkerTalentResult{
-		OK:       true,
-		Coworker: &detail,
-		InRoom:   &inRoom,
+		OK: true,
+		Coworker: &TalentDetail{
+			Summary: detail.Summary,
+			SoulMD:  detail.SoulMD,
+		},
+		InRoom: &inRoom,
 	}, nil
 }
 
-func (m *Manager) talentUpdate(room protocol.WorkroomSummary, leadMember protocol.WorkroomMember, in CoworkerTalentInput) (CoworkerTalentResult, error) {
+func (m *Manager) talentUpdate(ctx context.Context, room protocol.WorkroomSummary, leadMember protocol.WorkroomMember, in CoworkerTalentInput) (CoworkerTalentResult, error) {
 	id := strings.TrimSpace(in.ID)
+	if in.SoulMD != nil {
+		if err := m.validateStaffingTextSecrets(room.ID, leadMember.CoworkerID, "soul_md", *in.SoulMD); err != nil {
+			return CoworkerTalentResult{}, err
+		}
+	}
+	if in.Description != nil {
+		if err := m.validateStaffingTextSecrets(room.ID, leadMember.CoworkerID, "description", *in.Description); err != nil {
+			return CoworkerTalentResult{}, err
+		}
+	}
+
+	m.groupSyncMu.Lock()
 	existing, isRoomScoped, err := m.resolveTalentBlueprint(room, in.Scope, in.ScopeRoot, id)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return CoworkerTalentResult{}, err
 	}
 
-	// Guardrail #4: Owner-created global/repo-local coworkers are strictly protected.
-	if !isRoomScoped && !isLeadCreatedBy(existing.Summary.CreatedBy) {
-		m.recordStaffingAudit("coworker_talent_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=owner_protected", room.ID, leadMember.CoworkerID, id))
-		return CoworkerTalentResult{}, fmt.Errorf("%w: cannot modify Owner-created global coworker %q", ErrForbidden, id)
+	// Guardrail #3.1 / #4: Repo-local coworkers and Owner-created or foreign-room global coworkers are strictly protected.
+	if !isRoomScoped {
+		if strings.TrimSpace(existing.Summary.ScopeRoot) != "" {
+			m.groupSyncMu.Unlock()
+			m.recordStaffingAudit("coworker_talent_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=repo_local_protected", room.ID, leadMember.CoworkerID, id))
+			return CoworkerTalentResult{}, fmt.Errorf("%w: cannot modify repo-local coworker %q", ErrForbidden, id)
+		}
+		if !isLeadCreatedBy(existing.Summary.CreatedBy) || strings.TrimSpace(existing.Summary.OriginRoomID) != room.ID {
+			m.groupSyncMu.Unlock()
+			m.recordStaffingAudit("coworker_talent_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=owner_or_foreign_room_protected", room.ID, leadMember.CoworkerID, id))
+			return CoworkerTalentResult{}, fmt.Errorf("%w: cannot modify global coworker %q not created by this workroom's Lead", ErrForbidden, id)
+		}
+		if refErr := m.checkGlobalCoworkerUnreferencedLocked(existing.Summary.ScopeRoot, id, room.ID); refErr != nil {
+			m.groupSyncMu.Unlock()
+			m.recordStaffingAudit("coworker_talent_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=referenced_elsewhere", room.ID, leadMember.CoworkerID, id))
+			return CoworkerTalentResult{}, refErr
+		}
 	}
 
-	leadCeiling, _ := m.effectiveLeadPermissionCeiling(room.ID, leadMember)
+	leadCeiling, _ := m.effectiveLeadPermissionCeiling(room, leadMember)
 	nextRuntime := existing.Summary.Runtime
 	if in.Runtime != nil {
 		if cli := strings.TrimSpace(in.Runtime.CLI); cli != "" {
@@ -225,21 +297,30 @@ func (m *Manager) talentUpdate(room protocol.WorkroomSummary, leadMember protoco
 			nextRuntime.AgentMode = mode
 		}
 	}
-	if err := m.validateRuntimeSpec(nextRuntime.CLI, nextRuntime.Model, nextRuntime.Effort, nextRuntime.AgentMode); err != nil {
-		m.recordStaffingAudit("coworker_talent_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=invalid_runtime", room.ID, leadMember.CoworkerID, id))
-		return CoworkerTalentResult{}, err
-	}
-
 	nextPerm := existing.Summary.Permissions.CLIPermission
 	if in.CLIPermission != nil {
 		normPerm, perr := NormalizeCLIPermission(*in.CLIPermission)
 		if perr != nil {
+			m.groupSyncMu.Unlock()
 			return CoworkerTalentResult{}, perr
 		}
 		nextPerm = normPerm
 	}
-	if err := m.validateCLIPermissionAgainstCeiling(nextPerm, nextRuntime.CLI, leadCeiling); err != nil {
-		m.recordStaffingAudit("coworker_talent_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=permission_ceiling", room.ID, leadMember.CoworkerID, id))
+
+	// Check if member is currently in room with all-ro mounts for read-only + privileged mode mutual exclusion.
+	var targetMem *protocol.WorkroomMember
+	allMountsRO := false
+	for i := range room.Members {
+		mem := room.Members[i]
+		if mem.CoworkerID == id && mem.Ephemeral == isRoomScoped && mem.ScopeRoot == existing.Summary.ScopeRoot {
+			targetMem = &mem
+			allMountsRO = isMemberAllMountsRO(room, mem)
+			break
+		}
+	}
+	if err := m.validateStaffingRuntimeAndPerm(nextRuntime.CLI, nextRuntime.Model, nextRuntime.Effort, nextRuntime.AgentMode, nextPerm, allMountsRO, leadCeiling); err != nil {
+		m.groupSyncMu.Unlock()
+		m.recordStaffingAudit("coworker_talent_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=policy_or_ceiling", room.ID, leadMember.CoworkerID, id))
 		return CoworkerTalentResult{}, err
 	}
 
@@ -267,10 +348,12 @@ func (m *Manager) talentUpdate(room protocol.WorkroomSummary, leadMember protoco
 		updated, err = m.roster.Update(updateReq)
 	}
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return CoworkerTalentResult{}, err
 	}
 
-	if memberInRoomMatches(room, id, existing.Summary.ScopeRoot, isRoomScoped) && (in.Name != nil || in.Title != nil) {
+	var freshRoom *protocol.WorkroomSummary
+	if targetMem != nil && (in.Name != nil || in.Title != nil) {
 		var patch MemberPatch
 		if in.Name != nil {
 			name := updated.Summary.Name
@@ -281,10 +364,26 @@ func (m *Manager) talentUpdate(room protocol.WorkroomSummary, leadMember protoco
 			patch.Title = &title
 		}
 		if _, uerr := m.store.UpdateWorkroomMember(room.ID, id, patch); uerr == nil {
-			if freshRoom, ferr := m.store.GetWorkroom(room.ID); ferr == nil {
-				m.emitWorkroomUpdated(freshRoom)
+			if fr, ferr := m.store.GetWorkroom(room.ID); ferr == nil {
+				freshRoom = &fr
 			}
 		}
+	}
+	m.groupSyncMu.Unlock()
+
+	// If runtime.cli switched or cli_permission tightened on a live member session,
+	// teardown & archive the old session outside groupSyncMu so the next turn launches cleanly.
+	cliChanged := nextRuntime.CLI != existing.Summary.Runtime.CLI
+	permTightened := permissionRank(nextPerm) < permissionRank(existing.Summary.Permissions.CLIPermission)
+	if targetMem != nil && (cliChanged || permTightened) {
+		m.resetMemberSessionOnPolicyChange(ctx, room.ID, *targetMem, "Session reset after Lead updated runtime CLI or tightened permissions.")
+		if fr, ferr := m.store.GetWorkroom(room.ID); ferr == nil {
+			freshRoom = &fr
+		}
+	}
+
+	if freshRoom != nil {
+		m.emitWorkroomUpdated(*freshRoom)
 	}
 	if !isRoomScoped {
 		m.emitRosterUpdated(existing.Summary.ScopeRoot)
@@ -292,47 +391,59 @@ func (m *Manager) talentUpdate(room protocol.WorkroomSummary, leadMember protoco
 	m.recordStaffingAudit("coworker_talent_update", "ok", fmt.Sprintf("room_id=%s actor=%s target=%s ephemeral=%v", room.ID, leadMember.CoworkerID, id, isRoomScoped))
 
 	return CoworkerTalentResult{
-		OK:       true,
-		Coworker: &updated,
+		OK: true,
+		Coworker: &TalentDetail{
+			Summary: updated.Summary,
+			SoulMD:  updated.SoulMD,
+		},
 	}, nil
 }
 
 func (m *Manager) talentDelete(room protocol.WorkroomSummary, leadMember protocol.WorkroomMember, in CoworkerTalentInput) (CoworkerTalentResult, error) {
 	id := strings.TrimSpace(in.ID)
+	m.groupSyncMu.Lock()
 	existing, isRoomScoped, err := m.resolveTalentBlueprint(room, in.Scope, in.ScopeRoot, id)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return CoworkerTalentResult{}, err
 	}
 
 	if isRoomScoped {
 		if memberInRoomMatches(room, id, "", true) {
+			m.groupSyncMu.Unlock()
 			return CoworkerTalentResult{}, fmt.Errorf("%w: ephemeral coworker %q is still a member of workroom %q (use member remove --destroy)", ErrConflict, id, room.ID)
 		}
 		if err := m.roster.DeleteRoomCoworker(room.ID, id); err != nil {
+			m.groupSyncMu.Unlock()
 			return CoworkerTalentResult{}, err
 		}
+		m.groupSyncMu.Unlock()
 		m.recordStaffingAudit("coworker_talent_delete", "ok", fmt.Sprintf("room_id=%s actor=%s target=%s ephemeral=true", room.ID, leadMember.CoworkerID, id))
 		return CoworkerTalentResult{OK: true}, nil
 	}
 
-	// Guardrail #4: Never delete Owner-created global coworkers.
-	if !isLeadCreatedBy(existing.Summary.CreatedBy) {
-		m.recordStaffingAudit("coworker_talent_delete", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=owner_protected", room.ID, leadMember.CoworkerID, id))
-		return CoworkerTalentResult{}, fmt.Errorf("%w: cannot delete Owner-created global coworker %q", ErrForbidden, id)
+	// Guardrail #3.1 / #4: Forbid repo-local, Owner-created, or foreign-room global deletion.
+	if strings.TrimSpace(existing.Summary.ScopeRoot) != "" {
+		m.groupSyncMu.Unlock()
+		m.recordStaffingAudit("coworker_talent_delete", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=repo_local_protected", room.ID, leadMember.CoworkerID, id))
+		return CoworkerTalentResult{}, fmt.Errorf("%w: cannot delete repo-local coworker %q", ErrForbidden, id)
 	}
-	// Guardrail #4: Never delete a global coworker still participating in any non-archived workroom.
-	activeRooms, err := m.store.ListNonArchivedRoomsForMember(existing.Summary.ScopeRoot, id)
-	if err != nil {
-		return CoworkerTalentResult{}, err
+	if !isLeadCreatedBy(existing.Summary.CreatedBy) || strings.TrimSpace(existing.Summary.OriginRoomID) != room.ID {
+		m.groupSyncMu.Unlock()
+		m.recordStaffingAudit("coworker_talent_delete", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=owner_or_foreign_room_protected", room.ID, leadMember.CoworkerID, id))
+		return CoworkerTalentResult{}, fmt.Errorf("%w: cannot delete global coworker %q not created by this workroom's Lead", ErrForbidden, id)
 	}
-	if len(activeRooms) > 0 {
-		m.recordStaffingAudit("coworker_talent_delete", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=in_active_rooms", room.ID, leadMember.CoworkerID, id))
-		return CoworkerTalentResult{}, fmt.Errorf("%w: global coworker %q is still a member of active/non-archived workroom(s): %s", ErrConflict, id, strings.Join(activeRooms, ", "))
+	if refErr := m.checkGlobalCoworkerUnreferencedLocked(existing.Summary.ScopeRoot, id, ""); refErr != nil {
+		m.groupSyncMu.Unlock()
+		m.recordStaffingAudit("coworker_talent_delete", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=referenced_elsewhere", room.ID, leadMember.CoworkerID, id))
+		return CoworkerTalentResult{}, refErr
 	}
 
 	if err := m.roster.Delete(existing.Summary.ScopeRoot, id); err != nil {
+		m.groupSyncMu.Unlock()
 		return CoworkerTalentResult{}, err
 	}
+	m.groupSyncMu.Unlock()
 	m.emitRosterUpdated(existing.Summary.ScopeRoot)
 	m.recordStaffingAudit("coworker_talent_delete", "ok", fmt.Sprintf("room_id=%s actor=%s target=%s ephemeral=false", room.ID, leadMember.CoworkerID, id))
 	return CoworkerTalentResult{OK: true}, nil

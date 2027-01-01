@@ -74,6 +74,7 @@ type ManagerConfig struct {
 	MaxConcurrentMemberTurns int
 	MaxSpawnsPerTurn         int
 	MaxSpawnsPerHour         int
+	MaxLeadGlobalCoworkers   int
 	EphemeralImageTTL        time.Duration
 	EphemeralImageMaxBytes   int
 	Store                    *Store
@@ -193,6 +194,7 @@ type Manager struct {
 	maxConcurrentMemberTurns int
 	maxSpawnsPerTurn         int
 	maxSpawnsPerHour         int
+	maxLeadGlobalCoworkers   int
 	ephemeralImageTTL        time.Duration
 	ephemeralImageMaxBytes   int
 	nowFn                    func() time.Time
@@ -331,6 +333,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		maxConcurrentMemberTurns: maxConcurrent,
 		maxSpawnsPerTurn:         cfg.MaxSpawnsPerTurn,
 		maxSpawnsPerHour:         cfg.MaxSpawnsPerHour,
+		maxLeadGlobalCoworkers:   cfg.MaxLeadGlobalCoworkers,
 		ephemeralImageTTL:        cfg.EphemeralImageTTL,
 		ephemeralImageMaxBytes:   cfg.EphemeralImageMaxBytes,
 		store:                    cfg.Store,

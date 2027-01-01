@@ -101,18 +101,19 @@ func (r *Roster) existingRoomCoworkerDirLocked(roomID, id string) (string, error
 	return dir, nil
 }
 
-func normalizeRoomCoworkerDetail(roomID string, detail protocol.CoworkerDetail) protocol.CoworkerDetail {
+func validateAndNormalizeRoomCoworkerDetail(roomID string, detail protocol.CoworkerDetail) (protocol.CoworkerDetail, error) {
+	origin := strings.TrimSpace(detail.Summary.OriginRoomID)
+	if origin != roomID {
+		return protocol.CoworkerDetail{}, fmt.Errorf("%w: room coworker %q origin_room_id %q does not match workroom %q", ErrForbidden, detail.Summary.ID, origin, roomID)
+	}
 	detail.Summary.ScopeRoot = ""
 	detail.Summary.Ephemeral = true
-	if strings.TrimSpace(detail.Summary.OriginRoomID) == "" {
-		detail.Summary.OriginRoomID = roomID
-	}
 	// Ephemeral room coworkers are implicitly trusted strictly within their own roomID
 	// (unless a validation error occurred while scanning private skills).
 	if detail.Summary.ValidationError == "" {
 		detail.Summary.TrustStatus = TrustStatusTrusted
 	}
-	return detail
+	return detail, nil
 }
 
 // ListRoomCoworkers lists all ephemeral coworker blueprints scoped strictly to roomID.
@@ -158,7 +159,10 @@ func (r *Roster) ListRoomCoworkers(roomID string) ([]protocol.CoworkerSummary, e
 			})
 			continue
 		}
-		detail = normalizeRoomCoworkerDetail(roomID, detail)
+		detail, verr := validateAndNormalizeRoomCoworkerDetail(roomID, detail)
+		if verr != nil {
+			continue
+		}
 		out = append(out, detail.Summary)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
@@ -178,7 +182,7 @@ func (r *Roster) GetRoomCoworker(roomID, id string) (protocol.CoworkerDetail, er
 	if err != nil {
 		return protocol.CoworkerDetail{}, err
 	}
-	return normalizeRoomCoworkerDetail(roomID, detail), nil
+	return validateAndNormalizeRoomCoworkerDetail(roomID, detail)
 }
 
 // CreateRoomCoworker atomically writes an ephemeral coworker blueprint under
@@ -200,7 +204,7 @@ func (r *Roster) CreateRoomCoworker(roomID string, req protocol.CreateCoworkerRe
 	if err != nil {
 		return protocol.CoworkerDetail{}, err
 	}
-	return normalizeRoomCoworkerDetail(roomID, detail), nil
+	return validateAndNormalizeRoomCoworkerDetail(roomID, detail)
 }
 
 // UpdateRoomCoworker atomically updates an existing room-scoped ephemeral coworker blueprint.
@@ -217,7 +221,7 @@ func (r *Roster) UpdateRoomCoworker(roomID string, req protocol.UpdateCoworkerRe
 	if err != nil {
 		return protocol.CoworkerDetail{}, err
 	}
-	return normalizeRoomCoworkerDetail(roomID, detail), nil
+	return validateAndNormalizeRoomCoworkerDetail(roomID, detail)
 }
 
 // DeleteRoomCoworker removes an ephemeral coworker blueprint directory from roomID.

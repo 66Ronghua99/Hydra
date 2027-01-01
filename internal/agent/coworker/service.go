@@ -218,8 +218,11 @@ func (m *Manager) DeleteCoworker(_ context.Context, req protocol.DeleteCoworkerR
 	if hasSetup {
 		m.destroySetupSession(sk, true)
 	}
-	if err := m.roster.Delete(normScope, id); err != nil {
-		return nil, err
+	m.groupSyncMu.Lock()
+	delErr := m.roster.Delete(normScope, id)
+	m.groupSyncMu.Unlock()
+	if delErr != nil {
+		return nil, delErr
 	}
 	m.emitRosterUpdated(normScope)
 	return &protocol.DeleteCoworkerResponse{OK: true}, nil

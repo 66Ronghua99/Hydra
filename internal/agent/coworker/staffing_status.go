@@ -156,23 +156,18 @@ func resolvedMemberRoleTag(room protocol.WorkroomSummary, mem protocol.WorkroomM
 	return roleTag, isLead
 }
 
-// RuntimeListForCoworker serves POST /v1/coworker/runtime using real guard policies
-// and runtime catalog discovery (never hardcoded mock lists).
-func (m *Manager) RuntimeListForCoworker(ctx context.Context, roomID, _ string) (WorkroomRuntimeView, error) {
-	room, err := m.store.GetWorkroom(roomID)
+const runtimeCatalogPerCLITimeout = 3 * time.Second
+
+// RuntimeListForCoworker serves POST /v1/coworker/runtime (strictly Lead-only) using
+// real guard policies and runtime.Manager.ListCatalog with bounded per-CLI timeouts
+// outside locks (never hardcoded mock lists).
+func (m *Manager) RuntimeListForCoworker(ctx context.Context, roomID, coworkerID string) (WorkroomRuntimeView, error) {
+	room, leadMem, err := m.requireRoomLead(roomID, coworkerID)
 	if err != nil {
 		return WorkroomRuntimeView{}, err
 	}
 
-	leadCeiling := ""
-	if room.LeadCoworkerID != "" {
-		for _, mem := range room.Members {
-			if mem.CoworkerID == room.LeadCoworkerID {
-				leadCeiling, _ = m.effectiveLeadPermissionCeiling(room.ID, mem)
-				break
-			}
-		}
-	}
+	leadCeiling, _ := m.effectiveLeadPermissionCeiling(room, leadMem)
 
 	m.mu.Lock()
 	activeTurns := m.activeRoomTurnsLocked(room.ID)
@@ -186,12 +181,18 @@ func (m *Manager) RuntimeListForCoworker(ctx context.Context, roomID, _ string) 
 		}
 	}
 
+	listCatalogBounded := func(cli string) (*protocol.CLICatalog, *protocol.RPCError) {
+		catCtx, cancel := context.WithTimeout(ctx, runtimeCatalogPerCLITimeout)
+		defer cancel()
+		return catalogProvider.ListCatalog(catCtx, cli, primaryDir)
+	}
+
 	var clis []string
 	if m.guard != nil {
 		clis = orderEnabledCLIs(m.guard.EnabledCLIs())
 	} else if catalogProvider != nil {
 		for _, id := range clidesc.SupportedIDs() {
-			if cat, rpcErr := catalogProvider.ListCatalog(ctx, id, primaryDir); rpcErr == nil && cat != nil && cat.NativeSupported {
+			if cat, rpcErr := listCatalogBounded(id); rpcErr == nil && cat != nil && cat.NativeSupported {
 				clis = append(clis, id)
 			}
 		}
@@ -206,7 +207,7 @@ func (m *Manager) RuntimeListForCoworker(ctx context.Context, roomID, _ string) 
 			AgentModes: []string{},
 		}
 		if catalogProvider != nil {
-			if cat, rpcErr := catalogProvider.ListCatalog(ctx, cli, primaryDir); rpcErr == nil && cat != nil {
+			if cat, rpcErr := listCatalogBounded(cli); rpcErr == nil && cat != nil {
 				seenEff := make(map[string]struct{})
 				for _, mdl := range cat.Models {
 					if id := strings.TrimSpace(mdl.ID); id != "" {

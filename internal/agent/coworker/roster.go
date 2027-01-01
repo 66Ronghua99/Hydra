@@ -296,6 +296,13 @@ func (r *Roster) loadCoworkerLocked(normScope, id, dir string) (protocol.Coworke
 		if err := ensureContainedPath(dir, p); err != nil {
 			return protocol.CoworkerDetail{}, err
 		}
+		if info, lerr := os.Lstat(p); lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return protocol.CoworkerDetail{}, fmt.Errorf("%w: symlink or non-regular file not permitted at %s", ErrInvalidInput, filepath.Base(p))
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return protocol.CoworkerDetail{}, fmt.Errorf("lstat %s: %w", filepath.Base(p), lerr)
+		}
 	}
 
 	yamlBytes, err := os.ReadFile(yamlPath)

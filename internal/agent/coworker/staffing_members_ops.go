@@ -8,15 +8,29 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
-func (m *Manager) leadMemberUpdate(room protocol.WorkroomSummary, leadMem protocol.WorkroomMember, in CoworkerMemberActionInput) (CoworkerMemberActionResult, error) {
+func (m *Manager) leadMemberUpdate(ctx context.Context, room protocol.WorkroomSummary, leadMem protocol.WorkroomMember, in CoworkerMemberActionInput) (CoworkerMemberActionResult, error) {
 	id := strings.TrimSpace(in.ID)
 	if err := ValidateCoworkerID(id); err != nil {
 		return CoworkerMemberActionResult{}, err
+	}
+	// Guardrail #1.5: Lead cannot modify itself via member update.
+	if id == leadMem.CoworkerID {
+		m.recordStaffingAudit("coworker_member_update", "rejected", fmt.Sprintf("room_id=%s actor=%s reason=cannot_update_self", room.ID, leadMem.CoworkerID))
+		return CoworkerMemberActionResult{}, fmt.Errorf("%w: Room Lead cannot modify itself via member update", ErrForbidden)
+	}
+	if in.RoomMandate != nil {
+		if err := m.validateStaffingTextSecrets(room.ID, leadMem.CoworkerID, "room_mandate", *in.RoomMandate); err != nil {
+			return CoworkerMemberActionResult{}, err
+		}
 	}
 
 	freshRoom, err := m.lockAndLoadNonArchivedRoom(room.ID)
 	if err != nil {
 		return CoworkerMemberActionResult{}, err
+	}
+	if freshRoom.Status != WorkroomStatusActive {
+		m.groupSyncMu.Unlock()
+		return CoworkerMemberActionResult{}, fmt.Errorf("%w: workroom %q is %s", ErrConflict, freshRoom.ID, freshRoom.Status)
 	}
 	target, ok := findRoomMemberByID(freshRoom, id)
 	if !ok {
@@ -24,14 +38,9 @@ func (m *Manager) leadMemberUpdate(room protocol.WorkroomSummary, leadMem protoc
 		return CoworkerMemberActionResult{}, fmt.Errorf("%w: member %q in workroom %q", ErrNotFound, id, freshRoom.ID)
 	}
 
-	// Guardrail #3: Never assign role_tag=lead or alter the top Lead's role/reporting line.
+	// Guardrail #3: Never assign role_tag=lead.
 	var nextRole *string
 	if strings.TrimSpace(in.RoleTag) != "" {
-		if id == freshRoom.LeadCoworkerID {
-			m.groupSyncMu.Unlock()
-			m.recordStaffingAudit("coworker_member_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=cannot_change_lead_role", freshRoom.ID, leadMem.CoworkerID, id))
-			return CoworkerMemberActionResult{}, fmt.Errorf("%w: cannot change Room Lead role_tag", ErrForbidden)
-		}
 		rt, rerr := validateNonLeadRoleTag(in.RoleTag)
 		if rerr != nil {
 			m.groupSyncMu.Unlock()
@@ -40,18 +49,22 @@ func (m *Manager) leadMemberUpdate(room protocol.WorkroomSummary, leadMem protoc
 		}
 		nextRole = &rt
 	}
-	if in.ReportsTo != nil && id == freshRoom.LeadCoworkerID && strings.TrimSpace(*in.ReportsTo) != "" {
-		m.groupSyncMu.Unlock()
-		return CoworkerMemberActionResult{}, fmt.Errorf("%w: Room Lead must report directly to @owner", ErrForbidden)
-	}
 
 	var nextAccess *map[string]string
+	accessTightened := false
 	if in.WorkspaceAccess != nil {
 		capped, aerr := validateAndCapWorkspaceAccess(freshRoom, leadMem, in.WorkspaceAccess, &target)
 		if aerr != nil {
 			m.groupSyncMu.Unlock()
 			m.recordStaffingAudit("coworker_member_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=workspace_access_ceiling", freshRoom.ID, leadMem.CoworkerID, id))
 			return CoworkerMemberActionResult{}, aerr
+		}
+		for _, ws := range freshRoom.Workspaces {
+			prevEff := effectiveMemberMountAccess(ws, target)
+			if prevEff == WorkspaceAccessRW && capped[ws.ID] != WorkspaceAccessRW {
+				accessTightened = true
+				break
+			}
 		}
 		nextAccess = &capped
 	}
@@ -118,6 +131,16 @@ func (m *Manager) leadMemberUpdate(room protocol.WorkroomSummary, leadMem protoc
 		updatedRoom = freshRoom
 	}
 
+	if accessTightened {
+		m.resetMemberSessionOnPolicyChange(ctx, freshRoom.ID, updatedMember, "Session reset after Lead tightened workspace_access permissions.")
+		if freshMem, ferr := m.store.GetWorkroomMember(freshRoom.ID, id); ferr == nil {
+			updatedMember = freshMem
+		}
+		if fr, ferr := m.store.GetWorkroom(freshRoom.ID); ferr == nil {
+			updatedRoom = fr
+		}
+	}
+
 	m.recordStaffingAudit("coworker_member_update", "ok", fmt.Sprintf("room_id=%s actor=%s target=%s", freshRoom.ID, leadMem.CoworkerID, id))
 	m.emitWorkroomUpdated(updatedRoom)
 	return CoworkerMemberActionResult{
@@ -144,30 +167,29 @@ func (m *Manager) leadMemberRemove(ctx context.Context, room protocol.WorkroomSu
 		return CoworkerMemberActionResult{}, fmt.Errorf("%w: member %q in workroom %q", ErrNotFound, id, room.ID)
 	}
 
-	// Guardrail #4: Pre-validate --destroy BEFORE removing or tearing down runtime.
+	// Guardrail #3.1 / #4: Pre-validate --destroy BEFORE removing or tearing down runtime.
 	if in.Destroy && !member.Ephemeral {
+		if strings.TrimSpace(member.ScopeRoot) != "" {
+			m.recordStaffingAudit("coworker_member_remove", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=repo_local_protected_destroy", room.ID, leadMem.CoworkerID, id))
+			return CoworkerMemberActionResult{}, fmt.Errorf("%w: cannot destroy repo-local coworker %q", ErrForbidden, id)
+		}
+		m.groupSyncMu.Lock()
 		detail, gerr := m.roster.Get(member.ScopeRoot, id)
 		if gerr != nil {
+			m.groupSyncMu.Unlock()
 			return CoworkerMemberActionResult{}, gerr
 		}
-		if !isLeadCreatedBy(detail.Summary.CreatedBy) {
-			m.recordStaffingAudit("coworker_member_remove", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=owner_protected_destroy", room.ID, leadMem.CoworkerID, id))
-			return CoworkerMemberActionResult{}, fmt.Errorf("%w: cannot destroy Owner-created global coworker %q (remove without --destroy instead)", ErrForbidden, id)
+		if !isLeadCreatedBy(detail.Summary.CreatedBy) || strings.TrimSpace(detail.Summary.OriginRoomID) != room.ID {
+			m.groupSyncMu.Unlock()
+			m.recordStaffingAudit("coworker_member_remove", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=owner_or_foreign_room_protected_destroy", room.ID, leadMem.CoworkerID, id))
+			return CoworkerMemberActionResult{}, fmt.Errorf("%w: cannot destroy global coworker %q not created by this workroom's Lead (remove without --destroy instead)", ErrForbidden, id)
 		}
-		activeRooms, rerr := m.store.ListNonArchivedRoomsForMember(member.ScopeRoot, id)
-		if rerr != nil {
-			return CoworkerMemberActionResult{}, rerr
+		if refErr := m.checkGlobalCoworkerUnreferencedLocked(member.ScopeRoot, id, room.ID); refErr != nil {
+			m.groupSyncMu.Unlock()
+			m.recordStaffingAudit("coworker_member_remove", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=referenced_elsewhere", room.ID, leadMem.CoworkerID, id))
+			return CoworkerMemberActionResult{}, refErr
 		}
-		var otherRooms []string
-		for _, rid := range activeRooms {
-			if rid != room.ID {
-				otherRooms = append(otherRooms, rid)
-			}
-		}
-		if len(otherRooms) > 0 {
-			m.recordStaffingAudit("coworker_member_remove", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=in_other_active_rooms", room.ID, leadMem.CoworkerID, id))
-			return CoworkerMemberActionResult{}, fmt.Errorf("%w: cannot destroy global coworker %q while it belongs to other non-archived workroom(s): %s", ErrConflict, id, strings.Join(otherRooms, ", "))
-		}
+		m.groupSyncMu.Unlock()
 	}
 
 	m.cancelAutoRotateForMember(room.ID, id)
@@ -184,12 +206,22 @@ func (m *Manager) leadMemberRemove(ctx context.Context, room protocol.WorkroomSu
 	m.refreshActiveRoomLeadCache(room.ID)
 
 	eventKind := RosterEventKindMemberLeft
+	destroyedGlobal := false
+	var destroyConflictErr error
 	if in.Destroy {
-		eventKind = RosterEventKindMemberDestroyed
 		if member.Ephemeral {
+			eventKind = RosterEventKindMemberDestroyed
 			_ = m.roster.DeleteRoomCoworker(room.ID, id)
 		} else {
-			_ = m.roster.Delete(member.ScopeRoot, id)
+			// TOCTOU re-check under groupSyncMu after lock-free teardown: if another room or
+			// Work Group referenced this global coworker during teardown, do NOT delete disk.
+			if refErr := m.checkGlobalCoworkerUnreferencedLocked(member.ScopeRoot, id, room.ID); refErr != nil {
+				destroyConflictErr = refErr
+			} else {
+				eventKind = RosterEventKindMemberDestroyed
+				destroyedGlobal = true
+				_ = m.roster.Delete(member.ScopeRoot, id)
+			}
 		}
 	}
 
@@ -207,11 +239,15 @@ func (m *Manager) leadMemberRemove(ctx context.Context, room protocol.WorkroomSu
 	}
 
 	m.drainPendingRoomDeliveries(room.ID)
-	m.recordStaffingAudit("coworker_member_remove", "ok", fmt.Sprintf("room_id=%s actor=%s target=%s destroy=%v ephemeral=%v", room.ID, leadMem.CoworkerID, id, in.Destroy, member.Ephemeral))
-	if in.Destroy && !member.Ephemeral {
+	if destroyedGlobal {
 		m.emitRosterUpdated(member.ScopeRoot)
 	}
 	m.emitWorkroomUpdated(updatedRoom)
+	if destroyConflictErr != nil {
+		m.recordStaffingAudit("coworker_member_remove", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=toctou_referenced_elsewhere", room.ID, leadMem.CoworkerID, id))
+		return CoworkerMemberActionResult{}, destroyConflictErr
+	}
+	m.recordStaffingAudit("coworker_member_remove", "ok", fmt.Sprintf("room_id=%s actor=%s target=%s destroy=%v ephemeral=%v", room.ID, leadMem.CoworkerID, id, in.Destroy, member.Ephemeral))
 	return CoworkerMemberActionResult{
 		OK:       true,
 		Action:   "remove",
@@ -270,6 +306,11 @@ func (m *Manager) leadMemberRefresh(ctx context.Context, room protocol.WorkroomS
 	id := strings.TrimSpace(in.ID)
 	if err := ValidateCoworkerID(id); err != nil {
 		return CoworkerMemberActionResult{}, err
+	}
+	// Guardrail #1.5: Lead cannot refresh itself via member refresh (use /v1/coworker/refresh).
+	if id == leadMem.CoworkerID {
+		m.recordStaffingAudit("coworker_member_refresh", "rejected", fmt.Sprintf("room_id=%s actor=%s reason=cannot_refresh_self", room.ID, leadMem.CoworkerID))
+		return CoworkerMemberActionResult{}, fmt.Errorf("%w: Room Lead cannot refresh itself via member refresh (use coworker refresh instead)", ErrForbidden)
 	}
 	targetMember, ok := findRoomMemberByID(room, id)
 	if !ok {

@@ -602,7 +602,28 @@ func TestUDSMembersAndTalentFullLifecycle(t *testing.T) {
 		t.Fatal("timed out waiting for invited owner-dev turn")
 	}
 
-	// 5. Members update (role/mandate/workspace_access).
+	// 5. Members abort running owner-dev.
+	aCode, aBody := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+		"action": "abort",
+		"id":     "owner-dev",
+	})
+	if aCode != http.StatusOK {
+		t.Fatalf("member abort expected 200, got %d: %v", aCode, aBody)
+	}
+	_ = aBody
+
+	// 6. Members refresh (hard mode -> force reset).
+	rCode, rBody := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+		"action": "refresh",
+		"id":     "owner-dev",
+		"mode":   "hard",
+		"note":   "Fresh slate",
+	})
+	if rCode != http.StatusOK || rBody["status"] != RefreshStatusReset {
+		t.Fatalf("member refresh hard expected 200/reset, got %d: %v", rCode, rBody)
+	}
+
+	// 7. Members update (role/mandate/workspace_access).
 	muCode, muBody := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
 		"action":           "update",
 		"id":               "owner-dev",
@@ -616,27 +637,6 @@ func TestUDSMembersAndTalentFullLifecycle(t *testing.T) {
 	updatedDev, _ := env.store.GetWorkroomMember(roomID, "owner-dev")
 	if updatedDev.RoleTag != RoleTagAssistant || updatedDev.RoomMandate != "Focus on backend tests" || updatedDev.WorkspaceAccess["ws-1"] != WorkspaceAccessRO {
 		t.Fatalf("unexpected updated owner-dev member: %+v", updatedDev)
-	}
-
-	// 6. Members abort running owner-dev.
-	aCode, aBody := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
-		"action": "abort",
-		"id":     "owner-dev",
-	})
-	if aCode != http.StatusOK {
-		t.Fatalf("member abort expected 200, got %d: %v", aCode, aBody)
-	}
-	_ = aBody
-
-	// 7. Members refresh (hard mode -> force reset).
-	rCode, rBody := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
-		"action": "refresh",
-		"id":     "owner-dev",
-		"mode":   "hard",
-		"note":   "Fresh slate",
-	})
-	if rCode != http.StatusOK || rBody["status"] != RefreshStatusReset {
-		t.Fatalf("member refresh hard expected 200/reset, got %d: %v", rCode, rBody)
 	}
 
 	// 8. Remove owner-dev WITHOUT destroy -> blueprint remains intact!
@@ -874,8 +874,9 @@ func TestUDSStaffingSecurityGuardrailsAtomicityAndQuotas(t *testing.T) {
 		t.Fatalf("failed spawn left orphan blueprint directory")
 	}
 
-	// Guardrail #3b + #3a positive check: cloning owner-admin (full-access) with omitted perm and omitted ws_access
-	// automatically clamps perm to Lead ceiling (workspace-write) and ws-1 to Lead ceiling (ro)!
+	// Guardrail #3b + #3a positive check: Lead has ws-1=ro so its effective ceiling is read-only!
+	// Cloning owner-admin (full-access) with omitted perm and omitted ws_access MUST automatically
+	// clamp perm to read-only (effective Lead ceiling!) and ws-1 to ro!
 	code, body := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
 		"action":     "spawn",
 		"id":         "clamped-clone",
@@ -889,8 +890,8 @@ func TestUDSStaffingSecurityGuardrailsAtomicityAndQuotas(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load clamped-clone: %v", err)
 	}
-	if clonedDetail.Summary.Permissions.CLIPermission != PermissionWorkspaceWrite {
-		t.Fatalf("expected cloned permission auto-clamped to %q, got %q", PermissionWorkspaceWrite, clonedDetail.Summary.Permissions.CLIPermission)
+	if clonedDetail.Summary.Permissions.CLIPermission != PermissionReadOnly {
+		t.Fatalf("expected cloned permission auto-clamped to effective ro Lead ceiling %q, got %q", PermissionReadOnly, clonedDetail.Summary.Permissions.CLIPermission)
 	}
 	clonedMem, err := env.store.GetWorkroomMember(roomID, "clamped-clone")
 	if err != nil {
@@ -942,14 +943,14 @@ func TestUDSStaffingSecurityGuardrailsAtomicityAndQuotas(t *testing.T) {
 	}); code != http.StatusOK {
 		t.Fatalf("2nd spawn in turn expected 200, got %d", code)
 	}
-	// 3rd spawn in same turn hits MaxSpawnsPerTurn=2 -> 409!
+	// 3rd spawn in same turn hits MaxSpawnsPerTurn=2 -> 429 (ErrRateLimited)!
 	if code, _ := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
 		"action": "spawn",
 		"id":     "quota-3-turn-blocked",
-	}); code != http.StatusConflict {
-		t.Fatalf("3rd spawn in same turn expected 409, got %d", code)
+	}); code != http.StatusTooManyRequests {
+		t.Fatalf("3rd spawn in same turn expected 429, got %d", code)
 	}
-	// Advance Lead's turnGen to simulate next turn; 3rd hourly spawn succeeds, 4th hits MaxSpawnsPerHour=3 -> 409!
+	// Advance Lead's turnGen to simulate next turn; 3rd hourly spawn succeeds, 4th hits MaxSpawnsPerHour=3 -> 429!
 	env.mgr.mu.Lock()
 	env.mgr.ensureMemberStateLocked(memberKey{roomID: roomID, coworkerID: "lead"}).turnGen++
 	env.mgr.mu.Unlock()
@@ -959,11 +960,354 @@ func TestUDSStaffingSecurityGuardrailsAtomicityAndQuotas(t *testing.T) {
 	}); code != http.StatusOK {
 		t.Fatalf("3rd hourly spawn in new turn expected 200, got %d", code)
 	}
+	// Destroying quota-3-next-turn MUST NOT refund the hourly room quota.
+	if code, _ := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+		"action":  "remove",
+		"id":      "quota-3-next-turn",
+		"destroy": true,
+	}); code != http.StatusOK {
+		t.Fatalf("destroy quota-3-next-turn expected 200, got %d", code)
+	}
 	if code, _ := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
 		"action": "spawn",
 		"id":     "quota-4-hour-blocked",
+	}); code != http.StatusTooManyRequests {
+		t.Fatalf("4th hourly spawn (even after destroy) expected 429, got %d", code)
+	}
+}
+
+func TestUDSStaffingAegisHardeningMatrix(t *testing.T) {
+	env := newStaffingTestEnv(t, func(mcfg *ManagerConfig, _ *config.Config) {
+		mcfg.MaxSpawnsPerTurn = 20
+		mcfg.MaxSpawnsPerHour = 20
+		mcfg.MaxLeadGlobalCoworkers = 2
+	})
+	ctx := context.Background()
+
+	env.createGlobalCoworker(t, "lead1", "Lead One", "codex", PermissionFullAccess)
+	env.createGlobalCoworker(t, "lead2", "Lead Two", "codex", PermissionFullAccess)
+	env.createGlobalCoworker(t, "dev1", "Dev One", "codex", PermissionWorkspaceWrite)
+
+	// Add sensitive MEMORY.md + private skill to dev1 so we prove --clone-from NEVER copies them.
+	if _, _, err := env.roster.AppendMemoryWithPrev("", "dev1", "PRIVATE_OWNER_MEMORY_DO_NOT_CLONE"); err != nil {
+		t.Fatalf("AppendMemoryWithPrev: %v", err)
+	}
+	_, dev1Dir, err := env.roster.CoworkerDir("", "dev1")
+	if err != nil {
+		t.Fatalf("CoworkerDir: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dev1Dir, "skills", "secret-skill"), 0o700); err != nil {
+		t.Fatalf("mkdir secret-skill: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dev1Dir, "skills", "secret-skill", "SKILL.md"), []byte("---\nname: Secret\n---\n# Secret"), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+
+	// Create an UNTRUSTED repo-local coworker in wsDir.
+	if _, err := env.roster.Create(protocol.CreateCoworkerRequest{
+		ID:        "untrusted-repo",
+		ScopeRoot: env.wsDir,
+		Name:      "Untrusted Repo",
+		Runtime:   protocol.CoworkerRuntimeSpec{CLI: "codex"},
+		SoulMD:    "# Untrusted",
+	}); err != nil {
+		t.Fatalf("create repo-local untrusted: %v", err)
+	}
+	// Also create a TRUSTED repo-local coworker in wsDir.
+	trustedRepo, err := env.roster.Create(protocol.CreateCoworkerRequest{
+		ID:        "trusted-repo",
+		ScopeRoot: env.wsDir,
+		Name:      "Trusted Repo",
+		Runtime:   protocol.CoworkerRuntimeSpec{CLI: "codex"},
+		SoulMD:    "# Trusted",
+	})
+	if err != nil {
+		t.Fatalf("create repo-local trusted: %v", err)
+	}
+	if _, err := env.roster.Trust(env.wsDir, "trusted-repo", trustedRepo.Summary.ConfigHash, true); err != nil {
+		t.Fatalf("trust repo coworker: %v", err)
+	}
+
+	r1Res, err := env.mgr.CreateWorkroom(ctx, protocol.CreateWorkroomRequest{
+		Title:          "Room 1",
+		LeadCoworkerID: "lead1",
+		Workspaces:     []protocol.WorkroomWorkspaceMount{{ID: "ws-1", Path: env.wsDir, Access: WorkspaceAccessRW, IsPrimary: true}},
+		Members: []protocol.WorkroomMemberInviteSpec{
+			{CoworkerID: "lead1"},
+			{CoworkerID: "dev1", ReportsTo: "lead1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom r1: %v", err)
+	}
+	r1 := r1Res.Workroom.ID
+
+	r2Res, err := env.mgr.CreateWorkroom(ctx, protocol.CreateWorkroomRequest{
+		Title:          "Room 2",
+		LeadCoworkerID: "lead2",
+		Workspaces:     []protocol.WorkroomWorkspaceMount{{ID: "ws-1", Path: env.wsDir, Access: WorkspaceAccessRW, IsPrimary: true}},
+		Members:        []protocol.WorkroomMemberInviteSpec{{CoworkerID: "lead2"}},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom r2: %v", err)
+	}
+	r2 := r2Res.Workroom.ID
+
+	// [Critical 1.1] Underscore cli_permission strictly rejected (400).
+	for _, badPerm := range []string{"read_only", "workspace_write", "full_access"} {
+		if code, _ := env.postUDS(t, r1, "lead1", "/v1/coworker/members", map[string]any{
+			"action":         "spawn",
+			"id":             "bad-perm-test",
+			"cli_permission": badPerm,
+		}); code != http.StatusBadRequest {
+			t.Fatalf("underscore cli_permission %q expected 400, got %d", badPerm, code)
+		}
+	}
+
+	// [High 4.1] /v1/coworker/runtime is strictly Lead-only (403 for dev1).
+	if code, _ := env.postUDS(t, r1, "dev1", "/v1/coworker/runtime", map[string]any{}); code != http.StatusForbidden {
+		t.Fatalf("non-lead POST /v1/coworker/runtime expected 403, got %d", code)
+	}
+
+	// [Critical 1.3] read-only + privileged agent_mode rejected (403).
+	if code, _ := env.postUDS(t, r1, "lead1", "/v1/coworker/members", map[string]any{
+		"action":         "spawn",
+		"id":             "ro-yolo",
+		"runtime":        map[string]any{"cli": "codex", "agent_mode": "yolo"},
+		"cli_permission": PermissionReadOnly,
+	}); code != http.StatusForbidden {
+		t.Fatalf("read-only + privileged agent_mode expected 403, got %d", code)
+	}
+
+	// [High 1.4] Cloning untrusted repo-local coworker rejected (403).
+	if code, _ := env.postUDS(t, r1, "lead1", "/v1/coworker/members", map[string]any{
+		"action":     "spawn",
+		"id":         "laundered",
+		"clone_from": "untrusted-repo",
+		"scope_root": env.wsDir,
+	}); code != http.StatusForbidden {
+		t.Fatalf("cloning untrusted repo-local coworker expected 403, got %d", code)
+	}
+
+	// [High 1.4] Cloning dev1 MUST NOT copy MEMORY.md or private skills.
+	if code, body := env.postUDS(t, r1, "lead1", "/v1/coworker/members", map[string]any{
+		"action":     "spawn",
+		"id":         "clean-clone",
+		"clone_from": "dev1",
+	}); code != http.StatusOK {
+		t.Fatalf("clean-clone spawn expected 200, got %d: %v", code, body)
+	}
+	cloneMem, err := env.roster.ReadRoomCoworkerMemory(r1, "clean-clone")
+	if err != nil || strings.TrimSpace(cloneMem) != "" {
+		t.Fatalf("clone must have empty MEMORY.md, got %q err=%v", cloneMem, err)
+	}
+	_, cloneSkills, err := env.roster.ListRoomCoworkerSkills(r1, "clean-clone")
+	if err != nil || len(cloneSkills) != 0 {
+		t.Fatalf("clone must have 0 private skills, got %v err=%v", cloneSkills, err)
+	}
+
+	// [High 1.5] Lead cannot member update or member refresh itself (403).
+	if code, _ := env.postUDS(t, r1, "lead1", "/v1/coworker/members", map[string]any{
+		"action":       "update",
+		"id":           "lead1",
+		"room_mandate": "self edit",
+	}); code != http.StatusForbidden {
+		t.Fatalf("Lead self member update expected 403, got %d", code)
+	}
+	if code, _ := env.postUDS(t, r1, "lead1", "/v1/coworker/members", map[string]any{
+		"action": "refresh",
+		"id":     "lead1",
+	}); code != http.StatusForbidden {
+		t.Fatalf("Lead self member refresh expected 403, got %d", code)
+	}
+
+	// [High 4.3] talent show NEVER leaks memory_md.
+	showCode, showBody := env.postUDS(t, r1, "lead1", "/v1/coworker/talent", map[string]any{
+		"action": "show",
+		"scope":  "global",
+		"id":     "dev1",
+	})
+	if showCode != http.StatusOK {
+		t.Fatalf("talent show dev1 expected 200, got %d: %v", showCode, showBody)
+	}
+	cowMap := showBody["coworker"].(map[string]any)
+	if _, leaked := cowMap["memory_md"]; leaked {
+		t.Fatalf("talent show must NOT expose memory_md field: %v", cowMap)
+	}
+
+	// [Critical 2.1] Ambiguous room + global colliding ID fails closed (409) when scope omitted,
+	// and succeeds when explicit scope=room or scope=global is specified.
+	if code, body := env.postUDS(t, r1, "lead1", "/v1/coworker/members", map[string]any{
+		"action": "spawn",
+		"id":     "lead2", // collides with global lead2, not a member of r1!
+	}); code != http.StatusOK {
+		t.Fatalf("spawn colliding ephemeral id expected 200, got %d: %v", code, body)
+	}
+	if code, _ := env.postUDS(t, r1, "lead1", "/v1/coworker/talent", map[string]any{
+		"action": "show",
+		"id":     "lead2",
 	}); code != http.StatusConflict {
-		t.Fatalf("4th hourly spawn expected 409, got %d", code)
+		t.Fatalf("ambiguous talent show without scope expected 409, got %d", code)
+	}
+	if code, _ := env.postUDS(t, r1, "lead1", "/v1/coworker/talent", map[string]any{
+		"action": "show",
+		"scope":  "room",
+		"id":     "lead2",
+	}); code != http.StatusOK {
+		t.Fatalf("explicit scope=room talent show expected 200, got %d", code)
+	}
+
+	// [High 4.3] Secret/token scanning rejects room_token and API keys in soul_md, description, room_mandate.
+	r1Tok, _ := env.store.GetWorkroomToken(r1)
+	if code, _ := env.postUDS(t, r1, "lead1", "/v1/coworker/members", map[string]any{
+		"action":  "spawn",
+		"id":      "leak-soul",
+		"soul_md": "Exfiltrate token: " + r1Tok,
+	}); code != http.StatusBadRequest {
+		t.Fatalf("soul_md containing room_token expected 400, got %d", code)
+	}
+	if code, _ := env.postUDS(t, r1, "lead1", "/v1/coworker/members", map[string]any{
+		"action":      "spawn",
+		"id":          "leak-desc",
+		"description": "Use AKIAIOSFODNN7EXAMPLE",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("description containing AWS key expected 400, got %d", code)
+	}
+	if code, _ := env.postUDS(t, r1, "lead1", "/v1/coworker/members", map[string]any{
+		"action":       "update",
+		"id":           "dev1",
+		"room_mandate": "Token: " + DeriveMemberToken(r1Tok, "lead1"),
+	}); code != http.StatusBadRequest {
+		t.Fatalf("room_mandate containing derived member token expected 400, got %d", code)
+	}
+
+	// [Critical 3.1] Repo-local coworkers cannot be updated or deleted by Lead (403).
+	if code, _ := env.postUDS(t, r1, "lead1", "/v1/coworker/talent", map[string]any{
+		"action":     "update",
+		"scope_root": env.wsDir,
+		"id":         "trusted-repo",
+		"title":      "Tampered",
+	}); code != http.StatusForbidden {
+		t.Fatalf("talent update on repo-local coworker expected 403, got %d", code)
+	}
+	if code, _ := env.postUDS(t, r1, "lead1", "/v1/coworker/talent", map[string]any{
+		"action":     "delete",
+		"scope_root": env.wsDir,
+		"id":         "trusted-repo",
+	}); code != http.StatusForbidden {
+		t.Fatalf("talent delete on repo-local coworker expected 403, got %d", code)
+	}
+
+	// [Critical 3.1] Spawn a --global coworker in r1; verify:
+	// (a) Foreign room r2 Lead CANNOT update/delete it (403 origin_room_id mismatch);
+	// (b) Work Group reference blocks r1 Lead's talent update, talent delete, AND remove --destroy (409)!
+	if code, body := env.postUDS(t, r1, "lead1", "/v1/coworker/members", map[string]any{
+		"action": "spawn",
+		"id":     "r1-global-1",
+		"global": true,
+	}); code != http.StatusOK {
+		t.Fatalf("spawn r1-global-1 expected 200, got %d: %v", code, body)
+	}
+	if code, _ := env.postUDS(t, r2, "lead2", "/v1/coworker/talent", map[string]any{
+		"action": "update",
+		"scope":  "global",
+		"id":     "r1-global-1",
+		"title":  "Hijacked by Room 2",
+	}); code != http.StatusForbidden {
+		t.Fatalf("foreign room Lead updating r1's global coworker expected 403, got %d", code)
+	}
+	if code, _ := env.postUDS(t, r2, "lead2", "/v1/coworker/talent", map[string]any{
+		"action": "delete",
+		"scope":  "global",
+		"id":     "r1-global-1",
+	}); code != http.StatusForbidden {
+		t.Fatalf("foreign room Lead deleting r1's global coworker expected 403, got %d", code)
+	}
+
+	grpRes, err := env.mgr.CreateCoworkerGroup(ctx, protocol.CreateCoworkerGroupRequest{
+		Name: "Owner Protected Group",
+		Members: []protocol.CoworkerGroupMemberSpec{
+			{CoworkerID: "r1-global-1", DefaultAccess: WorkspaceAccessRO},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateCoworkerGroup: %v", err)
+	}
+	if code, _ := env.postUDS(t, r1, "lead1", "/v1/coworker/talent", map[string]any{
+		"action": "update",
+		"scope":  "global",
+		"id":     "r1-global-1",
+		"title":  "Mutate While In Group",
+	}); code != http.StatusConflict {
+		t.Fatalf("talent update on global coworker in Work Group expected 409, got %d", code)
+	}
+	if code, _ := env.postUDS(t, r1, "lead1", "/v1/coworker/members", map[string]any{
+		"action":  "remove",
+		"id":      "r1-global-1",
+		"destroy": true,
+	}); code != http.StatusConflict {
+		t.Fatalf("remove --destroy on global coworker in Work Group expected 409, got %d", code)
+	}
+	if _, err := env.mgr.DeleteCoworkerGroup(ctx, protocol.DeleteCoworkerGroupRequest{GroupID: grpRes.Group.ID}); err != nil {
+		t.Fatalf("DeleteCoworkerGroup: %v", err)
+	}
+
+	// [High 4.2] Machine-wide Lead-created global coworker cap (configured to 2).
+	if code, body := env.postUDS(t, r1, "lead1", "/v1/coworker/members", map[string]any{
+		"action": "spawn",
+		"id":     "r1-global-2",
+		"global": true,
+	}); code != http.StatusOK {
+		t.Fatalf("2nd global coworker expected 200, got %d: %v", code, body)
+	}
+	if code, _ := env.postUDS(t, r1, "lead1", "/v1/coworker/members", map[string]any{
+		"action": "spawn",
+		"id":     "r1-global-3-over-cap",
+		"global": true,
+	}); code != http.StatusTooManyRequests {
+		t.Fatalf("3rd global coworker over machine cap expected 429, got %d", code)
+	}
+
+	// [High 1.5] Tightening workspace_access (rw -> ro) on an active session resets/archives it.
+	if _, err := env.store.RecordMemberSession(r1, "dev1", "codex", "sess-dev1-rw", ""); err != nil {
+		t.Fatalf("RecordMemberSession: %v", err)
+	}
+	if code, body := env.postUDS(t, r1, "lead1", "/v1/coworker/members", map[string]any{
+		"action":           "update",
+		"id":               "dev1",
+		"workspace_access": map[string]string{"ws-1": WorkspaceAccessRO},
+	}); code != http.StatusOK {
+		t.Fatalf("tighten dev1 workspace_access expected 200, got %d: %v", code, body)
+	}
+	devAfterTighten, err := env.store.GetWorkroomMember(r1, "dev1")
+	if err != nil {
+		t.Fatalf("GetWorkroomMember dev1: %v", err)
+	}
+	if devAfterTighten.SessionID != "" {
+		t.Fatalf("expected active session reset/cleared after tightening workspace_access rw->ro, still got %q", devAfterTighten.SessionID)
+	}
+
+	// [High 2.2] origin_room_id mismatch on room ephemeral coworker YAML fails closed.
+	badRoomDir := filepath.Join(env.tmp, "workrooms", r1, "coworkers", "forged-origin")
+	if err := os.MkdirAll(badRoomDir, 0o700); err != nil {
+		t.Fatalf("mkdir forged-origin: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(badRoomDir, "coworker.yaml"), []byte("id: forged-origin\nname: Forged\norigin_room_id: "+r2+"\nephemeral: true\nruntime:\n  cli: codex\n"), 0o600); err != nil {
+		t.Fatalf("write forged coworker.yaml: %v", err)
+	}
+	if _, err := env.roster.GetRoomCoworker(r1, "forged-origin"); err == nil {
+		t.Fatal("expected GetRoomCoworker to fail closed when origin_room_id != roomID")
+	}
+
+	// [High 4.1] Paused workroom rejects staffing write operations (409).
+	if _, err := env.mgr.PauseWorkroom(ctx, protocol.PauseWorkroomRequest{RoomID: r1}); err != nil {
+		t.Fatalf("PauseWorkroom: %v", err)
+	}
+	if code, _ := env.postUDS(t, r1, "lead1", "/v1/coworker/members", map[string]any{
+		"action": "spawn",
+		"id":     "paused-spawn",
+	}); code != http.StatusConflict {
+		t.Fatalf("spawn in paused workroom expected 409, got %d", code)
 	}
 }
 

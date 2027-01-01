@@ -721,6 +721,36 @@ func (s *Store) ListNonArchivedRoomsForMember(scopeRoot, coworkerID string) ([]s
 	return roomIDs, nil
 }
 
+// ListGroupsForCoworker returns all Work Group IDs referencing (scopeRoot, coworkerID).
+func (s *Store) ListGroupsForCoworker(scopeRoot, coworkerID string) ([]string, error) {
+	if err := ValidateCoworkerID(coworkerID); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(
+		`SELECT group_id
+		 FROM coworker_group_members
+		 WHERE coworker_id = ? AND scope_root = ?
+		 ORDER BY group_id ASC`,
+		coworkerID, strings.TrimSpace(scopeRoot),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list groups for coworker: %w", err)
+	}
+	defer rows.Close()
+	var groupIDs []string
+	for rows.Next() {
+		var gid string
+		if err := rows.Scan(&gid); err != nil {
+			return nil, fmt.Errorf("scan group id: %w", err)
+		}
+		groupIDs = append(groupIDs, gid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate groups for coworker: %w", err)
+	}
+	return groupIDs, nil
+}
+
 func scanWorkroomMember(sc rowScanner) (protocol.WorkroomMember, error) {
 	var (
 		m            protocol.WorkroomMember

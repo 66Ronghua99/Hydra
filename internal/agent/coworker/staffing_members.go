@@ -59,7 +59,7 @@ func (m *Manager) CoworkerMemberOp(ctx context.Context, roomID, coworkerID strin
 	case "invite":
 		return m.leadMemberInvite(ctx, room, leadMem, in)
 	case "update":
-		return m.leadMemberUpdate(room, leadMem, in)
+		return m.leadMemberUpdate(ctx, room, leadMem, in)
 	case "remove":
 		return m.leadMemberRemove(ctx, room, leadMem, in)
 	case "abort":
@@ -201,22 +201,43 @@ func (m *Manager) leadMemberSpawn(ctx context.Context, room protocol.WorkroomSum
 		return CoworkerMemberActionResult{}, err
 	}
 
-	leadCeiling, leadDetail := m.effectiveLeadPermissionCeiling(room.ID, leadMem)
+	leadCeiling, leadDetail := m.effectiveLeadPermissionCeiling(room, leadMem)
 	wsAccess, err := validateAndCapWorkspaceAccess(room, leadMem, in.WorkspaceAccess, nil)
 	if err != nil {
 		m.recordStaffingAudit("coworker_member_spawn", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=workspace_access_ceiling", room.ID, leadMem.CoworkerID, id))
 		return CoworkerMemberActionResult{}, err
 	}
+	if err := m.validateStaffingTextSecrets(room.ID, leadMem.CoworkerID, "room_mandate", mandate); err != nil {
+		return CoworkerMemberActionResult{}, err
+	}
+	if err := m.validateStaffingTextSecrets(room.ID, leadMem.CoworkerID, "description", in.Description); err != nil {
+		return CoworkerMemberActionResult{}, err
+	}
+	if err := m.validateStaffingTextSecrets(room.ID, leadMem.CoworkerID, "soul_md", in.SoulMD); err != nil {
+		return CoworkerMemberActionResult{}, err
+	}
 
 	// Build blueprint spec from optional template or clone_from base.
+	// Note: MEMORY.md and private skills are NEVER copied during clone.
 	createReq := protocol.CreateCoworkerRequest{
 		ID: id,
 	}
 	var basePerm string
 	if cloneID := strings.TrimSpace(in.CloneFrom); cloneID != "" {
-		src, _, cerr := m.resolveTalentBlueprint(room, "", in.ScopeRoot, cloneID)
+		src, isRoomSrc, cerr := m.resolveTalentBlueprint(room, "", in.ScopeRoot, cloneID)
 		if cerr != nil {
 			return CoworkerMemberActionResult{}, cerr
+		}
+		if !isRoomSrc {
+			if src.Summary.TrustStatus != TrustStatusTrusted {
+				return CoworkerMemberActionResult{}, fmt.Errorf("%w: cannot clone untrusted coworker %q (%s)", ErrUntrusted, cloneID, src.Summary.TrustStatus)
+			}
+			if strings.TrimSpace(src.Summary.ScopeRoot) != "" {
+				wsKeys := buildRoomWorkspaceScopeKeys(room.Workspaces)
+				if _, ok := wsKeys[canonicalScopeKey(src.Summary.ScopeRoot)]; !ok {
+					return CoworkerMemberActionResult{}, fmt.Errorf("%w: cannot clone repo-local coworker %q outside this workroom's workspaces", ErrForbidden, cloneID)
+				}
+			}
 		}
 		createReq.Name = src.Summary.Name
 		createReq.Title = src.Summary.Title
@@ -283,22 +304,13 @@ func (m *Manager) leadMemberSpawn(ctx context.Context, room protocol.WorkroomSum
 		}
 	}
 
-	// Enforce CLI runtime allowlist/model/effort/agent_mode policy.
-	if err := m.validateRuntimeSpec(createReq.Runtime.CLI, createReq.Runtime.Model, createReq.Runtime.Effort, createReq.Runtime.AgentMode); err != nil {
-		m.recordStaffingAudit("coworker_member_spawn", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=invalid_runtime", room.ID, leadMem.CoworkerID, id))
-		return CoworkerMemberActionResult{}, err
-	}
-
-	// Enforce CLI permission ceiling: explicit value must not exceed Lead ceiling or CLI policy;
+	// Determine effective CLI permission: explicit value must not exceed Lead ceiling or CLI policy;
 	// omitted value inherits min(basePerm, leadCeiling) or leadCeiling.
+	allMountsRO := areAccessMapMountsRO(room, wsAccess)
 	if rawPerm := strings.TrimSpace(in.CLIPermission); rawPerm != "" {
 		normPerm, perr := NormalizeCLIPermission(rawPerm)
 		if perr != nil {
 			return CoworkerMemberActionResult{}, perr
-		}
-		if err := m.validateCLIPermissionAgainstCeiling(normPerm, createReq.Runtime.CLI, leadCeiling); err != nil {
-			m.recordStaffingAudit("coworker_member_spawn", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=permission_ceiling", room.ID, leadMem.CoworkerID, id))
-			return CoworkerMemberActionResult{}, err
 		}
 		createReq.Permissions.CLIPermission = normPerm
 	} else {
@@ -310,6 +322,18 @@ func (m *Manager) leadMemberSpawn(ctx context.Context, room protocol.WorkroomSum
 			effPerm = PermissionWorkspaceWrite
 		}
 		createReq.Permissions.CLIPermission = effPerm
+	}
+	if err := m.validateStaffingRuntimeAndPerm(
+		createReq.Runtime.CLI,
+		createReq.Runtime.Model,
+		createReq.Runtime.Effort,
+		createReq.Runtime.AgentMode,
+		createReq.Permissions.CLIPermission,
+		allMountsRO,
+		leadCeiling,
+	); err != nil {
+		m.recordStaffingAudit("coworker_member_spawn", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=policy_or_ceiling", room.ID, leadMem.CoworkerID, id))
+		return CoworkerMemberActionResult{}, err
 	}
 
 	// Reserve spawn rate-limit quota (refunded on any failure below).
@@ -351,6 +375,12 @@ func (m *Manager) leadMemberSpawn(ctx context.Context, room protocol.WorkroomSum
 		rollbackBlueprint func()
 	)
 	if in.Global {
+		if capErr := m.checkLeadGlobalCapacityLocked(); capErr != nil {
+			m.groupSyncMu.Unlock()
+			refundQuota()
+			m.recordStaffingAudit("coworker_member_spawn", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=global_cap", freshRoom.ID, leadMem.CoworkerID, id))
+			return CoworkerMemberActionResult{}, capErr
+		}
 		detail, err = m.roster.CreateWithMeta(createReq, coworkerBlueprintMeta{
 			CreatedBy:    createdBy,
 			OriginRoomID: freshRoom.ID,
@@ -444,6 +474,10 @@ func (m *Manager) leadMemberInvite(ctx context.Context, room protocol.WorkroomSu
 		return CoworkerMemberActionResult{}, err
 	}
 
+	if err := m.validateStaffingTextSecrets(room.ID, leadMem.CoworkerID, "room_mandate", mandate); err != nil {
+		return CoworkerMemberActionResult{}, err
+	}
+
 	// Resolve existing blueprint (global/repo-local or un-destroyed room ephemeral).
 	var (
 		detail       protocol.CoworkerDetail
@@ -452,14 +486,7 @@ func (m *Manager) leadMemberInvite(ctx context.Context, room protocol.WorkroomSu
 	if strings.TrimSpace(in.ScopeRoot) != "" {
 		detail, err = m.roster.Get(in.ScopeRoot, id)
 	} else {
-		detail, err = m.roster.Get("", id)
-		if err != nil {
-			if roomDetail, rerr := m.roster.GetRoomCoworker(room.ID, id); rerr == nil {
-				detail = roomDetail
-				isRoomScoped = true
-				err = nil
-			}
-		}
+		detail, isRoomScoped, err = m.resolveTalentBlueprint(room, "", "", id)
 	}
 	if err != nil {
 		return CoworkerMemberActionResult{}, err
@@ -475,18 +502,23 @@ func (m *Manager) leadMemberInvite(ctx context.Context, room protocol.WorkroomSu
 			}
 		}
 	}
-	if err := m.validateRuntimeSpec(detail.Summary.Runtime.CLI, detail.Summary.Runtime.Model, detail.Summary.Runtime.Effort, detail.Summary.Runtime.AgentMode); err != nil {
-		return CoworkerMemberActionResult{}, err
-	}
 
-	leadCeiling, _ := m.effectiveLeadPermissionCeiling(room.ID, leadMem)
-	if err := m.validateCLIPermissionAgainstCeiling(detail.Summary.Permissions.CLIPermission, detail.Summary.Runtime.CLI, leadCeiling); err != nil {
-		m.recordStaffingAudit("coworker_member_invite", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=permission_ceiling", room.ID, leadMem.CoworkerID, id))
-		return CoworkerMemberActionResult{}, err
-	}
+	leadCeiling, _ := m.effectiveLeadPermissionCeiling(room, leadMem)
 	wsAccess, err := validateAndCapWorkspaceAccess(room, leadMem, in.WorkspaceAccess, nil)
 	if err != nil {
 		m.recordStaffingAudit("coworker_member_invite", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=workspace_access_ceiling", room.ID, leadMem.CoworkerID, id))
+		return CoworkerMemberActionResult{}, err
+	}
+	if err := m.validateStaffingRuntimeAndPerm(
+		detail.Summary.Runtime.CLI,
+		detail.Summary.Runtime.Model,
+		detail.Summary.Runtime.Effort,
+		detail.Summary.Runtime.AgentMode,
+		detail.Summary.Permissions.CLIPermission,
+		areAccessMapMountsRO(room, wsAccess),
+		leadCeiling,
+	); err != nil {
+		m.recordStaffingAudit("coworker_member_invite", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=policy_or_ceiling", room.ID, leadMem.CoworkerID, id))
 		return CoworkerMemberActionResult{}, err
 	}
 

@@ -75,6 +75,7 @@ const (
 	MaxConcurrentMemberTurnsLimit   = 16
 	DefaultMaxSpawnsPerTurn         = 5
 	DefaultMaxSpawnsPerHour         = 20
+	DefaultMaxLeadGlobalCoworkers   = 64
 	MaxRosterEventsPerWorkroom      = 32
 	MaxRosterDeltaBytes             = 1024
 
@@ -124,6 +125,7 @@ var (
 	ErrInvalidInput     = errors.New("coworker: invalid input")
 	ErrUntrusted        = errors.New("coworker: untrusted")
 	ErrForbidden        = errors.New("coworker: forbidden")
+	ErrRateLimited      = errors.New("coworker: rate limited")
 	ErrReadOnly         = errors.New("coworker: read-only")
 	ErrConflict         = errors.New("coworker: conflict")
 	ErrAlreadyDelivered = errors.New("coworker: message already delivered")
@@ -215,17 +217,17 @@ func ValidateMaxConcurrentTurns(v int) error {
 }
 
 // NormalizeCLIPermission validates and normalizes a CLI permission mode.
+// Only canonical hyphenated protocol.PermissionMode* values are accepted.
 func NormalizeCLIPermission(perm string) (string, error) {
 	p := strings.ToLower(strings.TrimSpace(perm))
 	if p == "" {
 		return PermissionDefault, nil
 	}
-	p = strings.ReplaceAll(p, "_", "-")
 	switch p {
 	case PermissionReadOnly, PermissionDefault, PermissionWorkspaceWrite, PermissionFullAccess:
 		return p, nil
 	default:
-		return "", fmt.Errorf("%w: unsupported cli_permission %q", ErrInvalidInput, perm)
+		return "", fmt.Errorf("%w: unsupported cli_permission %q (want read-only, default, workspace-write, or full-access)", ErrInvalidInput, perm)
 	}
 }
 
