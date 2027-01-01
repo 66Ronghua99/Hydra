@@ -715,7 +715,9 @@ function CoworkersViewInner({
           onMessageDeleted: handleMessageDeleted,
           onRoomActionErr: setRoomActionErr,
           onReloadWorkroom: () => {
-            if (selectedWorkroomId) void loadWorkroomDetail(selectedWorkroomId);
+            if (selectedWorkroomId) {
+              void loadWorkroomDetail(selectedWorkroomId, { silent: true, incremental: true });
+            }
           },
           onLoadMoreFeed: handleLoadMoreFeed,
           onCollapseHistory: handleCollapseHistory,

@@ -1016,4 +1016,106 @@ describe("PR-2 after_msg_id delta sync (all 4 branches + dual epoch check), M13 
     expect(h.getState().hasMore).toBe(false);
     expect(h.getState().historyExpanded).toBe(false);
   });
+
+  it("late stale fetchWorkroomDetail does not clobber newer WS idle status, message_count, or needs_owner_attention in detail, list, or cache", async () => {
+    const liveRoom = makeRoom({
+      id: "wr-1",
+      status: "active",
+      message_count: 4,
+      updated_at: 1798793516,
+      needs_owner_attention: true,
+      members: [
+        {
+          room_id: "wr-1",
+          coworker_id: "att-lead",
+          scope_root: "",
+          display_name: "Lead Dev",
+          status: "idle",
+          session_id: "fake-acp-1",
+          session_agent_type: "agy",
+          last_read_msg_id: 3,
+          unread_count: 0,
+          joined_at: 1798793511,
+          last_active_at: 1798793516,
+          consecutive_failures: 0,
+        },
+      ],
+    });
+    const staleFetchedRoom = makeRoom({
+      id: "wr-1",
+      status: "active",
+      message_count: 3,
+      updated_at: 1798793516,
+      needs_owner_attention: false,
+      members: [
+        {
+          room_id: "wr-1",
+          coworker_id: "att-lead",
+          scope_root: "",
+          display_name: "Lead Dev",
+          status: "running",
+          session_id: "fake-acp-1",
+          session_agent_type: "agy",
+          last_read_msg_id: 3,
+          unread_count: 0,
+          joined_at: 1798793511,
+          last_active_at: 1798793516,
+          consecutive_failures: 0,
+        },
+      ],
+    });
+
+    let selectedDetail: WorkroomSummary | null = liveRoom;
+    let workrooms: WorkroomSummary[] = [liveRoom];
+    workroomCache.setWorkroom({
+      machineId: "m1",
+      roomId: "wr-1",
+      workroom: liveRoom,
+      messages: [makeMessage({ id: 3 }), makeMessage({ id: 4 })],
+      referencedMessagesById: {},
+      hasMore: false,
+      appliedEpochMsgId: 0,
+      appliedEpochCount: 0,
+      historyExpanded: false,
+    });
+
+    const h = makeLoadHarness([makeMessage({ id: 3 }), makeMessage({ id: 4 })], false, 0, 0);
+    const getWorkroom = vi.fn(async () => ({
+      type: "rpc_response" as const,
+      payload: {
+        machine_id: "m1",
+        workroom: staleFetchedRoom,
+        messages: [makeMessage({ id: 3 })],
+        has_more: false,
+      },
+    }));
+
+    await fetchWorkroomDetail({
+      client: { getWorkroom },
+      ...h.opts,
+      incremental: false,
+      getSelectedWorkroomDetail: () => selectedDetail,
+      setSelectedWorkroomDetail: (
+        next: WorkroomSummary | null | ((prev: WorkroomSummary | null) => WorkroomSummary | null)
+      ) => {
+        selectedDetail = typeof next === "function" ? next(selectedDetail) : next;
+      },
+      setWorkrooms: (updater: (prev: WorkroomSummary[]) => WorkroomSummary[]) => {
+        workrooms = updater(workrooms);
+      },
+    });
+
+    expect(selectedDetail?.members[0]?.status).toBe("idle");
+    expect(selectedDetail?.message_count).toBe(4);
+    expect(selectedDetail?.needs_owner_attention).toBe(true);
+
+    expect(workrooms[0]?.members[0]?.status).toBe("idle");
+    expect(workrooms[0]?.message_count).toBe(4);
+    expect(workrooms[0]?.needs_owner_attention).toBe(true);
+
+    const cached = workroomCache.getWorkroom("m1", "wr-1");
+    expect(cached?.workroom.members[0]?.status).toBe("idle");
+    expect(cached?.workroom.message_count).toBe(4);
+    expect(cached?.workroom.needs_owner_attention).toBe(true);
+  });
 });

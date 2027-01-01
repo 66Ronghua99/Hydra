@@ -439,6 +439,7 @@ export function useCoworkersData({
         getHasMoreMessages: () => hasMoreMessagesRef.current,
         getHistoryExpanded: () => historyExpandedRef.current,
         getReferencedMessagesById: () => referencedMessagesRef.current,
+        getSelectedWorkroomDetail: () => selectedWorkroomDetailRef.current,
         getAppliedEpochMsgId: (id) => appliedEpochByRoomRef.current.get(id) ?? 0,
         setAppliedEpochMsgId: (id, epochId) => {
           appliedEpochByRoomRef.current.set(id, epochId);
