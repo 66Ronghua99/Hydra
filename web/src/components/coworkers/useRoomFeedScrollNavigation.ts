@@ -469,10 +469,12 @@ export function useRoomFeedScrollNavigation({
         return;
       }
     }
-    if (Date.now() < programmaticJumpUntilRef.current) return;
-    if (!isNearBottomRef.current) return;
     const el = timelineRef.current;
     if (!el || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
+    if (Date.now() < programmaticJumpUntilRef.current || !isNearBottomRef.current) {
+      syncViewportIndicators(false);
+      return;
+    }
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distanceFromBottom > 1) {
       virtualizerBridgeRef.current?.cancelScroll?.();
@@ -487,7 +489,7 @@ export function useRoomFeedScrollNavigation({
         lastVisibleScrollTopRef.current = el.scrollTop;
       }
     }
-  }, [alignJumpTargetToStart]);
+  }, [alignJumpTargetToStart, syncViewportIndicators]);
 
   const isProgrammaticScrolling = useCallback(
     () =>
@@ -935,17 +937,37 @@ export function useRoomFeedScrollNavigation({
     const observer = new ResizeObserver(() => {
       const nextClientHeight = el.clientHeight;
       const becameVisible = prevClientHeight <= 0 && nextClientHeight > 0;
+      const resizedWhileVisible =
+        prevClientHeight > 0 && nextClientHeight > 0 && nextClientHeight !== prevClientHeight;
       prevClientHeight = nextClientHeight;
-      if (!becameVisible || !effectiveVisibleRef.current) return;
-      if (isNearBottomRef.current || needsInitialScrollRef.current) {
-        scrollToBottom("instant");
-        needsInitialScrollRef.current = false;
+      if (!effectiveVisibleRef.current) return;
+      if (becameVisible) {
+        if (isNearBottomRef.current || needsInitialScrollRef.current) {
+          scrollToBottom("instant");
+          needsInitialScrollRef.current = false;
+          syncViewportIndicators(true);
+          return;
+        }
+        restoreZeroedScrollTop(el, lastVisibleScrollTopRef.current);
+        virtualizerBridgeRef.current?.syncScrollOffset?.();
         syncViewportIndicators(true);
         return;
       }
-      restoreZeroedScrollTop(el, lastVisibleScrollTopRef.current);
-      virtualizerBridgeRef.current?.syncScrollOffset?.();
-      syncViewportIndicators(true);
+      if (!resizedWhileVisible) return;
+      if (
+        isNearBottomRef.current &&
+        Date.now() >= programmaticJumpUntilRef.current &&
+        pendingJumpSettleRef.current === null &&
+        prependAnchorRef.current === null
+      ) {
+        const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        if (distanceFromBottom > 1) {
+          virtualizerBridgeRef.current?.cancelScroll?.();
+          el.scrollTop = el.scrollHeight;
+          virtualizerBridgeRef.current?.syncScrollOffset?.({ cancelInFlightScroll: true });
+        }
+      }
+      syncViewportIndicators(false);
     });
     observer.observe(el);
     return () => {

@@ -399,6 +399,9 @@ test.describe("Browser & Desktop PWA Native Notifications", () => {
       memberIds: ["bn-lead", "bn-peer"],
     });
 
+    // Switch to All filter so Step 1A's internal coworker message (ROUTINE_INTERNAL_NO_NOTIF) renders in the feed.
+    await page.getByTestId("room-feed-filter-all").click();
+
     // 1A. Routine internal coworker message (while unfocused) MUST NOT fire a desktop notification.
     await page.evaluate(() => {
       if (window.__hydraNotifMock) {

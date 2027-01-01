@@ -577,4 +577,64 @@ describe("useRoomFeedScrollNavigation virtualized align-start jump & settle", ()
       raf.restore();
     }
   });
+
+  it("syncs showJumpBottom when virtual size expands during a jump lock so post-resize Latest button is never hidden", () => {
+    const messages = Array.from({ length: 20 }, (_, i) =>
+      makeMsg(i + 1, { room_id: "rm-resize", recipients: i === 14 ? ["@owner"] : ["dev"] })
+    );
+    const fakeTimeline = {
+      scrollHeight: 4000,
+      clientHeight: 600,
+      scrollTop: 3400,
+      scrollTo: ({ top }: { top?: number }) => {
+        if (typeof top === "number") fakeTimeline.scrollTop = top;
+      },
+      contains: () => true,
+      getBoundingClientRect: () => ({ top: 0, bottom: 600, height: 600 }),
+    };
+
+    const bridge: RoomFeedVirtualizerBridge = {
+      getVisibleIndexRange: () => ({ startIndex: 14, endIndex: 19 }),
+      getFirstVisibleAnchor: () => ({ msgId: 15, offsetInItem: 0 }),
+      scrollToIndex: vi.fn(),
+      scrollToEnd: vi.fn(),
+      cancelScroll: vi.fn(),
+      measure: vi.fn(),
+      syncScrollOffset: vi.fn(),
+    };
+
+    let nav = renderHook({
+      roomId: "rm-resize",
+      messages,
+      loadingMore: false,
+      isVisible: true,
+    });
+    nav.timelineRef.current = fakeTimeline as unknown as HTMLDivElement;
+    nav.virtualizerBridgeRef.current = bridge;
+
+    // 1. Trigger @owner jump (sets programmaticJumpUntilRef lock), then simulate a viewport
+    //    resize clamping scrollTop near bottom (`showJumpBottom = false`).
+    nav.jumpToOwnerMessage("prev");
+    fakeTimeline.scrollTop = 3400;
+    nav.handleTimelineScroll();
+    nav = renderHook({
+      roomId: "rm-resize",
+      messages,
+      loadingMore: false,
+      isVisible: true,
+    });
+    expect(nav.showJumpBottom).toBe(false);
+
+    // 2. While still inside the jump lock, cards re-wrap taller (+2766px) without a DOM scroll event.
+    //    notifyVirtualSizeChange MUST sync showJumpBottom -> true so the Latest button is visible.
+    fakeTimeline.scrollHeight = 6766;
+    nav.notifyVirtualSizeChange();
+    nav = renderHook({
+      roomId: "rm-resize",
+      messages,
+      loadingMore: false,
+      isVisible: true,
+    });
+    expect(nav.showJumpBottom).toBe(true);
+  });
 });

@@ -585,6 +585,7 @@ test.describe("Workroom Virtualizer Jump & Latest Blank-Paint Stress Regression"
 
     // Restore default viewport and verify Latest jump still converges cleanly after resizes.
     await page.setViewportSize({ width: 1440, height: 900 });
+    await waitTwoAnimationFrames(timeline);
     if (await jumpBottomBtn.isVisible().catch(() => false)) {
       await jumpBottomBtn.click();
     }
