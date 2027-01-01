@@ -10,14 +10,10 @@ import {
   Film,
   FolderOpen,
   Image as ImageIcon,
-  Network,
   Pencil,
   Play,
   RefreshCw,
   Star,
-  UserMinus,
-  UserPlus,
-  Users,
   X,
 } from "lucide-react";
 import {
@@ -46,6 +42,7 @@ import {
   formatRosterEventCopy,
   isRosterSystemNoticeMessage,
 } from "./workGroupHelpers.js";
+import { RosterEventIcon } from "./WorkroomStaffingBadges.js";
 import { isEditableQueuedWorkroomMessage } from "./workroomQueuedMessages.js";
 import type { Locale, TranslateFn } from "../../i18n/index.js";
 
@@ -382,22 +379,6 @@ function RoomFeedMessageCardInner({
 
   if (msg.kind === "system_notice" && isRosterSystemNoticeMessage(msg)) {
     const copy = formatRosterEventCopy(msg, t);
-    const icon = (() => {
-      switch (copy.kind) {
-        case "member_left":
-          return <UserMinus className="h-3 w-3 text-warning shrink-0" />;
-        case "group_imported":
-          return <Users className="h-3 w-3 text-accent-text shrink-0" />;
-        case "group_synced":
-          return <RefreshCw className="h-3 w-3 text-info shrink-0" />;
-        case "lead_changed":
-          return <Star className="h-3 w-3 text-accent-text fill-current shrink-0" />;
-        case "org_updated":
-          return <Network className="h-3 w-3 text-accent-text shrink-0" />;
-        default:
-          return <UserPlus className="h-3 w-3 text-success shrink-0" />;
-      }
-    })();
 
     return (
       <div
@@ -405,11 +386,12 @@ function RoomFeedMessageCardInner({
         data-testid={`roster-notice-card-${msg.id}`}
         data-workroom-msg-id={msg.id}
         data-roster-event-kind={copy.kind}
+        data-roster-actor={copy.actorId ?? undefined}
         className="hydra-card-contain py-1 flex items-center gap-2.5"
       >
         <div className="h-px flex-1 bg-line-subtle" />
         <div className="inline-flex flex-wrap items-center justify-center gap-1.5 rounded-full border border-line-subtle bg-surface-subtle px-3 py-1 text-[11px] text-fg-secondary max-w-[90%]">
-          {icon}
+          <RosterEventIcon kind={copy.kind} size="sm" />
           <span className="font-medium text-fg break-words">{copy.headline}</span>
           {copy.notifiedLead && (
             <span

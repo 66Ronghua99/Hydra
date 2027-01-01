@@ -155,6 +155,8 @@ export function buildCreateWorkroomPayload(opts: {
   workspaces: ReadonlyArray<WorkspaceMountDraft>;
   linkedGroups?: ReadonlyArray<WorkroomLinkedGroupSpec>;
   autoRotateOnIdle?: boolean;
+  allowLeadStaffing?: boolean;
+  maxConcurrentTurns?: number;
   turnStallWarnSec?: number;
   turnStallHardSec?: number;
 }): CreateWorkroomRequest {
@@ -184,6 +186,12 @@ export function buildCreateWorkroomPayload(opts: {
       : {}),
     ...(opts.turnStallHardSec !== undefined
       ? { turn_stall_hard_sec: opts.turnStallHardSec }
+      : {}),
+    ...(opts.allowLeadStaffing !== undefined
+      ? { allow_lead_staffing: opts.allowLeadStaffing }
+      : {}),
+    ...(opts.maxConcurrentTurns !== undefined
+      ? { max_concurrent_turns: opts.maxConcurrentTurns }
       : {}),
     ...(opts.autoRotateOnIdle ? { auto_rotate_on_idle: true } : {}),
     ...(opts.linkedGroups && opts.linkedGroups.length > 0

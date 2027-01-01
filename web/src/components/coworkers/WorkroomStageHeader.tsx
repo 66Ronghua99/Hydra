@@ -36,6 +36,12 @@ import {
   parseAndValidateStallMinutes,
   secondsToStallMinutes,
 } from "./stallConfig.js";
+import {
+  parseAndValidateMaxConcurrentTurns,
+  resolveAllowLeadStaffing,
+  resolveEffectiveMaxConcurrentTurns,
+} from "./workroomStaffingConfig.js";
+import { WorkroomStaffingFields } from "./WorkroomStaffingBadges.js";
 import type { WorkroomCenterPerspective } from "../../lib/workroomState.js";
 import { buildWorkroomConfirmation } from "./workroomConfirmations.js";
 import { useTranslation } from "../../i18n/index.js";
@@ -112,6 +118,12 @@ export function WorkroomStageHeader({
   const [settingsStallHardMin, setSettingsStallHardMin] = useState(() =>
     secondsToStallMinutes(workroom.turn_stall_hard_sec, DEFAULT_STALL_HARD_MIN)
   );
+  const [settingsAllowLeadStaffing, setSettingsAllowLeadStaffing] = useState(() =>
+    resolveAllowLeadStaffing(workroom.allow_lead_staffing)
+  );
+  const [settingsMaxConcurrentTurns, setSettingsMaxConcurrentTurns] = useState(() =>
+    String(resolveEffectiveMaxConcurrentTurns(workroom.max_concurrent_turns))
+  );
   const [settingsAutoRotate, setSettingsAutoRotate] = useState(
     Boolean(workroom.auto_rotate_on_idle)
   );
@@ -124,6 +136,10 @@ export function WorkroomStageHeader({
     );
     setSettingsStallHardMin(
       secondsToStallMinutes(workroom.turn_stall_hard_sec, DEFAULT_STALL_HARD_MIN)
+    );
+    setSettingsAllowLeadStaffing(resolveAllowLeadStaffing(workroom.allow_lead_staffing));
+    setSettingsMaxConcurrentTurns(
+      String(resolveEffectiveMaxConcurrentTurns(workroom.max_concurrent_turns))
     );
     setSettingsAutoRotate(Boolean(workroom.auto_rotate_on_idle));
     setPendingConfirm(null);
@@ -175,6 +191,10 @@ export function WorkroomStageHeader({
     setSettingsStallHardMin(
       secondsToStallMinutes(workroom.turn_stall_hard_sec, DEFAULT_STALL_HARD_MIN)
     );
+    setSettingsAllowLeadStaffing(resolveAllowLeadStaffing(workroom.allow_lead_staffing));
+    setSettingsMaxConcurrentTurns(
+      String(resolveEffectiveMaxConcurrentTurns(workroom.max_concurrent_turns))
+    );
     setSettingsAutoRotate(Boolean(workroom.auto_rotate_on_idle));
     setSettingsOpen(true);
   };
@@ -190,6 +210,13 @@ export function WorkroomStageHeader({
       onRoomActionErr(t(stallValidation.errorKey));
       return;
     }
+    const maxConcurrentValidation = parseAndValidateMaxConcurrentTurns(
+      settingsMaxConcurrentTurns
+    );
+    if (!maxConcurrentValidation.ok) {
+      onRoomActionErr(t(maxConcurrentValidation.errorKey));
+      return;
+    }
     setSavingSettings(true);
     onRoomActionErr("");
     const payload: UpdateWorkroomRequest = {
@@ -200,6 +227,8 @@ export function WorkroomStageHeader({
       soft_escalate_turns: Math.max(1, parseInt(settingsSoftTurns, 10) || 10),
       turn_stall_warn_sec: stallValidation.warnSec,
       turn_stall_hard_sec: stallValidation.hardSec,
+      allow_lead_staffing: settingsAllowLeadStaffing,
+      max_concurrent_turns: maxConcurrentValidation.value,
       auto_rotate_on_idle: settingsAutoRotate,
     };
     const res = await dispatchSignedCoworkerAction<UpdateWorkroomResponse>({
@@ -580,6 +609,16 @@ export function WorkroomStageHeader({
           <p className="text-[10.5px] text-fg-muted leading-snug">
             {t("workroom.settings.stallHint")}
           </p>
+          <WorkroomStaffingFields
+            allowLeadStaffing={settingsAllowLeadStaffing}
+            onAllowLeadStaffingChange={setSettingsAllowLeadStaffing}
+            maxConcurrentTurns={settingsMaxConcurrentTurns}
+            onMaxConcurrentTurnsChange={setSettingsMaxConcurrentTurns}
+            allowTestId="workroom-settings-allow-lead-staffing"
+            maxConcurrentTestId="workroom-settings-max-concurrent-turns"
+            compact
+            t={t}
+          />
           <label className="flex items-start gap-2 rounded-lg border border-line-subtle bg-canvas px-2.5 py-2 cursor-pointer">
             <input
               type="checkbox"

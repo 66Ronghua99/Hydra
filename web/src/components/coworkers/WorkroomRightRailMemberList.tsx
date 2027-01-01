@@ -3,6 +3,7 @@ import { RefreshCw, RotateCcw, Square, Star, UserMinus } from "lucide-react";
 import type { WorkroomMember, WorkroomSummary } from "@hydra/protocol";
 import { Tooltip } from "../Tooltip.js";
 import type { RightRailPendingConfirm } from "./useWorkroomRightRailActions.js";
+import { MemberOriginBadge } from "./WorkroomStaffingBadges.js";
 import {
   contextHealthBadgeClass,
   formatContextHealthBadgeText,
@@ -92,6 +93,12 @@ export function WorkroomRightRailMemberList({
                         <span>{t("rightRail.leadBadge")}</span>
                       </span>
                     )}
+                    <MemberOriginBadge
+                      ephemeral={member.ephemeral}
+                      createdBy={member.created_by}
+                      testId={`member-origin-badge-${member.coworker_id}`}
+                      t={t}
+                    />
                   </div>
                   <div className="flex items-center gap-1 text-[10.5px] text-fg-muted min-w-0">
                     <span className="truncate min-w-0">

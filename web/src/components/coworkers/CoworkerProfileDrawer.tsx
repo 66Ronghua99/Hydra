@@ -29,6 +29,7 @@ import {
 import { CoworkerProfileTrustPanels } from "./CoworkerProfileTrustPanels.js";
 import { CoworkerProfileEditorForm } from "./CoworkerProfileEditorForm.js";
 import { CoworkerSetupCloseGuardModal } from "./CoworkerSetupCloseGuardModal.js";
+import { MemberOriginBadge } from "./WorkroomStaffingBadges.js";
 import {
   buildTrustCoworkerPayload,
   buildUpdateCoworkerPayload,
@@ -187,6 +188,12 @@ export function CoworkerProfileDrawer({
                 <span className="rounded-md border border-line-subtle bg-surface px-1.5 py-0.5 text-[10px] text-fg-secondary shrink-0">
                   {formatCoworkerScopeLabel(profile.summary.scope_root, locale)}
                 </span>
+                <MemberOriginBadge
+                  ephemeral={profile.summary.ephemeral}
+                  createdBy={profile.summary.created_by}
+                  testId={`profile-origin-badge-${profile.summary.id}`}
+                  t={t}
+                />
               </div>
               <p className="text-[11px] text-fg-muted truncate">
                 {profile.fields.title || profile.summary.title}

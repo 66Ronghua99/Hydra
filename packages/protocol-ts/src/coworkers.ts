@@ -6,8 +6,11 @@ import type {
 } from "./generated/protocol.gen.js";
 import type {
   CreateWorkroomRequest,
+  GetCoworkerResponse,
   GetWorkroomResponse,
+  ListCoworkersResponse,
   ListWorkroomsResponse,
+  UpdateWorkroomRequest,
   WorkroomPauseReason,
   WorkroomSummary,
 } from "./types.js";
@@ -26,24 +29,24 @@ export {
 
 export type {
   GetCoworkerRequest,
-  GetCoworkerResponse,
   GetWorkroomMemoryRequest,
   GetWorkroomMemoryResponse,
   GetWorkroomRequest,
   ListCoworkersRequest,
-  ListCoworkersResponse,
   ListMemoryCandidatesRequest,
   ListMemoryCandidatesResponse,
   ListMemoryRevisionsRequest,
   ListMemoryRevisionsResponse,
   ListWorkroomsRequest,
-  UpdateWorkroomRequest,
 } from "./generated/protocol.gen.js";
 
 export type {
   CreateWorkroomRequest,
+  GetCoworkerResponse,
   GetWorkroomResponse,
+  ListCoworkersResponse,
   ListWorkroomsResponse,
+  UpdateWorkroomRequest,
   WorkroomPauseReason,
 };
 
@@ -65,6 +68,11 @@ export type WorkroomMessageKind =
 export type WorkroomRosterEventKind =
   | "member_joined"
   | "member_left"
+  | "member_spawned"
+  | "member_destroyed"
+  | "member_updated"
+  | "member_aborted"
+  | "member_refreshed"
   | "group_imported"
   | "group_synced"
   | "lead_changed"

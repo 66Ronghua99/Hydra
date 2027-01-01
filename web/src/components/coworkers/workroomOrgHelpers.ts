@@ -8,7 +8,12 @@ import { MAX_GROUP_CHARTER_BYTES, utf8ByteLength } from "./workGroupHelpers.js";
 export const MAX_ORG_DEPTH = 3;
 export const MAX_ROOM_MANDATE_BYTES = 1024;
 export const MAX_WORKROOM_CHARTER_BYTES = MAX_GROUP_CHARTER_BYTES;
-export const DEFAULT_MAX_CONCURRENT_MEMBER_TURNS = 6;
+import {
+  DEFAULT_MAX_CONCURRENT_TURNS,
+  resolveEffectiveMaxConcurrentTurns,
+} from "./workroomStaffingConfig.js";
+
+export const DEFAULT_MAX_CONCURRENT_MEMBER_TURNS = DEFAULT_MAX_CONCURRENT_TURNS;
 
 export const ORG_ROLE_PRIORITY: Record<WorkroomMemberRoleTag, number> = {
   lead: 0,
@@ -322,10 +327,11 @@ export function buildOrgTreeRows(
 }
 
 export function hasOrgStructureOrLargeTeam(
-  room: Pick<WorkroomSummary, "members">
+  room: Pick<WorkroomSummary, "members" | "max_concurrent_turns">
 ): boolean {
+  const maxConcurrent = resolveEffectiveMaxConcurrentTurns(room.max_concurrent_turns);
   return (
-    room.members.length > DEFAULT_MAX_CONCURRENT_MEMBER_TURNS ||
+    room.members.length > maxConcurrent ||
     room.members.some((m) => Boolean((m.reports_to ?? "").trim()))
   );
 }
@@ -364,6 +370,7 @@ export interface ComposerMentionSelectableItem {
   roleTag?: WorkroomMemberRoleTag;
   reportsTo?: string;
   memberCount?: number;
+  maxConcurrentTurns?: number;
   showQueueHint?: boolean;
 }
 
@@ -378,7 +385,7 @@ export interface ComposerMentionMenuData {
 }
 
 export function buildComposerMentionMenu(
-  room: Pick<WorkroomSummary, "members" | "lead_coworker_id">,
+  room: Pick<WorkroomSummary, "members" | "lead_coworker_id" | "max_concurrent_turns">,
   rawQuery: string
 ): ComposerMentionMenuData {
   const q = rawQuery.trim().toLowerCase();
@@ -407,6 +414,7 @@ export function buildComposerMentionMenu(
     }
   }
 
+  const maxConcurrentTurns = resolveEffectiveMaxConcurrentTurns(room.max_concurrent_turns);
   const showQueueHint = hasOrgStructureOrLargeTeam(room);
   if (!q || "all".includes(q)) {
     items.push({
@@ -414,6 +422,7 @@ export function buildComposerMentionMenu(
       token: "@all",
       label: "@all",
       memberCount: room.members.length,
+      maxConcurrentTurns,
       showQueueHint,
     });
   }

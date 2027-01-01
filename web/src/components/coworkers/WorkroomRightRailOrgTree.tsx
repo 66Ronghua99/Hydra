@@ -2,6 +2,7 @@ import React from "react";
 import { ChevronDown, ChevronRight, ScrollText, Star } from "lucide-react";
 import type { WorkroomMember } from "@hydra/protocol";
 import { roleTagBadgeClass, type OrgTreeRow } from "./workroomOrgHelpers.js";
+import { MemberOriginBadge } from "./WorkroomStaffingBadges.js";
 import {
   formatWorkroomMemberStatus,
   getCoworkerColorToken,
@@ -143,6 +144,12 @@ export function WorkroomRightRailOrgTree({
                       <span>{roleBadgeLabel(row.effectiveRole)}</span>
                     </span>
                   )}
+                  <MemberOriginBadge
+                    ephemeral={member.ephemeral}
+                    createdBy={member.created_by}
+                    testId={`org-tree-origin-badge-${member.coworker_id}`}
+                    t={t}
+                  />
                 </div>
                 <span
                   title={formatWorkroomMemberStatus(member.status, locale)}

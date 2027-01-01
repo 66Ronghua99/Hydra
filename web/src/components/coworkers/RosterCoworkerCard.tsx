@@ -22,6 +22,7 @@ import {
   getCoworkerColorToken,
   getCoworkerInitials,
 } from "./coworkerUtils.js";
+import { MemberOriginBadge } from "./WorkroomStaffingBadges.js";
 import type { Locale, TranslateFn } from "../../i18n/index.js";
 
 export interface RosterDraftJobCardProps {
@@ -270,6 +271,14 @@ export function renderRosterCoworkerCard({
             {formatCoworkerScopeLabel(coworker.scope_root, locale)}
           </span>
         </span>
+
+        <MemberOriginBadge
+          ephemeral={coworker.ephemeral}
+          createdBy={coworker.created_by}
+          testId={`coworker-origin-badge-${coworker.id}`}
+          className="rounded-md px-1.5 py-0.5 text-[10px]"
+          t={t}
+        />
 
         <span className="inline-flex items-center gap-1 rounded-md border border-line bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-fg-secondary">
           <Cpu className="h-2.5 w-2.5 text-fg-muted" />
