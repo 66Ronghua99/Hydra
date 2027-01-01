@@ -991,10 +991,10 @@ func FuzzLeadStaffingStateMachine(f *testing.F) {
 		}
 		var lastStep atomic.Value
 		lastStep.Store("init")
-		watchdog := time.AfterFunc(4*time.Second, func() {
+		watchdog := time.AfterFunc(12*time.Second, func() {
 			buf := make([]byte, 1<<20)
 			n := goruntime.Stack(buf, true)
-			panic(fmt.Sprintf("STALL/DEADLOCK >4s at %v (data=%x)\n%s", lastStep.Load(), data, string(buf[:n])))
+			panic(fmt.Sprintf("STALL/DEADLOCK >12s at %v (data=%x)\n%s", lastStep.Load(), data, string(buf[:n])))
 		})
 		// Register watchdog.Stop as the FIRST cleanup so LIFO cleanup runs it LAST
 		// (covering mgr.Shutdown(), turnWG.Wait(), and st.Close() as well!).

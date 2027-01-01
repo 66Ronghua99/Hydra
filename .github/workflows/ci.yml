@@ -112,6 +112,7 @@ jobs:
           go test -run=^$ -fuzz=^FuzzDecodeRawFileFrame$ -fuzztime=10s ./internal/protocol
           go test -run=^$ -fuzz=^FuzzDecodeMediaStreamFrame$ -fuzztime=10s ./internal/protocol
           go test -run=^$ -fuzz=^FuzzCanonicalWriteAndVerify$ -fuzztime=10s ./internal/agent/guard
+          go test -run=^$ -fuzz=^FuzzLeadStaffingStateMachine$ -fuzztime=10s -fuzzminimizetime=1s ./internal/agent/coworker
 
       - name: Go Windows cross-compile & vet gate
         if: needs.changes.outputs.run_go == 'true'
