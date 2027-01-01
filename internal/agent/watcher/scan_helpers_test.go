@@ -9,6 +9,7 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
 	"github.com/66Ronghua99/Hydra/internal/agent/config"
+	"github.com/66Ronghua99/Hydra/internal/agent/runtime"
 	"github.com/66Ronghua99/Hydra/internal/agent/store"
 	"github.com/66Ronghua99/Hydra/internal/agent/tmux"
 )
@@ -265,5 +266,169 @@ func TestPruneMissingSessionsPreservesUnsucceededAdaptersAndSeen(t *testing.T) {
 	m.pendingMu.Unlock()
 	if pendingCount != 1 || remainingID != "p-active" {
 		t.Fatalf("expected only p-active pending create to remain, got count=%d id=%q", pendingCount, remainingID)
+	}
+}
+
+type stubDirtyClassifyAdapter struct {
+	stubRewindAdapter
+	watchRoots []string
+	extraFiles []string
+}
+
+func (a *stubDirtyClassifyAdapter) WatchRoots() []string      { return a.watchRoots }
+func (a *stubDirtyClassifyAdapter) ExtraWatchFiles() []string { return a.extraFiles }
+
+func TestClassifyDirtyPathsRouting(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	agyRoot := filepath.Join(tmp, "agy-brain")
+	codexRoot := filepath.Join(tmp, "codex-sessions")
+	extraDB := filepath.Join(tmp, "summary", "conversation_summaries.db")
+
+	agyAdapter := &stubDirtyClassifyAdapter{
+		stubRewindAdapter: stubRewindAdapter{name: "agy"},
+		watchRoots:        []string{agyRoot},
+		extraFiles:        []string{extraDB},
+	}
+	codexAdapter := &stubDirtyClassifyAdapter{
+		stubRewindAdapter: stubRewindAdapter{name: "codex"},
+		watchRoots:        []string{codexRoot},
+	}
+
+	m := NewManager(&config.Config{EnabledCLIs: []string{"agy", "codex"}}, nil, nil, []adapters.AgentAdapter{agyAdapter, codexAdapter}, nil)
+
+	knownCodexFile := filepath.Join(codexRoot, "s1", "transcript.jsonl")
+	knownAgyFile := filepath.Join(agyRoot, "a1", "transcript.jsonl")
+	m.mu.Lock()
+	m.sessions["codex:s1"] = cachedSession{
+		rec: adapters.SessionRecord{AgentType: "codex", SessionID: "s1", FilePath: knownCodexFile},
+	}
+	m.sessions["agy:a1"] = cachedSession{
+		rec: adapters.SessionRecord{AgentType: "agy", SessionID: "a1", FilePath: knownAgyFile},
+	}
+	m.mu.Unlock()
+
+	dirty := []string{
+		knownCodexFile,
+		filepath.Join(agyRoot, "a1", "transcript_full.jsonl"),
+		extraDB + "-wal",
+		filepath.Join(codexRoot, "new-session", "transcript.jsonl"),
+		filepath.Join(tmp, "unrelated", "file.txt"),
+	}
+
+	targeted, discoverAdapters, ok := m.classifyDirtyPaths(ctx, dirty)
+	if !ok {
+		t.Fatalf("expected classifyDirtyPaths ok=true")
+	}
+	if _, hit := targeted[filepath.Clean(knownCodexFile)]; !hit {
+		t.Fatalf("expected direct cached codex transcript to be targeted, got %+v", targeted)
+	}
+	if _, hit := targeted[filepath.Clean(knownAgyFile)]; !hit {
+		t.Fatalf("expected sibling transcript_full.jsonl to target cached agy transcript, got %+v", targeted)
+	}
+	if len(targeted) != 2 {
+		t.Fatalf("expected 2 targeted files, got %d", len(targeted))
+	}
+	if _, ok := discoverAdapters["agy"]; !ok {
+		t.Fatalf("expected extra DB WAL write to trigger agy scoped discover")
+	}
+	if _, ok := discoverAdapters["codex"]; !ok {
+		t.Fatalf("expected unknown file under codex WatchRoots to trigger codex scoped discover")
+	}
+
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, _, ok := m.classifyDirtyPaths(cancelCtx, dirty); ok {
+		t.Fatalf("expected cancelled context to return ok=false")
+	}
+}
+
+func TestMergeTargetedSessionMetadataPreservesOverlays(t *testing.T) {
+	rec := &adapters.SessionRecord{
+		AgentType: "agy",
+		Status:    "idle",
+		Title:     "disk-title",
+		UpdatedAt: 100,
+	}
+	prev := cachedSession{
+		rawAdapterStatus: "running",
+		rec: adapters.SessionRecord{
+			AgentType:      "agy",
+			SessionID:      "s1",
+			ProjectPath:    "/work/proj",
+			Title:          "summary-db-title",
+			AppDataDir:     "/isolated/app",
+			ExternalSource: "orca",
+			IsAutomated:    true,
+			UpdatedAt:      250,
+		},
+	}
+
+	mergeTargetedSessionMetadata(rec, prev)
+
+	if rec.SessionID != "s1" || rec.ProjectPath != "/work/proj" {
+		t.Fatalf("expected SessionID and ProjectPath preserved, got %+v", rec)
+	}
+	if rec.Title != "summary-db-title" {
+		t.Fatalf("expected background-run-state adapter title to be preserved, got %q", rec.Title)
+	}
+	if rec.AppDataDir != "/isolated/app" || rec.ExternalSource != "orca" || !rec.IsAutomated {
+		t.Fatalf("expected external metadata and automation flag preserved, got %+v", rec)
+	}
+	if rec.Status != "running" {
+		t.Fatalf("expected agy running status preserved over idle transcript status, got %q", rec.Status)
+	}
+	if rec.UpdatedAt != 250 {
+		t.Fatalf("expected monotonic UpdatedAt=250, got %d", rec.UpdatedAt)
+	}
+}
+
+func TestResolvePreparedSessionStatusOverlayAndFallback(t *testing.T) {
+	m := NewManager(&config.Config{EnabledCLIs: []string{"codex"}}, nil, nil, nil, nil)
+	key := "codex:s1"
+
+	// 1. Overlay running clears errors, effectiveAutomated, staleRunning, and nativeErrors.
+	m.mu.Lock()
+	m.staleRunning[key] = staleRunningSuppression{untilUnix: 999, status: "idle"}
+	m.nativeErrors[key] = nativeSessionError{message: "old err"}
+	m.mu.Unlock()
+	rec := adapters.SessionRecord{AgentType: "codex", SessionID: "s1", Status: "error", LastError: "old", LastErrorAt: 10}
+	hasLiveErr, effAuto := m.resolvePreparedSessionStatus(
+		key, &rec, "error", 10,
+		runtime.SessionOverlay{Status: "running"}, true, false, true,
+	)
+	if hasLiveErr || effAuto || rec.Status != "running" || rec.LastError != "" {
+		t.Fatalf("overlay running mismatch: hasLiveErr=%v effAuto=%v rec=%+v", hasLiveErr, effAuto, rec)
+	}
+
+	// 2. Overlay error surfaces live error metadata.
+	rec = adapters.SessionRecord{AgentType: "codex", SessionID: "s1", Status: "idle"}
+	hasLiveErr, _ = m.resolvePreparedSessionStatus(
+		key, &rec, "idle", 20,
+		runtime.SessionOverlay{Status: "error", LastError: "boom", LastErrorAt: 30}, true, false, false,
+	)
+	if !hasLiveErr || rec.Status != "error" || rec.LastError != "boom" || rec.LastErrorAt != 30 {
+		t.Fatalf("overlay error mismatch: hasLiveErr=%v rec=%+v", hasLiveErr, rec)
+	}
+
+	// 3. No overlay + no running honors staleRunning while UpdatedAt <= untilUnix and expires it once newer.
+	m.mu.Lock()
+	m.staleRunning[key] = staleRunningSuppression{untilUnix: 100, status: "idle"}
+	m.mu.Unlock()
+	rec = adapters.SessionRecord{AgentType: "codex", SessionID: "s1", Status: "running", UpdatedAt: 90}
+	m.resolvePreparedSessionStatus(key, &rec, "running", 90, runtime.SessionOverlay{}, false, false, false)
+	if rec.Status != "idle" {
+		t.Fatalf("expected staleRunning to suppress running to idle, got %q", rec.Status)
+	}
+	rec = adapters.SessionRecord{AgentType: "codex", SessionID: "s1", Status: "running", UpdatedAt: 150}
+	m.resolvePreparedSessionStatus(key, &rec, "running", 150, runtime.SessionOverlay{}, false, false, false)
+	if rec.Status != "running" {
+		t.Fatalf("expected newer UpdatedAt to expire staleRunning, got %q", rec.Status)
+	}
+	m.mu.RLock()
+	_, stillSuppressed := m.staleRunning[key]
+	m.mu.RUnlock()
+	if stillSuppressed {
+		t.Fatalf("expected expired staleRunning entry to be deleted")
 	}
 }
