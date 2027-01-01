@@ -159,6 +159,31 @@ if [[ "${SKIP_GO_BUILD}" -eq 0 ]]; then
     out_so="${out_dir}/libhydra_mobile_hub.so"
 
     echo "Building ${out_so} (GOOS=android GOARCH=${local_goarch} -tags nosqlite)..." >&2
+    validate_ldflag_val() {
+      local var_name="$1"
+      local val="$2"
+      if [[ "${val}" =~ [[:space:][:cntrl:]] ]]; then
+        echo "ERROR: ${var_name} must not contain whitespace or control characters" >&2
+        exit 1
+      fi
+    }
+    go_ldflags="-s -w"
+    if [[ -n "${HYDRA_VERSION:-}" ]]; then
+      validate_ldflag_val "HYDRA_VERSION" "${HYDRA_VERSION}"
+      go_ldflags="${go_ldflags} -X github.com/66Ronghua99/Hydra/internal/version.Version=${HYDRA_VERSION}"
+    fi
+    if [[ -n "${HYDRA_CHANNEL:-}" ]]; then
+      validate_ldflag_val "HYDRA_CHANNEL" "${HYDRA_CHANNEL}"
+      go_ldflags="${go_ldflags} -X github.com/66Ronghua99/Hydra/internal/version.Channel=${HYDRA_CHANNEL}"
+    fi
+    if [[ -n "${HYDRA_COMMIT:-}" ]]; then
+      validate_ldflag_val "HYDRA_COMMIT" "${HYDRA_COMMIT}"
+      go_ldflags="${go_ldflags} -X github.com/66Ronghua99/Hydra/internal/version.Commit=${HYDRA_COMMIT}"
+    fi
+    if [[ -n "${HYDRA_BUILD_TIME:-}" ]]; then
+      validate_ldflag_val "HYDRA_BUILD_TIME" "${HYDRA_BUILD_TIME}"
+      go_ldflags="${go_ldflags} -X github.com/66Ronghua99/Hydra/internal/version.BuildTime=${HYDRA_BUILD_TIME}"
+    fi
     (
       cd "${ROOT_DIR}"
       GOOS=android \
@@ -170,7 +195,7 @@ if [[ "${SKIP_GO_BUILD}" -eq 0 ]]; then
         -buildmode=c-shared \
         -tags nosqlite \
         -trimpath \
-        -ldflags="-s -w" \
+        -ldflags="${go_ldflags}" \
         -o "${out_so}" \
         ./cmd/mobilehub
     )

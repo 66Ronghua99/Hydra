@@ -8,6 +8,11 @@ export interface HydraMobileEngineStartResult {
   controllerPubKey: string;
 }
 
+export interface HydraApkInstallResult {
+  status: "installer_launched" | "permission_required";
+  sha256: string;
+}
+
 export interface HydraMobileEngineNative {
   startEngine(
     seedHex: string,
@@ -17,6 +22,11 @@ export interface HydraMobileEngineNative {
   resumeEngine(): Promise<boolean>;
   stopEngine(): Promise<boolean>;
   downloadUrl(url: string, filename?: string): Promise<boolean>;
+  installApkUpdate(
+    downloadUrl: string,
+    expectedSha256: string,
+    versionLabel?: string
+  ): Promise<HydraApkInstallResult>;
 }
 
 let cachedEngineModule: HydraMobileEngineNative | null | undefined;

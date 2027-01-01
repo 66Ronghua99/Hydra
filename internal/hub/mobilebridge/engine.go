@@ -234,12 +234,17 @@ func startInternal(
 		InitialNetworkConfig: netCfg,
 		NetworkConfigSource:  "default",
 	})
+	mobileAppUpdateSvc := newMobileAppUpdateService(mobileAppUpdateOptions{
+		Repo:            updater.DefaultRepo,
+		NetworkConfigFn: manifestSvc.NetworkConfig,
+	})
 
 	mux := http.NewServeMux()
 	authSvc.RegisterRoutes(mux)
 	desktopHandler.RegisterRoutes(mux)
 	router.RegisterRoutes(mux)
 	updateHandler.RegisterRoutes(mux)
+	mux.Handle("GET /api/mobile/app-update", authSvc.RequireAuth(http.HandlerFunc(mobileAppUpdateSvc.HandleGetAppUpdate)))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)

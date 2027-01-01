@@ -535,6 +535,25 @@ export const EN_SETTINGS = {
   "updates.desktopApp.errCheckFailed": "Failed to check Hydra Desktop updates",
   "updates.desktopApp.errApplyFailed": "Failed to apply Hydra Desktop update",
 
+  // MobileAppUpdateCard (Android in-app APK updater)
+  "updates.mobileApp.title": "Hydra Android App (This Device)",
+  "updates.mobileApp.checking": "Checking Hydra Android updates...",
+  "updates.mobileApp.currentLabel": "Installed:",
+  "updates.mobileApp.downloadAndInstall": "Download & Install Update",
+  "updates.mobileApp.reinstallApk": "Reinstall APK",
+  "updates.mobileApp.downloadingAndVerifying": "Downloading & verifying SHA-256...",
+  "updates.mobileApp.installerLaunched":
+    "Verified APK SHA-256 and opened the Android installer. Confirm installation to finish updating.",
+  "updates.mobileApp.permissionRequired":
+    "APK downloaded and verified. Allow Hydra to install apps in Android Settings, then return and tap Download & Install Update again.",
+  "updates.mobileApp.noApkOnChannel":
+    "No Android APK release metadata was found on this channel yet. Switch between Release and Dev tabs or check back later.",
+  "updates.mobileApp.sha256VerifyHint":
+    "APK downloads strictly over HTTPS from official GitHub Releases and verifies SHA-256 locally before launching the Android installer.",
+  "updates.mobileApp.openReleaseFallback": "Open Release Page in Browser",
+  "updates.mobileApp.errCheckFailed": "Failed to check Hydra Android updates",
+  "updates.mobileApp.errInstallFailed": "Failed to download or install Hydra Android update",
+
   // FleetTargetsChecklist
   "updates.targets.heading": "Fleet Targets (Agents First → Hub Last)",
   "updates.targets.headingDesktop": "Remote Nodes",
