@@ -394,6 +394,19 @@ func (rt *Router) SetPeerDirectory(dir PeerDirectory) {
 	rt.mu.Unlock()
 }
 
+// ListPeerMachines returns a snapshot of paired P2P peer entries when a
+// desktop-local / mobile-local PeerDirectory is configured, or nil in
+// Remote Web / Cloud Hub mode.
+func (rt *Router) ListPeerMachines() []PeerMachineEntry {
+	rt.mu.RLock()
+	peerDir := rt.peerDir
+	rt.mu.RUnlock()
+	if peerDir == nil {
+		return nil
+	}
+	return peerDir.ListPeerMachines()
+}
+
 func (rt *Router) isDesktopLocalPeerMode() bool {
 	rt.mu.RLock()
 	enabled := rt.peerDir != nil

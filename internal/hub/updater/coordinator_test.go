@@ -73,6 +73,7 @@ type broadcastRecord struct {
 type mockRouter struct {
 	mu         sync.Mutex
 	meta       map[string]relay.MachineRuntimeMeta
+	peers      []relay.PeerMachineEntry
 	rpcFn      func(ctx context.Context, machineID, action string, payload json.RawMessage) (protocol.WireFrame, error)
 	rpcCalls   int
 	rpcTargets []string
@@ -83,6 +84,17 @@ func newMockRouter() *mockRouter {
 	return &mockRouter{
 		meta: make(map[string]relay.MachineRuntimeMeta),
 	}
+}
+
+func (r *mockRouter) ListPeerMachines() []relay.PeerMachineEntry {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.peers) == 0 {
+		return nil
+	}
+	out := make([]relay.PeerMachineEntry, len(r.peers))
+	copy(out, r.peers)
+	return out
 }
 
 func (r *mockRouter) ListMachineRuntimeMeta() map[string]relay.MachineRuntimeMeta {
@@ -1592,5 +1604,99 @@ func TestCoordinatorSnapshotReconcilesFromRouterMetaAndSkipsSameVersionReinstall
 	})
 	if snap2 := coord.Snapshot(); snap2.Machines[1].Status != "completed" {
 		t.Fatalf("expected m-same to complete after OnMachineConnected, got %q", snap2.Machines[1].Status)
+	}
+}
+
+func TestFleetRolloutP2PPeersEnrichesNameAndVersionWithoutStoreRecord(t *testing.T) {
+	env := newTestEnv(t)
+	// Pure P2P mode: store has NO registered machines; peer metadata comes from peerDir + runtimeMeta.
+	env.router.peers = []relay.PeerMachineEntry{
+		{
+			MachineID: "m-p2p-mac",
+			Name:      "Cory-Macbook",
+			OS:        "darwin",
+			Arch:      "arm64",
+			Version:   "v0.1.0",
+			Mode:      "control",
+		},
+	}
+	env.router.meta["m-p2p-mac"] = relay.MachineRuntimeMeta{
+		MachineID: "m-p2p-mac",
+		Online:    true,
+		OS:        "darwin",
+		Arch:      "arm64",
+		Mode:      "control",
+		Version:   "v0.1.0",
+		Channel:   "release",
+	}
+
+	var rpcCalled atomic.Int32
+	env.router.rpcFn = func(_ context.Context, machineID, action string, _ json.RawMessage) (protocol.WireFrame, error) {
+		if machineID == "m-p2p-mac" && action == protocol.ActionSelfUpdate {
+			rpcCalled.Add(1)
+			payload, _ := json.Marshal(protocol.SelfUpdateResponse{
+				Status:          "restarting",
+				PreviousVersion: "v0.1.0",
+				TargetVersion:   "v0.2.0",
+			})
+			return protocol.WireFrame{Type: protocol.FrameTypeRPCResponse, Payload: payload}, nil
+		}
+		return protocol.WireFrame{}, errors.New("unexpected rpc")
+	}
+
+	coord := NewCoordinator(CoordinatorOptions{
+		Repo:             "66Ronghua99/Hydra",
+		Store:            env.st,
+		OwnerPubKeyStore: StaticOwnerPubKeyStore(crypto.EncodePublicKey(env.ownerPub)),
+		Router:           env.router,
+		HubUpdater:       env.hubApplier,
+		CurrentVersion:   env.versionInfo,
+		Now:              env.now,
+	})
+
+	signed := signEnvelope(t, env.ownerPriv, "m-p2p-mac", protocol.ActionSelfUpdate, "nonce-p2p-1", env.now().Unix(), protocol.SelfUpdateRequest{
+		Channel:  "release",
+		Version:  "v0.2.0",
+		Commit:   "2222222",
+		AssetURL: "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-darwin-arm64.tar.gz",
+		SHA256:   testSHA256,
+	})
+	snap, rpcErr := coord.StartRollout(protocol.FleetUpdateRequest{
+		Channel: "release",
+		Version: "v0.2.0",
+		Commit:  "2222222",
+		MachineCommands: []protocol.FleetMachineCommand{
+			{MachineID: "m-p2p-mac", Command: signed},
+		},
+	})
+	if rpcErr != nil {
+		t.Fatalf("StartRollout(P2P peer) failed: %+v", rpcErr)
+	}
+	if len(snap.Machines) != 1 {
+		t.Fatalf("expected 1 machine in rollout snapshot, got %+v", snap.Machines)
+	}
+	if snap.Machines[0].Name != "Cory-Macbook" {
+		t.Fatalf("expected P2P peer name Cory-Macbook from peerDir, got %q", snap.Machines[0].Name)
+	}
+	if snap.Machines[0].PreviousVersion != "v0.1.0" {
+		t.Fatalf("expected PreviousVersion v0.1.0, got %q", snap.Machines[0].PreviousVersion)
+	}
+
+	waitForCondition(t, 2*time.Second, "P2P peer RPC and restarting status", func() bool {
+		cur := coord.Snapshot()
+		return rpcCalled.Load() == 1 && cur != nil && len(cur.Machines) == 1 && cur.Machines[0].Status == "restarting"
+	})
+
+	coord.OnMachineConnected(relay.MachineRuntimeMeta{
+		MachineID: "m-p2p-mac",
+		Name:      "Cory-Macbook",
+		Online:    true,
+		Version:   "v0.2.0",
+		Channel:   "release",
+		Commit:    "2222222",
+	})
+	finalSnap := coord.Snapshot()
+	if finalSnap.Machines[0].Status != "completed" || finalSnap.Machines[0].Name != "Cory-Macbook" {
+		t.Fatalf("expected completed rollout with preserved peer name, got %+v", finalSnap.Machines[0])
 	}
 }
