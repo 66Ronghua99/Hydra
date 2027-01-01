@@ -311,6 +311,37 @@ func (g *Guard) AllowFullAccess(agentType string) bool {
 	return ok && p.AllowFullAccess
 }
 
+// EnabledCLIs returns a sorted defensive copy of the CLIs currently allowlisted by Guard.
+func (g *Guard) EnabledCLIs() []string {
+	if g == nil {
+		return nil
+	}
+	g.mu.Lock()
+	out := make([]string, 0, len(g.enabledCLIs))
+	for cli, ok := range g.enabledCLIs {
+		if ok {
+			out = append(out, cli)
+		}
+	}
+	g.mu.Unlock()
+	sort.Strings(out)
+	return out
+}
+
+// CLIPolicy returns a defensive copy of the configured CLIPolicy for agentType.
+func (g *Guard) CLIPolicy(agentType string) (config.CLIPolicy, bool) {
+	if g == nil {
+		return config.CLIPolicy{}, false
+	}
+	g.mu.Lock()
+	p, ok := g.cliPolicies[agentType]
+	if ok && len(p.AllowedModels) > 0 {
+		p.AllowedModels = append([]string(nil), p.AllowedModels...)
+	}
+	g.mu.Unlock()
+	return p, ok
+}
+
 // ValidateModel verifies that model (when non-empty) satisfies the CLI's
 // optional allowed_models allowlist in local config.yaml.
 func (g *Guard) ValidateModel(agentType, model string) *protocol.RPCError {

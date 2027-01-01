@@ -81,9 +81,11 @@ func (m *Manager) claimDeliverySlot(
 		return claimedDeliverySlot{}, false
 	}
 
-	// Enforce per-room concurrent turn gate (default 6, priority: lead > sub_lead > assistant > member > FIFO).
+	// Enforce per-room concurrent turn gate (default 6, or room.MaxConcurrentTurns override,
+	// priority: lead > sub_lead > assistant > member > FIFO).
+	maxConc := m.effectiveMaxConcurrentTurns(room)
 	activeInRoom := m.activeRoomTurnsLocked(roomID)
-	if m.maxConcurrentMemberTurns > 0 && activeInRoom >= m.maxConcurrentMemberTurns {
+	if maxConc > 0 && activeInRoom >= maxConc {
 		m.enqueuePendingDeliveryLocked(&queuedDelivery{
 			roomID:            roomID,
 			coworkerID:        coworkerID,

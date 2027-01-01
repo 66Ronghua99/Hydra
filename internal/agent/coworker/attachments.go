@@ -406,7 +406,7 @@ func (m *Manager) effectiveMemberCLI(room protocol.WorkroomSummary, coworkerID s
 			return strings.TrimSpace(member.SessionAgentType)
 		}
 		if m.roster != nil {
-			if detail, err := m.roster.Get(member.ScopeRoot, member.CoworkerID); err == nil {
+			if detail, err := m.loadMemberBlueprint(room.ID, member); err == nil {
 				if cli := strings.TrimSpace(detail.Summary.Runtime.CLI); cli != "" {
 					return cli
 				}

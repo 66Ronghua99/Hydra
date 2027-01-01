@@ -175,12 +175,12 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		return
 	}
 
-	detail, err := m.roster.Get(member.ScopeRoot, member.CoworkerID)
+	detail, err := m.loadMemberBlueprint(room.ID, member)
 	if err != nil {
 		m.handleDeliveryError(room, member, fmt.Errorf("load coworker blueprint: %w", err))
 		return
 	}
-	if detail.Summary.ScopeRoot != "" && detail.Summary.TrustStatus != TrustStatusTrusted {
+	if !member.Ephemeral && detail.Summary.ScopeRoot != "" && detail.Summary.TrustStatus != TrustStatusTrusted {
 		m.handleDeliveryError(room, member, fmt.Errorf("%w: repo-local coworker %q is %s", ErrUntrusted, member.CoworkerID, detail.Summary.TrustStatus))
 		return
 	}
@@ -244,22 +244,24 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 		handoffSummary = strings.TrimSpace(memberRT.PendingRefreshSummary)
 	}
 	if needsBootstrap {
-		_, cowDir, _ := m.roster.CoworkerDir(member.ScopeRoot, member.CoworkerID)
+		cowDir, _ := m.memberBlueprintDir(room.ID, member)
 		memPath := ""
 		if cowDir != "" {
 			memPath = filepath.Join(cowDir, coworkerMemoryFile)
 		}
 		roomMem, _ := m.ReadRoomMemory(room.ID)
-		rawPendingCands, _ := m.store.ListPendingCandidatesForRoom(member.ScopeRoot, member.CoworkerID, room.ID)
 		var pendingCands []protocol.MemoryCandidate
-		for _, cand := range rawPendingCands {
-			// Never inject quarantined high-risk prompt-injection candidates back into any session preamble.
-			if strings.TrimSpace(cand.FlaggedReason) != "" {
-				continue
+		if !member.Ephemeral {
+			rawPendingCands, _ := m.store.ListPendingCandidatesForRoom(member.ScopeRoot, member.CoworkerID, room.ID)
+			for _, cand := range rawPendingCands {
+				// Never inject quarantined high-risk prompt-injection candidates back into any session preamble.
+				if strings.TrimSpace(cand.FlaggedReason) != "" {
+					continue
+				}
+				pendingCands = append(pendingCands, cand)
 			}
-			pendingCands = append(pendingCands, cand)
 		}
-		_, privSkillsDir, privSkills, _ := m.roster.ListSkills(member.ScopeRoot, member.CoworkerID)
+		privSkillsDir, privSkills, _ := m.listMemberPrivateSkills(room.ID, member)
 		preamble := BuildBootstrapPreamble(BootstrapPreambleInput{
 			Room:              room,
 			Member:            member,
@@ -629,6 +631,34 @@ func (m *Manager) clearInFlight(roomID, coworkerID string) {
 	m.drainPendingRoomDeliveries(roomID)
 }
 
+func (m *Manager) effectiveMaxConcurrentTurns(room protocol.WorkroomSummary) int {
+	if room.MaxConcurrentTurns > 0 {
+		if room.MaxConcurrentTurns > MaxConcurrentMemberTurnsLimit {
+			return MaxConcurrentMemberTurnsLimit
+		}
+		return room.MaxConcurrentTurns
+	}
+	if m.maxConcurrentMemberTurns > 0 {
+		return m.maxConcurrentMemberTurns
+	}
+	return DefaultMaxConcurrentMemberTurns
+}
+
+func (m *Manager) effectiveMaxConcurrentTurnsForRoom(roomID string) int {
+	if m.store != nil {
+		if override, err := m.store.GetWorkroomMaxConcurrentTurns(roomID); err == nil && override > 0 {
+			if override > MaxConcurrentMemberTurnsLimit {
+				return MaxConcurrentMemberTurnsLimit
+			}
+			return override
+		}
+	}
+	if m.maxConcurrentMemberTurns > 0 {
+		return m.maxConcurrentMemberTurns
+	}
+	return DefaultMaxConcurrentMemberTurns
+}
+
 func (m *Manager) activeRoomTurnsLocked(roomID string) int {
 	count := 0
 	for mk, st := range m.members {
@@ -673,6 +703,7 @@ func (m *Manager) clearPendingRoomDeliveries(roomID string) {
 }
 
 func (m *Manager) drainPendingRoomDeliveries(roomID string) {
+	maxConc := m.effectiveMaxConcurrentTurnsForRoom(roomID)
 	for {
 		m.mu.Lock()
 		if m.shuttingDown || m.readOnly || (m.ctx != nil && m.ctx.Err() != nil) {
@@ -685,7 +716,7 @@ func (m *Manager) drainPendingRoomDeliveries(roomID string) {
 			m.mu.Unlock()
 			return
 		}
-		if m.maxConcurrentMemberTurns > 0 && m.activeRoomTurnsLocked(roomID) >= m.maxConcurrentMemberTurns {
+		if maxConc > 0 && m.activeRoomTurnsLocked(roomID) >= maxConc {
 			m.mu.Unlock()
 			return
 		}

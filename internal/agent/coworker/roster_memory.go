@@ -29,6 +29,10 @@ func (r *Roster) ReadMemory(scopeRoot, id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return r.readMemoryInDirLocked(dir)
+}
+
+func (r *Roster) readMemoryInDirLocked(dir string) (string, error) {
 	memPath := filepath.Join(dir, coworkerMemoryFile)
 	if err := ensureContainedPath(dir, memPath); err != nil {
 		return "", err
@@ -53,6 +57,10 @@ func (r *Roster) AppendMemoryWithPrev(scopeRoot, id, entry string) (oldContent s
 	if err != nil {
 		return "", "", err
 	}
+	return r.appendMemoryInDirLocked(dir, entry)
+}
+
+func (r *Roster) appendMemoryInDirLocked(dir, entry string) (oldContent string, updated string, err error) {
 	memPath := filepath.Join(dir, coworkerMemoryFile)
 	if err := validateRegularMemoryPaths(dir, memPath); err != nil {
 		return "", "", err
@@ -110,14 +118,17 @@ func (r *Roster) ReplaceMemory(scopeRoot, id, expectedHash, newContent string) (
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	expectedHash = strings.ToLower(strings.TrimSpace(expectedHash))
-	if expectedHash == "" {
-		return "", "", "", fmt.Errorf("%w: expected_hash is required for memory edit", ErrInvalidInput)
-	}
-
 	_, dir, err := r.existingCoworkerDirLocked(scopeRoot, id)
 	if err != nil {
 		return "", "", "", err
+	}
+	return r.replaceMemoryInDirLocked(dir, expectedHash, newContent)
+}
+
+func (r *Roster) replaceMemoryInDirLocked(dir, expectedHash, newContent string) (oldContent string, normalized string, newHash string, err error) {
+	expectedHash = strings.ToLower(strings.TrimSpace(expectedHash))
+	if expectedHash == "" {
+		return "", "", "", fmt.Errorf("%w: expected_hash is required for memory edit", ErrInvalidInput)
 	}
 
 	memPath := filepath.Join(dir, coworkerMemoryFile)

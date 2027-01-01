@@ -72,6 +72,8 @@ type ManagerConfig struct {
 	MaxMemoryWritesPerTurn   int
 	MaxMemoryWritesPerHour   int
 	MaxConcurrentMemberTurns int
+	MaxSpawnsPerTurn         int
+	MaxSpawnsPerHour         int
 	EphemeralImageTTL        time.Duration
 	EphemeralImageMaxBytes   int
 	Store                    *Store
@@ -152,6 +154,8 @@ type memberTurnState struct {
 	memWritesTurnGen          uint64
 	memWritesInTurn           int
 	memWriteTimes             []time.Time
+	spawnsTurnGen             uint64
+	spawnsInTurn              int
 }
 
 type queuedDelivery struct {
@@ -187,6 +191,8 @@ type Manager struct {
 	maxMemWritesPerTurn      int
 	maxMemWritesPerHour      int
 	maxConcurrentMemberTurns int
+	maxSpawnsPerTurn         int
+	maxSpawnsPerHour         int
 	ephemeralImageTTL        time.Duration
 	ephemeralImageMaxBytes   int
 	nowFn                    func() time.Time
@@ -220,6 +226,7 @@ type Manager struct {
 	activeRoomLead              map[string]string // roomID -> leadCoworkerID for active rooms (O(1) Lead LRU protection)
 	pendingDeliveries           map[string]map[string]*queuedDelivery
 	pendingDeliverySeq          uint64
+	roomSpawnTimes              map[string][]time.Time
 	knownSessions               map[runtime.SessionKey]struct{}
 	knownSessionsHydrated       bool
 	pendingCreates              int
@@ -322,6 +329,8 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		maxMemWritesPerTurn:      cfg.MaxMemoryWritesPerTurn,
 		maxMemWritesPerHour:      cfg.MaxMemoryWritesPerHour,
 		maxConcurrentMemberTurns: maxConcurrent,
+		maxSpawnsPerTurn:         cfg.MaxSpawnsPerTurn,
+		maxSpawnsPerHour:         cfg.MaxSpawnsPerHour,
 		ephemeralImageTTL:        cfg.EphemeralImageTTL,
 		ephemeralImageMaxBytes:   cfg.EphemeralImageMaxBytes,
 		store:                    cfg.Store,
@@ -339,6 +348,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		sessionIndex:             make(map[runtime.SessionKey]memberKey),
 		activeRoomLead:           make(map[string]string),
 		pendingDeliveries:        make(map[string]map[string]*queuedDelivery),
+		roomSpawnTimes:           make(map[string][]time.Time),
 		knownSessions:            make(map[runtime.SessionKey]struct{}),
 		earlyTurnFinished:        make(map[runtime.SessionKey]error),
 		earlyInteractions:        make(map[runtime.SessionKey][]protocol.PendingInteraction),

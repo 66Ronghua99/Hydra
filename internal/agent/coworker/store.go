@@ -36,6 +36,8 @@ type CreateWorkroomInput struct {
 	SoftEscalateTurns  int
 	TurnStallWarnSec   *int
 	TurnStallHardSec   *int
+	AllowLeadStaffing  *bool
+	MaxConcurrentTurns *int
 	AutoRotateOnIdle   bool
 }
 
@@ -52,6 +54,8 @@ type WorkroomPatch struct {
 	SoftEscalateTurns         *int
 	TurnStallWarnSec          *int
 	TurnStallHardSec          *int
+	AllowLeadStaffing         *bool
+	MaxConcurrentTurns        *int
 	AutonomousTurnsSinceOwner *int
 	NeedsOwnerAttention       *bool
 	AutoRotateOnIdle          *bool
@@ -155,6 +159,8 @@ CREATE TABLE IF NOT EXISTS workrooms (
 	soft_escalate_turns INTEGER NOT NULL DEFAULT 10,
 	turn_stall_warn_sec INTEGER NOT NULL DEFAULT 600,
 	turn_stall_hard_sec INTEGER NOT NULL DEFAULT 3600,
+	allow_lead_staffing INTEGER NOT NULL DEFAULT 1,
+	max_concurrent_turns INTEGER NOT NULL DEFAULT 0,
 	autonomous_turns_since_owner INTEGER NOT NULL DEFAULT 0,
 	soft_escalated_at_turn INTEGER NOT NULL DEFAULT 0,
 	watchdog_nudged INTEGER NOT NULL DEFAULT 0,
@@ -172,6 +178,8 @@ CREATE TABLE IF NOT EXISTS workroom_members (
 	room_id TEXT NOT NULL REFERENCES workrooms(id) ON DELETE CASCADE,
 	coworker_id TEXT NOT NULL,
 	scope_root TEXT NOT NULL DEFAULT '',
+	ephemeral INTEGER NOT NULL DEFAULT 0,
+	created_by TEXT NOT NULL DEFAULT '',
 	display_name TEXT NOT NULL,
 	title TEXT NOT NULL DEFAULT '',
 	avatar TEXT NOT NULL DEFAULT '',
@@ -392,10 +400,22 @@ CREATE TABLE IF NOT EXISTS workroom_roster_events (
 	if err := s.ensureColumnExists("workrooms", "turn_stall_hard_sec", "INTEGER NOT NULL DEFAULT 3600"); err != nil {
 		return err
 	}
+	if err := s.ensureColumnExists("workrooms", "allow_lead_staffing", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workrooms", "max_concurrent_turns", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
 	if err := s.ensureColumnExists("workrooms", "roster_rev", "INTEGER NOT NULL DEFAULT 1"); err != nil {
 		return err
 	}
 	if err := s.ensureColumnExists("workrooms", "charter", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workroom_members", "ephemeral", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumnExists("workroom_members", "created_by", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
 	if err := s.ensureColumnExists("workroom_members", "seen_roster_rev", "INTEGER NOT NULL DEFAULT 0"); err != nil {

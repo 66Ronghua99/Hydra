@@ -465,7 +465,7 @@ func (m *Manager) sendSameSessionFollowup(room protocol.WorkroomSummary, member 
 		m.revertMemberIdle(room.ID, member.CoworkerID)
 		return
 	}
-	detail, err := m.roster.Get(member.ScopeRoot, member.CoworkerID)
+	detail, err := m.loadMemberBlueprint(room.ID, member)
 	if err != nil {
 		m.handleDeliveryErrorForGen(room, member, fmt.Errorf("load coworker blueprint: %w", err), turnGen)
 		return

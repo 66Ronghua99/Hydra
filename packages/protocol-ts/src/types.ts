@@ -185,68 +185,10 @@ export interface FleetUpdateRequest
   machine_commands?: FleetMachineCommand[];
 }
 
-export interface CoworkerSummary
-  extends Omit<Gen.CoworkerSummary, "created_by" | "origin_room_id" | "ephemeral"> {
-  created_by?: string;
-  origin_room_id?: string;
-  ephemeral?: boolean;
-}
-
-export interface CoworkerDetail extends Omit<Gen.CoworkerDetail, "summary"> {
-  summary: CoworkerSummary;
-}
-
-export interface ListCoworkersResponse
-  extends Omit<Gen.ListCoworkersResponse, "coworkers" | "draft_jobs"> {
-  coworkers: CoworkerSummary[];
-  draft_jobs?: CoworkerDraftJob[];
-}
-
-export interface GetCoworkerResponse extends Omit<Gen.GetCoworkerResponse, "coworker"> {
-  coworker: CoworkerDetail;
-}
-
-export interface CreateCoworkerResponse extends Omit<Gen.CreateCoworkerResponse, "coworker"> {
-  coworker: CoworkerDetail;
-}
-
-export interface UpdateCoworkerResponse extends Omit<Gen.UpdateCoworkerResponse, "coworker"> {
-  coworker: CoworkerDetail;
-}
-
-export interface TrustCoworkerResponse extends Omit<Gen.TrustCoworkerResponse, "coworker"> {
-  coworker: CoworkerSummary;
-}
-
-export interface CoworkerDraftJob extends Omit<Gen.CoworkerDraftJob, "coworker"> {
-  coworker?: CoworkerSummary;
-}
-
-export interface CoworkerDraftJobEvent extends Omit<Gen.CoworkerDraftJobEvent, "job"> {
-  job: CoworkerDraftJob;
-}
-
-export interface CoworkerRosterUpdatedEvent
-  extends Omit<Gen.CoworkerRosterUpdatedEvent, "coworkers"> {
-  coworkers: CoworkerSummary[];
-}
-
-export interface DeleteCoworkerSkillResponse
-  extends Omit<Gen.DeleteCoworkerSkillResponse, "coworker"> {
-  coworker: CoworkerSummary;
-}
-
-export interface CloseCoworkerSetupSessionResponse
-  extends Omit<Gen.CloseCoworkerSetupSessionResponse, "coworker"> {
-  coworker?: CoworkerSummary;
-}
-
 export interface WorkroomMember
-  extends Omit<Gen.WorkroomMember, "title" | "unread_count" | "ephemeral" | "created_by"> {
+  extends Omit<Gen.WorkroomMember, "title" | "unread_count"> {
   title?: string;
   unread_count?: number;
-  ephemeral?: boolean;
-  created_by?: string;
 }
 
 export type WorkroomPauseReason =
@@ -262,9 +204,9 @@ export interface WorkroomSummary
     | "pause_reason"
     | "turn_stall_warn_sec"
     | "turn_stall_hard_sec"
-    | "members"
     | "allow_lead_staffing"
     | "max_concurrent_turns"
+    | "members"
   > {
   pause_reason?: WorkroomPauseReason;
   turn_stall_warn_sec?: number;
@@ -274,30 +216,8 @@ export interface WorkroomSummary
   members: WorkroomMember[];
 }
 
-export interface WorkroomMessageMeta
-  extends Omit<Gen.WorkroomMessageMeta, "actor_id" | "roster_event_kind"> {
-  actor_id?: string;
-  roster_event_kind?: string;
-}
-
-export interface WorkroomMessage extends Omit<Gen.WorkroomMessage, "meta"> {
-  meta?: WorkroomMessageMeta;
-}
-
-export interface CreateWorkroomRequest
-  extends Omit<
-    Gen.CreateWorkroomRequest,
-    "workspaces" | "allow_lead_staffing" | "max_concurrent_turns"
-  > {
+export interface CreateWorkroomRequest extends Omit<Gen.CreateWorkroomRequest, "workspaces"> {
   workspaces?: Gen.WorkroomWorkspaceMount[];
-  allow_lead_staffing?: boolean;
-  max_concurrent_turns?: number;
-}
-
-export interface UpdateWorkroomRequest
-  extends Omit<Gen.UpdateWorkroomRequest, "allow_lead_staffing" | "max_concurrent_turns"> {
-  allow_lead_staffing?: boolean;
-  max_concurrent_turns?: number;
 }
 
 export interface WorkroomUpdatedEvent
@@ -306,12 +226,9 @@ export interface WorkroomUpdatedEvent
   needs_boss_count?: number;
 }
 
-export interface GetWorkroomResponse
-  extends Omit<Gen.GetWorkroomResponse, "workroom" | "messages" | "referenced_messages"> {
+export interface GetWorkroomResponse extends Omit<Gen.GetWorkroomResponse, "workroom"> {
   machine_id?: string;
   workroom: WorkroomSummary;
-  messages: WorkroomMessage[];
-  referenced_messages?: WorkroomMessage[];
 }
 
 export interface ListWorkroomsResponse extends Omit<Gen.ListWorkroomsResponse, "workrooms"> {
@@ -320,7 +237,7 @@ export interface ListWorkroomsResponse extends Omit<Gen.ListWorkroomsResponse, "
 
 export interface CreateWorkroomResponse extends Omit<Gen.CreateWorkroomResponse, "workroom"> {
   workroom: WorkroomSummary;
-  initial_message?: WorkroomMessage;
+  initial_message?: Gen.WorkroomMessage;
 }
 
 export interface UpdateWorkroomResponse extends Omit<Gen.UpdateWorkroomResponse, "workroom"> {
@@ -328,29 +245,18 @@ export interface UpdateWorkroomResponse extends Omit<Gen.UpdateWorkroomResponse,
 }
 
 export interface PostWorkroomMessageResponse
-  extends Omit<Gen.PostWorkroomMessageResponse, "message" | "workroom"> {
-  message: WorkroomMessage;
+  extends Omit<Gen.PostWorkroomMessageResponse, "workroom"> {
   workroom?: WorkroomSummary;
 }
 
 export interface EditWorkroomMessageResponse
-  extends Omit<Gen.EditWorkroomMessageResponse, "message" | "workroom"> {
-  message: WorkroomMessage;
+  extends Omit<Gen.EditWorkroomMessageResponse, "workroom"> {
   workroom?: WorkroomSummary;
 }
 
 export interface WithdrawWorkroomMessageResponse
   extends Omit<Gen.WithdrawWorkroomMessageResponse, "workroom"> {
   workroom?: WorkroomSummary;
-}
-
-export interface WorkroomMessageEvent extends Omit<Gen.WorkroomMessageEvent, "message"> {
-  message: WorkroomMessage;
-}
-
-export interface WorkroomMessageUpdatedEvent
-  extends Omit<Gen.WorkroomMessageUpdatedEvent, "message"> {
-  message: WorkroomMessage;
 }
 
 export interface TriggerWorkroomScheduleResponse

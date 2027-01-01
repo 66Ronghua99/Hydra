@@ -1866,3 +1866,64 @@ func TestCoworkerRPC_EditAndWithdrawMessageValidationAndConflict(t *testing.T) {
 		t.Fatalf("withdraw_workroom_message(already delivered) = %+v, want ERR_CONFLICT", rpcErr)
 	}
 }
+
+func TestCoworkerRPC_WorkroomStaffingAndConcurrencySettingsRoundTrip(t *testing.T) {
+	tc, ownerPriv, _ := newCoworkerAuditTestTunnel(t)
+	tmp := t.TempDir()
+	st, err := coworker.OpenStore(filepath.Join(tmp, "cw.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+	roster := coworker.NewRoster(tmp, st, nil)
+	mgr, err := coworker.NewManager(coworker.ManagerConfig{
+		MachineID: "m1",
+		GlobalDir: tmp,
+		Store:     st,
+		Roster:    roster,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Shutdown()
+	tc.SetCoworker(mgr)
+
+	ctx := context.Background()
+	allowFalse := false
+	maxFour := 4
+	createEnv := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionCreateWorkroom, 401, protocol.CreateWorkroomRequest{
+		Title:              "Staffing Settings Room",
+		AllowLeadStaffing:  &allowFalse,
+		MaxConcurrentTurns: &maxFour,
+	})
+	rawCreate, rpcErr := tc.dispatch(ctx, protocol.ActionCreateWorkroom, createEnv)
+	if rpcErr != nil {
+		t.Fatalf("create_workroom unexpected error: %+v", rpcErr)
+	}
+	createResp, ok := rawCreate.(*protocol.CreateWorkroomResponse)
+	if !ok {
+		t.Fatalf("unexpected create_workroom response type %T", rawCreate)
+	}
+	if createResp.Workroom.AllowLeadStaffing || createResp.Workroom.MaxConcurrentTurns != 4 {
+		t.Fatalf("unexpected created settings: allow=%v max=%d", createResp.Workroom.AllowLeadStaffing, createResp.Workroom.MaxConcurrentTurns)
+	}
+
+	allowTrue := true
+	maxEight := 8
+	updEnv := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionUpdateWorkroom, 402, protocol.UpdateWorkroomRequest{
+		RoomID:             createResp.Workroom.ID,
+		AllowLeadStaffing:  &allowTrue,
+		MaxConcurrentTurns: &maxEight,
+	})
+	rawUpd, rpcErr := tc.dispatch(ctx, protocol.ActionUpdateWorkroom, updEnv)
+	if rpcErr != nil {
+		t.Fatalf("update_workroom unexpected error: %+v", rpcErr)
+	}
+	updResp, ok := rawUpd.(*protocol.UpdateWorkroomResponse)
+	if !ok {
+		t.Fatalf("unexpected update_workroom response type %T", rawUpd)
+	}
+	if !updResp.Workroom.AllowLeadStaffing || updResp.Workroom.MaxConcurrentTurns != 8 {
+		t.Fatalf("unexpected updated settings: allow=%v max=%d", updResp.Workroom.AllowLeadStaffing, updResp.Workroom.MaxConcurrentTurns)
+	}
+}

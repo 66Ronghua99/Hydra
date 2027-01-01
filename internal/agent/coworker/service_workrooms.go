@@ -140,6 +140,11 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 	if err != nil {
 		return nil, err
 	}
+	if req.MaxConcurrentTurns != nil {
+		if err := ValidateMaxConcurrentTurns(*req.MaxConcurrentTurns); err != nil {
+			return nil, err
+		}
+	}
 
 	// Pre-validate linked groups before creating worktrees so invalid group IDs or sync modes fail fast.
 	type resolvedGroupLink struct {
@@ -404,6 +409,8 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 		SoftEscalateTurns:  req.SoftEscalateTurns,
 		TurnStallWarnSec:   &stallWarnSec,
 		TurnStallHardSec:   &stallHardSec,
+		AllowLeadStaffing:  req.AllowLeadStaffing,
+		MaxConcurrentTurns: req.MaxConcurrentTurns,
 		AutoRotateOnIdle:   req.AutoRotateOnIdle,
 	})
 	if err != nil {
@@ -459,6 +466,8 @@ func (m *Manager) UpdateWorkroom(ctx context.Context, req protocol.UpdateWorkroo
 		SoftEscalateTurns:  req.SoftEscalateTurns,
 		TurnStallWarnSec:   req.TurnStallWarnSec,
 		TurnStallHardSec:   req.TurnStallHardSec,
+		AllowLeadStaffing:  req.AllowLeadStaffing,
+		MaxConcurrentTurns: req.MaxConcurrentTurns,
 		AutoRotateOnIdle:   req.AutoRotateOnIdle,
 	}
 	var createdWorktrees []RemoveWorktreeOptions
@@ -480,6 +489,9 @@ func (m *Manager) UpdateWorkroom(ctx context.Context, req protocol.UpdateWorkroo
 	}
 	if req.AutoRotateOnIdle != nil && !*req.AutoRotateOnIdle {
 		m.cancelAutoRotateForRoom(room.ID)
+	}
+	if req.MaxConcurrentTurns != nil && updated.Status == WorkroomStatusActive && !m.isReadOnly() {
+		m.drainPendingRoomDeliveries(updated.ID)
 	}
 	if req.Workspaces != nil {
 		for _, ws := range updated.Workspaces {

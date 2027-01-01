@@ -18,8 +18,9 @@ type WorkroomMessageMeta struct {
 	CronExpr        string   `json:"cron_expr,omitempty"`
 	Timezone        string   `json:"timezone,omitempty"`
 	ManualTrigger   bool     `json:"manual_trigger,omitempty"`
-	RosterEventKind string   `json:"roster_event_kind,omitempty"` // "member_joined" | "member_left" | "group_imported" | "group_synced" | "lead_changed" | "org_updated"
+	RosterEventKind string   `json:"roster_event_kind,omitempty"` // "member_joined" | "member_left" | "member_spawned" | "member_destroyed" | "member_updated" | "member_aborted" | "member_refreshed" | "group_imported" | "group_synced" | "lead_changed" | "org_updated"
 	RosterRev       int64    `json:"roster_rev,omitempty"`
+	ActorID         string   `json:"actor_id,omitempty"`
 	GroupID         string   `json:"group_id,omitempty"`
 	GroupName       string   `json:"group_name,omitempty"`
 	AddedMembers    []string `json:"added_members,omitempty"`

@@ -1044,8 +1044,9 @@ func TestCoworkerGroups_UDSRosterReadOnlyOnly(t *testing.T) {
 		t.Fatalf("unexpected UDS roster response: %+v", payload)
 	}
 
-	// 4. Zero Group/member/Lead write endpoints exist on UDS.
-	for _, forbiddenPath := range []string{"/v1/coworker/groups", "/v1/coworker/members", "/v1/coworker/lead"} {
+	// 4. Zero Group/Lead-transfer write endpoints exist on UDS; /v1/coworker/members
+	// is strictly Lead-only (403 for non-Lead members).
+	for _, forbiddenPath := range []string{"/v1/coworker/groups", "/v1/coworker/lead"} {
 		req := httptest.NewRequest(http.MethodPost, forbiddenPath, strings.NewReader(`{}`))
 		req.Header.Set(HeaderRoomID, roomRes.Workroom.ID)
 		req.Header.Set(HeaderCoworkerID, "lead")
@@ -1055,6 +1056,15 @@ func TestCoworkerGroups_UDSRosterReadOnlyOnly(t *testing.T) {
 		if rec.Code != http.StatusNotFound {
 			t.Fatalf("forbidden UDS path %s should return 404, got %d", forbiddenPath, rec.Code)
 		}
+	}
+	nonLeadMembersReq := httptest.NewRequest(http.MethodPost, "/v1/coworker/members", strings.NewReader(`{"action":"spawn","id":"tmp"}`))
+	nonLeadMembersReq.Header.Set(HeaderRoomID, roomRes.Workroom.ID)
+	nonLeadMembersReq.Header.Set(HeaderCoworkerID, "dev")
+	nonLeadMembersReq.Header.Set(HeaderRoomToken, devToken)
+	nonLeadMembersRec := httptest.NewRecorder()
+	handler.ServeHTTP(nonLeadMembersRec, nonLeadMembersReq)
+	if nonLeadMembersRec.Code != http.StatusForbidden {
+		t.Fatalf("non-lead POST /v1/coworker/members should return 403, got %d (%s)", nonLeadMembersRec.Code, nonLeadMembersRec.Body.String())
 	}
 }
 

@@ -60,6 +60,10 @@ func (u *UDSServer) Handler() http.Handler {
 	mux.HandleFunc("/v1/coworker/schedules", u.handleSchedules)
 	mux.HandleFunc("/v1/coworker/skills", u.handleSkills)
 	mux.HandleFunc("/v1/coworker/roster", u.handleRoster)
+	mux.HandleFunc("/v1/coworker/runtime", u.handleRuntime)
+	mux.HandleFunc("/v1/coworker/status", u.handleStatus)
+	mux.HandleFunc("/v1/coworker/talent", u.handleTalent)
+	mux.HandleFunc("/v1/coworker/members", u.handleMembers)
 	mux.HandleFunc("/v1/coworker/idle", u.handleIdle)
 	mux.HandleFunc("/v1/coworker/complete", u.handleComplete)
 	return mux
@@ -510,6 +514,72 @@ func (u *UDSServer) handleRoster(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (u *UDSServer) handleEmptyAuthedPost(w http.ResponseWriter, r *http.Request, fn func(context.Context, coworkerAuthContext) (any, error)) {
+	auth, ok := u.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var req struct{}
+	if err := decodeCoworkerUDSJSON(r, &req); err != nil {
+		writeCoworkerUDSError(w, fmt.Errorf("%w: %v", ErrInvalidInput, err))
+		return
+	}
+	res, err := fn(r.Context(), auth)
+	if err != nil {
+		writeCoworkerUDSError(w, err)
+		return
+	}
+	writeCoworkerUDSJSON(w, http.StatusOK, res)
+}
+
+func (u *UDSServer) handleRuntime(w http.ResponseWriter, r *http.Request) {
+	u.handleEmptyAuthedPost(w, r, func(ctx context.Context, auth coworkerAuthContext) (any, error) {
+		return u.mgr.RuntimeListForCoworker(ctx, auth.roomID, auth.coworkerID)
+	})
+}
+
+func (u *UDSServer) handleStatus(w http.ResponseWriter, r *http.Request) {
+	u.handleEmptyAuthedPost(w, r, func(_ context.Context, auth coworkerAuthContext) (any, error) {
+		return u.mgr.StatusForCoworker(auth.roomID, auth.coworkerID)
+	})
+}
+
+func (u *UDSServer) handleTalent(w http.ResponseWriter, r *http.Request) {
+	auth, ok := u.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var req CoworkerTalentInput
+	if err := decodeCoworkerUDSJSON(r, &req); err != nil {
+		writeCoworkerUDSError(w, fmt.Errorf("%w: %v", ErrInvalidInput, err))
+		return
+	}
+	res, err := u.mgr.CoworkerTalentOp(auth.roomID, auth.coworkerID, req)
+	if err != nil {
+		writeCoworkerUDSError(w, err)
+		return
+	}
+	writeCoworkerUDSJSON(w, http.StatusOK, res)
+}
+
+func (u *UDSServer) handleMembers(w http.ResponseWriter, r *http.Request) {
+	auth, ok := u.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var req CoworkerMemberActionInput
+	if err := decodeCoworkerUDSJSON(r, &req); err != nil {
+		writeCoworkerUDSError(w, fmt.Errorf("%w: %v", ErrInvalidInput, err))
+		return
+	}
+	res, err := u.mgr.CoworkerMemberOp(r.Context(), auth.roomID, auth.coworkerID, req)
+	if err != nil {
+		writeCoworkerUDSError(w, err)
+		return
+	}
+	writeCoworkerUDSJSON(w, http.StatusOK, res)
+}
+
 func decodeCoworkerUDSJSON(r *http.Request, dst any) error {
 	return orch.DecodeJSONBody(r, dst, orch.DefaultMaxUDSBodyBytes)
 }
@@ -528,7 +598,7 @@ func writeCoworkerUDSError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrNotFound):
 		status = http.StatusNotFound
 		code = string(protocol.ErrNotFound)
-	case errors.Is(err, ErrReadOnly), errors.Is(err, ErrUntrusted):
+	case errors.Is(err, ErrForbidden), errors.Is(err, ErrReadOnly), errors.Is(err, ErrUntrusted):
 		status = http.StatusForbidden
 		code = string(protocol.ErrUnauthorized)
 	case errors.Is(err, ErrConflict):

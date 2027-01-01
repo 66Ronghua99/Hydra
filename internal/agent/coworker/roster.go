@@ -27,15 +27,24 @@ const (
 )
 
 type coworkerYAMLConfig struct {
-	ID          string                    `yaml:"id"`
-	Name        string                    `yaml:"name"`
-	Title       string                    `yaml:"title,omitempty"`
-	Avatar      string                    `yaml:"avatar,omitempty"`
-	Color       string                    `yaml:"color,omitempty"`
-	Description string                    `yaml:"description,omitempty"`
-	Runtime     coworkerYAMLRuntime       `yaml:"runtime"`
-	Permissions coworkerYAMLPermissions   `yaml:"permissions,omitempty"`
-	Skills      []string                  `yaml:"skills,omitempty"`
+	ID           string                  `yaml:"id"`
+	Name         string                  `yaml:"name"`
+	Title        string                  `yaml:"title,omitempty"`
+	Avatar       string                  `yaml:"avatar,omitempty"`
+	Color        string                  `yaml:"color,omitempty"`
+	Description  string                  `yaml:"description,omitempty"`
+	Runtime      coworkerYAMLRuntime     `yaml:"runtime"`
+	Permissions  coworkerYAMLPermissions `yaml:"permissions,omitempty"`
+	Skills       []string                `yaml:"skills,omitempty"`
+	CreatedBy    string                  `yaml:"created_by,omitempty"`
+	OriginRoomID string                  `yaml:"origin_room_id,omitempty"`
+	Ephemeral    bool                    `yaml:"ephemeral,omitempty"`
+}
+
+type coworkerBlueprintMeta struct {
+	CreatedBy    string
+	OriginRoomID string
+	Ephemeral    bool
 }
 
 type coworkerYAMLRuntime struct {
@@ -380,6 +389,9 @@ func (r *Roster) loadCoworkerLocked(normScope, id, dir string) (protocol.Coworke
 		ValidationError:   validationError,
 		SoulPreview:       SoulPreview(string(soulBytes)),
 		PrivateSkillCount: len(privateSkills),
+		CreatedBy:         strings.TrimSpace(cfg.CreatedBy),
+		OriginRoomID:      strings.TrimSpace(cfg.OriginRoomID),
+		Ephemeral:         cfg.Ephemeral,
 		UpdatedAt:         updatedAt,
 	}
 
@@ -414,9 +426,29 @@ func (r *Roster) evaluateTrustLocked(normScope, id, configHash string) (string, 
 
 // Create writes a new Coworker blueprint atomically to disk.
 func (r *Roster) Create(req protocol.CreateCoworkerRequest) (protocol.CoworkerDetail, error) {
+	return r.createWithMeta(req, coworkerBlueprintMeta{})
+}
+
+// CreateWithMeta writes a new Coworker blueprint atomically to disk with explicit provenance metadata.
+func (r *Roster) CreateWithMeta(req protocol.CreateCoworkerRequest, meta coworkerBlueprintMeta) (protocol.CoworkerDetail, error) {
+	return r.createWithMeta(req, meta)
+}
+
+func (r *Roster) createWithMeta(req protocol.CreateCoworkerRequest, meta coworkerBlueprintMeta) (protocol.CoworkerDetail, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if err := ValidateCoworkerID(req.ID); err != nil {
+		return protocol.CoworkerDetail{}, err
+	}
+	normScope, dir, err := r.CoworkerDir(req.ScopeRoot, req.ID)
+	if err != nil {
+		return protocol.CoworkerDetail{}, err
+	}
+	return r.createCoworkerInDirLocked(normScope, dir, req, meta)
+}
+
+func (r *Roster) createCoworkerInDirLocked(normScope, dir string, req protocol.CreateCoworkerRequest, meta coworkerBlueprintMeta) (protocol.CoworkerDetail, error) {
 	if err := ValidateCoworkerID(req.ID); err != nil {
 		return protocol.CoworkerDetail{}, err
 	}
@@ -440,11 +472,6 @@ func (r *Roster) Create(req protocol.CreateCoworkerRequest) (protocol.CoworkerDe
 		return protocol.CoworkerDetail{}, fmt.Errorf("%w: memory_md exceeds %d bytes", ErrInvalidInput, MaxMemoryFileBytes)
 	}
 	skills, err := validateAndSanitizeSkills(req.Skills)
-	if err != nil {
-		return protocol.CoworkerDetail{}, err
-	}
-
-	normScope, dir, err := r.CoworkerDir(req.ScopeRoot, req.ID)
 	if err != nil {
 		return protocol.CoworkerDetail{}, err
 	}
@@ -474,7 +501,10 @@ func (r *Roster) Create(req protocol.CreateCoworkerRequest) (protocol.CoworkerDe
 		Permissions: coworkerYAMLPermissions{
 			CLIPermission: perm,
 		},
-		Skills: skills,
+		Skills:       skills,
+		CreatedBy:    strings.TrimSpace(meta.CreatedBy),
+		OriginRoomID: strings.TrimSpace(meta.OriginRoomID),
+		Ephemeral:    meta.Ephemeral,
 	}
 
 	yamlBytes, err := yaml.Marshal(&cfg)
@@ -504,7 +534,10 @@ func (r *Roster) Update(req protocol.UpdateCoworkerRequest) (protocol.CoworkerDe
 	if err != nil {
 		return protocol.CoworkerDetail{}, err
 	}
+	return r.updateCoworkerInDirLocked(normScope, dir, req)
+}
 
+func (r *Roster) updateCoworkerInDirLocked(normScope, dir string, req protocol.UpdateCoworkerRequest) (protocol.CoworkerDetail, error) {
 	existing, err := r.loadCoworkerLocked(normScope, req.ID, dir)
 	if err != nil {
 		return protocol.CoworkerDetail{}, err
@@ -581,7 +614,10 @@ func (r *Roster) Update(req protocol.UpdateCoworkerRequest) (protocol.CoworkerDe
 		Permissions: coworkerYAMLPermissions{
 			CLIPermission: summary.Permissions.CLIPermission,
 		},
-		Skills: summary.Skills,
+		Skills:       summary.Skills,
+		CreatedBy:    summary.CreatedBy,
+		OriginRoomID: summary.OriginRoomID,
+		Ephemeral:    summary.Ephemeral,
 	}
 
 	yamlBytes, err := yaml.Marshal(&cfg)

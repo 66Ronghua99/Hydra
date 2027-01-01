@@ -112,7 +112,7 @@ func mapCoworkerError(err error) *protocol.RPCError {
 		return &protocol.RPCError{Code: protocol.ErrBadRequest, Message: safeMsg}
 	case errors.Is(err, coworker.ErrReadOnly):
 		return &protocol.RPCError{Code: protocol.ErrMachineReadOnly, Message: safeMsg}
-	case errors.Is(err, coworker.ErrUntrusted):
+	case errors.Is(err, coworker.ErrUntrusted), errors.Is(err, coworker.ErrForbidden):
 		return &protocol.RPCError{Code: protocol.ErrUnauthorized, Message: safeMsg}
 	case errors.Is(err, coworker.ErrAlreadyDelivered):
 		return &protocol.RPCError{Code: protocol.ErrConflict, Message: safeMsg}

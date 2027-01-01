@@ -53,7 +53,7 @@ func (s *Store) hydrateWorkroomBatch(rooms []protocol.WorkroomSummary, maxMsgIDB
 	}
 	memIndex := make(map[memberKey]memRef, n*4)
 	memRows, err := s.db.Query(
-		`SELECT room_id, coworker_id, scope_root, display_name, title, avatar, color,
+		`SELECT room_id, coworker_id, scope_root, ephemeral, created_by, display_name, title, avatar, color,
 		        role_tag, reports_to, room_mandate,
 		        workspace_access_json, session_agent_type, session_id, status,
 		        last_error, consecutive_failures, last_read_msg_id, seen_roster_rev, pending_refresh_summary,
@@ -416,16 +416,17 @@ func (s *Store) populateMemberUnreadCountsFast(summary *protocol.WorkroomSummary
 
 func scanWorkroomSummaryWithMeta(sc rowScanner) (protocol.WorkroomSummary, int64, error) {
 	var (
-		w          protocol.WorkroomSummary
-		wsJSON     string
-		needsOwner int
-		autoRotate int
-		lastMsgID  int64
+		w             protocol.WorkroomSummary
+		wsJSON        string
+		allowStaffing int
+		needsOwner    int
+		autoRotate    int
+		lastMsgID     int64
 	)
 	if err := sc.Scan(
 		&w.ID, &w.Title, &w.Goal, &w.Charter, &w.RosterRev, &w.Status, &w.PauseReason, &w.LeadCoworkerID,
 		&wsJSON, &w.MaxAutonomousTurns, &w.SoftEscalateTurns,
-		&w.TurnStallWarnSec, &w.TurnStallHardSec,
+		&w.TurnStallWarnSec, &w.TurnStallHardSec, &allowStaffing, &w.MaxConcurrentTurns,
 		&w.AutonomousTurnsSinceOwner, &needsOwner, &autoRotate,
 		&w.CompletionSummary, &w.FeedEpochMsgID, &w.FeedEpochCount,
 		&w.MessageCount, &w.EarlierMessageCount, &lastMsgID,
@@ -433,6 +434,7 @@ func scanWorkroomSummaryWithMeta(sc rowScanner) (protocol.WorkroomSummary, int64
 	); err != nil {
 		return protocol.WorkroomSummary{}, 0, err
 	}
+	w.AllowLeadStaffing = allowStaffing != 0
 	w.NeedsOwnerAttention = needsOwner != 0
 	w.AutoRotateOnIdle = autoRotate != 0
 	if wsJSON != "" && wsJSON != "[]" {
