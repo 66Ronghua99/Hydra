@@ -33,41 +33,50 @@ type coworkerContextFile struct {
 	Token    string `json:"token"`
 }
 
-func loadCoworkerContextFile(path string) (coworkerContextFile, error) {
+func readBoundedRegularFile(flagDesc, path string, maxBytes int64) ([]byte, error) {
 	p := strings.TrimSpace(path)
 	if p == "" {
-		return coworkerContextFile{}, fmt.Errorf("invalid --ctx path: path must not be empty")
+		return nil, fmt.Errorf("invalid %s path: path must not be empty", flagDesc)
 	}
 	// Pre-open Stat check rejects directories, FIFOs, sockets, and device files before
 	// os.Open so opening a FIFO can never block indefinitely.
 	preInfo, err := os.Stat(p)
 	if err != nil {
-		return coworkerContextFile{}, fmt.Errorf("stat --ctx %q: %w", p, err)
+		return nil, fmt.Errorf("stat %s %q: %w", flagDesc, p, err)
 	}
 	if !preInfo.Mode().IsRegular() {
-		return coworkerContextFile{}, fmt.Errorf("invalid --ctx %q: must be a regular file", p)
+		return nil, fmt.Errorf("invalid %s %q: must be a regular file", flagDesc, p)
 	}
 
 	f, err := os.Open(p)
 	if err != nil {
-		return coworkerContextFile{}, fmt.Errorf("read --ctx %q: %w", p, err)
+		return nil, fmt.Errorf("read %s %q: %w", flagDesc, p, err)
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		return coworkerContextFile{}, fmt.Errorf("stat --ctx %q: %w", p, err)
+		return nil, fmt.Errorf("stat %s %q: %w", flagDesc, p, err)
 	}
 	if !info.Mode().IsRegular() {
-		return coworkerContextFile{}, fmt.Errorf("invalid --ctx %q: must be a regular file", p)
+		return nil, fmt.Errorf("invalid %s %q: must be a regular file", flagDesc, p)
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(f, maxCoworkerContextFileBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
-		return coworkerContextFile{}, fmt.Errorf("read --ctx %q: %w", p, err)
+		return nil, fmt.Errorf("read %s %q: %w", flagDesc, p, err)
 	}
-	if len(raw) > maxCoworkerContextFileBytes {
-		return coworkerContextFile{}, fmt.Errorf("invalid --ctx %q: exceeds 16 KiB limit", p)
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("invalid %s %q: exceeds %d KiB limit", flagDesc, p, maxBytes/1024)
+	}
+	return raw, nil
+}
+
+func loadCoworkerContextFile(path string) (coworkerContextFile, error) {
+	p := strings.TrimSpace(path)
+	raw, err := readBoundedRegularFile("--ctx", p, maxCoworkerContextFileBytes)
+	if err != nil {
+		return coworkerContextFile{}, err
 	}
 
 	var ctxFile coworkerContextFile
@@ -217,7 +226,7 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 	}
 	rem := fs.Args()
 	if len(rem) < 1 {
-		return fmt.Errorf("usage: hydra coworker [--ctx <path>] <send|inbox|history|show|roster|refresh|memory|room-memory|schedule|skill|idle|complete> [flags]")
+		return fmt.Errorf("usage: hydra coworker [--ctx <path>] <send|inbox|history|show|roster|status|runtime|talent|member|refresh|memory|room-memory|schedule|skill|idle|complete> [flags]")
 	}
 
 	explicit := make(map[string]bool)
@@ -341,6 +350,14 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 		return cc.cmdShow(subArgs)
 	case "roster":
 		return cc.cmdRoster(subArgs)
+	case "status":
+		return cc.cmdStatus(subArgs)
+	case "runtime":
+		return cc.cmdRuntime(subArgs)
+	case "talent":
+		return cc.cmdTalent(subArgs)
+	case "member":
+		return cc.cmdMember(subArgs)
 	case "refresh":
 		return cc.cmdRefresh(subArgs)
 	case "memory":
@@ -356,7 +373,7 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 	case "complete":
 		return cc.cmdComplete(subArgs)
 	default:
-		return fmt.Errorf("unknown coworker subcommand %q (expected send, inbox, history, show, refresh, memory, room-memory, schedule, skill, idle, or complete)", sub)
+		return fmt.Errorf("unknown coworker subcommand %q (expected send, inbox, history, show, roster, status, runtime, talent, member, refresh, memory, room-memory, schedule, skill, idle, or complete)", sub)
 	}
 }
 
