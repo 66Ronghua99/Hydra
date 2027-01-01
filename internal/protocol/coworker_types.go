@@ -231,7 +231,8 @@ type GetWorkroomRequest struct {
 	BeforeMsgID int64  `json:"before_msg_id,omitempty"`
 	AfterMsgID  int64  `json:"after_msg_id,omitempty"`
 	Limit       int    `json:"limit,omitempty"`
-	Scope       string `json:"scope,omitempty"` // "" | "current_epoch" (default) | "all"
+	Scope       string `json:"scope,omitempty"`  // "" | "current_epoch" (default) | "all"
+	Filter      string `json:"filter,omitempty"` // "" | "all" (default) | "owner" | "to_owner" | "from_owner"
 }
 
 // GetWorkroomResponse returns a Workroom summary along with its messages and pagination flag.
@@ -240,6 +241,7 @@ type GetWorkroomResponse struct {
 	Messages           []WorkroomMessage `json:"messages"`
 	HasMore            bool              `json:"has_more"`
 	ReferencedMessages []WorkroomMessage `json:"referenced_messages,omitempty"`
+	Filter             string            `json:"filter,omitempty"`
 }
 
 // --- Write RPC Request/Response pairs ---

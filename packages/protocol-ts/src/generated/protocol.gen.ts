@@ -770,6 +770,7 @@ export interface GetWorkroomRequest {
   after_msg_id?: number /* int64 */;
   limit?: number /* int */;
   scope?: string; // "" | "current_epoch" (default) | "all"
+  filter?: string; // "" | "all" (default) | "owner" | "to_owner" | "from_owner"
 }
 /**
  * GetWorkroomResponse returns a Workroom summary along with its messages and pagination flag.
@@ -779,6 +780,7 @@ export interface GetWorkroomResponse {
   messages: WorkroomMessage[];
   has_more: boolean;
   referenced_messages?: WorkroomMessage[];
+  filter?: string;
 }
 /**
  * CreateCoworkerRequest creates a new Coworker blueprint in global or repo-local scope.
