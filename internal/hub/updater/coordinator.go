@@ -603,22 +603,7 @@ func (c *Coordinator) enrichMachineLabels(items []preparedMachineCmd) {
 			}
 		}
 	}
-	var runtimeMeta map[string]relay.MachineRuntimeMeta
-	if c.router != nil {
-		runtimeMeta = c.router.ListMachineRuntimeMeta()
-	}
-	for i := range items {
-		id := items[i].machineID
-		if name, ok := storeNames[id]; ok && strings.TrimSpace(name) != "" {
-			items[i].name = name
-		}
-		if meta, ok := runtimeMeta[id]; ok {
-			if strings.TrimSpace(meta.Name) != "" {
-				items[i].name = meta.Name
-			}
-			items[i].prevVersion = strings.TrimSpace(meta.Version)
-		}
-	}
+	enrichMachineLabelsWithPeers(c.router, items, storeNames)
 }
 
 func (c *Coordinator) executeRollout(plan preparedRollout) {

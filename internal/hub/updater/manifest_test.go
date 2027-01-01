@@ -485,3 +485,139 @@ func TestBuildNodeStatusesDevAheadOfReleaseSuppressesFalseUpdateBadge(t *testing
 		t.Fatalf("expected dev machine UpdateAvailable=true for newer v0.1.1, got %+v", machinesNew)
 	}
 }
+
+func TestBuildMachineNodeStatusesP2PPeersOnlineOfflineAndExcludesLocal(t *testing.T) {
+	env := newTestEnv(t)
+	// Pure P2P mode: store.ListMachines() is completely empty, paired peers live in router.ListPeerMachines().
+	env.router.peers = []relay.PeerMachineEntry{
+		{
+			MachineID: "m-local-this-device",
+			Name:      "This Mac",
+			OS:        "darwin",
+			Arch:      "arm64",
+			Version:   "v0.1.0",
+			Mode:      "control",
+			IsLocal:   true, // Desktop self-device: MUST be excluded from Remote Node Updates!
+		},
+		{
+			MachineID: "m-cory-macbook",
+			Name:      "Cory-Macbook",
+			OS:        "darwin",
+			Arch:      "arm64",
+			Version:   "v0.1.0",
+			Mode:      "control",
+			IsLocal:   false,
+		},
+		{
+			MachineID: "m-pro6000-frp",
+			Name:      "pro6000-frp",
+			OS:        "linux",
+			Arch:      "amd64",
+			Version:   "v0.1.0",
+			Mode:      "control",
+			IsLocal:   false,
+		},
+	}
+	env.router.meta["m-local-this-device"] = relay.MachineRuntimeMeta{
+		MachineID: "m-local-this-device",
+		Name:      "This Mac",
+		Online:    true,
+		OS:        "darwin",
+		Arch:      "arm64",
+		Mode:      "control",
+		Version:   "v0.1.0",
+		Channel:   "release",
+		Commit:    "1111111",
+	}
+	env.router.meta["m-cory-macbook"] = relay.MachineRuntimeMeta{
+		MachineID: "m-cory-macbook",
+		Name:      "Cory-Macbook",
+		Online:    true,
+		OS:        "darwin",
+		Arch:      "arm64",
+		Mode:      "control",
+		Version:   "v0.1.0",
+		Channel:   "release",
+		Commit:    "1111111",
+	}
+	// m-pro6000-frp intentionally offline (not in runtimeMeta).
+
+	manifest := &protocol.UpdateManifest{
+		Version: "v0.2.0",
+		Channel: "release",
+		Commit:  "2222222",
+		BuiltAt: "2027-01-01T00:00:00Z",
+		Artifacts: map[string]protocol.ReleaseArtifact{
+			"agent-darwin-arm64": {
+				Filename: "hydra-agent-darwin-arm64.tar.gz",
+				URL:      "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-darwin-arm64.tar.gz",
+				SHA256:   testSHA256,
+			},
+			"agent-linux-amd64": {
+				Filename: "hydra-agent-linux-amd64.tar.gz",
+				URL:      "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-agent-linux-amd64.tar.gz",
+				SHA256:   testSHA256,
+			},
+		},
+	}
+
+	svc := NewManifestService(ManifestOptions{
+		Store:          env.st,
+		Router:         env.router,
+		HubUpdater:     env.hubApplier,
+		CurrentVersion: env.versionInfo,
+		Now:            env.now,
+	})
+	machines, err := svc.buildMachineNodeStatuses("release", manifest)
+	if err != nil {
+		t.Fatalf("buildMachineNodeStatuses: %v", err)
+	}
+	if len(machines) != 2 {
+		t.Fatalf("expected 2 remote P2P machines (excluding is_local), got %d: %+v", len(machines), machines)
+	}
+
+	byID := make(map[string]protocol.UpdateNodeStatus, len(machines))
+	for _, m := range machines {
+		byID[m.MachineID] = m
+	}
+	if _, hasLocal := byID["m-local-this-device"]; hasLocal {
+		t.Fatalf("desktop is_local machine must NOT appear in remote update candidates")
+	}
+
+	mac, ok := byID["m-cory-macbook"]
+	if !ok {
+		t.Fatalf("missing online P2P peer m-cory-macbook in %+v", machines)
+	}
+	if !mac.Online || !mac.Eligible || !mac.UpdateAvailable || mac.Name != "Cory-Macbook" || mac.OS != "darwin" || mac.Arch != "arm64" || mac.Version != "v0.1.0" || mac.Commit != "1111111" {
+		t.Fatalf("unexpected online P2P peer status: %+v", mac)
+	}
+
+	linux, ok := byID["m-pro6000-frp"]
+	if !ok {
+		t.Fatalf("missing offline P2P peer m-pro6000-frp in %+v", machines)
+	}
+	if linux.Online || linux.Eligible || linux.IneligibleReason != "machine is offline" || linux.Name != "pro6000-frp" || linux.OS != "linux" || linux.Arch != "amd64" || linux.Version != "v0.1.0" {
+		t.Fatalf("unexpected offline P2P peer status: %+v", linux)
+	}
+
+	// Deduplication invariant: if store also has m-cory-macbook, it appears once (store entry wins) and never duplicates.
+	if err := env.st.RegisterMachine(store.MachineRecord{
+		ID:         "m-cory-macbook",
+		Name:       "Cory-Macbook-Store",
+		OS:         "darwin",
+		PubKey:     "pub-mac",
+		LastSeenAt: 1700000000,
+	}); err != nil {
+		t.Fatalf("RegisterMachine: %v", err)
+	}
+	deduped, err := svc.buildMachineNodeStatuses("release", manifest)
+	if err != nil {
+		t.Fatalf("buildMachineNodeStatuses (dedup): %v", err)
+	}
+	if len(deduped) != 2 {
+		t.Fatalf("expected 2 deduplicated machines, got %d: %+v", len(deduped), deduped)
+	}
+	if deduped[0].MachineID != "m-cory-macbook" || deduped[0].Name != "Cory-Macbook-Store" {
+		t.Fatalf("expected existing store record not to be overwritten by peerDir, got %+v", deduped[0])
+	}
+}

@@ -468,39 +468,19 @@ func (s *ManifestService) buildHubNodeStatus(cur version.Info, channel string, m
 }
 
 func (s *ManifestService) buildMachineNodeStatuses(channel string, manifest *protocol.UpdateManifest) ([]protocol.UpdateNodeStatus, error) {
-	var records []store.MachineRecord
-	if s.store != nil {
-		var err error
-		records, err = s.store.ListMachines()
-		if err != nil {
-			return nil, fmt.Errorf("list registered machines: %w", err)
-		}
+	candidates, err := listUpdateCandidateMachines(s.store, s.router)
+	if err != nil {
+		return nil, err
 	}
 	var runtimeMeta map[string]relay.MachineRuntimeMeta
 	if s.router != nil {
 		runtimeMeta = s.router.ListMachineRuntimeMeta()
 	}
 
-	out := make([]protocol.UpdateNodeStatus, 0, len(records))
-	for _, rec := range records {
+	out := make([]protocol.UpdateNodeStatus, 0, len(candidates))
+	for _, rec := range candidates {
 		meta, online := runtimeMeta[rec.ID]
-		st := protocol.UpdateNodeStatus{
-			Role:      "agent",
-			MachineID: rec.ID,
-			Name:      rec.Name,
-			Online:    online,
-			OS:        rec.OS,
-		}
-		if online {
-			if strings.TrimSpace(meta.OS) != "" {
-				st.OS = strings.TrimSpace(meta.OS)
-			}
-			st.Arch = strings.TrimSpace(meta.Arch)
-			st.Mode = strings.TrimSpace(meta.Mode)
-			st.Version = strings.TrimSpace(meta.Version)
-			st.Channel = strings.TrimSpace(meta.Channel)
-			st.Commit = strings.TrimSpace(meta.Commit)
-		}
+		st := buildBaseNodeStatus(rec, meta, online)
 
 		if manifest != nil && st.OS != "" && st.Arch != "" {
 			if art, ok := lookupArtifact(manifest.Artifacts, "agent", st.OS, st.Arch); ok {
