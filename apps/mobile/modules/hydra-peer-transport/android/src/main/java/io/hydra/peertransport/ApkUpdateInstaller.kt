@@ -25,7 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * Security invariants:
  * - Initial download URL strictly restricted to HTTPS under
- *   `https://github.com/66Ronghua99/Hydra/releases/download/.../*.apk` (zero HTTP, zero userInfo, zero traversal).
+ *   `https://github.com/66Ronghua99/Hydra/releases/download/.../<name>.apk` (zero HTTP, zero userInfo, zero traversal).
  * - Manual redirect validation (max 5 hops) strictly restricted to HTTPS on
  *   `github.com`, `objects.githubusercontent.com`, and `release-assets.githubusercontent.com`.
  * - Bounded 300 MiB streaming download with incremental SHA-256 verification.
