@@ -108,15 +108,19 @@ func insertMemberTx(tx *sql.Tx, roomID string, m protocol.WorkroomMember, now in
 	if joinedAt == 0 {
 		joinedAt = now
 	}
+	ephemeralVal := 0
+	if m.Ephemeral {
+		ephemeralVal = 1
+	}
 	_, err = tx.Exec(
 		`INSERT INTO workroom_members (
-			room_id, coworker_id, scope_root, display_name, title, avatar, color,
+			room_id, coworker_id, scope_root, ephemeral, created_by, display_name, title, avatar, color,
 			role_tag, reports_to, room_mandate,
 			workspace_access_json, session_agent_type, session_id, status,
 			last_error, consecutive_failures, last_read_msg_id, seen_roster_rev, pending_refresh_summary,
 			joined_at, last_active_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		roomID, m.CoworkerID, m.ScopeRoot, displayName, m.Title, m.Avatar, m.Color,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		roomID, m.CoworkerID, m.ScopeRoot, ephemeralVal, strings.TrimSpace(m.CreatedBy), displayName, m.Title, m.Avatar, m.Color,
 		roleTag, reportsTo, mandate,
 		string(accessJSON), m.SessionAgentType, m.SessionID, status,
 		m.LastError, m.ConsecutiveFailures, m.LastReadMsgID, m.SeenRosterRev, m.PendingRefreshSummary,
@@ -143,7 +147,7 @@ func (s *Store) GetWorkroomMember(roomID, coworkerID string) (protocol.WorkroomM
 		return protocol.WorkroomMember{}, err
 	}
 	row := s.db.QueryRow(
-		`SELECT room_id, coworker_id, scope_root, display_name, title, avatar, color,
+		`SELECT room_id, coworker_id, scope_root, ephemeral, created_by, display_name, title, avatar, color,
 		        role_tag, reports_to, room_mandate,
 		        workspace_access_json, session_agent_type, session_id, status,
 		        last_error, consecutive_failures, last_read_msg_id, seen_roster_rev, pending_refresh_summary,
@@ -685,13 +689,76 @@ func (s *Store) IsKnownSession(agentType, sessionID string) (bool, error) {
 	return found == 1, nil
 }
 
+// ListNonArchivedRoomsForMember returns all non-archived workroom IDs that currently
+// include the non-ephemeral coworker identified by (scopeRoot, coworkerID).
+func (s *Store) ListNonArchivedRoomsForMember(scopeRoot, coworkerID string) ([]string, error) {
+	if err := ValidateCoworkerID(coworkerID); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(
+		`SELECT m.room_id
+		 FROM workroom_members m
+		 JOIN workrooms w ON w.id = m.room_id
+		 WHERE m.coworker_id = ? AND m.scope_root = ? AND m.ephemeral = 0 AND w.status != ?
+		 ORDER BY m.room_id ASC`,
+		coworkerID, strings.TrimSpace(scopeRoot), WorkroomStatusArchived,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list non-archived rooms for member: %w", err)
+	}
+	defer rows.Close()
+	var roomIDs []string
+	for rows.Next() {
+		var rid string
+		if err := rows.Scan(&rid); err != nil {
+			return nil, fmt.Errorf("scan room id: %w", err)
+		}
+		roomIDs = append(roomIDs, rid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate rooms for member: %w", err)
+	}
+	return roomIDs, nil
+}
+
+// ListGroupsForCoworker returns all Work Group IDs referencing (scopeRoot, coworkerID).
+func (s *Store) ListGroupsForCoworker(scopeRoot, coworkerID string) ([]string, error) {
+	if err := ValidateCoworkerID(coworkerID); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(
+		`SELECT group_id
+		 FROM coworker_group_members
+		 WHERE coworker_id = ? AND scope_root = ?
+		 ORDER BY group_id ASC`,
+		coworkerID, strings.TrimSpace(scopeRoot),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list groups for coworker: %w", err)
+	}
+	defer rows.Close()
+	var groupIDs []string
+	for rows.Next() {
+		var gid string
+		if err := rows.Scan(&gid); err != nil {
+			return nil, fmt.Errorf("scan group id: %w", err)
+		}
+		groupIDs = append(groupIDs, gid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate groups for coworker: %w", err)
+	}
+	return groupIDs, nil
+}
+
 func scanWorkroomMember(sc rowScanner) (protocol.WorkroomMember, error) {
 	var (
-		m          protocol.WorkroomMember
-		accessJSON string
+		m            protocol.WorkroomMember
+		ephemeralInt int
+		accessJSON   string
 	)
 	if err := sc.Scan(
-		&m.RoomID, &m.CoworkerID, &m.ScopeRoot, &m.DisplayName, &m.Title, &m.Avatar, &m.Color,
+		&m.RoomID, &m.CoworkerID, &m.ScopeRoot, &ephemeralInt, &m.CreatedBy, &m.DisplayName, &m.Title, &m.Avatar, &m.Color,
 		&m.RoleTag, &m.ReportsTo, &m.RoomMandate,
 		&accessJSON, &m.SessionAgentType, &m.SessionID, &m.Status,
 		&m.LastError, &m.ConsecutiveFailures, &m.LastReadMsgID, &m.SeenRosterRev, &m.PendingRefreshSummary,
@@ -699,6 +766,7 @@ func scanWorkroomMember(sc rowScanner) (protocol.WorkroomMember, error) {
 	); err != nil {
 		return protocol.WorkroomMember{}, err
 	}
+	m.Ephemeral = ephemeralInt != 0
 	if m.RoleTag == "" {
 		m.RoleTag = RoleTagMember
 	}

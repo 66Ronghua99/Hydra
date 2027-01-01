@@ -2,6 +2,7 @@ package coworker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -158,6 +159,9 @@ func (m *Manager) CoworkerMemoryOp(roomID, coworkerID string, in CoworkerMemoryI
 	}
 
 	pendingCount := func() int {
+		if member.Ephemeral {
+			return 0
+		}
 		cnt, cerr := m.store.CountPendingMemoryCandidatesForCoworker(member.ScopeRoot, member.CoworkerID)
 		if cerr != nil {
 			return 0
@@ -167,7 +171,7 @@ func (m *Manager) CoworkerMemoryOp(roomID, coworkerID string, in CoworkerMemoryI
 
 	action := strings.ToLower(strings.TrimSpace(in.Action))
 	if action == "" || action == "show" {
-		mem, err := m.roster.ReadMemory(member.ScopeRoot, member.CoworkerID)
+		mem, err := m.readMemberMemory(roomID, member)
 		if err != nil {
 			return CoworkerMemoryResult{}, err
 		}
@@ -214,10 +218,14 @@ func (m *Manager) CoworkerMemoryOp(roomID, coworkerID string, in CoworkerMemoryI
 		}
 
 		// High-risk prompt-injection entries are quarantined in coworker_memory_candidates
-		// for Owner review; clean routine entries write directly to global MEMORY.md with
+		// for Owner review; clean routine entries write directly to MEMORY.md with
 		// a 20-revision rollback trail.
 		flagged := DetectMemoryInjectionRisk(trimmed)
 		if flagged != "" {
+			if member.Ephemeral {
+				refund()
+				return CoworkerMemoryResult{}, fmt.Errorf("%w: memory append rejected by injection guard (rule: %s)", ErrInvalidInput, flagged)
+			}
 			cand, err := m.store.CreateMemoryCandidate(protocol.MemoryCandidate{
 				ScopeRoot:     member.ScopeRoot,
 				CoworkerID:    member.CoworkerID,
@@ -233,7 +241,7 @@ func (m *Manager) CoworkerMemoryOp(roomID, coworkerID string, in CoworkerMemoryI
 			}
 			m.emitRosterUpdated(member.ScopeRoot)
 
-			mem, _ := m.roster.ReadMemory(member.ScopeRoot, member.CoworkerID)
+			mem, _ := m.readMemberMemory(roomID, member)
 			res := buildMemoryResult(mem)
 			res.Staged = true
 			res.CandidateID = cand.ID
@@ -242,13 +250,15 @@ func (m *Manager) CoworkerMemoryOp(roomID, coworkerID string, in CoworkerMemoryI
 			return res, nil
 		}
 
-		oldMem, updated, err := m.roster.AppendMemoryWithPrev(member.ScopeRoot, member.CoworkerID, trimmed)
+		oldMem, updated, err := m.appendMemberMemoryWithPrev(roomID, member, trimmed)
 		if err != nil {
 			refund()
 			return CoworkerMemoryResult{}, err
 		}
-		m.recordMemoryRevisionWithBaseline(MemoryTargetCoworker, member.ScopeRoot, member.CoworkerID, "", "@"+coworkerID, "append", oldMem, updated)
-		m.emitRosterUpdated(member.ScopeRoot)
+		if !member.Ephemeral {
+			m.recordMemoryRevisionWithBaseline(MemoryTargetCoworker, member.ScopeRoot, member.CoworkerID, "", "@"+coworkerID, "append", oldMem, updated)
+			m.emitRosterUpdated(member.ScopeRoot)
+		}
 		res := buildMemoryResult(updated)
 		res.PendingCandidatesCount = pendingCount()
 		return res, nil
@@ -267,13 +277,15 @@ func (m *Manager) CoworkerMemoryOp(roomID, coworkerID string, in CoworkerMemoryI
 		if err != nil {
 			return CoworkerMemoryResult{}, err
 		}
-		oldMem, updated, _, err := m.roster.ReplaceMemory(member.ScopeRoot, member.CoworkerID, in.ExpectedHash, in.Content)
+		oldMem, updated, _, err := m.replaceMemberMemory(roomID, member, in.ExpectedHash, in.Content)
 		if err != nil {
 			refund()
 			return CoworkerMemoryResult{}, err
 		}
-		m.recordMemoryRevisionWithBaseline(MemoryTargetCoworker, member.ScopeRoot, member.CoworkerID, "", "@"+coworkerID, action, oldMem, updated)
-		m.emitRosterUpdated(member.ScopeRoot)
+		if !member.Ephemeral {
+			m.recordMemoryRevisionWithBaseline(MemoryTargetCoworker, member.ScopeRoot, member.CoworkerID, "", "@"+coworkerID, action, oldMem, updated)
+			m.emitRosterUpdated(member.ScopeRoot)
+		}
 		res := buildMemoryResult(updated)
 		res.PendingCandidatesCount = pendingCount()
 		return res, nil
@@ -586,9 +598,8 @@ func (m *Manager) runGracefulWrapupTurn(roomID, coworkerID string, expectedGen u
 		return
 	}
 
-	room, err := m.store.GetWorkroom(roomID)
-	if err != nil || room.Status == WorkroomStatusArchived {
-		releasedSlot := false
+	clearWrapup := func() bool {
+		released := false
 		m.mu.Lock()
 		if st, ok := m.members[mk]; ok && st.turnGen == expectedGen {
 			m.stopTurnStallWatchLocked(st)
@@ -599,9 +610,15 @@ func (m *Manager) runGracefulWrapupTurn(roomID, coworkerID string, expectedGen u
 			st.refreshPhase = refreshPhaseNone
 			st.pendingRefreshNote = ""
 			st.inFlight = false
-			releasedSlot = true
+			released = true
 		}
 		m.mu.Unlock()
+		return released
+	}
+
+	room, err := m.store.GetWorkroom(roomID)
+	if err != nil || room.Status == WorkroomStatusArchived {
+		releasedSlot := clearWrapup()
 		if err != nil {
 			idle := MemberStatusIdle
 			if updated, uerr := m.store.UpdateWorkroomMember(roomID, coworkerID, MemberPatch{Status: &idle}); uerr == nil {
@@ -619,7 +636,7 @@ func (m *Manager) runGracefulWrapupTurn(roomID, coworkerID string, expectedGen u
 		return
 	}
 
-	detail, err := m.roster.Get(member.ScopeRoot, member.CoworkerID)
+	detail, err := m.loadMemberBlueprint(room.ID, member)
 	if err != nil {
 		fallbackRotate(gracefulRefreshFallbackSummary)
 		return
@@ -645,8 +662,14 @@ func (m *Manager) runGracefulWrapupTurn(roomID, coworkerID string, expectedGen u
 		fallbackRotate(gracefulRefreshFallbackSummary)
 		return
 	}
-	tokenFilePath, ctxFilePath, err := m.writeMemberAuthFiles(room.ID, member.CoworkerID, roomToken)
+	tokenFilePath, ctxFilePath, err := m.writeMemberAuthFilesIfPresent(room.ID, member.CoworkerID, roomToken)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrConflict) {
+			if clearWrapup() {
+				m.drainPendingRoomDeliveries(roomID)
+			}
+			return
+		}
 		fallbackRotate(gracefulRefreshFallbackSummary)
 		return
 	}

@@ -219,7 +219,6 @@ func (m *Manager) RemoveWorkroomMember(ctx context.Context, req protocol.RemoveW
 	m.teardownMemberRuntime(ctx, room.ID, member)
 
 	m.releaseEphemeralImagesForMember(room.ID, member.CoworkerID)
-	m.CleanupMemberTokenFile(room.ID, member.CoworkerID)
 
 	m.groupSyncMu.Lock()
 	reattached, err := m.store.RemoveWorkroomMemberWithReattach(room.ID, member.CoworkerID)
@@ -227,6 +226,7 @@ func (m *Manager) RemoveWorkroomMember(ctx context.Context, req protocol.RemoveW
 		m.groupSyncMu.Unlock()
 		return nil, err
 	}
+	m.CleanupMemberTokenFile(room.ID, member.CoworkerID)
 	m.refreshActiveRoomLeadCache(room.ID)
 
 	m.recordRosterChangeAndNotify(room.ID, RosterEventKindMemberLeft, protocol.WorkroomMessageMeta{

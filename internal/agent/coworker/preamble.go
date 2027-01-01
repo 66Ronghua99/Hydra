@@ -300,6 +300,7 @@ func BuildBootstrapPreamble(in BootstrapPreambleInput) string {
 		if hasSubOrAsst {
 			b.WriteString("4. Delegate track execution to `sub_lead`s (`@reports`) and routine tracking/checks to `assistant`s to keep your main thread light and focused on architecture & Owner alignment.\n")
 		}
+		b.WriteString(buildLeadStaffingPreambleSection(in.Room.AllowLeadStaffing))
 	}
 
 	return b.String()

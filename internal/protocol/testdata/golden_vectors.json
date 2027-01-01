@@ -1331,6 +1331,8 @@
         "soft_escalate_turns": 12,
         "turn_stall_warn_sec": 0,
         "turn_stall_hard_sec": 1800,
+        "allow_lead_staffing": true,
+        "max_concurrent_turns": 0,
         "autonomous_turns_since_owner": 0,
         "needs_owner_attention": false,
         "members": [],

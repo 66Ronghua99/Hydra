@@ -73,6 +73,9 @@ const (
 	MaxInlineRosterBytes            = 3 * 1024
 	DefaultMaxConcurrentMemberTurns = 6
 	MaxConcurrentMemberTurnsLimit   = 16
+	DefaultMaxSpawnsPerTurn         = 5
+	DefaultMaxSpawnsPerHour         = 20
+	DefaultMaxLeadGlobalCoworkers   = 64
 	MaxRosterEventsPerWorkroom      = 32
 	MaxRosterDeltaBytes             = 1024
 
@@ -84,12 +87,17 @@ const (
 	GroupSyncModeManual = "manual"
 	GroupSyncModeAuto   = "auto"
 
-	RosterEventKindMemberJoined  = "member_joined"
-	RosterEventKindMemberLeft    = "member_left"
-	RosterEventKindGroupImported = "group_imported"
-	RosterEventKindGroupSynced   = "group_synced"
-	RosterEventKindLeadChanged   = "lead_changed"
-	RosterEventKindOrgUpdated    = "org_updated"
+	RosterEventKindMemberJoined    = "member_joined"
+	RosterEventKindMemberLeft      = "member_left"
+	RosterEventKindMemberSpawned   = "member_spawned"
+	RosterEventKindMemberDestroyed = "member_destroyed"
+	RosterEventKindMemberUpdated   = "member_updated"
+	RosterEventKindMemberAborted   = "member_aborted"
+	RosterEventKindMemberRefreshed = "member_refreshed"
+	RosterEventKindGroupImported   = "group_imported"
+	RosterEventKindGroupSynced     = "group_synced"
+	RosterEventKindLeadChanged     = "lead_changed"
+	RosterEventKindOrgUpdated      = "org_updated"
 
 	MessageKindMessage        = "message"
 	MessageKindHandoff        = "handoff"
@@ -116,6 +124,8 @@ var (
 	ErrNotFound         = errors.New("coworker: not found")
 	ErrInvalidInput     = errors.New("coworker: invalid input")
 	ErrUntrusted        = errors.New("coworker: untrusted")
+	ErrForbidden        = errors.New("coworker: forbidden")
+	ErrRateLimited      = errors.New("coworker: rate limited")
 	ErrReadOnly         = errors.New("coworker: read-only")
 	ErrConflict         = errors.New("coworker: conflict")
 	ErrAlreadyDelivered = errors.New("coworker: message already delivered")
@@ -197,7 +207,17 @@ func ResolveTurnStallConfig(warnPtr, hardPtr *int, defaultHardSec int) (int, int
 	return warnSec, hardSec, nil
 }
 
+// ValidateMaxConcurrentTurns enforces that max_concurrent_turns is either 0
+// (inherit manager default) or within [1, MaxConcurrentMemberTurnsLimit].
+func ValidateMaxConcurrentTurns(v int) error {
+	if v == 0 || (v >= 1 && v <= MaxConcurrentMemberTurnsLimit) {
+		return nil
+	}
+	return fmt.Errorf("%w: max_concurrent_turns must be 0 or between 1 and %d (got %d)", ErrInvalidInput, MaxConcurrentMemberTurnsLimit, v)
+}
+
 // NormalizeCLIPermission validates and normalizes a CLI permission mode.
+// Only canonical hyphenated protocol.PermissionMode* values are accepted.
 func NormalizeCLIPermission(perm string) (string, error) {
 	p := strings.ToLower(strings.TrimSpace(perm))
 	if p == "" {
@@ -207,8 +227,45 @@ func NormalizeCLIPermission(perm string) (string, error) {
 	case PermissionReadOnly, PermissionDefault, PermissionWorkspaceWrite, PermissionFullAccess:
 		return p, nil
 	default:
-		return "", fmt.Errorf("%w: unsupported cli_permission %q", ErrInvalidInput, perm)
+		return "", fmt.Errorf("%w: unsupported cli_permission %q (want read-only, default, workspace-write, or full-access)", ErrInvalidInput, perm)
 	}
+}
+
+// permissionRank orders CLI permission modes strictly by privilege level:
+// read-only(0) < default(1) < workspace-write(2) < full-access(3).
+func permissionRank(perm string) int {
+	p, err := NormalizeCLIPermission(perm)
+	if err != nil {
+		return 0
+	}
+	switch p {
+	case PermissionReadOnly:
+		return 0
+	case PermissionDefault:
+		return 1
+	case PermissionWorkspaceWrite:
+		return 2
+	case PermissionFullAccess:
+		return 3
+	default:
+		return 1
+	}
+}
+
+// minCLIPermission returns the lower-privileged permission mode between a and b.
+func minCLIPermission(a, b string) string {
+	pa, errA := NormalizeCLIPermission(a)
+	if errA != nil {
+		pa = PermissionReadOnly
+	}
+	pb, errB := NormalizeCLIPermission(b)
+	if errB != nil {
+		pb = PermissionReadOnly
+	}
+	if permissionRank(pa) <= permissionRank(pb) {
+		return pa
+	}
+	return pb
 }
 
 // ValidateWorkspaceAccess validates a workspace mount access mode ("rw" or "ro").

@@ -512,3 +512,75 @@ func TestBuildBootstrapPreambleSlimCtxGatingAndHandoffTruncation(t *testing.T) {
 		t.Fatalf("FormatGracefulWrapupPrompt Step 3 missing concise handoff guidance:\n%s", wrapup)
 	}
 }
+
+func TestBuildBootstrapPreambleLeadStaffingGatingAndIdleRule(t *testing.T) {
+	baseRoom := protocol.WorkroomSummary{
+		ID:                "rm-staff",
+		Title:             "AI-Native Room",
+		LeadCoworkerID:    "lead",
+		AllowLeadStaffing: true,
+		Members: []protocol.WorkroomMember{
+			{CoworkerID: "lead", DisplayName: "Lead", RoleTag: RoleTagLead},
+			{CoworkerID: "dev", DisplayName: "Dev", RoleTag: RoleTagMember},
+		},
+	}
+
+	// 1. Lead with AllowLeadStaffing=true gets Idle Iron Law + full staffing & runtime CLI.
+	leadEnabled := BuildBootstrapPreamble(BootstrapPreambleInput{
+		Room:      baseRoom,
+		Member:    baseRoom.Members[0],
+		Blueprint: protocol.CoworkerDetail{Summary: protocol.CoworkerSummary{ID: "lead", Name: "Lead"}},
+	})
+	for _, want := range []string{
+		"Lead Main-Thread Idle Iron Law",
+		"<cw> status",
+		"<cw> runtime list",
+		"<cw> talent list|show|update|delete [--scope global|room]",
+		"<cw> member spawn",
+		"--clone-from <id>",
+		"--permission <p>",
+		"<cw> member invite",
+		"<cw> member update",
+		"<cw> member remove",
+		"<cw> member abort",
+		"<cw> member refresh",
+	} {
+		if !strings.Contains(leadEnabled, want) {
+			t.Errorf("Lead preamble (allow_lead_staffing=true) missing %q", want)
+		}
+	}
+	for _, drifted := range []string{"--clone <id>", "--perm <p>"} {
+		if strings.Contains(leadEnabled, drifted) {
+			t.Errorf("Lead preamble must NOT contain drifted CLI flag %q", drifted)
+		}
+	}
+
+	// 2. Lead with AllowLeadStaffing=false gets Idle Iron Law + read-only status ONLY.
+	disabledRoom := baseRoom
+	disabledRoom.AllowLeadStaffing = false
+	leadDisabled := BuildBootstrapPreamble(BootstrapPreambleInput{
+		Room:      disabledRoom,
+		Member:    disabledRoom.Members[0],
+		Blueprint: protocol.CoworkerDetail{Summary: protocol.CoworkerSummary{ID: "lead", Name: "Lead"}},
+	})
+	if !strings.Contains(leadDisabled, "Lead Main-Thread Idle Iron Law") || !strings.Contains(leadDisabled, "<cw> status") {
+		t.Errorf("Lead preamble (allow_lead_staffing=false) must retain Idle Iron Law and read-only status")
+	}
+	for _, forbidden := range []string{"<cw> runtime list", "<cw> talent ", "<cw> member spawn", "<cw> member remove"} {
+		if strings.Contains(leadDisabled, forbidden) {
+			t.Errorf("Lead preamble (allow_lead_staffing=false) must NOT include %q", forbidden)
+		}
+	}
+
+	// 3. Non-Lead member gets NONE of the Lead staffing commands or Lead Idle Iron Law.
+	memberOut := BuildBootstrapPreamble(BootstrapPreambleInput{
+		Room:      baseRoom,
+		Member:    baseRoom.Members[1],
+		Blueprint: protocol.CoworkerDetail{Summary: protocol.CoworkerSummary{ID: "dev", Name: "Dev"}},
+	})
+	for _, forbidden := range []string{"Lead Main-Thread Idle Iron Law", "<cw> status", "<cw> runtime list", "<cw> talent ", "<cw> member spawn"} {
+		if strings.Contains(memberOut, forbidden) {
+			t.Errorf("Non-Lead preamble must NOT include %q", forbidden)
+		}
+	}
+}

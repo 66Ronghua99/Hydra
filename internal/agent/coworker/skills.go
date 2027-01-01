@@ -411,15 +411,23 @@ func (r *Roster) ListSkills(scopeRoot, id string) (normScope, skillsDir string, 
 	if err != nil {
 		return "", "", nil, err
 	}
+	skillsDir, skills, err = listSkillsInDirLocked(dir)
+	if err != nil {
+		return "", "", nil, err
+	}
+	return normScope, skillsDir, skills, nil
+}
+
+func listSkillsInDirLocked(dir string) (skillsDir string, skills []protocol.CoworkerSkillSummary, err error) {
 	skillsDir = filepath.Join(dir, coworkerSkillsDirName)
 	summaries, _, err := scanCoworkerSkillsDir(dir)
 	if err != nil {
-		return "", "", nil, err
+		return "", nil, err
 	}
 	if summaries == nil {
 		summaries = []protocol.CoworkerSkillSummary{}
 	}
-	return normScope, skillsDir, summaries, nil
+	return skillsDir, summaries, nil
 }
 
 // GetSkill reads a single private skill file (defaulting relPath to "SKILL.md"),
@@ -428,14 +436,18 @@ func (r *Roster) GetSkill(scopeRoot, id, skillName, relPath string) (protocol.Co
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	_, dir, err := r.existingCoworkerDirLocked(scopeRoot, id)
+	if err != nil {
+		return protocol.CoworkerSkillDetail{}, err
+	}
+	return getSkillInDirLocked(dir, skillName, relPath)
+}
+
+func getSkillInDirLocked(dir, skillName, relPath string) (protocol.CoworkerSkillDetail, error) {
 	if err := ValidateSkillName(skillName); err != nil {
 		return protocol.CoworkerSkillDetail{}, err
 	}
 	cleanRel, err := ValidateSkillRelPath(relPath)
-	if err != nil {
-		return protocol.CoworkerSkillDetail{}, err
-	}
-	_, dir, err := r.existingCoworkerDirLocked(scopeRoot, id)
 	if err != nil {
 		return protocol.CoworkerSkillDetail{}, err
 	}
@@ -595,7 +607,7 @@ func (m *Manager) CoworkerSkillOp(roomID, coworkerID string, in CoworkerSkillInp
 	}
 	switch action {
 	case "list":
-		_, skillsDir, skills, err := m.roster.ListSkills(member.ScopeRoot, coworkerID)
+		skillsDir, skills, err := m.listMemberPrivateSkills(roomID, member)
 		if err != nil {
 			return CoworkerSkillResult{}, err
 		}
@@ -608,7 +620,7 @@ func (m *Manager) CoworkerSkillOp(roomID, coworkerID string, in CoworkerSkillInp
 		if name == "" {
 			return CoworkerSkillResult{}, fmt.Errorf("%w: skill name is required", ErrInvalidInput)
 		}
-		detail, err := m.roster.GetSkill(member.ScopeRoot, coworkerID, name, in.RelPath)
+		detail, err := m.getMemberPrivateSkill(roomID, member, name, in.RelPath)
 		if err != nil {
 			return CoworkerSkillResult{}, err
 		}

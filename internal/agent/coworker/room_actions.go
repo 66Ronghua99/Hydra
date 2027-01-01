@@ -498,3 +498,95 @@ func minInt(a, b int) int {
 	}
 	return b
 }
+
+// DeleteWorkroom deletes a Workroom, tears down active member runtimes, cleans up
+// room-scoped disk state and spawn-quota buckets under m.groupSyncMu, and emits
+// roster updates when any pending memory candidates were cascade-deleted.
+func (m *Manager) DeleteWorkroom(roomID string) error {
+	roomID = strings.TrimSpace(roomID)
+	m.cancelAutoRotateForRoom(roomID)
+	m.clearPendingRoomDeliveries(roomID)
+	if m.store != nil {
+		if existing, rerr := m.store.GetWorkroom(roomID); rerr == nil {
+			for _, mem := range existing.Members {
+				m.teardownMemberRuntime(context.Background(), roomID, mem)
+			}
+		}
+	}
+
+	m.groupSyncMu.Lock()
+	var affectedScopes []string
+	if m.store != nil {
+		if pending, err := m.store.ListMemoryCandidates("", "", roomID, MemoryCandidateStatusPending); err == nil && len(pending) > 0 {
+			seen := make(map[string]struct{}, len(pending))
+			for _, cand := range pending {
+				if _, ok := seen[cand.ScopeRoot]; !ok {
+					seen[cand.ScopeRoot] = struct{}{}
+					affectedScopes = append(affectedScopes, cand.ScopeRoot)
+				}
+			}
+		}
+	}
+	if err := m.store.DeleteWorkroom(roomID); err != nil {
+		m.groupSyncMu.Unlock()
+		return err
+	}
+	m.CleanupRoomMemoryDir(roomID)
+	m.CleanupRoomTokenFile(roomID)
+	m.clearRoomSpawnTimes(roomID)
+	m.groupSyncMu.Unlock()
+
+	m.clearPendingRoomDeliveries(roomID)
+	m.refreshActiveRoomLeadCache(roomID)
+	for _, scopeRoot := range affectedScopes {
+		m.emitRosterUpdated(scopeRoot)
+	}
+	return nil
+}
+
+func (m *Manager) lockNonArchivedWorkroom(roomID string) (protocol.WorkroomSummary, error) {
+	m.groupSyncMu.Lock()
+	room, err := m.store.GetWorkroom(roomID)
+	if err != nil {
+		m.groupSyncMu.Unlock()
+		return protocol.WorkroomSummary{}, err
+	}
+	if room.Status == WorkroomStatusArchived {
+		m.groupSyncMu.Unlock()
+		return protocol.WorkroomSummary{}, fmt.Errorf("%w: workroom %q is archived", ErrConflict, roomID)
+	}
+	return room, nil
+}
+
+func (m *Manager) AcknowledgeWorkroom(_ context.Context, req protocol.AcknowledgeWorkroomRequest) (*protocol.AcknowledgeWorkroomResponse, error) {
+	if m.isReadOnly() {
+		return nil, fmt.Errorf("%w: machine is in read-only mode", ErrReadOnly)
+	}
+	room, err := m.store.GetWorkroom(req.RoomID)
+	if err != nil {
+		return nil, err
+	}
+	if room.Status == WorkroomStatusArchived {
+		return nil, fmt.Errorf("%w: workroom %q is archived", ErrConflict, req.RoomID)
+	}
+
+	// Idempotent non-mutating dismissal: ONLY clear needs_owner_attention.
+	// Never alter status, pause_reason, autonomous_turns_since_owner,
+	// soft_escalated_at_turn, watchdog_nudged, or schedule member deliveries.
+	updated := room
+	if room.NeedsOwnerAttention {
+		noAttention := false
+		updated, err = m.store.UpdateWorkroom(room.ID, WorkroomPatch{
+			NeedsOwnerAttention: &noAttention,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	m.emitWorkroomUpdated(updated)
+	return &protocol.AcknowledgeWorkroomResponse{
+		OK:       true,
+		Workroom: updated,
+	}, nil
+}

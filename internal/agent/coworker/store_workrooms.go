@@ -52,6 +52,17 @@ func (s *Store) CreateWorkroom(in CreateWorkroomInput) (protocol.WorkroomSummary
 	if err != nil {
 		return protocol.WorkroomSummary{}, err
 	}
+	allowLeadStaffing := true
+	if in.AllowLeadStaffing != nil {
+		allowLeadStaffing = *in.AllowLeadStaffing
+	}
+	maxConcurrentTurns := 0
+	if in.MaxConcurrentTurns != nil {
+		maxConcurrentTurns = *in.MaxConcurrentTurns
+	}
+	if err := ValidateMaxConcurrentTurns(maxConcurrentTurns); err != nil {
+		return protocol.WorkroomSummary{}, err
+	}
 
 	leadID := strings.TrimSpace(in.LeadCoworkerID)
 	if leadID != "" {
@@ -83,18 +94,22 @@ func (s *Store) CreateWorkroom(in CreateWorkroomInput) (protocol.WorkroomSummary
 	if in.AutoRotateOnIdle {
 		autoRotateVal = 1
 	}
+	allowStaffingVal := 0
+	if allowLeadStaffing {
+		allowStaffingVal = 1
+	}
 
 	_, err = tx.Exec(
 		`INSERT INTO workrooms (
 			id, title, goal, charter, roster_rev, status, pause_reason, lead_coworker_id,
 			workspaces_json, max_autonomous_turns, soft_escalate_turns,
-			turn_stall_warn_sec, turn_stall_hard_sec,
+			turn_stall_warn_sec, turn_stall_hard_sec, allow_lead_staffing, max_concurrent_turns,
 			autonomous_turns_since_owner, needs_owner_attention, auto_rotate_on_idle,
 			completion_summary, room_token, created_at, updated_at, archived_at
-		) VALUES (?, ?, ?, ?, 1, ?, '', ?, ?, ?, ?, ?, ?, 0, 0, ?, '', ?, ?, ?, 0)`,
+		) VALUES (?, ?, ?, ?, 1, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, '', ?, ?, ?, 0)`,
 		roomID, title, strings.TrimSpace(in.Goal), strings.TrimSpace(in.Charter), WorkroomStatusActive,
 		leadID, string(wsJSON),
-		maxTurns, softTurns, stallWarnSec, stallHardSec, autoRotateVal, roomToken, now, now,
+		maxTurns, softTurns, stallWarnSec, stallHardSec, allowStaffingVal, maxConcurrentTurns, autoRotateVal, roomToken, now, now,
 	)
 	if err != nil {
 		if isUniqueConstraintError(err) {
@@ -123,7 +138,7 @@ func (s *Store) GetWorkroom(roomID string) (protocol.WorkroomSummary, error) {
 	row := s.db.QueryRow(
 		`SELECT id, title, goal, charter, roster_rev, status, pause_reason, lead_coworker_id,
 		        workspaces_json, max_autonomous_turns, soft_escalate_turns,
-		        turn_stall_warn_sec, turn_stall_hard_sec,
+		        turn_stall_warn_sec, turn_stall_hard_sec, allow_lead_staffing, max_concurrent_turns,
 		        autonomous_turns_since_owner, needs_owner_attention, auto_rotate_on_idle,
 		        completion_summary, feed_epoch_msg_id, feed_epoch_count,
 		        message_count, earlier_message_count, last_msg_id,
@@ -164,6 +179,26 @@ func (s *Store) GetWorkroomStallConfig(roomID string) (warnSec, hardSec int, err
 	return warnSec, hardSec, nil
 }
 
+// GetWorkroomMaxConcurrentTurns performs a lightweight single-row read of a workroom's
+// max_concurrent_turns override (0 means inherit manager default).
+func (s *Store) GetWorkroomMaxConcurrentTurns(roomID string) (int, error) {
+	if err := ValidateRoomID(roomID); err != nil {
+		return 0, err
+	}
+	var maxTurns int
+	err := s.db.QueryRow(
+		`SELECT max_concurrent_turns FROM workrooms WHERE id = ?`,
+		roomID,
+	).Scan(&maxTurns)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("%w: workroom %q", ErrNotFound, roomID)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("get workroom max_concurrent_turns: %w", err)
+	}
+	return maxTurns, nil
+}
+
 // GetWorkroomToken returns the local UDS authentication token for roomID.
 // Callers MUST NOT serialize this token into any protocol DTO or client-facing response.
 func (s *Store) GetWorkroomToken(roomID string) (string, error) {
@@ -201,7 +236,7 @@ func (s *Store) ListWorkrooms(statusFilter string, includeArchived bool) ([]prot
 
 	query := `SELECT id, title, goal, charter, roster_rev, status, pause_reason, lead_coworker_id,
 		        workspaces_json, max_autonomous_turns, soft_escalate_turns,
-		        turn_stall_warn_sec, turn_stall_hard_sec,
+		        turn_stall_warn_sec, turn_stall_hard_sec, allow_lead_staffing, max_concurrent_turns,
 		        autonomous_turns_since_owner, needs_owner_attention, auto_rotate_on_idle,
 		        completion_summary, feed_epoch_msg_id, feed_epoch_count,
 		        message_count, earlier_message_count, last_msg_id,
@@ -325,6 +360,21 @@ func (s *Store) UpdateWorkroom(roomID string, patch WorkroomPatch) (protocol.Wor
 		}
 		setClauses = append(setClauses, "soft_escalate_turns = ?")
 		args = append(args, *patch.SoftEscalateTurns)
+	}
+	if patch.AllowLeadStaffing != nil {
+		v := 0
+		if *patch.AllowLeadStaffing {
+			v = 1
+		}
+		setClauses = append(setClauses, "allow_lead_staffing = ?")
+		args = append(args, v)
+	}
+	if patch.MaxConcurrentTurns != nil {
+		if err := ValidateMaxConcurrentTurns(*patch.MaxConcurrentTurns); err != nil {
+			return protocol.WorkroomSummary{}, err
+		}
+		setClauses = append(setClauses, "max_concurrent_turns = ?")
+		args = append(args, *patch.MaxConcurrentTurns)
 	}
 	if patch.AutonomousTurnsSinceOwner != nil {
 		if *patch.AutonomousTurnsSinceOwner < 0 {

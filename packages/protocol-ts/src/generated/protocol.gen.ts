@@ -250,6 +250,188 @@ export interface CLILoginUpdatedEvent {
 
 
 //////////
+// source: coworker_group_types.go
+
+export interface CoworkerGroupMemberSpec {
+  coworker_id: string;
+  scope_root?: string;
+  default_access?: string; // "ro" (default) | "rw"
+  role_tag?: string; // "lead" | "sub_lead" | "assistant" | "member"
+  default_reports_to?: string;
+  default_mandate?: string; // <= 1024 B
+}
+export interface CoworkerGroupMemberView {
+  coworker_id: string;
+  scope_root?: string;
+  default_access: string;
+  role_tag?: string;
+  default_reports_to?: string;
+  default_mandate?: string;
+  sort_order: number /* int */;
+  display_name?: string;
+  title?: string;
+  avatar?: string;
+  color?: string;
+  trust_status?: string; // "trusted" | "untrusted" | "modified" | "missing"
+  cli?: string;
+}
+export interface CoworkerGroup {
+  id: string;
+  name: string;
+  description?: string;
+  default_lead_id?: string;
+  default_charter?: string;
+  revision: number /* int64 */;
+  members: CoworkerGroupMemberView[];
+  linked_room_count?: number /* int */;
+  created_at: number /* int64 */;
+  updated_at: number /* int64 */;
+}
+export interface WorkroomLinkedGroupSpec {
+  group_id: string;
+  sync_mode?: string; // "manual" (default) | "auto"
+}
+export interface WorkroomLinkedGroupSummary {
+  group_id: string;
+  group_name: string;
+  sync_mode: string; // "manual" | "auto"
+  last_synced_rev: number /* int64 */;
+  current_rev: number /* int64 */;
+  out_of_sync: boolean;
+  pending_additions?: number /* int */;
+  pending_removals?: number /* int */;
+  pending_removals_running?: number /* int */;
+  linked_at: number /* int64 */;
+  updated_at: number /* int64 */;
+}
+export interface GroupSyncSkippedMember {
+  coworker_id: string;
+  scope_root?: string;
+  reason: string;
+}
+export interface GroupSyncReport {
+  group_id: string;
+  group_name: string;
+  dry_run?: boolean;
+  target_rev: number /* int64 */;
+  added?: string[];
+  removed?: string[];
+  skipped_untrusted?: GroupSyncSkippedMember[];
+  skipped_scope_mismatch?: GroupSyncSkippedMember[];
+  skipped_conflict?: GroupSyncSkippedMember[];
+  skipped_existing?: string[];
+  skipped_capacity?: GroupSyncSkippedMember[];
+  pending_removals_running?: string[];
+}
+export interface ListCoworkerGroupsRequest {
+}
+export interface ListCoworkerGroupsResponse {
+  machine_id: string;
+  groups: CoworkerGroup[];
+}
+export interface GetCoworkerGroupRequest {
+  group_id: string;
+}
+export interface GetCoworkerGroupResponse {
+  group: CoworkerGroup;
+}
+export interface PreviewWorkroomGroupSyncRequest {
+  room_id: string;
+  group_id: string;
+}
+export interface PreviewWorkroomGroupSyncResponse {
+  report: GroupSyncReport;
+}
+export interface CreateCoworkerGroupRequest {
+  id?: string;
+  name: string;
+  description?: string;
+  default_lead_id?: string;
+  default_charter?: string;
+  members: CoworkerGroupMemberSpec[];
+}
+export interface CreateCoworkerGroupResponse {
+  ok: boolean;
+  group: CoworkerGroup;
+}
+export interface UpdateCoworkerGroupRequest {
+  group_id: string;
+  name?: string;
+  description?: string;
+  default_lead_id?: string;
+  default_charter?: string;
+  members?: CoworkerGroupMemberSpec[];
+}
+export interface UpdateCoworkerGroupResponse {
+  ok: boolean;
+  group: CoworkerGroup;
+  synced_room_ids?: string[];
+  pending_room_ids?: string[];
+  room_reports?: { [key: string]: GroupSyncReport};
+}
+export interface DeleteCoworkerGroupRequest {
+  group_id: string;
+}
+export interface DeleteCoworkerGroupResponse {
+  ok: boolean;
+}
+export interface ImportGroupToWorkroomRequest {
+  room_id: string;
+  group_id: string;
+  sync_mode?: string; // "manual" (default) | "auto"
+  apply_lead?: boolean;
+  notify_lead?: boolean;
+}
+export interface ImportGroupToWorkroomResponse {
+  ok: boolean;
+  workroom: WorkroomSummary;
+  report: GroupSyncReport;
+}
+export interface SyncWorkroomGroupRequest {
+  room_id: string;
+  group_id: string;
+  apply_removals?: boolean;
+  force_remove_running?: boolean;
+  notify_lead?: boolean;
+}
+export interface SyncWorkroomGroupResponse {
+  ok: boolean;
+  workroom: WorkroomSummary;
+  report: GroupSyncReport;
+}
+export interface UpdateWorkroomGroupLinkRequest {
+  room_id: string;
+  group_id: string;
+  sync_mode?: string; // "manual" | "auto"
+  unbind?: boolean;
+}
+export interface UpdateWorkroomGroupLinkResponse {
+  ok: boolean;
+  workroom: WorkroomSummary;
+}
+export interface CoworkerGroupsUpdatedEvent {
+  machine_id: string;
+  groups: CoworkerGroup[];
+}
+export interface WorkroomMemberOrgPatch {
+  coworker_id: string;
+  role_tag?: string; // "lead" | "sub_lead" | "assistant" | "member"
+  reports_to?: string; // "" clears reporting line
+  room_mandate?: string; // "" clears mandate; <= 1024 B
+}
+export interface UpdateWorkroomOrgRequest {
+  room_id: string;
+  lead_coworker_id?: string;
+  charter?: string;
+  members?: WorkroomMemberOrgPatch[];
+  notify_lead_double_check?: boolean;
+}
+export interface UpdateWorkroomOrgResponse {
+  ok: boolean;
+  workroom: WorkroomSummary;
+}
+
+//////////
 // source: coworker_message_ops_types.go
 
 /**
@@ -272,8 +454,9 @@ export interface WorkroomMessageMeta {
   cron_expr?: string;
   timezone?: string;
   manual_trigger?: boolean;
-  roster_event_kind?: string; // "member_joined" | "member_left" | "group_imported" | "group_synced" | "lead_changed" | "org_updated"
+  roster_event_kind?: string; // "member_joined" | "member_left" | "member_spawned" | "member_destroyed" | "member_updated" | "member_aborted" | "member_refreshed" | "group_imported" | "group_synced" | "lead_changed" | "org_updated"
   roster_rev?: number /* int64 */;
+  actor_id?: string;
   group_id?: string;
   group_name?: string;
   added_members?: string[];
@@ -371,6 +554,9 @@ export interface CoworkerSummary {
   validation_error?: string;
   pending_memory_candidates?: number /* int */;
   private_skill_count?: number /* int */;
+  created_by?: string;
+  origin_room_id?: string;
+  ephemeral?: boolean;
   updated_at: number /* int64 */;
 }
 /**
@@ -447,6 +633,8 @@ export interface WorkroomMember {
   room_id: string;
   coworker_id: string;
   scope_root: string;
+  ephemeral?: boolean;
+  created_by?: string;
   display_name: string;
   title?: string;
   avatar?: string;
@@ -487,6 +675,8 @@ export interface WorkroomSummary {
   soft_escalate_turns: number /* int */;
   turn_stall_warn_sec: number /* int */;
   turn_stall_hard_sec: number /* int */;
+  allow_lead_staffing: boolean;
+  max_concurrent_turns: number /* int */;
   autonomous_turns_since_owner: number /* int */;
   needs_owner_attention: boolean;
   auto_rotate_on_idle?: boolean;
@@ -754,6 +944,8 @@ export interface CreateWorkroomRequest {
   soft_escalate_turns?: number /* int */;
   turn_stall_warn_sec?: number /* int */;
   turn_stall_hard_sec?: number /* int */;
+  allow_lead_staffing?: boolean;
+  max_concurrent_turns?: number /* int */;
   auto_rotate_on_idle?: boolean;
 }
 /**
@@ -776,6 +968,8 @@ export interface UpdateWorkroomRequest {
   soft_escalate_turns?: number /* int */;
   turn_stall_warn_sec?: number /* int */;
   turn_stall_hard_sec?: number /* int */;
+  allow_lead_staffing?: boolean;
+  max_concurrent_turns?: number /* int */;
   auto_rotate_on_idle?: boolean;
 }
 /**
@@ -1432,184 +1626,6 @@ export interface CoworkerSetupSessionUpdatedEvent {
   scope_root: string;
   closed?: boolean;
   session?: CoworkerSetupSessionState;
-}
-export interface CoworkerGroupMemberSpec {
-  coworker_id: string;
-  scope_root?: string;
-  default_access?: string; // "ro" (default) | "rw"
-  role_tag?: string; // "lead" | "sub_lead" | "assistant" | "member"
-  default_reports_to?: string;
-  default_mandate?: string; // <= 1024 B
-}
-export interface CoworkerGroupMemberView {
-  coworker_id: string;
-  scope_root?: string;
-  default_access: string;
-  role_tag?: string;
-  default_reports_to?: string;
-  default_mandate?: string;
-  sort_order: number /* int */;
-  display_name?: string;
-  title?: string;
-  avatar?: string;
-  color?: string;
-  trust_status?: string; // "trusted" | "untrusted" | "modified" | "missing"
-  cli?: string;
-}
-export interface CoworkerGroup {
-  id: string;
-  name: string;
-  description?: string;
-  default_lead_id?: string;
-  default_charter?: string;
-  revision: number /* int64 */;
-  members: CoworkerGroupMemberView[];
-  linked_room_count?: number /* int */;
-  created_at: number /* int64 */;
-  updated_at: number /* int64 */;
-}
-export interface WorkroomLinkedGroupSpec {
-  group_id: string;
-  sync_mode?: string; // "manual" (default) | "auto"
-}
-export interface WorkroomLinkedGroupSummary {
-  group_id: string;
-  group_name: string;
-  sync_mode: string; // "manual" | "auto"
-  last_synced_rev: number /* int64 */;
-  current_rev: number /* int64 */;
-  out_of_sync: boolean;
-  pending_additions?: number /* int */;
-  pending_removals?: number /* int */;
-  pending_removals_running?: number /* int */;
-  linked_at: number /* int64 */;
-  updated_at: number /* int64 */;
-}
-export interface GroupSyncSkippedMember {
-  coworker_id: string;
-  scope_root?: string;
-  reason: string;
-}
-export interface GroupSyncReport {
-  group_id: string;
-  group_name: string;
-  dry_run?: boolean;
-  target_rev: number /* int64 */;
-  added?: string[];
-  removed?: string[];
-  skipped_untrusted?: GroupSyncSkippedMember[];
-  skipped_scope_mismatch?: GroupSyncSkippedMember[];
-  skipped_conflict?: GroupSyncSkippedMember[];
-  skipped_existing?: string[];
-  skipped_capacity?: GroupSyncSkippedMember[];
-  pending_removals_running?: string[];
-}
-export interface ListCoworkerGroupsRequest {
-}
-export interface ListCoworkerGroupsResponse {
-  machine_id: string;
-  groups: CoworkerGroup[];
-}
-export interface GetCoworkerGroupRequest {
-  group_id: string;
-}
-export interface GetCoworkerGroupResponse {
-  group: CoworkerGroup;
-}
-export interface PreviewWorkroomGroupSyncRequest {
-  room_id: string;
-  group_id: string;
-}
-export interface PreviewWorkroomGroupSyncResponse {
-  report: GroupSyncReport;
-}
-export interface CreateCoworkerGroupRequest {
-  id?: string;
-  name: string;
-  description?: string;
-  default_lead_id?: string;
-  default_charter?: string;
-  members: CoworkerGroupMemberSpec[];
-}
-export interface CreateCoworkerGroupResponse {
-  ok: boolean;
-  group: CoworkerGroup;
-}
-export interface UpdateCoworkerGroupRequest {
-  group_id: string;
-  name?: string;
-  description?: string;
-  default_lead_id?: string;
-  default_charter?: string;
-  members?: CoworkerGroupMemberSpec[];
-}
-export interface UpdateCoworkerGroupResponse {
-  ok: boolean;
-  group: CoworkerGroup;
-  synced_room_ids?: string[];
-  pending_room_ids?: string[];
-  room_reports?: { [key: string]: GroupSyncReport};
-}
-export interface DeleteCoworkerGroupRequest {
-  group_id: string;
-}
-export interface DeleteCoworkerGroupResponse {
-  ok: boolean;
-}
-export interface ImportGroupToWorkroomRequest {
-  room_id: string;
-  group_id: string;
-  sync_mode?: string; // "manual" (default) | "auto"
-  apply_lead?: boolean;
-  notify_lead?: boolean;
-}
-export interface ImportGroupToWorkroomResponse {
-  ok: boolean;
-  workroom: WorkroomSummary;
-  report: GroupSyncReport;
-}
-export interface SyncWorkroomGroupRequest {
-  room_id: string;
-  group_id: string;
-  apply_removals?: boolean;
-  force_remove_running?: boolean;
-  notify_lead?: boolean;
-}
-export interface SyncWorkroomGroupResponse {
-  ok: boolean;
-  workroom: WorkroomSummary;
-  report: GroupSyncReport;
-}
-export interface UpdateWorkroomGroupLinkRequest {
-  room_id: string;
-  group_id: string;
-  sync_mode?: string; // "manual" | "auto"
-  unbind?: boolean;
-}
-export interface UpdateWorkroomGroupLinkResponse {
-  ok: boolean;
-  workroom: WorkroomSummary;
-}
-export interface CoworkerGroupsUpdatedEvent {
-  machine_id: string;
-  groups: CoworkerGroup[];
-}
-export interface WorkroomMemberOrgPatch {
-  coworker_id: string;
-  role_tag?: string; // "lead" | "sub_lead" | "assistant" | "member"
-  reports_to?: string; // "" clears reporting line
-  room_mandate?: string; // "" clears mandate; <= 1024 B
-}
-export interface UpdateWorkroomOrgRequest {
-  room_id: string;
-  lead_coworker_id?: string;
-  charter?: string;
-  members?: WorkroomMemberOrgPatch[];
-  notify_lead_double_check?: boolean;
-}
-export interface UpdateWorkroomOrgResponse {
-  ok: boolean;
-  workroom: WorkroomSummary;
 }
 
 //////////
