@@ -1,5 +1,75 @@
-import type { Page, Route, WebSocketRoute } from "@playwright/test";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import type { Page } from "@playwright/test";
 import { expect, loginAndUnlock, setMachineMode, test } from "../src/fixtures.js";
+import type { QAEnvHandle } from "../src/qa-env.js";
+
+interface MemberCtxFile {
+  version?: number;
+  sock: string;
+  room: string;
+  coworker: string;
+  token: string;
+}
+
+function listMemberCtxFiles(qaEnv: QAEnvHandle, coworkerId: string): Set<string> {
+  const tokensDir = path.join(qaEnv.agentConfigDir, "workrooms", "_tokens");
+  if (!fs.existsSync(tokensDir)) return new Set();
+  const suffix = `__${coworkerId}.ctx`;
+  return new Set(
+    fs
+      .readdirSync(tokensDir)
+      .filter((name) => name.endsWith(suffix))
+      .map((name) => path.join(tokensDir, name))
+  );
+}
+
+function readMemberCtx(ctxPath: string): MemberCtxFile {
+  return JSON.parse(fs.readFileSync(ctxPath, "utf8")) as MemberCtxFile;
+}
+
+async function postCoworkerUDS<T = Record<string, unknown>>(
+  ctx: MemberCtxFile,
+  endpoint: string,
+  body: Record<string, unknown>
+): Promise<{ status: number; data: T }> {
+  const payload = JSON.stringify(body);
+  return await new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        socketPath: ctx.sock,
+        path: endpoint,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(payload),
+          "X-Hydra-Room-Token": ctx.token,
+          "X-Hydra-Room-Id": ctx.room,
+          "X-Hydra-Coworker-Id": ctx.coworker,
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          const raw = Buffer.concat(chunks).toString("utf8").trim();
+          let parsed: T;
+          try {
+            parsed = (raw ? JSON.parse(raw) : {}) as T;
+          } catch (err) {
+            reject(new Error(`Invalid JSON from UDS ${endpoint} (status=${res.statusCode}): ${raw} (${String(err)})`));
+            return;
+          }
+          resolve({ status: res.statusCode ?? 0, data: parsed });
+        });
+      }
+    );
+    req.on("error", reject);
+    req.write(payload);
+    req.end();
+  });
+}
 
 async function openCoworkersView(page: Page): Promise<void> {
   const navBtn = page.getByRole("button", { name: /^Coworkers|AI 同事/i }).first();
@@ -8,7 +78,12 @@ async function openCoworkersView(page: Page): Promise<void> {
   await expect(page.getByTestId("coworkers-view")).toBeVisible();
 }
 
-async function recruitQuickCoworker(page: Page, id: string, name: string): Promise<void> {
+async function recruitQuickCoworker(
+  page: Page,
+  id: string,
+  name: string,
+  title: string
+): Promise<void> {
   await page.getByTestId("coworkers-tab-roster").click();
   if (await page.getByTestId(`coworker-card-${id}`).isVisible().catch(() => false)) {
     return;
@@ -19,10 +94,12 @@ async function recruitQuickCoworker(page: Page, id: string, name: string): Promi
   await dialog.getByRole("button", { name: "Custom Form" }).click();
   await dialog.getByLabel("Name", { exact: true }).fill(name);
   await dialog.getByLabel("Slug ID", { exact: true }).fill(id);
-  await dialog.getByLabel("Title", { exact: true }).fill("Project Lead");
+  await dialog.getByLabel("Title", { exact: true }).fill(title);
   await dialog.getByRole("combobox", { name: "Runtime CLI" }).selectOption("agy");
   await dialog.getByRole("combobox", { name: "CLI Permission" }).selectOption("workspace-write");
-  await dialog.getByRole("textbox", { name: "SOUL.md content" }).fill(`# ${name}\nLead the workroom.`);
+  await dialog
+    .getByRole("textbox", { name: "SOUL.md content" })
+    .fill(`# ${name}\nDeterministic E2E coworker for Lead autonomous staffing.`);
   await dialog.getByRole("button", { name: "Save Coworker" }).click();
   await expect(dialog).toBeHidden();
 
@@ -33,200 +110,24 @@ async function recruitQuickCoworker(page: Page, id: string, name: string): Promi
   }
 }
 
-interface StaffingBridge {
-  capturedCreates: Array<Record<string, unknown>>;
-  capturedUpdates: Array<Record<string, unknown>>;
-  getRoomId: () => string;
-  getMachineId: () => string;
-  getBaseRoom: () => Record<string, unknown> | null;
-  activeSocketCount: () => number;
-  pushEvent: (action: string, payload: Record<string, unknown>) => void;
-}
-
-/**
- * Transparently passes signed RPCs & WebSocket traffic to the real Hub + agent-server
- * while overlaying `allow_lead_staffing` / `max_concurrent_turns` if the running backend
- * does not yet persist them, and providing a hook to push live `workroom.updated` /
- * `workroom.message` frames directly over the active browser WebSocket.
- */
-async function installStaffingBridge(page: Page): Promise<StaffingBridge> {
-  const capturedCreates: Array<Record<string, unknown>> = [];
-  const capturedUpdates: Array<Record<string, unknown>> = [];
-  const staffingStateByRoom = new Map<
-    string,
-    { allow_lead_staffing: boolean; max_concurrent_turns: number }
-  >();
-  let latestRoomId = "";
-  let latestMachineId = "";
-  let latestRoomSnapshot: Record<string, unknown> | null = null;
-  const activeSockets = new Set<WebSocketRoute>();
-
-  await page.routeWebSocket(/\/ws\/client(?:\?|$)/, (ws) => {
-    const server = ws.connectToServer();
-    activeSockets.add(ws);
-    ws.onClose(() => {
-      activeSockets.delete(ws);
-    });
-    ws.onMessage((msg) => {
-      server.send(msg);
-    });
-    server.onMessage((msg) => {
-      ws.send(msg);
-    });
-  });
-
-  const applyOverlay = (room: Record<string, unknown> | undefined): void => {
-    if (!room || typeof room.id !== "string") return;
-    const saved = staffingStateByRoom.get(room.id);
-    if (!saved) return;
-    if (room.allow_lead_staffing === undefined) {
-      room.allow_lead_staffing = saved.allow_lead_staffing;
-    }
-    if (room.max_concurrent_turns === undefined) {
-      room.max_concurrent_turns = saved.max_concurrent_turns;
-    }
-  };
-
-  await page.route("**/api/machines/*/rpc", async (route: Route) => {
-    const req = route.request();
-    if (req.method() !== "POST") {
-      await route.fallback();
-      return;
-    }
-    let body: { action?: string; payload?: Record<string, unknown> } = {};
-    try {
-      body = req.postDataJSON() as { action?: string; payload?: Record<string, unknown> };
-    } catch {
-      await route.fallback();
-      return;
-    }
-    const action = body.action ?? "";
-    if (
-      action !== "create_workroom" &&
-      action !== "update_workroom" &&
-      action !== "list_workrooms" &&
-      action !== "get_workroom"
-    ) {
-      await route.fallback();
-      return;
-    }
-
-    const urlParts = new URL(req.url()).pathname.split("/");
-    const machineId = decodeURIComponent(urlParts[urlParts.indexOf("machines") + 1] ?? "");
-    if (machineId) latestMachineId = machineId;
-
-    const innerPayload = (
-      body.payload && typeof body.payload.payload === "object" && body.payload.payload !== null
-        ? body.payload.payload
-        : body.payload
-    ) as Record<string, unknown> | undefined;
-
-    if (action === "create_workroom" && innerPayload) {
-      capturedCreates.push(innerPayload);
-    }
-    if (action === "update_workroom" && innerPayload) {
-      capturedUpdates.push(innerPayload);
-    }
-
-    const response = await route.fetch();
-    const json = (await response.json()) as {
-      payload?: {
-        workroom?: Record<string, unknown>;
-        workrooms?: Array<Record<string, unknown>>;
-      };
-    };
-
-    if (action === "create_workroom" && json.payload?.workroom) {
-      const rm = json.payload.workroom;
-      const roomId = String(rm.id ?? "");
-      if (roomId) {
-        latestRoomId = roomId;
-        staffingStateByRoom.set(roomId, {
-          allow_lead_staffing:
-            typeof innerPayload?.allow_lead_staffing === "boolean"
-              ? innerPayload.allow_lead_staffing
-              : true,
-          max_concurrent_turns:
-            typeof innerPayload?.max_concurrent_turns === "number"
-              ? innerPayload.max_concurrent_turns
-              : 6,
-        });
-        applyOverlay(rm);
-        latestRoomSnapshot = structuredClone(rm);
-      }
-    } else if (action === "update_workroom" && json.payload?.workroom) {
-      const rm = json.payload.workroom;
-      const roomId = String(rm.id ?? "");
-      if (roomId) {
-        const prev = staffingStateByRoom.get(roomId) ?? {
-          allow_lead_staffing: true,
-          max_concurrent_turns: 6,
-        };
-        staffingStateByRoom.set(roomId, {
-          allow_lead_staffing:
-            typeof innerPayload?.allow_lead_staffing === "boolean"
-              ? innerPayload.allow_lead_staffing
-              : prev.allow_lead_staffing,
-          max_concurrent_turns:
-            typeof innerPayload?.max_concurrent_turns === "number"
-              ? innerPayload.max_concurrent_turns
-              : prev.max_concurrent_turns,
-        });
-        applyOverlay(rm);
-        latestRoomSnapshot = structuredClone(rm);
-      }
-    } else if (action === "get_workroom" && json.payload?.workroom) {
-      applyOverlay(json.payload.workroom);
-      latestRoomSnapshot = structuredClone(json.payload.workroom);
-    } else if (action === "list_workrooms" && Array.isArray(json.payload?.workrooms)) {
-      for (const rm of json.payload.workrooms) {
-        applyOverlay(rm);
-      }
-    }
-
-    await route.fulfill({
-      response,
-      contentType: "application/json",
-      body: JSON.stringify(json),
-    });
-  });
-
-  return {
-    capturedCreates,
-    capturedUpdates,
-    getRoomId: () => latestRoomId,
-    getMachineId: () => latestMachineId,
-    getBaseRoom: () => latestRoomSnapshot,
-    activeSocketCount: () => activeSockets.size,
-    pushEvent: (action, payload) => {
-      const frame = JSON.stringify({
-        type: "event",
-        action,
-        machine_id: latestMachineId,
-        payload: { machine_id: latestMachineId, ...payload },
-      });
-      for (const ws of activeSockets) {
-        ws.send(frame);
-      }
-    },
-  };
-}
-
-test.describe("Workroom Lead Autonomous Staffing Settings & Real-Time Events", () => {
-  test("persists allow_lead_staffing & max_concurrent_turns in settings and renders live spawn/update/abort/refresh/destroy events with zero refresh in en & zh-CN", async ({
+test.describe("Workroom Lead Autonomous Staffing Settings & Real-Time Events (Full-Stack Real SQLite + UDS)", () => {
+  test("persists allow_lead_staffing & max_concurrent_turns in real SQLite, enforces UDS gate, and renders live spawn/update/abort/refresh/destroy events with zero mock or refresh across en & zh-CN", async ({
     page,
     qaEnv,
   }) => {
-    test.setTimeout(120_000);
-
-    const bridge = await installStaffingBridge(page);
+    test.setTimeout(150_000);
 
     await loginAndUnlock(page, qaEnv);
     await setMachineMode(page, "control");
     await openCoworkersView(page);
-    await recruitQuickCoworker(page, "xqc", "XQC");
 
-    // 1. Open New Workroom modal -> verify defaults (checked + 6), customize to false + 4, and create.
+    // Recruit two coworkers so NewWorkroomModal assigns @xqc as top Room Lead.
+    await recruitQuickCoworker(page, "xqc", "XQC", "Project Lead");
+    await recruitQuickCoworker(page, "swarm", "Swarm", "Core Engineer");
+
+    const ctxBefore = listMemberCtxFiles(qaEnv, "xqc");
+
+    // 1. Create Workroom with allow_lead_staffing=false and max_concurrent_turns=4 (100% real signed RPC -> SQLite).
     await page.getByTestId("coworkers-tab-workrooms").click();
     await page.getByTestId("btn-new-workroom").click();
     const modal = page.getByRole("dialog", { name: "New Workroom" });
@@ -238,151 +139,135 @@ test.describe("Workroom Lead Autonomous Staffing Settings & Real-Time Events", (
     await expect(newMaxSelect).toHaveValue("6");
     await expect(modal).not.toContainText("workroom.settings.");
 
-    await modal.getByPlaceholder(/Q2 Release Readiness/i).fill("Lead Staffing E2E Room");
-    await modal.getByText("XQC", { exact: true }).click();
+    await modal.getByPlaceholder(/Q2 Release Readiness/i).fill("Lead Staffing Real E2E Room");
+    await modal.getByTestId("workroom-member-option-xqc").getByRole("button").first().click();
+    await modal.getByTestId("workroom-member-option-swarm").getByRole("button").first().click();
+
+    // Ensure @xqc is the Room Lead.
+    const setLeadXqc = modal
+      .getByTestId("workroom-member-option-xqc")
+      .getByRole("button", { name: "Set Lead" });
+    if (await setLeadXqc.isVisible().catch(() => false)) {
+      await setLeadXqc.click();
+    }
+
     await newAllowCheckbox.uncheck();
     await newMaxSelect.selectOption("4");
     await modal.getByRole("button", { name: "Create Workroom" }).click();
     await expect(modal).toBeHidden({ timeout: 15_000 });
 
-    expect(bridge.capturedCreates.at(-1)?.allow_lead_staffing).toBe(false);
-    expect(bridge.capturedCreates.at(-1)?.max_concurrent_turns).toBe(4);
+    const rightRail = page.getByTestId("workrooms-right-rail");
+    await expect(rightRail.getByTestId("lead-badge-xqc")).toBeVisible({ timeout: 15_000 });
 
-    // 2. Open Workroom Settings -> verify false / 4 echoed -> update to true / 10 -> reload -> verify persisted!
+    // Discover the newly created Workroom's real Lead UDS context file.
+    let leadCtxPath = "";
+    await expect
+      .poll(() => {
+        const after = listMemberCtxFiles(qaEnv, "xqc");
+        for (const candidate of after) {
+          if (!ctxBefore.has(candidate)) {
+            leadCtxPath = candidate;
+            return true;
+          }
+        }
+        return false;
+      })
+      .toBe(true);
+    const leadCtx = readMemberCtx(leadCtxPath);
+    expect(leadCtx.room).toMatch(/^rm-/);
+    expect(leadCtx.coworker).toBe("xqc");
+
+    // 2. Verify real SQLite persisted allow_lead_staffing=false & max_concurrent_turns=4 across hard reload
+    //    AND real UDS rejects spawn with 403 while disabled.
+    const deniedSpawn = await postCoworkerUDS(leadCtx, "/v1/coworker/members", {
+      action: "spawn",
+      id: "perf-temp",
+      name: "Perf Temp",
+      title: "Profiler",
+      runtime: { cli: "agy" },
+      cli_permission: "workspace-write",
+      soul_md: "# Perf Temp\nBenchmark memory usage.",
+    });
+    expect(deniedSpawn.status).toBe(403);
+
+    await page.reload();
+    await openCoworkersView(page);
+    await page.getByText("Lead Staffing Real E2E Room").first().click();
     await page.getByTestId("workroom-settings-btn").click();
     const settingsAllow = page.getByTestId("workroom-settings-allow-lead-staffing");
     const settingsMax = page.getByTestId("workroom-settings-max-concurrent-turns");
     await expect(settingsAllow).not.toBeChecked();
     await expect(settingsMax).toHaveValue("4");
 
+    // Enable allow_lead_staffing=true and set max_concurrent_turns=10 -> Save -> hard reload -> verify SQLite persistence!
     await settingsAllow.check();
     await settingsMax.selectOption("10");
     await page.getByRole("button", { name: "Save Settings" }).click();
     await expect(settingsMax).toBeHidden();
 
-    expect(bridge.capturedUpdates.at(-1)?.allow_lead_staffing).toBe(true);
-    expect(bridge.capturedUpdates.at(-1)?.max_concurrent_turns).toBe(10);
-
     await page.reload();
     await openCoworkersView(page);
-    await page.getByText("Lead Staffing E2E Room").first().click();
+    await page.getByText("Lead Staffing Real E2E Room").first().click();
     await page.getByTestId("workroom-settings-btn").click();
     await expect(page.getByTestId("workroom-settings-allow-lead-staffing")).toBeChecked();
     await expect(page.getByTestId("workroom-settings-max-concurrent-turns")).toHaveValue("10");
     await page.getByRole("button", { name: "Close settings" }).click();
 
-    // 3. Push live WS Lead autonomous staffing events and assert zero-refresh sidebar + timeline + toast updates.
-    const roomId = bridge.getRoomId();
-    const baseRoom = bridge.getBaseRoom();
-    expect(roomId).toBeTruthy();
-    expect(baseRoom).not.toBeNull();
-    await expect.poll(() => bridge.activeSocketCount()).toBeGreaterThan(0);
-
-    const baseMembers = Array.isArray(baseRoom!.members)
-      ? (baseRoom!.members as Array<Record<string, unknown>>)
-      : [];
-    const nowSec = Math.floor(Date.now() / 1000) + 10;
-
-    const perfTempMember = {
-      room_id: roomId,
-      coworker_id: "perf-temp",
-      scope_root: "",
-      display_name: "Perf Temp",
+    // 3. Real UDS Lead autonomous staffing lifecycle -> assert ZERO-MOCK, ZERO-REFRESH WS updates!
+    // 3a. Spawn ephemeral member `perf-temp`.
+    const spawnRes = await postCoworkerUDS<{
+      ok: boolean;
+      member?: { coworker_id: string; ephemeral?: boolean; created_by?: string };
+    }>(leadCtx, "/v1/coworker/members", {
+      action: "spawn",
+      id: "perf-temp",
+      name: "Perf Temp",
       title: "Profiler",
+      runtime: { cli: "agy" },
+      cli_permission: "workspace-write",
+      soul_md: "# Perf Temp\nBenchmark memory usage.",
       role_tag: "member",
       reports_to: "xqc",
       room_mandate: "Benchmark memory usage",
-      status: "running",
-      last_read_msg_id: 0,
-      unread_count: 0,
-      ephemeral: true,
-      created_by: "lead:xqc",
-      joined_at: nowSec,
-    };
-
-    // 3a. Lead spawns ephemeral member `perf-temp`.
-    bridge.pushEvent("workroom.updated", {
-      workroom: {
-        ...baseRoom,
-        lead_coworker_id: "xqc",
-        roster_rev: 2,
-        updated_at: nowSec,
-        members: [...baseMembers, perfTempMember],
-      },
-      needs_boss_count: 0,
     });
-    bridge.pushEvent("workroom.message", {
-      room_id: roomId,
-      message: {
-        id: 9001,
-        room_id: roomId,
-        sender_type: "system",
-        sender_id: "system",
-        recipients: [],
-        kind: "system_notice",
-        body_md: "@xqc recruited @perf-temp",
-        meta: {
-          roster_event_kind: "member_spawned",
-          actor_id: "xqc",
-          added_members: ["perf-temp"],
-        },
-        created_at: nowSec,
-      },
-    });
+    expect(spawnRes.status).toBe(200);
+    expect(spawnRes.data.ok).toBe(true);
+    expect(spawnRes.data.member?.ephemeral).toBe(true);
+    expect(spawnRes.data.member?.created_by).toBe("lead:xqc");
 
-    const rightRail = page.getByTestId("workrooms-right-rail");
-    await expect(rightRail.getByTestId("rail-member-perf-temp")).toBeVisible({ timeout: 10_000 });
+    await expect(rightRail.getByTestId("rail-member-perf-temp")).toBeVisible({ timeout: 15_000 });
     const ephemeralBadge = rightRail.getByTestId("member-origin-badge-perf-temp");
     await expect(ephemeralBadge).toBeVisible();
     await expect(ephemeralBadge).toHaveAttribute("data-origin-kind", "ephemeral");
     await expect(ephemeralBadge).toHaveText("Ephemeral");
 
-    const spawnedCard = page.getByTestId("roster-notice-card-9001");
-    await expect(spawnedCard).toBeVisible({ timeout: 10_000 });
-    await expect(spawnedCard).toHaveAttribute("data-roster-event-kind", "member_spawned");
+    const spawnedCard = page
+      .locator('[data-testid^="roster-notice-card-"][data-roster-event-kind="member_spawned"]')
+      .last();
+    await expect(spawnedCard).toBeVisible({ timeout: 15_000 });
+    await expect(spawnedCard).toHaveAttribute("data-roster-actor", "xqc");
     await expect(spawnedCard).toContainText("@xqc recruited @perf-temp into this Workroom");
     await expect(page.getByTestId("workroom-roster-toast")).toHaveAttribute(
       "data-roster-event-kind",
       "member_spawned"
     );
 
-    // 3b. Lead updates member mandate & role.
-    bridge.pushEvent("workroom.updated", {
-      workroom: {
-        ...baseRoom,
-        lead_coworker_id: "xqc",
-        roster_rev: 3,
-        updated_at: nowSec + 1,
-        members: [
-          ...baseMembers,
-          { ...perfTempMember, room_mandate: "Audit SQLite lock contention" },
-        ],
-      },
-      needs_boss_count: 0,
+    // 3b. Update member mandate & verify live Org Tree badge + mandate update.
+    const updateRes = await postCoworkerUDS<{ ok: boolean }>(leadCtx, "/v1/coworker/members", {
+      action: "update",
+      id: "perf-temp",
+      room_mandate: "Audit SQLite lock contention",
     });
-    bridge.pushEvent("workroom.message", {
-      room_id: roomId,
-      message: {
-        id: 9002,
-        room_id: roomId,
-        sender_type: "system",
-        sender_id: "system",
-        recipients: [],
-        kind: "system_notice",
-        body_md: "@xqc updated @perf-temp",
-        meta: {
-          roster_event_kind: "member_updated",
-          actor_id: "xqc",
-          updated_members: ["perf-temp"],
-        },
-        created_at: nowSec + 1,
-      },
-    });
-    await expect(page.getByTestId("roster-notice-card-9002")).toContainText(
-      "@xqc updated @perf-temp"
-    );
+    expect(updateRes.status).toBe(200);
+    expect(updateRes.data.ok).toBe(true);
 
-    // Verify Org Tree view also displays the Ephemeral badge & updated mandate live.
+    const updatedCard = page
+      .locator('[data-testid^="roster-notice-card-"][data-roster-event-kind="member_updated"]')
+      .last();
+    await expect(updatedCard).toBeVisible({ timeout: 15_000 });
+    await expect(updatedCard).toHaveAttribute("data-roster-actor", "xqc");
+    await expect(updatedCard).toContainText("@xqc updated @perf-temp");
+
     await rightRail.getByTestId("right-rail-view-org-tree").click();
     await expect(rightRail.getByTestId("org-tree-origin-badge-perf-temp")).toHaveText("Ephemeral");
     await expect(rightRail.getByTestId("org-tree-mandate-perf-temp")).toContainText(
@@ -390,99 +275,94 @@ test.describe("Workroom Lead Autonomous Staffing Settings & Real-Time Events", (
     );
     await rightRail.getByTestId("right-rail-view-list").click();
 
-    // 3c. Lead aborts and refreshes member.
-    bridge.pushEvent("workroom.message", {
-      room_id: roomId,
-      message: {
-        id: 9003,
-        room_id: roomId,
-        sender_type: "system",
-        sender_id: "system",
-        recipients: [],
-        kind: "system_notice",
-        body_md: "@xqc aborted @perf-temp",
-        meta: {
-          roster_event_kind: "member_aborted",
-          actor_id: "xqc",
-          updated_members: ["perf-temp"],
-        },
-        created_at: nowSec + 2,
-      },
+    // 3c. Abort member active turn via real UDS.
+    const abortRes = await postCoworkerUDS<{ ok: boolean }>(leadCtx, "/v1/coworker/members", {
+      action: "abort",
+      id: "perf-temp",
     });
-    bridge.pushEvent("workroom.message", {
-      room_id: roomId,
-      message: {
-        id: 9004,
-        room_id: roomId,
-        sender_type: "system",
-        sender_id: "system",
-        recipients: [],
-        kind: "system_notice",
-        body_md: "@xqc refreshed @perf-temp",
-        meta: {
-          roster_event_kind: "member_refreshed",
-          actor_id: "xqc",
-          updated_members: ["perf-temp"],
-        },
-        created_at: nowSec + 3,
-      },
-    });
-    await expect(page.getByTestId("roster-notice-card-9003")).toContainText(
-      "@xqc aborted @perf-temp's active turn"
-    );
-    await expect(page.getByTestId("roster-notice-card-9004")).toContainText(
-      "@xqc refreshed @perf-temp's context"
-    );
+    expect(abortRes.status).toBe(200);
+    expect(abortRes.data.ok).toBe(true);
 
-    // 3d. Lead removes & destroys ephemeral member -> immediately vanishes from right rail!
-    bridge.pushEvent("workroom.updated", {
-      workroom: {
-        ...baseRoom,
-        lead_coworker_id: "xqc",
-        roster_rev: 4,
-        updated_at: nowSec + 4,
-        members: baseMembers,
-      },
-      needs_boss_count: 0,
+    const abortedCard = page
+      .locator('[data-testid^="roster-notice-card-"][data-roster-event-kind="member_aborted"]')
+      .last();
+    await expect(abortedCard).toBeVisible({ timeout: 15_000 });
+    await expect(abortedCard).toHaveAttribute("data-roster-actor", "xqc");
+    await expect(abortedCard).toContainText("@xqc aborted @perf-temp's active turn");
+
+    // 3d. Refresh member context via real UDS.
+    const refreshRes = await postCoworkerUDS<{ ok: boolean }>(leadCtx, "/v1/coworker/members", {
+      action: "refresh",
+      id: "perf-temp",
+      mode: "hard",
+      note: "Clean context for benchmark",
     });
-    bridge.pushEvent("workroom.message", {
-      room_id: roomId,
-      message: {
-        id: 9005,
-        room_id: roomId,
-        sender_type: "system",
-        sender_id: "system",
-        recipients: [],
-        kind: "system_notice",
-        body_md: "@xqc removed and destroyed @perf-temp",
-        meta: {
-          roster_event_kind: "member_destroyed",
-          actor_id: "xqc",
-          removed_members: ["perf-temp"],
-        },
-        created_at: nowSec + 4,
-      },
+    expect(refreshRes.status).toBe(200);
+    expect(refreshRes.data.ok).toBe(true);
+
+    const refreshedCard = page
+      .locator('[data-testid^="roster-notice-card-"][data-roster-event-kind="member_refreshed"]')
+      .last();
+    await expect(refreshedCard).toBeVisible({ timeout: 15_000 });
+    await expect(refreshedCard).toHaveAttribute("data-roster-actor", "xqc");
+    await expect(refreshedCard).toContainText("@xqc refreshed @perf-temp's context");
+
+    // 3e. Remove + destroy ephemeral member via real UDS -> vanishes live from right rail!
+    const destroyRes = await postCoworkerUDS<{ ok: boolean }>(leadCtx, "/v1/coworker/members", {
+      action: "remove",
+      id: "perf-temp",
+      destroy: true,
     });
+    expect(destroyRes.status).toBe(200);
+    expect(destroyRes.data.ok).toBe(true);
 
     await expect(rightRail.getByTestId("rail-member-perf-temp")).toHaveCount(0, {
-      timeout: 10_000,
+      timeout: 15_000,
     });
-    const destroyedCard = page.getByTestId("roster-notice-card-9005");
-    await expect(destroyedCard).toBeVisible();
-    await expect(destroyedCard).toHaveAttribute("data-roster-event-kind", "member_destroyed");
+    const destroyedCard = page
+      .locator('[data-testid^="roster-notice-card-"][data-roster-event-kind="member_destroyed"]')
+      .last();
+    await expect(destroyedCard).toBeVisible({ timeout: 15_000 });
+    await expect(destroyedCard).toHaveAttribute("data-roster-actor", "xqc");
     await expect(destroyedCard).toContainText("@xqc removed and destroyed @perf-temp");
 
-    // 4. Switch to zh-CN and verify localized settings & zero raw i18n keys.
+    // 4. Hard reload -> verify all 5 real SQLite-persisted timeline cards & member removal survived reload!
+    await page.reload();
+    await openCoworkersView(page);
+    await page.getByText("Lead Staffing Real E2E Room").first().click();
+    await expect(rightRail.getByTestId("rail-member-perf-temp")).toHaveCount(0);
+    for (const kind of [
+      "member_spawned",
+      "member_updated",
+      "member_aborted",
+      "member_refreshed",
+      "member_destroyed",
+    ]) {
+      await expect(
+        page.locator(`[data-testid^="roster-notice-card-"][data-roster-event-kind="${kind}"]`).first()
+      ).toBeVisible({ timeout: 15_000 });
+    }
+
+    // 5. Switch to zh-CN -> reload -> verify localized settings & all 5 persisted notices with zero raw i18n keys.
     await page.evaluate(() => {
       window.localStorage.setItem("hydra.locale", "zh-CN");
     });
     await page.reload();
     await openCoworkersView(page);
-    await page.getByText("Lead Staffing E2E Room").first().click();
+    await page.getByText("Lead Staffing Real E2E Room").first().click();
+
+    await expect(
+      page.locator('[data-testid^="roster-notice-card-"][data-roster-event-kind="member_spawned"]').first()
+    ).toContainText("@xqc 招募并加入了 @perf-temp");
+    await expect(
+      page.locator('[data-testid^="roster-notice-card-"][data-roster-event-kind="member_destroyed"]').first()
+    ).toContainText("@xqc 移出并销毁了 @perf-temp");
+
     await page.getByTestId("workroom-settings-btn").click();
     await expect(page.getByText("允许 Lead 自主编制")).toBeVisible();
     await expect(page.getByText("并发活跃成员上限（1–16）")).toBeVisible();
     await expect(page.locator("body")).not.toContainText("workroom.settings.");
     await expect(page.locator("body")).not.toContainText("staffing.badge.");
+    await expect(page.locator("body")).not.toContainText("groups.rosterEvent.");
   });
 });
