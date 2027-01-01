@@ -75,7 +75,6 @@ var layerBoundaryRules = []layerBoundaryRule{
 // Any newly created non-test Go file MUST be <= 800 LOC.
 var fileLOCRatchet = map[string]int{
 	"cmd/hydra/main.go":                           1171,
-	"cmd/hydra/setup.go":                          1173,
 	"internal/agent/adapters/opencode/adapter.go": 860,
 	"internal/agent/checkpoint/manager.go":        878,
 	"internal/agent/config/discover.go":           952,
