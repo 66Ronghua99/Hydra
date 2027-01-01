@@ -82,6 +82,8 @@ type staffingFuzzHarness struct {
 	protected     []protectedAssetSnapshot
 	destroyedEph  sync.Map // map[string]struct{} of ephemeral IDs destroyed while not re-spawned
 	autoFinish    bool
+	turnMu        sync.Mutex
+	stopped       bool
 	turnWG        sync.WaitGroup
 	finishStopCh  chan struct{}
 	finishStopOne sync.Once
@@ -195,10 +197,10 @@ func newStaffingFuzzHarness(t *testing.T, maxSpawnsPerTurn, maxSpawnsPerHour, ma
 		}
 	}
 	recordStart := func(key runtime.SessionKey) {
-		select {
-		case <-h.finishStopCh:
+		h.turnMu.Lock()
+		if h.stopped {
+			h.turnMu.Unlock()
 			return
-		default:
 		}
 		if _, already := h.inFlightKeys.LoadOrStore(key, struct{}{}); !already {
 			cur := h.activeTurns.Add(1)
@@ -209,30 +211,34 @@ func newStaffingFuzzHarness(t *testing.T, maxSpawnsPerTurn, maxSpawnsPerHour, ma
 				}
 			}
 		}
-		if h.autoFinish {
-			h.turnWG.Add(1)
-			go func(k runtime.SessionKey) {
-				defer h.turnWG.Done()
-				select {
-				case <-time.After(2 * time.Millisecond):
-					completeKey(k, nil)
-				case <-h.finishStopCh:
-					if _, loaded := h.inFlightKeys.LoadAndDelete(k); loaded {
-						h.activeTurns.Add(-1)
-					}
-				}
-			}(key)
+		if !h.autoFinish {
+			h.turnMu.Unlock()
+			return
 		}
+		h.turnWG.Add(1)
+		h.turnMu.Unlock()
+		go func(k runtime.SessionKey) {
+			defer h.turnWG.Done()
+			select {
+			case <-time.After(2 * time.Millisecond):
+				completeKey(k, nil)
+			case <-h.finishStopCh:
+				if _, loaded := h.inFlightKeys.LoadAndDelete(k); loaded {
+					h.activeTurns.Add(-1)
+				}
+			}
+		}(key)
 	}
 	rt.onCreateSession = recordStart
 	rt.onSendPrompt = recordStart
 	rt.onCancelTurn = func(key runtime.SessionKey) {
-		select {
-		case <-h.finishStopCh:
+		h.turnMu.Lock()
+		if h.stopped {
+			h.turnMu.Unlock()
 			return
-		default:
 		}
 		h.turnWG.Add(1)
+		h.turnMu.Unlock()
 		go func(k runtime.SessionKey) {
 			defer h.turnWG.Done()
 			completeKey(k, context.Canceled)
@@ -243,13 +249,20 @@ func newStaffingFuzzHarness(t *testing.T, maxSpawnsPerTurn, maxSpawnsPerHour, ma
 		t.Fatalf("mgr.Start: %v", err)
 	}
 	t.Cleanup(func() {
-		h.finishStopOne.Do(func() { close(h.finishStopCh) })
+		h.stopMockTurns()
 		mgr.Shutdown()
-		h.turnWG.Wait()
 	})
 
 	h.seedFixtures(t)
 	return h
+}
+
+func (h *staffingFuzzHarness) stopMockTurns() {
+	h.turnMu.Lock()
+	h.stopped = true
+	h.finishStopOne.Do(func() { close(h.finishStopCh) })
+	h.turnMu.Unlock()
+	h.turnWG.Wait()
 }
 
 func (h *staffingFuzzHarness) seedFixtures(t *testing.T) {
@@ -1289,7 +1302,7 @@ func TestLeadStaffingStatefulFuzz_ConcurrentOperations(t *testing.T) {
 		}
 		wg.Wait()
 
-		h.turnWG.Wait()
+		h.stopMockTurns()
 		h.assertAllInvariants(t, "concurrent-final")
 	})
 }
