@@ -1927,3 +1927,84 @@ func TestCoworkerRPC_WorkroomStaffingAndConcurrencySettingsRoundTrip(t *testing.
 		t.Fatalf("unexpected updated settings: allow=%v max=%d", updResp.Workroom.AllowLeadStaffing, updResp.Workroom.MaxConcurrentTurns)
 	}
 }
+
+func TestCoworkerRPC_GetWorkroomFilterRoundTripAndRejectInvalid(t *testing.T) {
+	tc, ownerPriv, _ := newCoworkerAuditTestTunnel(t)
+	tmp := t.TempDir()
+	st, err := coworker.OpenStore(filepath.Join(tmp, "cw.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+	roster := coworker.NewRoster(tmp, st, nil)
+	mgr, err := coworker.NewManager(coworker.ManagerConfig{
+		MachineID: "m1",
+		GlobalDir: tmp,
+		Store:     st,
+		Roster:    roster,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Shutdown()
+	tc.SetCoworker(mgr)
+
+	ctx := context.Background()
+	createEnv := signCoworkerRPC(t, ownerPriv, "m1", protocol.ActionCreateWorkroom, 411, protocol.CreateWorkroomRequest{
+		Title: "Filter RPC Room",
+	})
+	rawCreate, rpcErr := tc.dispatch(ctx, protocol.ActionCreateWorkroom, createEnv)
+	if rpcErr != nil {
+		t.Fatalf("create_workroom: %+v", rpcErr)
+	}
+	roomID := rawCreate.(*protocol.CreateWorkroomResponse).Workroom.ID
+
+	if _, err := st.AppendMessage(protocol.WorkroomMessage{
+		RoomID:     roomID,
+		SenderType: coworker.SenderTypeOwner,
+		SenderID:   "owner",
+		Recipients: []string{"alice"},
+		Kind:       coworker.MessageKindMessage,
+		BodyMD:     "from owner",
+	}); err != nil {
+		t.Fatalf("append owner msg: %v", err)
+	}
+	if _, err := st.AppendMessage(protocol.WorkroomMessage{
+		RoomID:     roomID,
+		SenderType: coworker.SenderTypeCoworker,
+		SenderID:   "alice",
+		Recipients: []string{"bob"},
+		Kind:       coworker.MessageKindMessage,
+		BodyMD:     "internal chatter",
+	}); err != nil {
+		t.Fatalf("append chatter msg: %v", err)
+	}
+	if _, err := st.AppendMessage(protocol.WorkroomMessage{
+		RoomID:     roomID,
+		SenderType: coworker.SenderTypeCoworker,
+		SenderID:   "bob",
+		Recipients: []string{"@owner"},
+		Kind:       coworker.MessageKindMessage,
+		BodyMD:     "to owner",
+	}); err != nil {
+		t.Fatalf("append to_owner msg: %v", err)
+	}
+
+	reqRaw, _ := json.Marshal(protocol.GetWorkroomRequest{RoomID: roomID, Filter: coworker.MessageFilterOwner})
+	rawGet, rpcErr := tc.dispatch(ctx, protocol.ActionGetWorkroom, reqRaw)
+	if rpcErr != nil {
+		t.Fatalf("get_workroom(filter=owner): %+v", rpcErr)
+	}
+	getResp := rawGet.(*protocol.GetWorkroomResponse)
+	if getResp.Filter != coworker.MessageFilterOwner {
+		t.Fatalf("expected Filter=%q, got %q", coworker.MessageFilterOwner, getResp.Filter)
+	}
+	if len(getResp.Messages) != 2 || getResp.Workroom.MessageCount != 3 {
+		t.Fatalf("expected 2 filtered messages and total MessageCount=3, got len=%d total=%d", len(getResp.Messages), getResp.Workroom.MessageCount)
+	}
+
+	badRaw, _ := json.Marshal(protocol.GetWorkroomRequest{RoomID: roomID, Filter: "bogus"})
+	if _, rpcErr := tc.dispatch(ctx, protocol.ActionGetWorkroom, badRaw); rpcErr == nil || rpcErr.Code != protocol.ErrBadRequest {
+		t.Fatalf("expected ErrBadRequest for invalid filter, got %+v", rpcErr)
+	}
+}

@@ -47,6 +47,10 @@ func (m *Manager) GetWorkroom(_ context.Context, req protocol.GetWorkroomRequest
 	default:
 		return nil, fmt.Errorf("%w: unsupported scope %q (want current_epoch or all)", ErrInvalidInput, req.Scope)
 	}
+	filter, err := NormalizeMessageFilter(req.Filter)
+	if err != nil {
+		return nil, err
+	}
 
 	room, err := m.store.GetWorkroom(req.RoomID)
 	if err != nil {
@@ -58,9 +62,9 @@ func (m *Manager) GetWorkroom(_ context.Context, req protocol.GetWorkroomRequest
 		hasMore bool
 	)
 	if req.BeforeMsgID == 0 && req.AfterMsgID == 0 && scope != "all" && room.FeedEpochMsgID > 0 {
-		msgs, hasMore, err = m.store.ListMessagesInEpoch(req.RoomID, room.FeedEpochMsgID, req.Limit)
+		msgs, hasMore, err = m.store.ListMessagesInEpochFiltered(req.RoomID, room.FeedEpochMsgID, req.Limit, filter)
 	} else {
-		msgs, hasMore, err = m.store.ListMessages(req.RoomID, req.BeforeMsgID, req.AfterMsgID, req.Limit)
+		msgs, hasMore, err = m.store.ListMessagesFiltered(req.RoomID, req.BeforeMsgID, req.AfterMsgID, req.Limit, filter)
 	}
 	if err != nil {
 		return nil, err
@@ -95,6 +99,7 @@ func (m *Manager) GetWorkroom(_ context.Context, req protocol.GetWorkroomRequest
 		Messages:           msgs,
 		HasMore:            hasMore,
 		ReferencedMessages: refMsgs,
+		Filter:             filter,
 	}, nil
 }
 

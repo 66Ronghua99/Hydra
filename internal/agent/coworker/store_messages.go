@@ -112,9 +112,68 @@ func (s *Store) AppendMessage(msg protocol.WorkroomMessage) (protocol.WorkroomMe
 // - When beforeMsgID > 0: returns the latest `limit` messages with id < beforeMsgID (backward scroll).
 // - When both are 0: returns the latest `limit` messages in the room.
 func (s *Store) ListMessages(roomID string, beforeMsgID, afterMsgID int64, limit int) ([]protocol.WorkroomMessage, bool, error) {
-	if err := ValidateRoomID(roomID); err != nil {
+	return s.ListMessagesFiltered(roomID, beforeMsgID, afterMsgID, limit, MessageFilterAll)
+}
+
+// ListMessagesFiltered returns a filtered paginated slice of messages in a Workroom ordered ascending by id.
+func (s *Store) ListMessagesFiltered(roomID string, beforeMsgID, afterMsgID int64, limit int, filter string) ([]protocol.WorkroomMessage, bool, error) {
+	return s.listMessagesFiltered(listMessagesQuery{
+		roomID:      roomID,
+		beforeMsgID: beforeMsgID,
+		afterMsgID:  afterMsgID,
+		limit:       limit,
+		filter:      filter,
+	})
+}
+
+const (
+	// MaxReferencedMessages caps cross-page referenced_messages returned by GetWorkroom.
+	MaxReferencedMessages = 50
+	// MaxReferencedPreviewBytes caps referenced_messages[i].BodyMD to prevent payload amplification.
+	MaxReferencedPreviewBytes = 512
+)
+
+// ListMessagesInEpoch returns the latest `limit` messages strictly after `epochMsgID`
+// ordered ascending by id, with hasMore indicating whether earlier messages exist
+// within the same epoch (`id > epochMsgID`).
+func (s *Store) ListMessagesInEpoch(roomID string, epochMsgID int64, limit int) ([]protocol.WorkroomMessage, bool, error) {
+	return s.ListMessagesInEpochFiltered(roomID, epochMsgID, limit, MessageFilterAll)
+}
+
+// ListMessagesInEpochFiltered returns the latest `limit` messages matching `filter` strictly
+// after `epochMsgID`, ordered ascending by id, with hasMore indicating whether earlier
+// matching messages exist within the same epoch (`id > epochMsgID`).
+func (s *Store) ListMessagesInEpochFiltered(roomID string, epochMsgID int64, limit int, filter string) ([]protocol.WorkroomMessage, bool, error) {
+	if epochMsgID <= 0 {
+		return s.ListMessagesFiltered(roomID, 0, 0, limit, filter)
+	}
+	return s.listMessagesFiltered(listMessagesQuery{
+		roomID:     roomID,
+		epochMsgID: epochMsgID,
+		limit:      limit,
+		filter:     filter,
+	})
+}
+
+type listMessagesQuery struct {
+	roomID      string
+	beforeMsgID int64
+	afterMsgID  int64
+	epochMsgID  int64
+	limit       int
+	filter      string
+}
+
+func (s *Store) listMessagesFiltered(q listMessagesQuery) ([]protocol.WorkroomMessage, bool, error) {
+	if err := ValidateRoomID(q.roomID); err != nil {
 		return nil, false, err
 	}
+	filterSQL, filterArgs, err := buildMessageFilterSQL(q.filter)
+	if err != nil {
+		return nil, false, err
+	}
+
+	limit := q.limit
 	if limit <= 0 {
 		limit = DefaultMessagePageLimit
 	}
@@ -124,42 +183,37 @@ func (s *Store) ListMessages(roomID string, beforeMsgID, afterMsgID int64, limit
 	fetchLimit := limit + 1
 
 	var (
-		rows    *sql.Rows
-		err     error
-		reverse bool
+		conds   = []string{"room_id = ?"}
+		args    = []any{q.roomID}
+		orderBy = "ORDER BY id DESC"
+		reverse = true
 	)
-
 	switch {
-	case afterMsgID > 0:
-		rows, err = s.db.Query(
-			`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, meta_json, created_at
-			 FROM workroom_messages
-			 WHERE room_id = ? AND id > ?
-			 ORDER BY id ASC
-			 LIMIT ?`,
-			roomID, afterMsgID, fetchLimit,
-		)
-	case beforeMsgID > 0:
-		reverse = true
-		rows, err = s.db.Query(
-			`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, meta_json, created_at
-			 FROM workroom_messages
-			 WHERE room_id = ? AND id < ?
-			 ORDER BY id DESC
-			 LIMIT ?`,
-			roomID, beforeMsgID, fetchLimit,
-		)
-	default:
-		reverse = true
-		rows, err = s.db.Query(
-			`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, meta_json, created_at
-			 FROM workroom_messages
-			 WHERE room_id = ?
-			 ORDER BY id DESC
-			 LIMIT ?`,
-			roomID, fetchLimit,
-		)
+	case q.afterMsgID > 0:
+		conds = append(conds, "id > ?")
+		args = append(args, q.afterMsgID)
+		orderBy = "ORDER BY id ASC"
+		reverse = false
+	case q.beforeMsgID > 0:
+		conds = append(conds, "id < ?")
+		args = append(args, q.beforeMsgID)
+	case q.epochMsgID > 0:
+		conds = append(conds, "id > ?")
+		args = append(args, q.epochMsgID)
 	}
+	if filterSQL != "" {
+		conds = append(conds, filterSQL)
+		args = append(args, filterArgs...)
+	}
+	args = append(args, fetchLimit)
+
+	query := `SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, meta_json, created_at
+		 FROM workroom_messages
+		 WHERE ` + strings.Join(conds, " AND ") + `
+		 ` + orderBy + `
+		 LIMIT ?`
+
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, false, fmt.Errorf("list workroom messages: %w", err)
 	}
@@ -186,67 +240,6 @@ func (s *Store) ListMessages(roomID string, beforeMsgID, afterMsgID int64, limit
 		for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
 			msgs[i], msgs[j] = msgs[j], msgs[i]
 		}
-	}
-	return msgs, hasMore, nil
-}
-
-const (
-	// MaxReferencedMessages caps cross-page referenced_messages returned by GetWorkroom.
-	MaxReferencedMessages = 50
-	// MaxReferencedPreviewBytes caps referenced_messages[i].BodyMD to prevent payload amplification.
-	MaxReferencedPreviewBytes = 512
-)
-
-// ListMessagesInEpoch returns the latest `limit` messages strictly after `epochMsgID`
-// ordered ascending by id, with hasMore indicating whether earlier messages exist
-// within the same epoch (`id > epochMsgID`).
-func (s *Store) ListMessagesInEpoch(roomID string, epochMsgID int64, limit int) ([]protocol.WorkroomMessage, bool, error) {
-	if err := ValidateRoomID(roomID); err != nil {
-		return nil, false, err
-	}
-	if epochMsgID <= 0 {
-		return s.ListMessages(roomID, 0, 0, limit)
-	}
-	if limit <= 0 {
-		limit = DefaultMessagePageLimit
-	}
-	if limit > MaxMessagePageLimit {
-		limit = MaxMessagePageLimit
-	}
-	fetchLimit := limit + 1
-
-	rows, err := s.db.Query(
-		`SELECT id, room_id, sender_type, sender_id, recipients_json, kind, ref_msg_id, body_md, attachments_json, meta_json, created_at
-		 FROM workroom_messages
-		 WHERE room_id = ? AND id > ?
-		 ORDER BY id DESC
-		 LIMIT ?`,
-		roomID, epochMsgID, fetchLimit,
-	)
-	if err != nil {
-		return nil, false, fmt.Errorf("list workroom epoch messages: %w", err)
-	}
-	defer rows.Close()
-
-	msgs := make([]protocol.WorkroomMessage, 0, limit)
-	for rows.Next() {
-		m, err := scanWorkroomMessage(rows)
-		if err != nil {
-			return nil, false, fmt.Errorf("scan workroom message: %w", err)
-		}
-		msgs = append(msgs, m)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, false, fmt.Errorf("iterate workroom epoch messages: %w", err)
-	}
-
-	hasMore := false
-	if len(msgs) > limit {
-		hasMore = true
-		msgs = msgs[:limit]
-	}
-	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
-		msgs[i], msgs[j] = msgs[j], msgs[i]
 	}
 	return msgs, hasMore, nil
 }
