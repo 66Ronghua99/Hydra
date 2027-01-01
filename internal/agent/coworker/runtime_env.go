@@ -177,6 +177,33 @@ func (m *Manager) writeMemberContextFile(roomID, coworkerID, roomToken string) (
 // writeMemberAuthFiles writes both the legacy .tok file (for zero-disruption hot updates)
 // and the slim .ctx JSON context file for a workroom member.
 func (m *Manager) writeMemberAuthFiles(roomID, coworkerID, roomToken string) (tokenPath string, ctxPath string, err error) {
+	m.authFileMu.Lock()
+	defer m.authFileMu.Unlock()
+	return m.writeMemberAuthFilesLocked(roomID, coworkerID, roomToken)
+}
+
+// writeMemberAuthFilesIfPresent writes per-member .tok/.ctx files only if the workroom is
+// still non-archived and the member is still present in SQLite, serialized against
+// CleanupMemberTokenFile/CleanupRoomTokenFile via m.authFileMu.
+func (m *Manager) writeMemberAuthFilesIfPresent(roomID, coworkerID, roomToken string) (tokenPath string, ctxPath string, err error) {
+	m.authFileMu.Lock()
+	defer m.authFileMu.Unlock()
+	if m.store != nil {
+		room, rerr := m.store.GetWorkroom(roomID)
+		if rerr != nil {
+			return "", "", rerr
+		}
+		if room.Status == WorkroomStatusArchived {
+			return "", "", fmt.Errorf("%w: workroom %q is archived", ErrConflict, roomID)
+		}
+		if _, merr := m.store.GetWorkroomMember(roomID, coworkerID); merr != nil {
+			return "", "", merr
+		}
+	}
+	return m.writeMemberAuthFilesLocked(roomID, coworkerID, roomToken)
+}
+
+func (m *Manager) writeMemberAuthFilesLocked(roomID, coworkerID, roomToken string) (tokenPath string, ctxPath string, err error) {
 	tokenPath, err = m.writeMemberTokenFile(roomID, coworkerID, roomToken)
 	if err != nil {
 		return "", "", err
@@ -193,6 +220,8 @@ func (m *Manager) CleanupMemberTokenFile(roomID, coworkerID string) {
 	if ValidateRoomID(roomID) != nil || ValidateCoworkerID(coworkerID) != nil {
 		return
 	}
+	m.authFileMu.Lock()
+	defer m.authFileMu.Unlock()
 	tokenDir := m.roomTokenDir()
 	for _, filename := range []string{
 		memberTokenFilename(roomID, coworkerID),
@@ -214,6 +243,8 @@ func (m *Manager) CleanupRoomTokenFile(roomID string) {
 	if ValidateRoomID(roomID) != nil {
 		return
 	}
+	m.authFileMu.Lock()
+	defer m.authFileMu.Unlock()
 	dir := m.roomTokenDir()
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {

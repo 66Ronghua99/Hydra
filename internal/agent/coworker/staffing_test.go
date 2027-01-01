@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1577,6 +1578,279 @@ func TestUDSStaffingAegisReview3681Fixes(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(env.tmp, "workrooms", roomID, "coworkers")); !os.IsNotExist(err) {
 		t.Fatalf("[Medium #5] DeleteWorkroom must clean up room-scoped coworkers dir")
+	}
+}
+
+func TestUDSStaffingHawkAdversarial3683Fixes(t *testing.T) {
+	env := newStaffingTestEnv(t, func(mcfg *ManagerConfig, _ *config.Config) {
+		mcfg.MaxSpawnsPerTurn = 500
+		mcfg.MaxSpawnsPerHour = 500
+	})
+	ctx := context.Background()
+
+	env.createGlobalCoworker(t, "lead", "Lead", "codex", PermissionFullAccess)
+	res, err := env.mgr.CreateWorkroom(ctx, protocol.CreateWorkroomRequest{
+		Title:          "Hawk Adversarial Room",
+		LeadCoworkerID: "lead",
+		Workspaces:     []protocol.WorkroomWorkspaceMount{{ID: "ws-1", Path: env.wsDir, Access: WorkspaceAccessRW, IsPrimary: true}},
+		Members:        []protocol.WorkroomMemberInviteSpec{{CoworkerID: "lead"}},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom: %v", err)
+	}
+	roomID := res.Workroom.ID
+
+	// [P1-3] Tightening rw->ro on a member with privileged agent_mode="yolo" MUST return 403
+	// so the member never enters a contradictory all-ro + yolo state that breaks talent update.
+	if code, body := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+		"action":           "spawn",
+		"id":               "yolo-worker",
+		"runtime":          map[string]any{"cli": "codex", "agent_mode": "yolo"},
+		"cli_permission":   PermissionFullAccess,
+		"workspace_access": map[string]string{"ws-1": WorkspaceAccessRW},
+	}); code != http.StatusOK {
+		t.Fatalf("[P1-3] spawn yolo-worker expected 200, got %d: %v", code, body)
+	}
+	if code, _ := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+		"action":           "update",
+		"id":               "yolo-worker",
+		"workspace_access": map[string]string{"ws-1": WorkspaceAccessRO},
+	}); code != http.StatusForbidden {
+		t.Fatalf("[P1-3] tightening rw->ro with privileged agent_mode=yolo expected 403, got %d", code)
+	}
+	yoloMem, err := env.store.GetWorkroomMember(roomID, "yolo-worker")
+	if err != nil || yoloMem.WorkspaceAccess["ws-1"] != WorkspaceAccessRW {
+		t.Fatalf("[P1-3] yolo-worker must remain ws-1=rw after 403, got %+v err=%v", yoloMem.WorkspaceAccess, err)
+	}
+	if code, body := env.postUDS(t, roomID, "lead", "/v1/coworker/talent", map[string]any{
+		"action": "update",
+		"scope":  "room",
+		"id":     "yolo-worker",
+		"title":  "Still Editable",
+	}); code != http.StatusOK {
+		t.Fatalf("[P1-3] talent update after rejected tighten expected 200, got %d: %v", code, body)
+	}
+
+	// [P1-2] Symlink MEMORY.md -> coworker.yaml MUST be rejected by ReadRoomCoworkerMemory
+	// and UDS POST /v1/coworker/memory {"action":"show"} (never leak coworker.yaml).
+	yoloDir := filepath.Join(env.tmp, "workrooms", roomID, "coworkers", "yolo-worker")
+	memPath := filepath.Join(yoloDir, coworkerMemoryFile)
+	_ = os.Remove(memPath)
+	if err := os.Symlink(filepath.Join(yoloDir, "coworker.yaml"), memPath); err != nil {
+		t.Fatalf("symlink MEMORY.md -> coworker.yaml: %v", err)
+	}
+	if _, rerr := env.roster.ReadRoomCoworkerMemory(roomID, "yolo-worker"); rerr == nil {
+		t.Fatalf("[P1-2] ReadRoomCoworkerMemory must reject symlink MEMORY.md")
+	}
+	if code, body := env.postUDS(t, roomID, "yolo-worker", "/v1/coworker/memory", map[string]any{
+		"action": "show",
+	}); code != http.StatusBadRequest {
+		t.Fatalf("[P1-2] UDS memory show on symlink MEMORY.md expected 400, got %d: %v", code, body)
+	}
+	_ = os.Remove(memPath)
+	// Clean up yolo-worker before concurrency races below.
+	if code, _ := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+		"action":  "remove",
+		"id":      "yolo-worker",
+		"destroy": true,
+	}); code != http.StatusOK {
+		t.Fatalf("cleanup yolo-worker expected 200, got %d", code)
+	}
+
+	// [P0-1] Concurrent talent delete vs member invite race (40 rounds):
+	// NEVER return both 200 and NEVER leave a dangling DB member without a blueprint on disk!
+	for round := 0; round < 40; round++ {
+		cid := fmt.Sprintf("race-inv-%02d", round)
+		if code, body := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+			"action": "spawn",
+			"id":     cid,
+		}); code != http.StatusOK {
+			t.Fatalf("[P0-1] round %d spawn expected 200, got %d: %v", round, code, body)
+		}
+		if code, body := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+			"action": "remove",
+			"id":     cid,
+		}); code != http.StatusOK {
+			t.Fatalf("[P0-1] round %d remove expected 200, got %d: %v", round, code, body)
+		}
+		start := make(chan struct{})
+		var (
+			wg        sync.WaitGroup
+			invCode   int
+			delCode   int
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			invCode, _ = env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+				"action": "invite",
+				"id":     cid,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			delCode, _ = env.postUDS(t, roomID, "lead", "/v1/coworker/talent", map[string]any{
+				"action": "delete",
+				"scope":  "room",
+				"id":     cid,
+			})
+		}()
+		close(start)
+		wg.Wait()
+
+		if invCode == http.StatusOK && delCode == http.StatusOK {
+			t.Fatalf("[P0-1] round %d: BOTH invite and talent delete succeeded (200) -> dangling member race!", round)
+		}
+		_, memErr := env.store.GetWorkroomMember(roomID, cid)
+		_, diskErr := env.roster.GetRoomCoworker(roomID, cid)
+		if memErr == nil && diskErr != nil {
+			t.Fatalf("[P0-1] round %d: dangling member %q in SQLite with missing blueprint on disk (inv=%d del=%d): %v", round, cid, invCode, delCode, diskErr)
+		}
+		if memErr == nil {
+			// Remove & destroy survivor so room stays within capacity.
+			_, _ = env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+				"action":  "remove",
+				"id":      cid,
+				"destroy": true,
+			})
+		}
+	}
+
+	// [P0-3] Concurrent storm of abort/refresh/remove --destroy on 6 active members with initial task:
+	// ZERO .tok or .ctx files may remain in workrooms/_tokens/ for any removed member!
+	stormIDs := make([]string, 6)
+	for i := range stormIDs {
+		stormIDs[i] = fmt.Sprintf("storm-%d", i)
+		if code, body := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+			"action": "spawn",
+			"id":     stormIDs[i],
+			"task":   "Execute storm task concurrently",
+		}); code != http.StatusOK {
+			t.Fatalf("[P0-3] spawn %s expected 200, got %d: %v", stormIDs[i], code, body)
+		}
+	}
+	var stormWG sync.WaitGroup
+	for _, sid := range stormIDs {
+		sid := sid
+		stormWG.Add(3)
+		go func() {
+			defer stormWG.Done()
+			_, _ = env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{"action": "abort", "id": sid})
+		}()
+		go func() {
+			defer stormWG.Done()
+			_, _ = env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{"action": "refresh", "id": sid, "mode": "graceful"})
+		}()
+		go func() {
+			defer stormWG.Done()
+			_, _ = env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{"action": "remove", "id": sid, "destroy": true})
+		}()
+	}
+	stormWG.Wait()
+	// Ensure all 6 are removed (in case remove raced with something transient, retry idempotently) and settle goroutines.
+	for _, sid := range stormIDs {
+		if _, merr := env.store.GetWorkroomMember(roomID, sid); merr == nil {
+			if code, body := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{"action": "remove", "id": sid, "destroy": true}); code != http.StatusOK {
+				t.Fatalf("[P0-3] final remove %s failed: %d %v", sid, code, body)
+			}
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	tokDir := filepath.Join(env.tmp, "workrooms", "_tokens")
+	for _, sid := range stormIDs {
+		for _, ext := range []string{".tok", ".ctx"} {
+			p := filepath.Join(tokDir, roomID+"__"+sid+ext)
+			if _, serr := os.Lstat(p); !os.IsNotExist(serr) {
+				t.Fatalf("[P0-3] leftover credential file survived remove --destroy: %s", p)
+			}
+		}
+	}
+
+	// [P1-1] Concurrent PauseWorkroom / UpdateWorkroom(allow_lead_staffing=false) vs member spawn:
+	// Linearizability invariant: if spawn commits (200), it MUST have serialized strictly BEFORE
+	// PauseWorkroom/UpdateWorkroom (so cid is already in gateRoom.Members). A spawn may NEVER
+	// commit after the gate closed!
+	for round := 0; round < 30; round++ {
+		cid := fmt.Sprintf("pause-race-%02d", round)
+		var (
+			wg        sync.WaitGroup
+			gateRoom  protocol.WorkroomSummary
+			spawnCode int
+		)
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			if round%2 == 0 {
+				pRes, perr := env.mgr.PauseWorkroom(ctx, protocol.PauseWorkroomRequest{RoomID: roomID})
+				if perr != nil {
+					t.Errorf("[P1-1] round %d PauseWorkroom: %v", round, perr)
+					return
+				}
+				gateRoom = pRes.Workroom
+			} else {
+				allowFalse := false
+				uRes, uerr := env.mgr.UpdateWorkroom(ctx, protocol.UpdateWorkroomRequest{RoomID: roomID, AllowLeadStaffing: &allowFalse})
+				if uerr != nil {
+					t.Errorf("[P1-1] round %d UpdateWorkroom(allow=false): %v", round, uerr)
+					return
+				}
+				gateRoom = uRes.Workroom
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			spawnCode, _ = env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+				"action": "spawn",
+				"id":     cid,
+			})
+		}()
+		close(start)
+		wg.Wait()
+
+		_, inGateSnapshot := findRoomMemberByID(gateRoom, cid)
+		_, inStoreNow := env.store.GetWorkroomMember(roomID, cid)
+		if inStoreNow == nil && !inGateSnapshot {
+			t.Fatalf("[P1-1] round %d: spawn committed AFTER PauseWorkroom/UpdateWorkroom closed the gate (spawnCode=%d)!", round, spawnCode)
+		}
+		if spawnCode != http.StatusOK && inStoreNow == nil {
+			t.Fatalf("[P1-1] round %d: rejected spawn (%d) left member in store", round, spawnCode)
+		}
+
+		// Verify a follow-up spawn immediately after gate closed ALWAYS fails (409 or 403).
+		afterCode, _ := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+			"action": "spawn",
+			"id":     cid + "-after",
+		})
+		if round%2 == 0 && afterCode != http.StatusConflict {
+			t.Fatalf("[P1-1] round %d post-pause spawn expected 409, got %d", round, afterCode)
+		}
+		if round%2 == 1 && afterCode != http.StatusForbidden {
+			t.Fatalf("[P1-1] round %d post-disable spawn expected 403, got %d", round, afterCode)
+		}
+
+		// Restore room active + allow_lead_staffing=true and clean up if the racing spawn won before the gate.
+		if round%2 == 0 {
+			if _, rerr := env.mgr.ResumeWorkroom(ctx, protocol.ResumeWorkroomRequest{RoomID: roomID}); rerr != nil {
+				t.Fatalf("[P1-1] round %d ResumeWorkroom: %v", round, rerr)
+			}
+		} else {
+			allowTrue := true
+			if _, uerr := env.mgr.UpdateWorkroom(ctx, protocol.UpdateWorkroomRequest{RoomID: roomID, AllowLeadStaffing: &allowTrue}); uerr != nil {
+				t.Fatalf("[P1-1] round %d re-enable allow_lead_staffing: %v", round, uerr)
+			}
+		}
+		if spawnCode == http.StatusOK {
+			_, _ = env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+				"action":  "remove",
+				"id":      cid,
+				"destroy": true,
+			})
+		}
 	}
 }
 

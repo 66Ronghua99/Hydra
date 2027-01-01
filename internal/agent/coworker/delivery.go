@@ -215,8 +215,13 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 
 	// Always ensure the 0600 per-member derived token & context files exist before launching/resuming a turn,
 	// even when needsBootstrap is false, so resumed sessions self-heal if either file was removed.
-	tokenFilePath, ctxFilePath, err := m.writeMemberAuthFiles(room.ID, member.CoworkerID, roomToken)
+	// Use writeMemberAuthFilesIfPresent so a concurrent member removal/archive can never have its .tok/.ctx resurrected.
+	tokenFilePath, ctxFilePath, err := m.writeMemberAuthFilesIfPresent(room.ID, member.CoworkerID, roomToken)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrConflict) {
+			m.clearInFlight(room.ID, member.CoworkerID)
+			return
+		}
 		m.handleDeliveryError(room, member, fmt.Errorf("write workroom auth files: %w", err))
 		return
 	}

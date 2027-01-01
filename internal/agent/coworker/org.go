@@ -510,15 +510,9 @@ func (m *Manager) UpdateWorkroomOrg(_ context.Context, req protocol.UpdateWorkro
 		return nil, err
 	}
 
-	m.groupSyncMu.Lock()
-	room, err := m.store.GetWorkroom(req.RoomID)
+	room, err := m.lockNonArchivedWorkroom(req.RoomID)
 	if err != nil {
-		m.groupSyncMu.Unlock()
 		return nil, err
-	}
-	if room.Status == WorkroomStatusArchived {
-		m.groupSyncMu.Unlock()
-		return nil, fmt.Errorf("%w: workroom %q is archived", ErrConflict, req.RoomID)
 	}
 
 	nextCharter := room.Charter

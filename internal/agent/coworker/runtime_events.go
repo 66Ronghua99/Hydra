@@ -568,7 +568,7 @@ func (m *Manager) buildMemberCLIPrefix(roomID, coworkerID string) string {
 	ctxFilePath := ""
 	if m.store != nil {
 		if tok, err := m.store.GetWorkroomToken(roomID); err == nil && tok != "" {
-			if tf, cf, werr := m.writeMemberAuthFiles(roomID, coworkerID, tok); werr == nil {
+			if tf, cf, werr := m.writeMemberAuthFilesIfPresent(roomID, coworkerID, tok); werr == nil {
 				tokenFilePath = tf
 				ctxFilePath = cf
 			}

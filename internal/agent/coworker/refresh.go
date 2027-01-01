@@ -2,6 +2,7 @@ package coworker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -597,9 +598,8 @@ func (m *Manager) runGracefulWrapupTurn(roomID, coworkerID string, expectedGen u
 		return
 	}
 
-	room, err := m.store.GetWorkroom(roomID)
-	if err != nil || room.Status == WorkroomStatusArchived {
-		releasedSlot := false
+	clearWrapup := func() bool {
+		released := false
 		m.mu.Lock()
 		if st, ok := m.members[mk]; ok && st.turnGen == expectedGen {
 			m.stopTurnStallWatchLocked(st)
@@ -610,9 +610,15 @@ func (m *Manager) runGracefulWrapupTurn(roomID, coworkerID string, expectedGen u
 			st.refreshPhase = refreshPhaseNone
 			st.pendingRefreshNote = ""
 			st.inFlight = false
-			releasedSlot = true
+			released = true
 		}
 		m.mu.Unlock()
+		return released
+	}
+
+	room, err := m.store.GetWorkroom(roomID)
+	if err != nil || room.Status == WorkroomStatusArchived {
+		releasedSlot := clearWrapup()
 		if err != nil {
 			idle := MemberStatusIdle
 			if updated, uerr := m.store.UpdateWorkroomMember(roomID, coworkerID, MemberPatch{Status: &idle}); uerr == nil {
@@ -656,8 +662,14 @@ func (m *Manager) runGracefulWrapupTurn(roomID, coworkerID string, expectedGen u
 		fallbackRotate(gracefulRefreshFallbackSummary)
 		return
 	}
-	tokenFilePath, ctxFilePath, err := m.writeMemberAuthFiles(room.ID, member.CoworkerID, roomToken)
+	tokenFilePath, ctxFilePath, err := m.writeMemberAuthFilesIfPresent(room.ID, member.CoworkerID, roomToken)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrConflict) {
+			if clearWrapup() {
+				m.drainPendingRoomDeliveries(roomID)
+			}
+			return
+		}
 		fallbackRotate(gracefulRefreshFallbackSummary)
 		return
 	}

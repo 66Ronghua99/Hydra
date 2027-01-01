@@ -55,39 +55,34 @@ func (m *Manager) leadMemberUpdate(ctx context.Context, room protocol.WorkroomSu
 			m.recordStaffingAudit("coworker_member_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=workspace_access_ceiling", freshRoom.ID, freshLeadMem.CoworkerID, id))
 			return CoworkerMemberActionResult{}, aerr
 		}
-		accessWidened := false
 		for _, ws := range freshRoom.Workspaces {
 			prevEff := effectiveMemberMountAccess(ws, target)
 			if prevEff == WorkspaceAccessRW && capped[ws.ID] != WorkspaceAccessRW {
 				accessTightened = true
 			}
-			if prevEff != WorkspaceAccessRW && capped[ws.ID] == WorkspaceAccessRW {
-				accessWidened = true
-			}
 		}
-		// High #1: Widening ro->rw (or leaving target non-all-ro) unlocks the member's
-		// blueprint cli_permission; enforce blueprint permission <= Lead's effective ceiling!
+		// High #1 & P1-3: Always validate target blueprint runtime & permissions against
+		// Lead ceiling and read-only/privileged agent_mode invariants whenever workspace_access
+		// is updated (both widening ro->rw and tightening rw->ro).
 		allAfterRO := areAccessMapMountsRO(freshRoom, capped)
-		if accessWidened || !allAfterRO {
-			detail, derr := m.loadMemberBlueprint(freshRoom.ID, target)
-			if derr != nil {
-				m.groupSyncMu.Unlock()
-				return CoworkerMemberActionResult{}, derr
-			}
-			leadCeiling, _ := m.effectiveLeadPermissionCeiling(freshRoom, freshLeadMem)
-			if perr := m.validateStaffingRuntimeAndPerm(
-				detail.Summary.Runtime.CLI,
-				detail.Summary.Runtime.Model,
-				detail.Summary.Runtime.Effort,
-				detail.Summary.Runtime.AgentMode,
-				detail.Summary.Permissions.CLIPermission,
-				allAfterRO,
-				leadCeiling,
-			); perr != nil {
-				m.groupSyncMu.Unlock()
-				m.recordStaffingAudit("coworker_member_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=blueprint_permission_ceiling", freshRoom.ID, freshLeadMem.CoworkerID, id))
-				return CoworkerMemberActionResult{}, perr
-			}
+		detail, derr := m.loadMemberBlueprint(freshRoom.ID, target)
+		if derr != nil {
+			m.groupSyncMu.Unlock()
+			return CoworkerMemberActionResult{}, derr
+		}
+		leadCeiling, _ := m.effectiveLeadPermissionCeiling(freshRoom, freshLeadMem)
+		if perr := m.validateStaffingRuntimeAndPerm(
+			detail.Summary.Runtime.CLI,
+			detail.Summary.Runtime.Model,
+			detail.Summary.Runtime.Effort,
+			detail.Summary.Runtime.AgentMode,
+			detail.Summary.Permissions.CLIPermission,
+			allAfterRO,
+			leadCeiling,
+		); perr != nil {
+			m.groupSyncMu.Unlock()
+			m.recordStaffingAudit("coworker_member_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=blueprint_permission_or_mode_policy", freshRoom.ID, freshLeadMem.CoworkerID, id))
+			return CoworkerMemberActionResult{}, perr
 		}
 		nextAccess = &capped
 	}
@@ -221,7 +216,6 @@ func (m *Manager) leadMemberRemove(ctx context.Context, room protocol.WorkroomSu
 	m.cancelAutoRotateForMember(room.ID, id)
 	m.teardownMemberRuntime(ctx, room.ID, member)
 	m.releaseEphemeralImagesForMember(room.ID, id)
-	m.CleanupMemberTokenFile(room.ID, id)
 
 	freshRoom, freshLeadMem, err := m.lockAndVerifyLeadStaffingRoom(room.ID, leadMem.CoworkerID, "coworker_member_remove")
 	if err != nil {
@@ -237,6 +231,9 @@ func (m *Manager) leadMemberRemove(ctx context.Context, room protocol.WorkroomSu
 		m.groupSyncMu.Unlock()
 		return CoworkerMemberActionResult{}, err
 	}
+	// Cleanup .tok/.ctx strictly AFTER DB removal (serialized with writeMemberAuthFilesIfPresent
+	// via m.authFileMu) so concurrent turns/refreshes can never resurrect removed credentials.
+	m.CleanupMemberTokenFile(freshRoom.ID, id)
 	m.refreshActiveRoomLeadCache(freshRoom.ID)
 
 	eventKind := RosterEventKindMemberLeft

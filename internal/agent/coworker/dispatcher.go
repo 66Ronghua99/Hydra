@@ -215,7 +215,11 @@ type Manager struct {
 	mailboxMu sync.Mutex
 	// groupSyncMu serializes Workroom <-> Group sync evaluations & mutations.
 	// Lock ordering invariant: groupSyncMu -> m.mu (never acquire groupSyncMu while holding m.mu).
-	groupSyncMu                 sync.Mutex
+	groupSyncMu sync.Mutex
+	// authFileMu serializes per-member .tok/.ctx writes against removal/room cleanup so
+	// concurrent deliveries or refreshes can never resurrect credentials for a removed member.
+	// Leaf lock: never acquire groupSyncMu, roster.mu, or m.mu while holding authFileMu.
+	authFileMu                  sync.Mutex
 	ctx                         context.Context
 	cancel                      context.CancelFunc
 	wg                          sync.WaitGroup

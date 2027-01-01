@@ -34,7 +34,7 @@ func (r *Roster) ReadMemory(scopeRoot, id string) (string, error) {
 
 func (r *Roster) readMemoryInDirLocked(dir string) (string, error) {
 	memPath := filepath.Join(dir, coworkerMemoryFile)
-	if err := ensureContainedPath(dir, memPath); err != nil {
+	if err := validateRegularMemoryPaths(dir, memPath); err != nil {
 		return "", err
 	}
 	b, err := os.ReadFile(memPath)

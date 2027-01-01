@@ -543,3 +543,50 @@ func (m *Manager) DeleteWorkroom(roomID string) error {
 	}
 	return nil
 }
+
+func (m *Manager) lockNonArchivedWorkroom(roomID string) (protocol.WorkroomSummary, error) {
+	m.groupSyncMu.Lock()
+	room, err := m.store.GetWorkroom(roomID)
+	if err != nil {
+		m.groupSyncMu.Unlock()
+		return protocol.WorkroomSummary{}, err
+	}
+	if room.Status == WorkroomStatusArchived {
+		m.groupSyncMu.Unlock()
+		return protocol.WorkroomSummary{}, fmt.Errorf("%w: workroom %q is archived", ErrConflict, roomID)
+	}
+	return room, nil
+}
+
+func (m *Manager) AcknowledgeWorkroom(_ context.Context, req protocol.AcknowledgeWorkroomRequest) (*protocol.AcknowledgeWorkroomResponse, error) {
+	if m.isReadOnly() {
+		return nil, fmt.Errorf("%w: machine is in read-only mode", ErrReadOnly)
+	}
+	room, err := m.store.GetWorkroom(req.RoomID)
+	if err != nil {
+		return nil, err
+	}
+	if room.Status == WorkroomStatusArchived {
+		return nil, fmt.Errorf("%w: workroom %q is archived", ErrConflict, req.RoomID)
+	}
+
+	// Idempotent non-mutating dismissal: ONLY clear needs_owner_attention.
+	// Never alter status, pause_reason, autonomous_turns_since_owner,
+	// soft_escalated_at_turn, watchdog_nudged, or schedule member deliveries.
+	updated := room
+	if room.NeedsOwnerAttention {
+		noAttention := false
+		updated, err = m.store.UpdateWorkroom(room.ID, WorkroomPatch{
+			NeedsOwnerAttention: &noAttention,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	m.emitWorkroomUpdated(updated)
+	return &protocol.AcknowledgeWorkroomResponse{
+		OK:       true,
+		Workroom: updated,
+	}, nil
+}

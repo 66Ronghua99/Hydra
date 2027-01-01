@@ -369,6 +369,19 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 	}
 
 	m.groupSyncMu.Lock()
+	for _, mem := range members {
+		d, gerr := m.roster.Get(mem.ScopeRoot, mem.CoworkerID)
+		if gerr != nil {
+			m.groupSyncMu.Unlock()
+			cleanupWorktrees()
+			return nil, gerr
+		}
+		if d.Summary.TrustStatus != TrustStatusTrusted {
+			m.groupSyncMu.Unlock()
+			cleanupWorktrees()
+			return nil, fmt.Errorf("%w: coworker %q is %s and must be trusted before joining", ErrUntrusted, mem.CoworkerID, d.Summary.TrustStatus)
+		}
+	}
 	room, err := m.store.CreateWorkroom(CreateWorkroomInput{
 		ID:                 roomID,
 		Title:              title,
@@ -406,7 +419,7 @@ func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroo
 	}
 	if tok, terr := m.store.GetWorkroomToken(room.ID); terr == nil && strings.TrimSpace(tok) != "" {
 		for _, mem := range room.Members {
-			_, _, _ = m.writeMemberAuthFiles(room.ID, mem.CoworkerID, tok)
+			_, _, _ = m.writeMemberAuthFilesIfPresent(room.ID, mem.CoworkerID, tok)
 		}
 	}
 	for _, ws := range room.Workspaces {
@@ -446,6 +459,11 @@ func (m *Manager) UpdateWorkroom(ctx context.Context, req protocol.UpdateWorkroo
 		AutoRotateOnIdle:   req.AutoRotateOnIdle,
 	}
 	var createdWorktrees []RemoveWorktreeOptions
+	cleanupCreated := func() {
+		for _, opt := range createdWorktrees {
+			_ = RemoveWorkroomWorktree(context.Background(), opt)
+		}
+	}
 	if req.Workspaces != nil {
 		mounts, created, err := m.prepareWorkroomMounts(ctx, room.ID, *req.Workspaces, room.Workspaces)
 		if err != nil {
@@ -455,11 +473,15 @@ func (m *Manager) UpdateWorkroom(ctx context.Context, req protocol.UpdateWorkroo
 		patch.Workspaces = &mounts
 	}
 
-	updated, err := m.store.UpdateWorkroom(room.ID, patch)
+	freshRoom, ferr := m.lockNonArchivedWorkroom(room.ID)
+	if ferr != nil {
+		cleanupCreated()
+		return nil, ferr
+	}
+	updated, err := m.store.UpdateWorkroom(freshRoom.ID, patch)
+	m.groupSyncMu.Unlock()
 	if err != nil {
-		for _, opt := range createdWorktrees {
-			_ = RemoveWorkroomWorktree(context.Background(), opt)
-		}
+		cleanupCreated()
 		return nil, err
 	}
 	if req.AutoRotateOnIdle != nil && !*req.AutoRotateOnIdle {
@@ -503,21 +525,16 @@ func (m *Manager) PostWorkroomMessage(ctx context.Context, req protocol.PostWork
 }
 
 func (m *Manager) PauseWorkroom(ctx context.Context, req protocol.PauseWorkroomRequest) (*protocol.PauseWorkroomResponse, error) {
-	room, err := m.store.GetWorkroom(req.RoomID)
-	if err != nil {
-		return nil, err
-	}
-	if room.Status == WorkroomStatusArchived {
-		return nil, fmt.Errorf("%w: workroom %q is archived", ErrConflict, req.RoomID)
-	}
-	m.cancelAutoRotateForRoom(room.ID)
-	m.clearPendingRoomDeliveries(room.ID)
-
 	reason := strings.TrimSpace(req.Reason)
 	if reason == "" {
 		reason = PauseReasonOwnerPaused
 	}
 	if err := ValidatePauseReason(reason); err != nil {
+		return nil, err
+	}
+
+	room, err := m.lockNonArchivedWorkroom(req.RoomID)
+	if err != nil {
 		return nil, err
 	}
 	status := WorkroomStatusPaused
@@ -526,9 +543,14 @@ func (m *Manager) PauseWorkroom(ctx context.Context, req protocol.PauseWorkroomR
 		PauseReason: &reason,
 	})
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
 	m.refreshActiveRoomLeadCache(room.ID)
+	m.groupSyncMu.Unlock()
+
+	m.cancelAutoRotateForRoom(room.ID)
+	m.clearPendingRoomDeliveries(room.ID)
 
 	for _, member := range updated.Members {
 		if member.Status == MemberStatusRunning || member.Status == MemberStatusWaitingInput {
@@ -607,39 +629,6 @@ func (m *Manager) ResumeWorkroom(ctx context.Context, req protocol.ResumeWorkroo
 	}, nil
 }
 
-func (m *Manager) AcknowledgeWorkroom(_ context.Context, req protocol.AcknowledgeWorkroomRequest) (*protocol.AcknowledgeWorkroomResponse, error) {
-	if m.isReadOnly() {
-		return nil, fmt.Errorf("%w: machine is in read-only mode", ErrReadOnly)
-	}
-	room, err := m.store.GetWorkroom(req.RoomID)
-	if err != nil {
-		return nil, err
-	}
-	if room.Status == WorkroomStatusArchived {
-		return nil, fmt.Errorf("%w: workroom %q is archived", ErrConflict, req.RoomID)
-	}
-
-	// Idempotent non-mutating dismissal: ONLY clear needs_owner_attention.
-	// Never alter status, pause_reason, autonomous_turns_since_owner,
-	// soft_escalated_at_turn, watchdog_nudged, or schedule member deliveries.
-	updated := room
-	if room.NeedsOwnerAttention {
-		noAttention := false
-		updated, err = m.store.UpdateWorkroom(room.ID, WorkroomPatch{
-			NeedsOwnerAttention: &noAttention,
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	m.emitWorkroomUpdated(updated)
-	return &protocol.AcknowledgeWorkroomResponse{
-		OK:       true,
-		Workroom: updated,
-	}, nil
-}
-
 func (m *Manager) UnarchiveWorkroom(ctx context.Context, req protocol.UnarchiveWorkroomRequest) (*protocol.UnarchiveWorkroomResponse, error) {
 	if m.isReadOnly() {
 		return nil, fmt.Errorf("%w: machine is in read-only mode", ErrReadOnly)
@@ -701,17 +690,15 @@ func (m *Manager) UnarchiveWorkroom(ctx context.Context, req protocol.UnarchiveW
 }
 
 func (m *Manager) ArchiveWorkroom(ctx context.Context, req protocol.ArchiveWorkroomRequest) (*protocol.ArchiveWorkroomResponse, error) {
+	m.groupSyncMu.Lock()
 	room, err := m.store.GetWorkroom(req.RoomID)
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
-	m.cancelAutoRotateForRoom(room.ID)
-	m.clearPendingRoomDeliveries(room.ID)
-
-	// Mark archived in SQLite FIRST so concurrent UDS sends, PostWorkroomMessage,
-	// or in-flight turn completions immediately observe the archived state and
-	// cannot append messages, recreate the token file, or schedule new deliveries
-	// while cleanup is in progress.
+	// Mark archived in SQLite FIRST under groupSyncMu so concurrent staffing writes,
+	// UDS sends, PostWorkroomMessage, or in-flight turn completions immediately observe
+	// the archived state and cannot append messages, recreate token files, or mutate members.
 	status := WorkroomStatusArchived
 	noReason := PauseReasonNone
 	noAttention := false
@@ -723,9 +710,14 @@ func (m *Manager) ArchiveWorkroom(ctx context.Context, req protocol.ArchiveWorkr
 		ArchivedAt:          &now,
 	})
 	if err != nil {
+		m.groupSyncMu.Unlock()
 		return nil, err
 	}
 	m.refreshActiveRoomLeadCache(room.ID)
+	m.groupSyncMu.Unlock()
+
+	m.cancelAutoRotateForRoom(room.ID)
+	m.clearPendingRoomDeliveries(room.ID)
 
 	for _, member := range room.Members {
 		m.teardownMemberRuntime(ctx, room.ID, member)

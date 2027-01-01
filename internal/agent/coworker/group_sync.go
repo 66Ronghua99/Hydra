@@ -258,11 +258,11 @@ func (m *Manager) evaluateAndApplyGroupSync(
 		m.cancelAutoRotateForMember(room.ID, mem.CoworkerID)
 		m.teardownMemberRuntime(ctx, room.ID, mem)
 		m.releaseEphemeralImagesForMember(room.ID, mem.CoworkerID)
-		m.CleanupMemberTokenFile(room.ID, mem.CoworkerID)
 		reattached, err := m.store.RemoveWorkroomMemberWithReattach(room.ID, mem.CoworkerID)
 		if err != nil {
 			return protocol.WorkroomSummary{}, report, err
 		}
+		m.CleanupMemberTokenFile(room.ID, mem.CoworkerID)
 		for _, rid := range reattached {
 			if _, dup := reattachedSeen[rid]; !dup {
 				reattachedSeen[rid] = struct{}{}
