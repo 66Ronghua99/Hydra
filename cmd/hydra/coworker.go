@@ -217,7 +217,7 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 	}
 	rem := fs.Args()
 	if len(rem) < 1 {
-		return fmt.Errorf("usage: hydra coworker [--ctx <path>] <send|inbox|history|show|roster|refresh|memory|room-memory|schedule|skill|idle|complete> [flags]")
+		return fmt.Errorf("usage: hydra coworker [--ctx <path>] <send|inbox|history|show|roster|status|runtime|talent|member|refresh|memory|room-memory|schedule|skill|idle|complete> [flags]")
 	}
 
 	explicit := make(map[string]bool)
@@ -341,6 +341,14 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 		return cc.cmdShow(subArgs)
 	case "roster":
 		return cc.cmdRoster(subArgs)
+	case "status":
+		return cc.cmdStatus(subArgs)
+	case "runtime":
+		return cc.cmdRuntime(subArgs)
+	case "talent":
+		return cc.cmdTalent(subArgs)
+	case "member":
+		return cc.cmdMember(subArgs)
 	case "refresh":
 		return cc.cmdRefresh(subArgs)
 	case "memory":
@@ -356,7 +364,7 @@ func runCoworkerCmd(args []string, overrides coworkerGlobalOverrides) error {
 	case "complete":
 		return cc.cmdComplete(subArgs)
 	default:
-		return fmt.Errorf("unknown coworker subcommand %q (expected send, inbox, history, show, refresh, memory, room-memory, schedule, skill, idle, or complete)", sub)
+		return fmt.Errorf("unknown coworker subcommand %q (expected send, inbox, history, show, roster, status, runtime, talent, member, refresh, memory, room-memory, schedule, skill, idle, or complete)", sub)
 	}
 }
 
