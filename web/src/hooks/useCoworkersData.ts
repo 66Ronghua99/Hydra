@@ -32,7 +32,7 @@ import {
 import { groupWorkroomsByAttention } from "../components/coworkers/coworkerUtils.js";
 import { countNeedsBossWorkrooms } from "./useCoworkerNotifications.js";
 import { captureCacheEpoch, isCacheEpochCurrent } from "../cache/cacheLifecycle.js";
-import { workroomCache } from "../cache/workroomCache.js";
+import { buildWorkroomCacheKey, workroomCache } from "../cache/workroomCache.js";
 import {
   pickDefaultWorkroomId,
   resolveWorkroomEffectLoad,
@@ -240,6 +240,13 @@ export function useCoworkersData({
   const prevSnapshotSyncGenRef = useRef(syncGeneration);
   const prevRoomSyncGenRef = useRef(syncGeneration);
   const prevRoomIdForFilterRef = useRef<string | null>(resolvedInitialRoomId);
+  const hydratedSlotKeyRef = useRef<string | null>(
+    activeMachineId &&
+      resolvedInitialRoomId &&
+      (initialMessages !== undefined || initialCachedRoom !== undefined)
+      ? buildWorkroomCacheKey(activeMachineId, resolvedInitialRoomId, resolvedInitialFilter)
+      : null
+  );
   const unmountedRef = useRef(false);
   const loadAllSeqRef = useRef(0);
   const loadRoomSeqRef = useRef(0);
@@ -489,6 +496,9 @@ export function useCoworkersData({
         setMessages,
         setHasMoreMessages,
         setWorkrooms,
+        onHydrated: (slotKey) => {
+          hydratedSlotKeyRef.current = slotKey;
+        },
       });
     },
     [client, activeMachineId, isOnline, recordSeenMessages]
@@ -620,6 +630,13 @@ export function useCoworkersData({
     const mountEpoch = captureCacheEpoch(activeMachineId);
     return () => {
       const curRoomId = selectedWorkroomIdRef.current;
+      const curSlotKey =
+        activeMachineId && curRoomId
+          ? buildWorkroomCacheKey(activeMachineId, curRoomId, feedFilterRef.current)
+          : null;
+      if (!curSlotKey || hydratedSlotKeyRef.current !== curSlotKey) {
+        return;
+      }
       saveWorkroomSnapshotToCache({
         machineId: activeMachineId,
         roomId: curRoomId,
@@ -647,6 +664,7 @@ export function useCoworkersData({
     });
     prevRoomSyncGenRef.current = syncGeneration;
     if (action === "clear") {
+      hydratedSlotKeyRef.current = null;
       setSelectedWorkroomDetail(null);
       setMessages([]);
       setHasMoreMessages(false);
@@ -679,6 +697,15 @@ export function useCoworkersData({
       });
       return;
     }
+    if (
+      action !== "silent_reload" &&
+      activeMachineId &&
+      selectedWorkroomId &&
+      hydratedSlotKeyRef.current !==
+        buildWorkroomCacheKey(activeMachineId, selectedWorkroomId, feedFilterRef.current)
+    ) {
+      hydratedSlotKeyRef.current = null;
+    }
     void loadWorkroomDetail(selectedWorkroomId!, {
       filter: feedFilterRef.current,
       silent: action === "silent_reload",
@@ -698,6 +725,7 @@ export function useCoworkersData({
   useEffect(() => {
     if (prevMachineIdForSchedulesRef.current !== activeMachineId) {
       prevMachineIdForSchedulesRef.current = activeMachineId;
+      hydratedSlotKeyRef.current = null;
       loadSchedulesSeqRef.current += 1;
       setWorkroomSchedules([]);
       setLoadingSchedules(false);
@@ -919,6 +947,9 @@ export function useCoworkersData({
         appliedEpochCount: resp.workroom.feed_epoch_count ?? 0,
         historyExpanded: false,
       });
+      hydratedSlotKeyRef.current = activeMachineId
+        ? buildWorkroomCacheKey(activeMachineId, resp.workroom.id, DEFAULT_WORKROOM_FEED_FILTER)
+        : null;
     },
     [activeMachineId]
   );
@@ -930,18 +961,21 @@ export function useCoworkersData({
       if (nextFilter === prevFilter) return;
 
       if (activeMachineId && roomId) {
-        saveWorkroomSnapshotToCache({
-          machineId: activeMachineId,
-          roomId,
-          filter: prevFilter,
-          workroom: selectedWorkroomDetailRef.current,
-          messages: messagesRef.current,
-          referencedMessagesById: referencedMessagesRef.current,
-          hasMore: hasMoreMessagesRef.current,
-          appliedEpochMsgId: appliedEpochByRoomRef.current.get(roomId) ?? 0,
-          appliedEpochCount: appliedEpochCountByRoomRef.current.get(roomId) ?? 0,
-          historyExpanded: historyExpandedRef.current,
-        });
+        const prevSlotKey = buildWorkroomCacheKey(activeMachineId, roomId, prevFilter);
+        if (hydratedSlotKeyRef.current === prevSlotKey) {
+          saveWorkroomSnapshotToCache({
+            machineId: activeMachineId,
+            roomId,
+            filter: prevFilter,
+            workroom: selectedWorkroomDetailRef.current,
+            messages: messagesRef.current,
+            referencedMessagesById: referencedMessagesRef.current,
+            hasMore: hasMoreMessagesRef.current,
+            appliedEpochMsgId: appliedEpochByRoomRef.current.get(roomId) ?? 0,
+            appliedEpochCount: appliedEpochCountByRoomRef.current.get(roomId) ?? 0,
+            historyExpanded: historyExpandedRef.current,
+          });
+        }
         workroomCache.setRoomFeedFilter(activeMachineId, roomId, nextFilter);
       }
 
@@ -951,12 +985,18 @@ export function useCoworkersData({
       loadMoreSeqRef.current += 1;
       setLoadingMoreMessages(false);
 
-      if (!roomId) return;
+      if (!roomId) {
+        hydratedSlotKeyRef.current = null;
+        return;
+      }
 
       const cached = activeMachineId
         ? workroomCache.getWorkroom(activeMachineId, roomId, nextFilter)
         : undefined;
       if (cached) {
+        hydratedSlotKeyRef.current = activeMachineId
+          ? buildWorkroomCacheKey(activeMachineId, roomId, nextFilter)
+          : null;
         appliedEpochByRoomRef.current.set(roomId, cached.appliedEpochMsgId);
         appliedEpochCountByRoomRef.current.set(roomId, cached.appliedEpochCount);
         recordSeenMessages(roomId, cached.messages);
@@ -975,6 +1015,7 @@ export function useCoworkersData({
           incremental: true,
         });
       } else {
+        hydratedSlotKeyRef.current = null;
         messagesRef.current = [];
         referencedMessagesRef.current = {};
         historyExpandedRef.current = false;
@@ -997,19 +1038,25 @@ export function useCoworkersData({
     (roomId: string) => {
       const prevRoomId = selectedWorkroomIdRef.current;
       if (roomId !== prevRoomId) {
-        // Snapshot leaving room into RAM LRU cache before switching.
-        saveWorkroomSnapshotToCache({
-          machineId: activeMachineId,
-          roomId: prevRoomId,
-          filter: feedFilterRef.current,
-          workroom: selectedWorkroomDetailRef.current,
-          messages: messagesRef.current,
-          referencedMessagesById: referencedMessagesRef.current,
-          hasMore: hasMoreMessagesRef.current,
-          appliedEpochMsgId: prevRoomId ? (appliedEpochByRoomRef.current.get(prevRoomId) ?? 0) : 0,
-          appliedEpochCount: prevRoomId ? (appliedEpochCountByRoomRef.current.get(prevRoomId) ?? 0) : 0,
-          historyExpanded: historyExpandedRef.current,
-        });
+        // Snapshot leaving room into RAM LRU cache before switching (only if hydrated).
+        const prevSlotKey =
+          activeMachineId && prevRoomId
+            ? buildWorkroomCacheKey(activeMachineId, prevRoomId, feedFilterRef.current)
+            : null;
+        if (prevSlotKey && hydratedSlotKeyRef.current === prevSlotKey) {
+          saveWorkroomSnapshotToCache({
+            machineId: activeMachineId,
+            roomId: prevRoomId,
+            filter: feedFilterRef.current,
+            workroom: selectedWorkroomDetailRef.current,
+            messages: messagesRef.current,
+            referencedMessagesById: referencedMessagesRef.current,
+            hasMore: hasMoreMessagesRef.current,
+            appliedEpochMsgId: prevRoomId ? (appliedEpochByRoomRef.current.get(prevRoomId) ?? 0) : 0,
+            appliedEpochCount: prevRoomId ? (appliedEpochCountByRoomRef.current.get(prevRoomId) ?? 0) : 0,
+            historyExpanded: historyExpandedRef.current,
+          });
+        }
         loadRoomSeqRef.current += 1;
         loadMoreSeqRef.current += 1;
         loadSchedulesSeqRef.current += 1;
@@ -1030,6 +1077,9 @@ export function useCoworkersData({
         if (cached) {
           // Cache hit: render in 0ms without clearing messages or flashing loadingRoom,
           // then silently catch up via `after_msg_id` delta sync.
+          hydratedSlotKeyRef.current = activeMachineId
+            ? buildWorkroomCacheKey(activeMachineId, roomId, nextFilter)
+            : null;
           appliedEpochByRoomRef.current.set(roomId, cached.appliedEpochMsgId);
           appliedEpochCountByRoomRef.current.set(roomId, cached.appliedEpochCount);
           recordSeenMessages(roomId, cached.messages);
@@ -1046,6 +1096,7 @@ export function useCoworkersData({
           setLoadingRoom(false);
           nextRoomLoadHintRef.current = { roomId, silent: true, incremental: true };
         } else {
+          hydratedSlotKeyRef.current = null;
           selectedWorkroomDetailRef.current = null;
           messagesRef.current = [];
           referencedMessagesRef.current = {};

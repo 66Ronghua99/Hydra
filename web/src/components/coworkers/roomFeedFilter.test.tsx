@@ -18,7 +18,7 @@ import {
   isToOwnerMessage,
   matchesWorkroomFeedFilter,
   normalizeWorkroomFeedFilter,
-} from "./roomFeedFilter.js";
+} from "../../lib/workroomFeedFilter.js";
 import { RoomFeedFilterBar } from "./RoomFeedFilterBar.js";
 import { RoomFeedPanel } from "./RoomFeedPanel.js";
 import { workroomCache } from "../../cache/workroomCache.js";

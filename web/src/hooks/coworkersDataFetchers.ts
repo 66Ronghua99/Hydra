@@ -24,7 +24,7 @@ import {
   mergeWorkroomSummary,
 } from "../lib/workroomState.js";
 import { captureCacheEpoch, isCacheEpochCurrent } from "../cache/cacheLifecycle.js";
-import { workroomCache } from "../cache/workroomCache.js";
+import { buildWorkroomCacheKey, workroomCache } from "../cache/workroomCache.js";
 import {
   computeMergedHasMore,
   mergeOlderWorkroomMessages,
@@ -485,6 +485,7 @@ export async function fetchWorkroomDetail(opts: {
   ) => void;
   setHasMoreMessages: (updater: boolean | ((prev: boolean) => boolean)) => void;
   setWorkrooms: (updater: (prev: WorkroomSummary[]) => WorkroomSummary[]) => void;
+  onHydrated?: (slotKey: string) => void;
 }): Promise<void> {
   const {
     client,
@@ -515,6 +516,7 @@ export async function fetchWorkroomDetail(opts: {
     setMessages,
     setHasMoreMessages,
     setWorkrooms,
+    onHydrated,
   } = opts;
   const seq = ++refs.loadRoomSeqRef.current;
   refs.loadMoreSeqRef.current += 1;
@@ -523,7 +525,10 @@ export async function fetchWorkroomDetail(opts: {
     setLoadingRoom(false);
     return;
   }
-  const initialSameRoom = (getMessages?.() ?? []).filter((m) => m.room_id === roomId);
+  const initialSameRoom = filterWorkroomMessages(
+    (getMessages?.() ?? []).filter((m) => m.room_id === roomId),
+    filter
+  );
   const hasExistingSameRoomMessages = initialSameRoom.length > 0;
   if (!silent && !hasExistingSameRoomMessages) {
     setLoadingRoom(true);
@@ -660,6 +665,7 @@ export async function fetchWorkroomDetail(opts: {
       historyExpanded: finalHistoryExpanded,
       cacheEpoch,
     });
+    onHydrated?.(buildWorkroomCacheKey(activeMachineId, roomId, filter));
   } catch (e: unknown) {
     if (isStale()) return;
     if (!silent) {

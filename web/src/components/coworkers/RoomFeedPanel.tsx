@@ -594,7 +594,7 @@ function RoomFeedPanelInner({
                   <button
                     type="button"
                     data-testid="feed-filter-empty-show-all"
-                    onClick={() => onFeedFilterChange("all")}
+                    onClick={() => handleManualFeedFilterChange("all")}
                     className="mt-1 inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-hover px-3 py-1.5 text-xs font-medium text-fg transition"
                   >
                     <span>{t("feed.filter.showAllBtn")}</span>

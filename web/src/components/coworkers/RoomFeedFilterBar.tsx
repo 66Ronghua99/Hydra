@@ -4,7 +4,7 @@ import {
   WORKROOM_FEED_FILTERS,
   filterWorkroomMessages,
   type WorkroomFeedFilter,
-} from "./roomFeedFilter.js";
+} from "../../lib/workroomFeedFilter.js";
 import type { TranslateFn } from "../../i18n/index.js";
 
 export { filterWorkroomMessages };
