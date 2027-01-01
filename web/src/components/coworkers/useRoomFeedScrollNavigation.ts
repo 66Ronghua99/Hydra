@@ -1,6 +1,6 @@
 import type React from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { WorkroomMessage } from "@hydra/protocol";
+import type { WorkroomFeedFilter, WorkroomMessage } from "@hydra/protocol";
 import {
   FEED_BOTTOM_SMOOTH_LOCK_MS,
   FEED_BOTTOM_STICKY_PX,
@@ -36,6 +36,7 @@ export interface RoomFeedVirtualizerBridge extends BaseVirtualizerBridge {
 export interface UseRoomFeedScrollNavigationOptions {
   roomId: string;
   feedEpochMsgId?: number;
+  feedFilter?: WorkroomFeedFilter;
   messages: ReadonlyArray<WorkroomMessage>;
   loadingMore: boolean;
   onLoadMore?: () => void;
@@ -69,6 +70,7 @@ export interface RoomFeedScrollNavigation {
 export function useRoomFeedScrollNavigation({
   roomId,
   feedEpochMsgId = 0,
+  feedFilter = "all",
   messages,
   loadingMore,
   onLoadMore,
@@ -111,6 +113,7 @@ export function useRoomFeedScrollNavigation({
     roomId,
     epochMsgId: feedEpochMsgId,
   });
+  const prevFilterRef = useRef<WorkroomFeedFilter>(feedFilter);
   const prependAnchorRef = useRef<{
     roomId: string;
     prevScrollHeight: number;
@@ -466,10 +469,12 @@ export function useRoomFeedScrollNavigation({
         return;
       }
     }
-    if (Date.now() < programmaticJumpUntilRef.current) return;
-    if (!isNearBottomRef.current) return;
     const el = timelineRef.current;
     if (!el || (el.clientHeight === 0 && el.scrollHeight === 0)) return;
+    if (Date.now() < programmaticJumpUntilRef.current || !isNearBottomRef.current) {
+      syncViewportIndicators(false);
+      return;
+    }
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distanceFromBottom > 1) {
       virtualizerBridgeRef.current?.cancelScroll?.();
@@ -484,7 +489,7 @@ export function useRoomFeedScrollNavigation({
         lastVisibleScrollTopRef.current = el.scrollTop;
       }
     }
-  }, [alignJumpTargetToStart]);
+  }, [alignJumpTargetToStart, syncViewportIndicators]);
 
   const isProgrammaticScrolling = useCallback(
     () =>
@@ -747,7 +752,10 @@ export function useRoomFeedScrollNavigation({
       feedEpochMsgId > prevEpochRef.current.epochMsgId;
     prevEpochRef.current = { roomId, epochMsgId: feedEpochMsgId };
 
-    if (roomChanged || epochAdvanced) {
+    const filterChanged = prevFilterRef.current !== feedFilter;
+    prevFilterRef.current = feedFilter;
+
+    if (roomChanged || epochAdvanced || filterChanged) {
       clearHighlightTimer();
       clearPendingJumpSettle();
       clearBottomSettleRaf();
@@ -787,12 +795,14 @@ export function useRoomFeedScrollNavigation({
       } else {
         const isPrepend =
           !roomChanged &&
+          !filterChanged &&
           prev.firstId !== null &&
           firstId !== null &&
           firstId !== prev.firstId &&
           lastId === prev.lastId &&
           messages.length > prev.count;
-        const isAppend = !roomChanged && lastId !== null && lastId !== prev.lastId;
+        const isAppend =
+          !roomChanged && !filterChanged && lastId !== null && lastId !== prev.lastId;
 
         if (isPrepend) {
           const anchor =
@@ -876,7 +886,7 @@ export function useRoomFeedScrollNavigation({
       firstId,
       lastId,
     };
-  }, [effectiveVisible, roomId, feedEpochMsgId, messages, clearBottomSettleRaf, clearHighlightTimer, clearPendingJumpSettle, scrollToBottom, syncViewportIndicators]);
+  }, [effectiveVisible, roomId, feedEpochMsgId, feedFilter, messages, clearBottomSettleRaf, clearHighlightTimer, clearPendingJumpSettle, scrollToBottom, syncViewportIndicators]);
 
   // Restore sticky bottom immediately when a keep-alive Workroom tab transitions hidden -> visible.
   useEffect(() => {
@@ -927,17 +937,37 @@ export function useRoomFeedScrollNavigation({
     const observer = new ResizeObserver(() => {
       const nextClientHeight = el.clientHeight;
       const becameVisible = prevClientHeight <= 0 && nextClientHeight > 0;
+      const resizedWhileVisible =
+        prevClientHeight > 0 && nextClientHeight > 0 && nextClientHeight !== prevClientHeight;
       prevClientHeight = nextClientHeight;
-      if (!becameVisible || !effectiveVisibleRef.current) return;
-      if (isNearBottomRef.current || needsInitialScrollRef.current) {
-        scrollToBottom("instant");
-        needsInitialScrollRef.current = false;
+      if (!effectiveVisibleRef.current) return;
+      if (becameVisible) {
+        if (isNearBottomRef.current || needsInitialScrollRef.current) {
+          scrollToBottom("instant");
+          needsInitialScrollRef.current = false;
+          syncViewportIndicators(true);
+          return;
+        }
+        restoreZeroedScrollTop(el, lastVisibleScrollTopRef.current);
+        virtualizerBridgeRef.current?.syncScrollOffset?.();
         syncViewportIndicators(true);
         return;
       }
-      restoreZeroedScrollTop(el, lastVisibleScrollTopRef.current);
-      virtualizerBridgeRef.current?.syncScrollOffset?.();
-      syncViewportIndicators(true);
+      if (!resizedWhileVisible) return;
+      if (
+        isNearBottomRef.current &&
+        Date.now() >= programmaticJumpUntilRef.current &&
+        pendingJumpSettleRef.current === null &&
+        prependAnchorRef.current === null
+      ) {
+        const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+        if (distanceFromBottom > 1) {
+          virtualizerBridgeRef.current?.cancelScroll?.();
+          el.scrollTop = el.scrollHeight;
+          virtualizerBridgeRef.current?.syncScrollOffset?.({ cancelInFlightScroll: true });
+        }
+      }
+      syncViewportIndicators(false);
     });
     observer.observe(el);
     return () => {

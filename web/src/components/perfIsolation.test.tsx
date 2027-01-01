@@ -1,13 +1,14 @@
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type {
-  ContentMessage,
-  HydraClient,
-  MachineInfo,
-  VaultKeyManager,
-  WorkroomMember,
-  WorkroomMessage,
-  WorkroomSummary,
+import {
+  EventWorkroomMessage,
+  type ContentMessage,
+  type HydraClient,
+  type MachineInfo,
+  type VaultKeyManager,
+  type WorkroomMember,
+  type WorkroomMessage,
+  type WorkroomSummary,
 } from "@hydra/protocol";
 import { DesktopSidebar } from "./DesktopSidebar.js";
 import { FileViewerContent } from "./FileViewerContent.js";
@@ -921,7 +922,7 @@ describe("Keep-Alive TabVisibilityContext isolation (P1 regressions)", () => {
     );
     clearMachineRuntimeMemoryCaches("m1");
     resetHarness();
-    expect(workroomCache.getWorkroom("m1", "wr-secret")).toBeUndefined();
+    expect(workroomCache.getWorkroom("m1", "wr-secret", "owner")).toBeUndefined();
 
     // (c) Normal unmount (without logout/revoke) still snapshots to RAM cache for 0ms re-entry.
     renderHarness(() =>
@@ -937,7 +938,130 @@ describe("Keep-Alive TabVisibilityContext isolation (P1 regressions)", () => {
       })
     );
     resetHarness();
-    expect(workroomCache.getWorkroom("m1", "wr-secret")?.messages).toHaveLength(1);
+    expect(workroomCache.getWorkroom("m1", "wr-secret", "owner")?.messages).toHaveLength(1);
+    clearAllRuntimeMemoryCaches();
+  });
+
+  it("never poisons workroomCache when switching away from an unhydrated filter slot after a live WS message arrives (#3787 H1)", async () => {
+    clearAllRuntimeMemoryCaches();
+    let eventListener: ((frame: Record<string, unknown>) => void) | null = null;
+    const pendingResolvers: Array<(val: unknown) => void> = [];
+    const getWorkroomCalls: Array<Record<string, unknown>> = [];
+
+    const room: WorkroomSummary = {
+      id: "wr-h1",
+      title: "H1 Cache Safety Room",
+      goal: "Prevent unhydrated cache poisoning",
+      workspaces: [],
+      status: "active",
+      max_autonomous_turns: 20,
+      soft_escalate_turns: 10,
+      autonomous_turns_since_owner: 0,
+      needs_owner_attention: false,
+      members: [],
+      message_count: 100,
+      created_at: 1000,
+      updated_at: 1000,
+    };
+    const ownerMsg: WorkroomMessage = {
+      ...makeWorkroomMessage(1),
+      room_id: "wr-h1",
+      sender_type: "owner",
+      sender_id: "owner",
+      recipients: ["@lead"],
+    };
+    const liveMsg100: WorkroomMessage = {
+      ...makeWorkroomMessage(100),
+      room_id: "wr-h1",
+      sender_type: "coworker",
+      sender_id: "swarm",
+      recipients: ["@xqc"],
+    };
+
+    const getWorkroom = vi.fn((_machineId: string, req: Record<string, unknown>) => {
+      getWorkroomCalls.push(req);
+      return new Promise((resolve) => {
+        pendingResolvers.push(resolve);
+      });
+    });
+    const mockClient = {
+      subscribeEvent: (cb: (frame: Record<string, unknown>) => void) => {
+        eventListener = cb;
+        return () => {
+          eventListener = null;
+        };
+      },
+      listWorkrooms: vi.fn(async () => ({ type: "rpc_response", payload: { workrooms: [room] } })),
+      listCoworkers: vi.fn(async () => ({
+        type: "rpc_response",
+        payload: { coworkers: [], templates: [], draft_jobs: [] },
+      })),
+      getWorkroom,
+      rpc: vi.fn(async () => ({ type: "rpc_response", payload: {} })),
+    } as unknown as HydraClient;
+
+    const mountArgs = {
+      client: mockClient,
+      activeMachineId: "m1",
+      isOnline: true,
+      syncGeneration: 0,
+      initialWorkrooms: [room],
+      initialCoworkers: [],
+      initialSelectedWorkroomId: "wr-h1",
+      initialMessages: [ownerMsg],
+    };
+
+    // Step 1: Hydrated on default "owner" filter with ownerMsg (#1).
+    let state = renderHarness(() => useCoworkersData(mountArgs));
+    expect(state.feedFilter).toBe("owner");
+    expect(eventListener).not.toBeNull();
+
+    // Step 2: Switch to uncached "all" -> get_workroom(filter omitted) is in-flight.
+    state.setFeedFilter("all");
+    state = renderHarness(() => useCoworkersData(mountArgs));
+    expect(state.feedFilter).toBe("all");
+    expect(getWorkroomCalls).toEqual([{ room_id: "wr-h1", limit: 80 }]);
+
+    // Step 3: Live WS msg#100 arrives while "all" get_workroom is still in-flight!
+    eventListener!({
+      type: "event",
+      action: EventWorkroomMessage,
+      machine_id: "m1",
+      payload: { machine_id: "m1", room_id: "wr-h1", message: liveMsg100 },
+    });
+    state = renderHarness(() => useCoworkersData(mountArgs));
+    expect(state.messages.map((m) => m.id)).toEqual([100]);
+
+    // Step 4: Switch back to "owner" before "all" resolves -> MUST NOT poison "all" cache slot!
+    state.setFeedFilter("owner");
+    state = renderHarness(() => useCoworkersData(mountArgs));
+    expect(state.feedFilter).toBe("owner");
+    expect(workroomCache.getWorkroom("m1", "wr-h1", "all")).toBeUndefined();
+    expect(workroomCache.getWorkroom("m1", "wr-h1", "owner")?.messages.map((m) => m.id)).toEqual([
+      1,
+    ]);
+
+    // Step 5: Switch back to "all" again -> MUST trigger a full fetch (NO after_msg_id: 100!).
+    state.setFeedFilter("all");
+    state = renderHarness(() => useCoworkersData(mountArgs));
+    expect(getWorkroomCalls[getWorkroomCalls.length - 1]).toEqual({
+      room_id: "wr-h1",
+      limit: 80,
+    });
+    expect(getWorkroomCalls[getWorkroomCalls.length - 1]).not.toHaveProperty("after_msg_id");
+
+    // Step 6: Unmount while "all" is still unhydrated -> MUST NOT write unhydrated "all" slot to cache!
+    resetHarness();
+    expect(workroomCache.getWorkroom("m1", "wr-h1", "all")).toBeUndefined();
+
+    // Cleanly resolve any dangling promises so microtasks settle.
+    for (const resolve of pendingResolvers) {
+      resolve({
+        type: "rpc_response",
+        payload: { workroom: room, messages: [], has_more: false },
+      });
+    }
+    await Promise.resolve();
     clearAllRuntimeMemoryCaches();
   });
 
@@ -1098,7 +1222,11 @@ describe("Keep-Alive TabVisibilityContext isolation (P1 regressions)", () => {
     expect(listWorkroomsCalls).toBe(1);
     expect(listWorkrooms).not.toHaveBeenCalled();
     expect(listCoworkers).toHaveBeenCalledWith("m1", { include_templates: false });
-    expect(getWorkroom).toHaveBeenCalledWith("m1", { room_id: "wr-prewarmed", limit: 80 });
+    expect(getWorkroom).toHaveBeenCalledWith("m1", {
+      room_id: "wr-prewarmed",
+      limit: 80,
+      filter: "owner",
+    });
 
     // Step 3: Manual refresh (forceWorkrooms: true) still fetches fresh workrooms.
     await hookState.loadAll({ forceWorkrooms: true });

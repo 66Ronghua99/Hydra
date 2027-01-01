@@ -99,7 +99,8 @@ test.describe("Workroom Scheduled Triggers Visual Picker E2E", () => {
     await expect(firstItem).toContainText("Nightly Build Watch");
     await expect(firstItem).toContainText("Every day at 03:45");
 
-    // 4. Click Run Now and verify feed renders Scheduled · Nightly Build Watch + Run Now badge.
+    // 4. Click Run Now and verify feed (under All) renders Scheduled · Nightly Build Watch + Run Now badge.
+    await page.getByTestId("room-feed-filter-all").click();
     await firstItem.locator('[data-testid^="schedule-run-now-"]').click();
     const scheduledFeedBadge = page.locator('[data-testid^="schedule-msg-badge-"]').first();
     await expect(scheduledFeedBadge).toBeVisible({ timeout: 20_000 });

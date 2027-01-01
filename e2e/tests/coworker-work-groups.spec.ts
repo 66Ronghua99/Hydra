@@ -116,9 +116,10 @@ test.describe("Phase A: Work Groups, Dynamic Sync & Zero-Refresh Roster Toast E2
     await syncModal.getByTestId("group-sync-confirm-btn").click();
     await expect(syncModal).toBeHidden({ timeout: 15_000 });
 
-    // Verify zero-refresh Toast, compact timeline card, and Right Rail member update
+    // Verify zero-refresh Toast, compact timeline card (visible under All), and Right Rail member update
     await expect(page.getByTestId("workroom-roster-toast")).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId("rail-member-wg-dev2")).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId("room-feed-filter-all").click();
     await expect(
       page.locator('[data-testid^="roster-notice-card-"][data-roster-event-kind="group_synced"]').first()
     ).toBeVisible({ timeout: 15_000 });

@@ -131,6 +131,7 @@ test.describe("Workroom Shared Memory (L1), Autonomous Global Memory & Flagged Q
     );
 
     // 4. Graceful Refresh All -> fresh session receives the Owner-edited ROOM_MEMORY.md inside <room_memory trust="data_only">!
+    await page.getByTestId("room-feed-filter-all").click();
     await page.getByTestId("workroom-refresh-all-btn").click();
     await page.getByTestId("confirm-action-confirm-btn").click();
     await expect(page.locator('[data-testid^="context-refresh-marker-"]').first()).toBeVisible({

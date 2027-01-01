@@ -479,6 +479,9 @@ test.describe("Workroom Virtualizer Jump & Latest Blank-Paint Stress Regression"
     const timeline = page.getByTestId("room-feed-timeline");
     await expect(timeline).toBeVisible();
 
+    // Switch to All filter so all 125 drastically variable-height messages (including MEGA_FILLER_*) render.
+    await page.getByTestId("room-feed-filter-all").click();
+
     // Wait for initial cold load (latest 80 messages + Load older messages button).
     await assertViewportNotBlank(timeline, "cold-load-bottom", "MEGA_FILLER_124");
 
@@ -582,6 +585,7 @@ test.describe("Workroom Virtualizer Jump & Latest Blank-Paint Stress Regression"
 
     // Restore default viewport and verify Latest jump still converges cleanly after resizes.
     await page.setViewportSize({ width: 1440, height: 900 });
+    await waitTwoAnimationFrames(timeline);
     if (await jumpBottomBtn.isVisible().catch(() => false)) {
       await jumpBottomBtn.click();
     }

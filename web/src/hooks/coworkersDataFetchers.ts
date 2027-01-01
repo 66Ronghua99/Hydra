@@ -9,12 +9,14 @@ import {
   type HydraClient,
   type ListCoworkerGroupsResponse,
   type ListWorkroomSchedulesResponse,
+  type WorkroomFeedFilter,
   type WorkroomMessage,
   type WorkroomSchedule,
   type WorkroomSummary,
 } from "@hydra/protocol";
 import { isGroupsUnsupportedError } from "../components/coworkers/workGroupHelpers.js";
 import { coworkerCompositeKey } from "../components/coworkers/coworkerUtils.js";
+import { filterWorkroomMessages } from "../lib/workroomFeedFilter.js";
 import { normalizeDirPath } from "../utils/pathUtils.js";
 import {
   mergeReferencedMessages,
@@ -22,7 +24,7 @@ import {
   mergeWorkroomSummary,
 } from "../lib/workroomState.js";
 import { captureCacheEpoch, isCacheEpochCurrent } from "../cache/cacheLifecycle.js";
-import { workroomCache } from "../cache/workroomCache.js";
+import { buildWorkroomCacheKey, workroomCache } from "../cache/workroomCache.js";
 import {
   computeMergedHasMore,
   mergeOlderWorkroomMessages,
@@ -34,6 +36,7 @@ import {
 export interface LoadWorkroomDetailOptions {
   silent?: boolean;
   incremental?: boolean;
+  filter?: WorkroomFeedFilter;
 }
 
 export interface CoworkersLoadRefs {
@@ -237,6 +240,7 @@ async function reconcileIncrementalWorkroomDelta(opts: {
   client: Pick<HydraClient, "getWorkroom">;
   activeMachineId: string;
   roomId: string;
+  filter: WorkroomFeedFilter;
   silent: boolean;
   isStale: () => boolean;
   initial: InitialWorkroomPage;
@@ -251,6 +255,7 @@ async function reconcileIncrementalWorkroomDelta(opts: {
     client,
     activeMachineId,
     roomId,
+    filter,
     silent,
     isStale,
     initial,
@@ -262,8 +267,9 @@ async function reconcileIncrementalWorkroomDelta(opts: {
     setRoomActionErr,
   } = opts;
 
+  const filterParam = filter !== "all" ? { filter } : {};
   let loadedRoom = initial.workroom;
-  let loadedMsgs = initial.messages;
+  let loadedMsgs = filterWorkroomMessages(initial.messages, filter);
   let loadedHasMore = initial.hasMore;
   let loadedReferenced = initial.referencedMessages;
 
@@ -283,47 +289,60 @@ async function reconcileIncrementalWorkroomDelta(opts: {
   if (epochAdvanced && !loadedHasMore) {
     // Branch 1: Epoch advanced while away and <= 80 new messages in new cycle -> atomic switch, 0 extra RTT.
     const filteredNewCycle = loadedMsgs.filter((m) => m.id > nextEpochMsgId);
-    const liveInNewCycle = (getMessages?.() ?? []).filter(
-      (m) => m.room_id === roomId && m.id > nextEpochMsgId
+    const liveInNewCycle = filterWorkroomMessages(
+      (getMessages?.() ?? []).filter((m) => m.room_id === roomId && m.id > nextEpochMsgId),
+      filter
     );
     finalMessages = mergeWorkroomMessages(liveInNewCycle, filteredNewCycle);
     finalHasMore = false;
     finalHistoryExpanded = false;
   } else if (epochAdvanced && loadedHasMore) {
     // Branch 2: Epoch advanced and > 80 messages arrived -> fetch authoritative latest 80 in current epoch.
-    const fullResp = await client.getWorkroom(activeMachineId, { room_id: roomId, limit: 80 });
+    const fullResp = await client.getWorkroom(activeMachineId, {
+      room_id: roomId,
+      limit: 80,
+      ...filterParam,
+    });
     if (isStale()) return null;
     if (fullResp.error || !fullResp.payload) {
       if (!silent && fullResp.error) setRoomActionErr(fullResp.error.message);
       return null;
     }
     loadedRoom = fullResp.payload.workroom;
-    loadedMsgs = fullResp.payload.messages ?? [];
+    loadedMsgs = filterWorkroomMessages(fullResp.payload.messages ?? [], filter);
     loadedHasMore = Boolean(fullResp.payload.has_more);
     loadedReferenced = fullResp.payload.referenced_messages;
     nextEpochMsgId = Math.max(nextEpochMsgId, loadedRoom.feed_epoch_msg_id ?? 0);
     nextEpochCount = Math.max(nextEpochCount, loadedRoom.feed_epoch_count ?? 0);
-    const liveInNewCycle = (getMessages?.() ?? []).filter(
-      (m) => m.room_id === roomId && m.id > nextEpochMsgId
+    const liveInNewCycle = filterWorkroomMessages(
+      (getMessages?.() ?? []).filter((m) => m.room_id === roomId && m.id > nextEpochMsgId),
+      filter
     );
     finalMessages = mergeWorkroomMessages(liveInNewCycle, loadedMsgs);
     finalHasMore = loadedHasMore;
     finalHistoryExpanded = false;
   } else if (!epochAdvanced && !loadedHasMore) {
     // Branch 3: Same epoch and fully caught up -> merge delta, strictly preserve existing top `hasMoreMessages`.
-    const prevSameRoom = (getMessages?.() ?? []).filter((m) => m.room_id === roomId);
+    const prevSameRoom = filterWorkroomMessages(
+      (getMessages?.() ?? []).filter((m) => m.room_id === roomId),
+      filter
+    );
     finalMessages = mergeWorkroomMessages(prevSameRoom, loadedMsgs);
     finalHasMore = getHasMoreMessages?.() ?? false;
   } else {
     // Branch 4: Same epoch but > 80 messages arrived while away (gap risk) -> reset to latest 80 authoritative window.
-    const fullResp = await client.getWorkroom(activeMachineId, { room_id: roomId, limit: 80 });
+    const fullResp = await client.getWorkroom(activeMachineId, {
+      room_id: roomId,
+      limit: 80,
+      ...filterParam,
+    });
     if (isStale()) return null;
     if (fullResp.error || !fullResp.payload) {
       if (!silent && fullResp.error) setRoomActionErr(fullResp.error.message);
       return null;
     }
     loadedRoom = fullResp.payload.workroom;
-    loadedMsgs = fullResp.payload.messages ?? [];
+    loadedMsgs = filterWorkroomMessages(fullResp.payload.messages ?? [], filter);
     loadedReferenced = fullResp.payload.referenced_messages;
     nextEpochMsgId = Math.max(nextEpochMsgId, loadedRoom.feed_epoch_msg_id ?? 0);
     nextEpochCount = Math.max(nextEpochCount, loadedRoom.feed_epoch_count ?? 0);
@@ -354,6 +373,7 @@ async function reconcileIncrementalWorkroomDelta(opts: {
 
 function reconcileFullWorkroomPage(opts: {
   roomId: string;
+  filter: WorkroomFeedFilter;
   initial: InitialWorkroomPage;
   prevEpochMsgId: number;
   prevEpochCount: number;
@@ -363,6 +383,7 @@ function reconcileFullWorkroomPage(opts: {
 }): ReconciledWorkroomDetail {
   const {
     roomId,
+    filter,
     initial,
     prevEpochMsgId,
     prevEpochCount,
@@ -371,7 +392,7 @@ function reconcileFullWorkroomPage(opts: {
     getHistoryExpanded,
   } = opts;
   const loadedRoom = initial.workroom;
-  const loadedMsgs = initial.messages;
+  const loadedMsgs = filterWorkroomMessages(initial.messages, filter);
   const loadedHasMore = initial.hasMore;
   const nextEpochMsgId = loadedRoom.feed_epoch_msg_id ?? 0;
   const nextEpochCount = loadedRoom.feed_epoch_count ?? 0;
@@ -382,7 +403,10 @@ function reconcileFullWorkroomPage(opts: {
     nextEpochCount
   );
 
-  const prevSameRoom = (getMessages?.() ?? []).filter((m) => m.room_id === roomId);
+  const prevSameRoom = filterWorkroomMessages(
+    (getMessages?.() ?? []).filter((m) => m.room_id === roomId),
+    filter
+  );
   let finalMessages: WorkroomMessage[];
   let finalHasMore: boolean;
   let finalHistoryExpanded = getHistoryExpanded?.() ?? false;
@@ -421,6 +445,8 @@ export async function fetchWorkroomDetail(opts: {
   activeMachineId: string;
   isOnline: boolean;
   roomId: string;
+  filter?: WorkroomFeedFilter;
+  getFeedFilter?: () => WorkroomFeedFilter;
   silent?: boolean;
   incremental?: boolean;
   getMessages?: () => ReadonlyArray<WorkroomMessage>;
@@ -459,12 +485,15 @@ export async function fetchWorkroomDetail(opts: {
   ) => void;
   setHasMoreMessages: (updater: boolean | ((prev: boolean) => boolean)) => void;
   setWorkrooms: (updater: (prev: WorkroomSummary[]) => WorkroomSummary[]) => void;
+  onHydrated?: (slotKey: string) => void;
 }): Promise<void> {
   const {
     client,
     activeMachineId,
     isOnline,
     roomId,
+    filter = "all",
+    getFeedFilter,
     silent = false,
     incremental = false,
     getMessages,
@@ -487,6 +516,7 @@ export async function fetchWorkroomDetail(opts: {
     setMessages,
     setHasMoreMessages,
     setWorkrooms,
+    onHydrated,
   } = opts;
   const seq = ++refs.loadRoomSeqRef.current;
   refs.loadMoreSeqRef.current += 1;
@@ -495,7 +525,10 @@ export async function fetchWorkroomDetail(opts: {
     setLoadingRoom(false);
     return;
   }
-  const initialSameRoom = (getMessages?.() ?? []).filter((m) => m.room_id === roomId);
+  const initialSameRoom = filterWorkroomMessages(
+    (getMessages?.() ?? []).filter((m) => m.room_id === roomId),
+    filter
+  );
   const hasExistingSameRoomMessages = initialSameRoom.length > 0;
   if (!silent && !hasExistingSameRoomMessages) {
     setLoadingRoom(true);
@@ -509,6 +542,7 @@ export async function fetchWorkroomDetail(opts: {
     refs.unmountedRef.current ||
     refs.loadRoomSeqRef.current !== seq ||
     refs.selectedWorkroomIdRef.current !== roomId ||
+    (getFeedFilter !== undefined && getFeedFilter() !== filter) ||
     !isCacheEpochCurrent(activeMachineId, cacheEpoch);
 
   const localMaxId =
@@ -516,13 +550,14 @@ export async function fetchWorkroomDetail(opts: {
       ? initialSameRoom.reduce((max, m) => Math.max(max, m.id), 0)
       : 0;
   const usedIncrementalCursor = incremental && localMaxId > 0;
+  const filterParam = filter !== "all" ? { filter } : {};
 
   try {
     const resp = await client.getWorkroom(
       activeMachineId,
       usedIncrementalCursor
-        ? { room_id: roomId, after_msg_id: localMaxId, limit: 80 }
-        : { room_id: roomId, limit: 80 }
+        ? { room_id: roomId, after_msg_id: localMaxId, limit: 80, ...filterParam }
+        : { room_id: roomId, limit: 80, ...filterParam }
     );
     if (isStale()) return;
     if (resp.error) {
@@ -547,6 +582,7 @@ export async function fetchWorkroomDetail(opts: {
           client,
           activeMachineId,
           roomId,
+          filter,
           silent,
           isStale,
           initial,
@@ -559,6 +595,7 @@ export async function fetchWorkroomDetail(opts: {
         })
       : reconcileFullWorkroomPage({
           roomId,
+          filter,
           initial,
           prevEpochMsgId,
           prevEpochCount,
@@ -585,7 +622,7 @@ export async function fetchWorkroomDetail(opts: {
     recordSeenMessages(roomId, finalMessages);
     refs.workroomsInitializedForMachineRef.current = activeMachineId;
     const livePrevDetail = getSelectedWorkroomDetail?.();
-    const cachedPrevRoom = workroomCache.getWorkroom(activeMachineId, roomId)?.workroom;
+    const cachedPrevRoom = workroomCache.getWorkroom(activeMachineId, roomId, filter)?.workroom;
     const basePrevRoom =
       livePrevDetail && livePrevDetail.id === loadedRoom.id
         ? livePrevDetail
@@ -618,6 +655,7 @@ export async function fetchWorkroomDetail(opts: {
     saveWorkroomSnapshotToCache({
       machineId: activeMachineId,
       roomId,
+      filter,
       workroom: mergedRoomForCache,
       messages: finalMessages,
       referencedMessagesById: nextReferenced,
@@ -627,6 +665,7 @@ export async function fetchWorkroomDetail(opts: {
       historyExpanded: finalHistoryExpanded,
       cacheEpoch,
     });
+    onHydrated?.(buildWorkroomCacheKey(activeMachineId, roomId, filter));
   } catch (e: unknown) {
     if (isStale()) return;
     if (!silent) {
@@ -643,6 +682,8 @@ export async function fetchOlderWorkroomMessages(opts: {
   client: Pick<HydraClient, "getWorkroom">;
   activeMachineId: string;
   roomId: string | null;
+  filter?: WorkroomFeedFilter;
+  getFeedFilter?: () => WorkroomFeedFilter;
   loadingMoreMessages: boolean;
   messages: ReadonlyArray<WorkroomMessage>;
   feedEpochMsgId?: number;
@@ -660,6 +701,8 @@ export async function fetchOlderWorkroomMessages(opts: {
     client,
     activeMachineId,
     roomId,
+    filter = "all",
+    getFeedFilter,
     loadingMoreMessages,
     messages,
     feedEpochMsgId = 0,
@@ -679,22 +722,25 @@ export async function fetchOlderWorkroomMessages(opts: {
   const oldestId = messages[0]?.id ?? (feedEpochMsgId > 0 ? feedEpochMsgId : 0);
   if (!oldestId) return [];
   const seq = ++refs.loadMoreSeqRef.current;
+  const filterParam = filter !== "all" ? { filter } : {};
   setLoadingMoreMessages(true);
   try {
     const resp = await client.getWorkroom(activeMachineId, {
       room_id: roomId,
       before_msg_id: oldestId,
       limit: 80,
+      ...filterParam,
     });
     if (
       refs.unmountedRef.current ||
       refs.loadMoreSeqRef.current !== seq ||
-      refs.selectedWorkroomIdRef.current !== roomId
+      refs.selectedWorkroomIdRef.current !== roomId ||
+      (getFeedFilter !== undefined && getFeedFilter() !== filter)
     ) {
       return [];
     }
     if (!resp.error && resp.payload) {
-      const older = resp.payload.messages ?? [];
+      const older = filterWorkroomMessages(resp.payload.messages ?? [], filter);
       recordSeenMessages(roomId, older);
       if (resp.payload.referenced_messages && resp.payload.referenced_messages.length > 0) {
         setReferencedMessagesById?.((prev) =>

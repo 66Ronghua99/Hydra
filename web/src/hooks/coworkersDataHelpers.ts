@@ -1,5 +1,6 @@
 import type {
   CoworkerDraftJob,
+  WorkroomFeedFilter,
   WorkroomMessage,
   WorkroomSummary,
 } from "@hydra/protocol";
@@ -125,6 +126,7 @@ export function upsertDraftJobInList(
 export interface WorkroomSnapshotCacheInput {
   machineId: string;
   roomId: string | null;
+  filter?: WorkroomFeedFilter;
   workroom: WorkroomSummary | null;
   messages: WorkroomMessage[];
   referencedMessagesById?: Record<number, WorkroomMessage>;
@@ -143,6 +145,7 @@ export function saveWorkroomSnapshotToCache(input: WorkroomSnapshotCacheInput): 
   const {
     machineId,
     roomId,
+    filter = "all",
     workroom,
     messages,
     referencedMessagesById = {},
@@ -161,6 +164,7 @@ export function saveWorkroomSnapshotToCache(input: WorkroomSnapshotCacheInput): 
   workroomCache.setWorkroom({
     machineId,
     roomId,
+    filter,
     workroom,
     messages,
     referencedMessagesById,

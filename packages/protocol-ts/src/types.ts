@@ -226,9 +226,16 @@ export interface WorkroomUpdatedEvent
   needs_boss_count?: number;
 }
 
-export interface GetWorkroomResponse extends Omit<Gen.GetWorkroomResponse, "workroom"> {
+export type WorkroomFeedFilter = "owner" | "to_owner" | "from_owner" | "all";
+
+export interface GetWorkroomRequest extends Omit<Gen.GetWorkroomRequest, "filter"> {
+  filter?: WorkroomFeedFilter | (string & {});
+}
+
+export interface GetWorkroomResponse extends Omit<Gen.GetWorkroomResponse, "workroom" | "filter"> {
   machine_id?: string;
   workroom: WorkroomSummary;
+  filter?: WorkroomFeedFilter | (string & {});
 }
 
 export interface ListWorkroomsResponse extends Omit<Gen.ListWorkroomsResponse, "workrooms"> {

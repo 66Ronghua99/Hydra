@@ -152,8 +152,9 @@ test.describe("Phase B: Workroom Multi-Level Org Hierarchy, Charter & Composer @
     await orgModal.getByTestId("org-modal-save-btn").click();
     await expect(orgModal).toBeHidden({ timeout: 15_000 });
 
-    // Verify zero-refresh Toast, org_updated timeline card, Charter capsule, and live Org Tree reorder (org-dev now depth 1!)
+    // Verify zero-refresh Toast, org_updated timeline card (visible under All), Charter capsule, and live Org Tree reorder (org-dev now depth 1!)
     await expect(page.getByTestId("workroom-roster-toast")).toBeVisible({ timeout: 15_000 });
+    await page.getByTestId("room-feed-filter-all").click();
     await expect(
       page.locator('[data-testid^="roster-notice-card-"][data-roster-event-kind="org_updated"]').first()
     ).toBeVisible({ timeout: 15_000 });

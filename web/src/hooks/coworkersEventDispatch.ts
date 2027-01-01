@@ -16,6 +16,7 @@ import {
   type CoworkerScopeSummary,
   type CoworkerSummary,
   type WireFrame,
+  type WorkroomFeedFilter,
   type WorkroomMemberStatusEvent,
   type WorkroomMessage,
   type WorkroomMessageDeletedEvent,
@@ -38,10 +39,12 @@ import {
   unmarkRoomMessageSeen,
 } from "../lib/workroomState.js";
 import { workroomCache } from "../cache/workroomCache.js";
+import { matchesWorkroomFeedFilter } from "../lib/workroomFeedFilter.js";
 import { upsertDraftJobInList } from "./coworkersDataHelpers.js";
 
 export interface CoworkersEventHandlers {
   getSelectedWorkroomId: () => string | null;
+  getFeedFilter?: () => WorkroomFeedFilter;
   seenMessageIdsByRoom: Map<string, Set<number>>;
   markWorkroomsInitialized: (machineId: string) => void;
   setCoworkers: (coworkers: CoworkerSummary[]) => void;
@@ -145,8 +148,22 @@ export function dispatchCoworkersEventFrame(
       payload.room_id,
       payload.message
     );
+    const activeFilter = handlers.getFeedFilter?.() ?? "all";
     if (handlers.getSelectedWorkroomId() === payload.room_id) {
-      handlers.setMessages((prev) => appendUniqueWorkroomMessage(prev, payload.message));
+      if (matchesWorkroomFeedFilter(payload.message, activeFilter)) {
+        handlers.setMessages((prev) => appendUniqueWorkroomMessage(prev, payload.message));
+      }
+      if (isNewMessage) {
+        handlers.setSelectedWorkroomDetail((prev) =>
+          prev && prev.id === payload.room_id
+            ? {
+                ...prev,
+                message_count: prev.message_count + 1,
+                updated_at: Math.max(prev.updated_at, payload.message.created_at),
+              }
+            : prev
+        );
+      }
     }
     handlers.setWorkrooms((prev) =>
       applyWorkroomMessageToList(prev, payload.room_id, payload.message, isNewMessage)
@@ -162,8 +179,13 @@ export function dispatchCoworkersEventFrame(
       payload.room_id,
       payload.message
     );
+    const activeFilter = handlers.getFeedFilter?.() ?? "all";
     if (handlers.getSelectedWorkroomId() === payload.room_id) {
-      handlers.setMessages((prev) => replaceWorkroomMessage(prev, payload.message));
+      handlers.setMessages((prev) =>
+        matchesWorkroomFeedFilter(payload.message, activeFilter)
+          ? replaceWorkroomMessage(prev, payload.message)
+          : removeWorkroomMessage(prev, payload.message.id)
+      );
     }
     return true;
   }

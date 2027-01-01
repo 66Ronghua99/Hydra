@@ -70,6 +70,7 @@ export default defineConfig({
             use: { browserName: "webkit" as const },
             testMatch: [
               "**/chat-sync.spec.ts",
+              "**/workroom-feed-filter.spec.ts",
               "**/workroom-feed-nav.spec.ts",
               "**/workroom-lead-staffing.spec.ts",
               "**/workroom-virtualizer-jump.spec.ts",
