@@ -155,11 +155,48 @@ function mergeWorkroomEpochAndRoster(prev: WorkroomSummary, incoming: WorkroomSu
   const mergedRosterRev = Math.max(prev.roster_rev ?? 0, incoming.roster_rev ?? 0);
   return {
     prevEpochNewer,
+    incEpochNewer,
     roster_rev: mergedRosterRev || undefined,
     linked_groups: incoming.linked_groups ?? prev.linked_groups,
     feed_epoch_msg_id: mergedEpochMsgId || undefined,
     feed_epoch_count: mergedEpochCount || undefined,
     earlier_message_count: mergedEarlierCount || undefined,
+  };
+}
+
+function finalizeMergedWorkroomSummary(opts: {
+  prev: WorkroomSummary;
+  incoming: WorkroomSummary;
+  meta: Omit<ReturnType<typeof mergeWorkroomEpochAndRoster>, "prevEpochNewer" | "incEpochNewer">;
+  members: WorkroomMember[];
+  preservePrevRoomState: boolean;
+  monotonicCounts: boolean;
+}): WorkroomSummary {
+  const { prev, incoming, meta, members, preservePrevRoomState, monotonicCounts } = opts;
+  return {
+    ...incoming,
+    ...meta,
+    status: preservePrevRoomState ? prev.status : incoming.status,
+    pause_reason: preservePrevRoomState ? prev.pause_reason : (incoming.pause_reason ?? ""),
+    completion_summary: preservePrevRoomState
+      ? prev.completion_summary
+      : (incoming.completion_summary ?? ""),
+    autonomous_turns_since_owner: preservePrevRoomState
+      ? prev.autonomous_turns_since_owner
+      : incoming.autonomous_turns_since_owner,
+    archived_at: preservePrevRoomState ? prev.archived_at : incoming.archived_at,
+    members,
+    message_count:
+      monotonicCounts || preservePrevRoomState
+        ? Math.max(prev.message_count, incoming.message_count)
+        : incoming.message_count,
+    updated_at:
+      monotonicCounts || preservePrevRoomState
+        ? Math.max(prev.updated_at, incoming.updated_at)
+        : incoming.updated_at,
+    needs_owner_attention: preservePrevRoomState
+      ? prev.needs_owner_attention || incoming.needs_owner_attention
+      : incoming.needs_owner_attention,
   };
 }
 
@@ -174,19 +211,17 @@ export function mergeWorkroomSummary(
     prev.updated_at > incoming.updated_at ||
     (prev.message_count > incoming.message_count && prev.updated_at >= incoming.updated_at);
   const { members } = mergeWorkroomMembers(prev.members, incoming.members, { prevRoomNewer });
-  const { prevEpochNewer, ...meta } = mergeWorkroomEpochAndRoster(prev, incoming);
+  const { prevEpochNewer, incEpochNewer, ...meta } = mergeWorkroomEpochAndRoster(prev, incoming);
+  const preservePrevRoomState = prevEpochNewer || (prevRoomNewer && !incEpochNewer);
 
-  return {
-    ...incoming,
-    ...meta,
+  return finalizeMergedWorkroomSummary({
+    prev,
+    incoming,
+    meta,
     members,
-    message_count: prevEpochNewer
-      ? Math.max(prev.message_count, incoming.message_count)
-      : incoming.message_count,
-    updated_at: prevEpochNewer
-      ? Math.max(prev.updated_at, incoming.updated_at)
-      : incoming.updated_at,
-  };
+    preservePrevRoomState,
+    monotonicCounts: false,
+  });
 }
 
 export function mergeWorkroomInList(
@@ -216,32 +251,24 @@ export function mergePostMessageWorkroomSnapshot(
     postedMsgId,
     prevRoomNewer,
   });
-  const { prevEpochNewer, ...meta } = mergeWorkroomEpochAndRoster(prev, incoming);
+  const { prevEpochNewer, incEpochNewer: _incEpochNewer, ...meta } = mergeWorkroomEpochAndRoster(
+    prev,
+    incoming
+  );
   const hasNewerRoomState =
     anyMemberAdvanced ||
     prevEpochNewer ||
     prev.message_count > incoming.message_count ||
     prev.updated_at > incoming.updated_at;
 
-  return {
-    ...incoming,
-    ...meta,
-    status: hasNewerRoomState ? prev.status : incoming.status,
-    pause_reason: hasNewerRoomState ? prev.pause_reason : (incoming.pause_reason ?? ""),
-    completion_summary: hasNewerRoomState
-      ? prev.completion_summary
-      : (incoming.completion_summary ?? ""),
-    autonomous_turns_since_owner: hasNewerRoomState
-      ? prev.autonomous_turns_since_owner
-      : incoming.autonomous_turns_since_owner,
-    archived_at: hasNewerRoomState ? prev.archived_at : incoming.archived_at,
+  return finalizeMergedWorkroomSummary({
+    prev,
+    incoming,
+    meta,
     members,
-    message_count: Math.max(prev.message_count, incoming.message_count),
-    updated_at: Math.max(prev.updated_at, incoming.updated_at),
-    needs_owner_attention: hasNewerRoomState
-      ? prev.needs_owner_attention || incoming.needs_owner_attention
-      : incoming.needs_owner_attention,
-  };
+    preservePrevRoomState: hasNewerRoomState,
+    monotonicCounts: true,
+  });
 }
 
 export function mergeReferencedMessages(

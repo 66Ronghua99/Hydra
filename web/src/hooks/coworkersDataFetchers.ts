@@ -19,6 +19,7 @@ import { normalizeDirPath } from "../utils/pathUtils.js";
 import {
   mergeReferencedMessages,
   mergeWorkroomInList,
+  mergeWorkroomSummary,
 } from "../lib/workroomState.js";
 import { captureCacheEpoch, isCacheEpochCurrent } from "../cache/cacheLifecycle.js";
 import { workroomCache } from "../cache/workroomCache.js";
@@ -426,6 +427,7 @@ export async function fetchWorkroomDetail(opts: {
   getHasMoreMessages?: () => boolean;
   getHistoryExpanded?: () => boolean;
   getReferencedMessagesById?: () => Record<number, WorkroomMessage>;
+  getSelectedWorkroomDetail?: () => WorkroomSummary | null;
   getAppliedEpochMsgId?: (roomId: string) => number;
   setAppliedEpochMsgId?: (roomId: string, epochMsgId: number) => void;
   getAppliedEpochCount?: (roomId: string) => number;
@@ -446,7 +448,12 @@ export async function fetchWorkroomDetail(opts: {
   setLoadingRoom: (loading: boolean) => void;
   setLoadingMoreMessages: (loading: boolean) => void;
   setRoomActionErr: (err: string) => void;
-  setSelectedWorkroomDetail: (room: WorkroomSummary | null) => void;
+  setSelectedWorkroomDetail: (
+    updater:
+      | WorkroomSummary
+      | null
+      | ((prev: WorkroomSummary | null) => WorkroomSummary | null)
+  ) => void;
   setMessages: (
     updater: WorkroomMessage[] | ((prev: WorkroomMessage[]) => WorkroomMessage[])
   ) => void;
@@ -464,6 +471,7 @@ export async function fetchWorkroomDetail(opts: {
     getHasMoreMessages,
     getHistoryExpanded,
     getReferencedMessagesById,
+    getSelectedWorkroomDetail,
     getAppliedEpochMsgId,
     setAppliedEpochMsgId,
     getAppliedEpochCount,
@@ -576,7 +584,20 @@ export async function fetchWorkroomDetail(opts: {
 
     recordSeenMessages(roomId, finalMessages);
     refs.workroomsInitializedForMachineRef.current = activeMachineId;
-    setSelectedWorkroomDetail(loadedRoom);
+    const livePrevDetail = getSelectedWorkroomDetail?.();
+    const cachedPrevRoom = workroomCache.getWorkroom(activeMachineId, roomId)?.workroom;
+    const basePrevRoom =
+      livePrevDetail && livePrevDetail.id === loadedRoom.id
+        ? livePrevDetail
+        : cachedPrevRoom && cachedPrevRoom.id === loadedRoom.id
+          ? cachedPrevRoom
+          : null;
+    const mergedRoomForCache = basePrevRoom
+      ? mergeWorkroomSummary(basePrevRoom, loadedRoom)
+      : loadedRoom;
+    setSelectedWorkroomDetail((prev) =>
+      prev && prev.id === loadedRoom.id ? mergeWorkroomSummary(prev, loadedRoom) : loadedRoom
+    );
 
     let nextReferenced = getReferencedMessagesById?.() ?? {};
     if (loadedReferenced && loadedReferenced.length > 0) {
@@ -594,7 +615,7 @@ export async function fetchWorkroomDetail(opts: {
     saveWorkroomSnapshotToCache({
       machineId: activeMachineId,
       roomId,
-      workroom: loadedRoom,
+      workroom: mergedRoomForCache,
       messages: finalMessages,
       referencedMessagesById: nextReferenced,
       hasMore: finalHasMore,
