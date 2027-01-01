@@ -12,6 +12,7 @@ import { pathBaseName } from "../../utils/pathUtils.js";
 import { buildScopeDiskPathPreview } from "./CoworkerScopeSelector.js";
 import { coworkerPermissionBadgeClass } from "./coworkerUtils.js";
 import { resolveTrustPreviewSoul } from "./useCoworkerProfileState.js";
+import { parseLeadCreatorId } from "./workroomStaffingConfig.js";
 
 export interface CoworkerProfileTrustPanelsProps {
   summary: CoworkerSummary;
@@ -96,6 +97,26 @@ export function CoworkerProfileTrustPanels({
               summary.id
             )}
           </div>
+          {(() => {
+            const leadCreator = parseLeadCreatorId(summary.created_by);
+            const originRoomId = (summary.origin_room_id ?? "").trim();
+            if (!leadCreator && !originRoomId) return null;
+            return (
+              <div
+                data-testid="profile-scope-origin-meta"
+                className="flex flex-wrap items-center gap-2 text-[10.5px] text-fg-muted"
+              >
+                {leadCreator && (
+                  <span>{t("staffing.originMeta", { lead: `@${leadCreator}` })}</span>
+                )}
+                {originRoomId && (
+                  <span className="font-mono">
+                    {t("staffing.originRoomMeta", { roomId: originRoomId })}
+                  </span>
+                )}
+              </div>
+            );
+          })()}
         </section>
       )}
 

@@ -29,6 +29,7 @@ import {
 import { Tooltip } from "../Tooltip.js";
 import { ConfirmActionModal } from "../ConfirmActionModal.js";
 import { buildWorkroomConfirmation } from "./workroomConfirmations.js";
+import { MemberOriginBadge } from "./WorkroomStaffingBadges.js";
 import {
   contextHealthBadgeClass,
   dispatchSignedCoworkerAction,
@@ -299,6 +300,14 @@ export function WorkroomMemberView({
                 <span className="hidden sm:inline">{t("rightRail.leadBadge")}</span>
               </span>
             )}
+
+            <MemberOriginBadge
+              ephemeral={inspectedMember.ephemeral}
+              createdBy={inspectedMember.created_by}
+              testId={`member-view-origin-badge-${inspectedMember.coworker_id}`}
+              className="hidden sm:inline-flex"
+              t={t}
+            />
 
             {inspectedMember.session_id &&
               inspectedMember.context_health &&

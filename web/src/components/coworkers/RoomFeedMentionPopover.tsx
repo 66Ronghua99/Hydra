@@ -128,7 +128,7 @@ export function RoomFeedMentionPopover({
                       >
                         {t("org.mention.allQueueHint", {
                           count: item.memberCount ?? 0,
-                          max: DEFAULT_MAX_CONCURRENT_MEMBER_TURNS,
+                          max: item.maxConcurrentTurns ?? DEFAULT_MAX_CONCURRENT_MEMBER_TURNS,
                         })}
                       </span>
                     ) : (

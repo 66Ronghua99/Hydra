@@ -173,34 +173,105 @@ export function formatRosterEventCopy(
 ): {
   kind: string;
   headline: string;
+  actorId: string | null;
   detailMembers: string[];
   removedMembers: string[];
   notifiedLead: string | null;
 } {
   const meta = msg.meta;
   const kind = meta?.roster_event_kind ?? "member_joined";
+  const actorId = (meta?.actor_id ?? "").trim().replace(/^@/, "");
+  const actorLabel = actorId ? `@${actorId}` : "";
   const added = meta?.added_members ?? [];
   const removed = meta?.removed_members ?? [];
+  const updated = meta?.updated_members ?? [];
   const groupName = meta?.group_name || meta?.group_id || "";
   const leadId = meta?.lead_coworker_id || "";
-  const notifiedLead =
+  const singleRecipient =
     msg.recipients && msg.recipients.length === 1 && msg.recipients[0]
       ? msg.recipients[0].replace(/^@/, "")
+      : "";
+  const notifiedLead =
+    singleRecipient &&
+    singleRecipient !== "all" &&
+    singleRecipient !== "owner" &&
+    singleRecipient !== actorId
+      ? singleRecipient
       : null;
 
   const formatList = (ids: string[]) => ids.map((id) => `@${id.replace(/^@/, "")}`).join(", ");
+  const fallbackHeadline = msg.body_md.split(/\r?\n/)[0]?.trim() || "";
 
-  let headline = msg.body_md.split(/\r?\n/)[0]?.trim() || "";
+  const formatMemberEvent = (
+    targets: string[],
+    keys: {
+      plain: Parameters<TranslateFn>[0];
+      generic: Parameters<TranslateFn>[0];
+      byActor: Parameters<TranslateFn>[0];
+      byActorGeneric: Parameters<TranslateFn>[0];
+    }
+  ): string => {
+    if (targets.length > 0) {
+      const members = formatList(targets);
+      return actorLabel
+        ? t(keys.byActor, { actor: actorLabel, members })
+        : t(keys.plain, { members });
+    }
+    if (fallbackHeadline) return fallbackHeadline;
+    return actorLabel ? t(keys.byActorGeneric, { actor: actorLabel }) : t(keys.generic);
+  };
+
+  let headline = fallbackHeadline;
   if (kind === "member_joined") {
-    headline =
-      added.length > 0
-        ? t("groups.rosterEvent.memberJoined", { members: formatList(added) })
-        : headline || t("groups.rosterEvent.memberJoinedGeneric");
+    headline = formatMemberEvent(added, {
+      plain: "groups.rosterEvent.memberJoined",
+      generic: "groups.rosterEvent.memberJoinedGeneric",
+      byActor: "groups.rosterEvent.memberJoinedByActor",
+      byActorGeneric: "groups.rosterEvent.memberJoinedByActorGeneric",
+    });
   } else if (kind === "member_left") {
-    headline =
-      removed.length > 0
-        ? t("groups.rosterEvent.memberLeft", { members: formatList(removed) })
-        : headline || t("groups.rosterEvent.memberLeftGeneric");
+    headline = formatMemberEvent(removed, {
+      plain: "groups.rosterEvent.memberLeft",
+      generic: "groups.rosterEvent.memberLeftGeneric",
+      byActor: "groups.rosterEvent.memberLeftByActor",
+      byActorGeneric: "groups.rosterEvent.memberLeftByActorGeneric",
+    });
+  } else if (kind === "member_spawned") {
+    headline = formatMemberEvent(added.length > 0 ? added : updated, {
+      plain: "groups.rosterEvent.memberSpawned",
+      generic: "groups.rosterEvent.memberSpawnedGeneric",
+      byActor: "groups.rosterEvent.memberSpawnedByActor",
+      byActorGeneric: "groups.rosterEvent.memberSpawnedByActorGeneric",
+    });
+  } else if (kind === "member_destroyed") {
+    headline = formatMemberEvent(removed.length > 0 ? removed : updated, {
+      plain: "groups.rosterEvent.memberDestroyed",
+      generic: "groups.rosterEvent.memberDestroyedGeneric",
+      byActor: "groups.rosterEvent.memberDestroyedByActor",
+      byActorGeneric: "groups.rosterEvent.memberDestroyedByActorGeneric",
+    });
+  } else if (kind === "member_updated") {
+    headline = formatMemberEvent(updated.length > 0 ? updated : added, {
+      plain: "groups.rosterEvent.memberUpdated",
+      generic: "groups.rosterEvent.memberUpdatedGeneric",
+      byActor: "groups.rosterEvent.memberUpdatedByActor",
+      byActorGeneric: "groups.rosterEvent.memberUpdatedByActorGeneric",
+    });
+  } else if (kind === "member_aborted") {
+    const targets = updated.length > 0 ? updated : removed.length > 0 ? removed : added;
+    headline = formatMemberEvent(targets, {
+      plain: "groups.rosterEvent.memberAborted",
+      generic: "groups.rosterEvent.memberAbortedGeneric",
+      byActor: "groups.rosterEvent.memberAbortedByActor",
+      byActorGeneric: "groups.rosterEvent.memberAbortedByActorGeneric",
+    });
+  } else if (kind === "member_refreshed") {
+    headline = formatMemberEvent(updated.length > 0 ? updated : added, {
+      plain: "groups.rosterEvent.memberRefreshed",
+      generic: "groups.rosterEvent.memberRefreshedGeneric",
+      byActor: "groups.rosterEvent.memberRefreshedByActor",
+      byActorGeneric: "groups.rosterEvent.memberRefreshedByActorGeneric",
+    });
   } else if (kind === "group_imported") {
     headline = t("groups.rosterEvent.groupImported", {
       group: groupName || t("groups.unnamedGroup"),
@@ -220,7 +291,6 @@ export function formatRosterEventCopy(
       ? t("groups.rosterEvent.leadChanged", { lead: `@${leadId.replace(/^@/, "")}` })
       : t("groups.rosterEvent.leadCleared");
   } else if (kind === "org_updated") {
-    const updated = meta?.updated_members ?? [];
     const charterUpdated = Boolean(meta?.charter_updated);
     if (charterUpdated && updated.length > 0) {
       headline = t("org.rosterEvent.orgAndCharterUpdated", {
@@ -230,7 +300,9 @@ export function formatRosterEventCopy(
       headline = t("org.rosterEvent.charterUpdated");
     } else if (updated.length > 0) {
       headline = t("org.rosterEvent.orgUpdatedMembers", {
-        members: formatList(updated.slice(0, 3)) + (updated.length > 3 ? ` +${updated.length - 3}` : ""),
+        members:
+          formatList(updated.slice(0, 3)) +
+          (updated.length > 3 ? ` +${updated.length - 3}` : ""),
       });
     } else {
       headline = t("org.rosterEvent.orgUpdatedGeneric");
@@ -240,6 +312,7 @@ export function formatRosterEventCopy(
   return {
     kind,
     headline,
+    actorId: actorId || null,
     detailMembers: added,
     removedMembers: removed,
     notifiedLead,

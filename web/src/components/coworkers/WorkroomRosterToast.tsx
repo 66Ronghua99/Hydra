@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Network, RefreshCw, Star, UserMinus, UserPlus, Users, X } from "lucide-react";
+import { X } from "lucide-react";
 import {
   EventWorkroomMessage,
   type HydraClient,
@@ -11,6 +11,7 @@ import {
   formatRosterEventCopy,
   isRosterSystemNoticeMessage,
 } from "./workGroupHelpers.js";
+import { RosterEventIcon } from "./WorkroomStaffingBadges.js";
 import { useTranslation } from "../../i18n/index.js";
 
 export interface WorkroomRosterToastProps {
@@ -95,22 +96,6 @@ export function WorkroomRosterToast({
   if (!toast) return null;
 
   const copy = formatRosterEventCopy(toast.message, t);
-  const icon = (() => {
-    switch (copy.kind) {
-      case "member_left":
-        return <UserMinus className="h-3.5 w-3.5 text-warning shrink-0" />;
-      case "group_imported":
-        return <Users className="h-3.5 w-3.5 text-accent-text shrink-0" />;
-      case "group_synced":
-        return <RefreshCw className="h-3.5 w-3.5 text-info shrink-0" />;
-      case "lead_changed":
-        return <Star className="h-3.5 w-3.5 text-accent-text fill-current shrink-0" />;
-      case "org_updated":
-        return <Network className="h-3.5 w-3.5 text-accent-text shrink-0" />;
-      default:
-        return <UserPlus className="h-3.5 w-3.5 text-success shrink-0" />;
-    }
-  })();
 
   return (
     <div className="pointer-events-none absolute top-3 right-3 z-20 max-w-[calc(100%-1.5rem)] sm:max-w-sm">
@@ -119,11 +104,14 @@ export function WorkroomRosterToast({
         aria-live="polite"
         data-testid="workroom-roster-toast"
         data-roster-event-kind={copy.kind}
+        data-roster-actor={copy.actorId ?? undefined}
         onMouseEnter={() => setHovered(true)}
         onMouseLeave={() => setHovered(false)}
         className="pointer-events-auto rounded-xl border border-line-strong bg-elevated/95 backdrop-blur-xs shadow-lg px-3 py-2 flex items-start gap-2 text-xs text-fg"
       >
-        <div className="mt-0.5">{icon}</div>
+        <div className="mt-0.5">
+          <RosterEventIcon kind={copy.kind} size="md" />
+        </div>
         <div className="min-w-0 flex-1 space-y-0.5">
           <div className="font-medium leading-snug break-words">{copy.headline}</div>
           {copy.notifiedLead && (

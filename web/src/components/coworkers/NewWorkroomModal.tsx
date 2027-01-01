@@ -20,6 +20,12 @@ import {
   parseAndValidateStallMinutes,
 } from "./stallConfig.js";
 import {
+  DEFAULT_ALLOW_LEAD_STAFFING,
+  DEFAULT_MAX_CONCURRENT_TURNS,
+  parseAndValidateMaxConcurrentTurns,
+} from "./workroomStaffingConfig.js";
+import { WorkroomStaffingFields } from "./WorkroomStaffingBadges.js";
+import {
   appendWorkspaceMountDraft,
   buildCreateWorkroomPayload,
   buildInitialSelectedMembers,
@@ -125,6 +131,10 @@ export function NewWorkroomModal({
   const [workspaces, setWorkspaces] = useState<WorkspaceMountDraft[]>(initialWorkspaces);
   const [stallWarnMin, setStallWarnMin] = useState(String(DEFAULT_STALL_WARN_MIN));
   const [stallHardMin, setStallHardMin] = useState(String(DEFAULT_STALL_HARD_MIN));
+  const [allowLeadStaffing, setAllowLeadStaffing] = useState(DEFAULT_ALLOW_LEAD_STAFFING);
+  const [maxConcurrentTurns, setMaxConcurrentTurns] = useState(
+    String(DEFAULT_MAX_CONCURRENT_TURNS)
+  );
   const [autoRotateOnIdle, setAutoRotateOnIdle] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [probingPath, setProbingPath] = useState(false);
@@ -365,6 +375,11 @@ export function NewWorkroomModal({
       setError(t(stallValidation.errorKey));
       return;
     }
+    const maxConcurrentValidation = parseAndValidateMaxConcurrentTurns(maxConcurrentTurns);
+    if (!maxConcurrentValidation.ok) {
+      setError(t(maxConcurrentValidation.errorKey));
+      return;
+    }
     setSubmitting(true);
     setError("");
     const payload = buildCreateWorkroomPayload({
@@ -378,6 +393,8 @@ export function NewWorkroomModal({
         sync_mode: lg.sync_mode,
       })),
       autoRotateOnIdle,
+      allowLeadStaffing,
+      maxConcurrentTurns: maxConcurrentValidation.value,
       turnStallWarnSec: stallValidation.warnSec,
       turnStallHardSec: stallValidation.hardSec,
     });
@@ -551,6 +568,16 @@ export function NewWorkroomModal({
               {t("workroom.settings.stallHint")}
             </p>
           </section>
+
+          <WorkroomStaffingFields
+            allowLeadStaffing={allowLeadStaffing}
+            onAllowLeadStaffingChange={setAllowLeadStaffing}
+            maxConcurrentTurns={maxConcurrentTurns}
+            onMaxConcurrentTurnsChange={setMaxConcurrentTurns}
+            allowTestId="new-workroom-allow-lead-staffing"
+            maxConcurrentTestId="new-workroom-max-concurrent-turns"
+            t={t}
+          />
 
           <label className="flex items-start gap-2 rounded-xl border border-line bg-canvas px-3 py-2.5 cursor-pointer">
             <input
