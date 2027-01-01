@@ -156,8 +156,7 @@ func TestMobileAppUpdateServiceDevAndReleaseChannels(t *testing.T) {
 }
 
 func TestMobileAppUpdateServiceRateLimitFallbackAndStrictSecurityValidation(t *testing.T) {
-	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/repos/66Ronghua99/Hydra/releases/latest":
 			w.WriteHeader(http.StatusForbidden) // simulate GitHub API rate limit

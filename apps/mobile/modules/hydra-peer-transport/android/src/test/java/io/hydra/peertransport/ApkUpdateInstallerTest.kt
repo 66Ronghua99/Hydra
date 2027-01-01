@@ -12,6 +12,9 @@ import java.net.InetSocketAddress
 import java.net.URI
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class ApkUpdateInstallerTest {
   @Test
@@ -164,6 +167,79 @@ class ApkUpdateInstallerTest {
       }
       assertFalse(File(smallCapDir, "hydra-update-v0.2.0.apk").exists())
     } finally {
+      server.stop(0)
+      tempDir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun concurrentInstallReentryFailsFastAndReleasesSingleFlightLock() {
+    val payload = "PK\u0003\u0004hydra-single-flight-apk".toByteArray(Charsets.UTF_8)
+    val expectedSha = sha256Hex(payload)
+    val enteredHandler = CountDownLatch(1)
+    val releaseHandler = CountDownLatch(1)
+
+    val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+    server.executor = Executors.newCachedThreadPool()
+    server.createContext("/apk") { exchange ->
+      enteredHandler.countDown()
+      releaseHandler.await(5, TimeUnit.SECONDS)
+      exchange.sendResponseHeaders(200, payload.size.toLong())
+      exchange.responseBody.use { it.write(payload) }
+    }
+    server.start()
+
+    val tempDir = Files.createTempDirectory("hydra-apk-lock-test-").toFile()
+    val pool = Executors.newSingleThreadExecutor()
+    try {
+      val client = OkHttpClient.Builder().followRedirects(false).build()
+      val uri = URI("http://127.0.0.1:${server.address.port}/apk")
+
+      val firstFuture = pool.submit<File> {
+        ApkUpdateInstaller.downloadAndVerifyToFile(
+          client = client,
+          initialUri = uri,
+          expectedSha256Hex = expectedSha,
+          downloadsDir = tempDir,
+          versionLabel = "v0.3.0",
+          validateRedirects = false
+        )
+      }
+
+      assertTrue("First download did not reach server", enteredHandler.await(5, TimeUnit.SECONDS))
+
+      // Re-entrant call while first download is active MUST fail fast.
+      try {
+        ApkUpdateInstaller.downloadAndVerifyToFile(
+          client = client,
+          initialUri = uri,
+          expectedSha256Hex = expectedSha,
+          downloadsDir = tempDir,
+          versionLabel = "v0.3.0",
+          validateRedirects = false
+        )
+        fail("Expected IllegalStateException on concurrent APK update download")
+      } catch (e: IllegalStateException) {
+        assertTrue(e.message?.contains("already in progress") == true)
+      }
+
+      releaseHandler.countDown()
+      val firstFile = firstFuture.get(5, TimeUnit.SECONDS)
+      assertTrue(firstFile.isFile)
+
+      // Lock must be released after completion so subsequent calls succeed.
+      val secondFile = ApkUpdateInstaller.downloadAndVerifyToFile(
+        client = client,
+        initialUri = uri,
+        expectedSha256Hex = expectedSha,
+        downloadsDir = tempDir,
+        versionLabel = "v0.3.0",
+        validateRedirects = false
+      )
+      assertEquals(firstFile.absolutePath, secondFile.absolutePath)
+    } finally {
+      releaseHandler.countDown()
+      pool.shutdownNow()
       server.stop(0)
       tempDir.deleteRecursively()
     }

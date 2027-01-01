@@ -614,11 +614,20 @@ for wf_path in sys.argv[1:]:
         assert wf_bin_cmds == 4 and wf_meta_cmds == 4, (
             f"dev-build.yml expected 4 binary & 4 metadata publish commands (publish-dev if/else + publish-dev-desktop + publish-dev-mobile), got bin={wf_bin_cmds}, meta={wf_meta_cmds}"
         )
+        for req_env in ("HYDRA_VERSION:", "HYDRA_CHANNEL: dev", "HYDRA_COMMIT:", "HYDRA_BUILD_TIME:"):
+            assert req_env in raw, f"dev-build.yml build-mobile-android missing {req_env} env injection for build-mobile-go-libs.sh"
     elif wf_name == "release.yml":
         assert wf_bin_cmds == 1 and wf_meta_cmds == 1, (
             f"release.yml expected 1 binary & 1 metadata publish command, got bin={wf_bin_cmds}, meta={wf_meta_cmds}"
         )
         assert "build-mobile-android:" in raw, "release.yml missing build-mobile-android job"
+        for req_env in (
+            "HYDRA_VERSION: ${{ steps.ver.outputs.tag }}",
+            "HYDRA_CHANNEL: release",
+            "HYDRA_COMMIT: ${{ github.sha }}",
+            "HYDRA_BUILD_TIME: ${{ steps.ver.outputs.built_at }}",
+        ):
+            assert req_env in raw, f"release.yml build-mobile-android missing {req_env} env injection for build-mobile-go-libs.sh"
         assert "dist/mobile-all/hydra-android.apk" in raw, "release.yml missing Phase 1 hydra-android.apk upload"
         assert "dist/mobile-all/hydra-android.apk.sha256" in raw, "release.yml missing Phase 2 hydra-android.apk.sha256 upload"
         assert "dist/mobile-all/mobile-builds.json" in raw, "release.yml missing Phase 2 mobile-builds.json upload"

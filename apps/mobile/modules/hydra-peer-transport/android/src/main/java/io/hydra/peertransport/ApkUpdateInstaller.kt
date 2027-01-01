@@ -16,7 +16,9 @@ import java.net.URI
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Supply-chain-hardened Android APK updater.
@@ -45,6 +47,7 @@ object ApkUpdateInstaller {
   )
 
   private val SHA256_HEX_RE = Regex("^[0-9a-f]{64}$")
+  private val installInFlight = AtomicBoolean(false)
 
   private val httpClient = OkHttpClient.Builder()
     .connectTimeout(15, TimeUnit.SECONDS)
@@ -142,49 +145,83 @@ object ApkUpdateInstaller {
     rawExpectedSha256: String,
     versionLabel: String?
   ): Map<String, Any> {
-    val validatedUri = validateApkDownloadUrl(rawDownloadUrl)
-    val expectedSha = validateExpectedSha256(rawExpectedSha256)
-    val downloadsDir = File(context.cacheDir, "downloads")
-    val verifiedApk = downloadAndVerifyToFile(
-      client = httpClient,
-      initialUri = validatedUri,
-      expectedSha256Hex = expectedSha,
-      downloadsDir = downloadsDir,
-      versionLabel = versionLabel,
-      maxBytes = MAX_APK_BYTES,
-      validateRedirects = true
-    )
+    if (!installInFlight.compareAndSet(false, true)) {
+      throw IllegalStateException("APK update installation is already in progress")
+    }
+    try {
+      val validatedUri = validateApkDownloadUrl(rawDownloadUrl)
+      val expectedSha = validateExpectedSha256(rawExpectedSha256)
+      val downloadsDir = File(context.cacheDir, "downloads")
+      val verifiedApk = downloadAndVerifyToFileLocked(
+        client = httpClient,
+        initialUri = validatedUri,
+        expectedSha256Hex = expectedSha,
+        downloadsDir = downloadsDir,
+        versionLabel = versionLabel,
+        maxBytes = MAX_APK_BYTES,
+        validateRedirects = true
+      )
 
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-      !context.packageManager.canRequestPackageInstalls()
-    ) {
-      val permIntent = Intent(
-        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-        Uri.parse("package:${context.packageName}")
-      ).apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+        !context.packageManager.canRequestPackageInstalls()
+      ) {
+        val permIntent = Intent(
+          Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+          Uri.parse("package:${context.packageName}")
+        ).apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(permIntent)
+        return mapOf(
+          "status" to "permission_required",
+          "sha256" to expectedSha
+        )
       }
-      context.startActivity(permIntent)
+
+      val authority = "${context.packageName}.hydra.fileprovider"
+      val contentUri = FileProvider.getUriForFile(context, authority, verifiedApk)
+      val installIntent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(contentUri, APK_MIME_TYPE)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      context.startActivity(installIntent)
       return mapOf(
-        "status" to "permission_required",
+        "status" to "installer_launched",
         "sha256" to expectedSha
       )
+    } finally {
+      installInFlight.set(false)
     }
-
-    val authority = "${context.packageName}.hydra.fileprovider"
-    val contentUri = FileProvider.getUriForFile(context, authority, verifiedApk)
-    val installIntent = Intent(Intent.ACTION_VIEW).apply {
-      setDataAndType(contentUri, APK_MIME_TYPE)
-      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    context.startActivity(installIntent)
-    return mapOf(
-      "status" to "installer_launched",
-      "sha256" to expectedSha
-    )
   }
 
   internal fun downloadAndVerifyToFile(
+    client: OkHttpClient,
+    initialUri: URI,
+    expectedSha256Hex: String,
+    downloadsDir: File,
+    versionLabel: String?,
+    maxBytes: Long = MAX_APK_BYTES,
+    validateRedirects: Boolean = true
+  ): File {
+    if (!installInFlight.compareAndSet(false, true)) {
+      throw IllegalStateException("APK update installation is already in progress")
+    }
+    return try {
+      downloadAndVerifyToFileLocked(
+        client = client,
+        initialUri = initialUri,
+        expectedSha256Hex = expectedSha256Hex,
+        downloadsDir = downloadsDir,
+        versionLabel = versionLabel,
+        maxBytes = maxBytes,
+        validateRedirects = validateRedirects
+      )
+    } finally {
+      installInFlight.set(false)
+    }
+  }
+
+  private fun downloadAndVerifyToFileLocked(
     client: OkHttpClient,
     initialUri: URI,
     expectedSha256Hex: String,
@@ -213,7 +250,7 @@ object ApkUpdateInstaller {
       finalFile.delete()
     }
 
-    val partFile = File(downloadsDir, "hydra-update-$safeVersion.${System.currentTimeMillis()}.apk.part")
+    val partFile = File(downloadsDir, "hydra-update-$safeVersion.${UUID.randomUUID()}.apk.part")
     ensureDirectChildNotSymlink(partFile, canonicalDownloadsDir)
 
     var currentUri = initialUri
