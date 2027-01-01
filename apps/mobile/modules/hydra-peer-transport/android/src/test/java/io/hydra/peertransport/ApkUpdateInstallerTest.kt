@@ -1,22 +1,80 @@
 package io.hydra.peertransport
 
-import com.sun.net.httpserver.HttpServer
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.io.BufferedReader
+import java.io.Closeable
 import java.io.File
-import java.net.InetSocketAddress
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.net.URI
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class ApkUpdateInstallerTest {
+  private class LoopbackApkServer(
+    private val payload: ByteArray,
+    private val onBeforeResponse: (() -> Unit)? = null
+  ) : Closeable {
+    private val serverSocket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+    private val executor = Executors.newCachedThreadPool()
+
+    val port: Int
+      get() = serverSocket.localPort
+
+    init {
+      executor.submit {
+        while (!serverSocket.isClosed) {
+          val sock = try {
+            serverSocket.accept()
+          } catch (_: Exception) {
+            break
+          }
+          executor.submit {
+            sock.use { clientSock ->
+              val reader = BufferedReader(
+                InputStreamReader(clientSock.getInputStream(), Charsets.ISO_8859_1)
+              )
+              while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+              }
+              onBeforeResponse?.invoke()
+              val headers = buildString {
+                append("HTTP/1.1 200 OK\r\n")
+                append("Content-Type: application/vnd.android.package-archive\r\n")
+                append("Content-Length: ${payload.size}\r\n")
+                append("Connection: close\r\n\r\n")
+              }
+              val out = clientSock.getOutputStream()
+              out.write(headers.toByteArray(Charsets.ISO_8859_1))
+              out.write(payload)
+              out.flush()
+            }
+          }
+        }
+      }
+    }
+
+    override fun close() {
+      try {
+        serverSocket.close()
+      } catch (_: Exception) {
+        // Ignore close errors during test teardown.
+      }
+      executor.shutdownNow()
+    }
+  }
+
   @Test
   fun validateApkDownloadUrlAllowsOnlyOfficialGitHubReleaseApk() {
     val valid = listOf(
@@ -107,68 +165,62 @@ class ApkUpdateInstallerTest {
     val expectedSha = sha256Hex(payload)
     val wrongSha = "f".repeat(64)
 
-    val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-    server.createContext("/apk") { exchange ->
-      exchange.sendResponseHeaders(200, payload.size.toLong())
-      exchange.responseBody.use { it.write(payload) }
-    }
-    server.start()
-
     val tempDir = Files.createTempDirectory("hydra-apk-test-").toFile()
-    try {
-      val client = OkHttpClient.Builder().followRedirects(false).build()
-      val uri = URI("http://127.0.0.1:${server.address.port}/apk")
-
-      // 1. Mismatched SHA-256 MUST fail closed and leave zero .part or .apk files behind.
+    LoopbackApkServer(payload).use { server ->
       try {
-        ApkUpdateInstaller.downloadAndVerifyToFile(
+        val client = OkHttpClient.Builder().followRedirects(false).build()
+        val uri = URI("http://127.0.0.1:${server.port}/apk")
+
+        // 1. Mismatched SHA-256 MUST fail closed and leave zero .part or .apk files behind.
+        try {
+          ApkUpdateInstaller.downloadAndVerifyToFile(
+            client = client,
+            initialUri = uri,
+            expectedSha256Hex = wrongSha,
+            downloadsDir = tempDir,
+            versionLabel = "v0.2.0",
+            validateRedirects = false
+          )
+          fail("Expected SecurityException on SHA-256 mismatch")
+        } catch (_: SecurityException) {
+          // Expected fail-closed rejection.
+        }
+        val leftover = tempDir.listFiles()?.toList().orEmpty()
+        assertTrue("Expected zero leftover files after SHA-256 mismatch, got $leftover", leftover.isEmpty())
+
+        // 2. Matching SHA-256 succeeds and writes the verified APK file.
+        val verified = ApkUpdateInstaller.downloadAndVerifyToFile(
           client = client,
           initialUri = uri,
-          expectedSha256Hex = wrongSha,
+          expectedSha256Hex = expectedSha,
           downloadsDir = tempDir,
           versionLabel = "v0.2.0",
           validateRedirects = false
         )
-        fail("Expected SecurityException on SHA-256 mismatch")
-      } catch (_: SecurityException) {
-        // Expected fail-closed rejection.
-      }
-      val leftover = tempDir.listFiles()?.toList().orEmpty()
-      assertTrue("Expected zero leftover files after SHA-256 mismatch, got $leftover", leftover.isEmpty())
+        assertTrue(verified.isFile)
+        assertEquals("hydra-update-v0.2.0.apk", verified.name)
+        assertEquals(expectedSha, sha256Hex(verified.readBytes()))
 
-      // 2. Matching SHA-256 succeeds and writes the verified APK file.
-      val verified = ApkUpdateInstaller.downloadAndVerifyToFile(
-        client = client,
-        initialUri = uri,
-        expectedSha256Hex = expectedSha,
-        downloadsDir = tempDir,
-        versionLabel = "v0.2.0",
-        validateRedirects = false
-      )
-      assertTrue(verified.isFile)
-      assertEquals("hydra-update-v0.2.0.apk", verified.name)
-      assertEquals(expectedSha, sha256Hex(verified.readBytes()))
-
-      // 3. Oversized APK rejected before keeping any file on disk.
-      val smallCapDir = File(tempDir, "smallcap")
-      try {
-        ApkUpdateInstaller.downloadAndVerifyToFile(
-          client = client,
-          initialUri = uri,
-          expectedSha256Hex = expectedSha,
-          downloadsDir = smallCapDir,
-          versionLabel = "v0.2.0",
-          maxBytes = 8L,
-          validateRedirects = false
-        )
-        fail("Expected IOException when APK exceeds maxBytes")
-      } catch (_: Exception) {
-        // Expected size cap rejection.
+        // 3. Oversized APK rejected before keeping any file on disk.
+        val smallCapDir = File(tempDir, "smallcap")
+        try {
+          ApkUpdateInstaller.downloadAndVerifyToFile(
+            client = client,
+            initialUri = uri,
+            expectedSha256Hex = expectedSha,
+            downloadsDir = smallCapDir,
+            versionLabel = "v0.2.0",
+            maxBytes = 8L,
+            validateRedirects = false
+          )
+          fail("Expected IOException when APK exceeds maxBytes")
+        } catch (_: Exception) {
+          // Expected size cap rejection.
+        }
+        assertFalse(File(smallCapDir, "hydra-update-v0.2.0.apk").exists())
+      } finally {
+        tempDir.deleteRecursively()
       }
-      assertFalse(File(smallCapDir, "hydra-update-v0.2.0.apk").exists())
-    } finally {
-      server.stop(0)
-      tempDir.deleteRecursively()
     }
   }
 
@@ -179,38 +231,52 @@ class ApkUpdateInstallerTest {
     val enteredHandler = CountDownLatch(1)
     val releaseHandler = CountDownLatch(1)
 
-    val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-    server.executor = Executors.newCachedThreadPool()
-    server.createContext("/apk") { exchange ->
-      enteredHandler.countDown()
-      releaseHandler.await(5, TimeUnit.SECONDS)
-      exchange.sendResponseHeaders(200, payload.size.toLong())
-      exchange.responseBody.use { it.write(payload) }
-    }
-    server.start()
-
     val tempDir = Files.createTempDirectory("hydra-apk-lock-test-").toFile()
     val pool = Executors.newSingleThreadExecutor()
-    try {
-      val client = OkHttpClient.Builder().followRedirects(false).build()
-      val uri = URI("http://127.0.0.1:${server.address.port}/apk")
-
-      val firstFuture = pool.submit<File> {
-        ApkUpdateInstaller.downloadAndVerifyToFile(
-          client = client,
-          initialUri = uri,
-          expectedSha256Hex = expectedSha,
-          downloadsDir = tempDir,
-          versionLabel = "v0.3.0",
-          validateRedirects = false
-        )
-      }
-
-      assertTrue("First download did not reach server", enteredHandler.await(5, TimeUnit.SECONDS))
-
-      // Re-entrant call while first download is active MUST fail fast.
+    LoopbackApkServer(payload) {
+      enteredHandler.countDown()
+      releaseHandler.await(5, TimeUnit.SECONDS)
+    }.use { server ->
       try {
-        ApkUpdateInstaller.downloadAndVerifyToFile(
+        val client = OkHttpClient.Builder().followRedirects(false).build()
+        val uri = URI("http://127.0.0.1:${server.port}/apk")
+
+        val firstFuture = pool.submit(
+          Callable<File> {
+            ApkUpdateInstaller.downloadAndVerifyToFile(
+              client = client,
+              initialUri = uri,
+              expectedSha256Hex = expectedSha,
+              downloadsDir = tempDir,
+              versionLabel = "v0.3.0",
+              validateRedirects = false
+            )
+          }
+        )
+
+        assertTrue("First download did not reach server", enteredHandler.await(5, TimeUnit.SECONDS))
+
+        // Re-entrant call while first download is active MUST fail fast.
+        try {
+          ApkUpdateInstaller.downloadAndVerifyToFile(
+            client = client,
+            initialUri = uri,
+            expectedSha256Hex = expectedSha,
+            downloadsDir = tempDir,
+            versionLabel = "v0.3.0",
+            validateRedirects = false
+          )
+          fail("Expected IllegalStateException on concurrent APK update download")
+        } catch (e: IllegalStateException) {
+          assertTrue(e.message?.contains("already in progress") == true)
+        }
+
+        releaseHandler.countDown()
+        val firstFile = firstFuture.get(5, TimeUnit.SECONDS)
+        assertTrue(firstFile.isFile)
+
+        // Lock must be released after completion so subsequent calls succeed.
+        val secondFile = ApkUpdateInstaller.downloadAndVerifyToFile(
           client = client,
           initialUri = uri,
           expectedSha256Hex = expectedSha,
@@ -218,30 +284,12 @@ class ApkUpdateInstallerTest {
           versionLabel = "v0.3.0",
           validateRedirects = false
         )
-        fail("Expected IllegalStateException on concurrent APK update download")
-      } catch (e: IllegalStateException) {
-        assertTrue(e.message?.contains("already in progress") == true)
+        assertEquals(firstFile.absolutePath, secondFile.absolutePath)
+      } finally {
+        releaseHandler.countDown()
+        pool.shutdownNow()
+        tempDir.deleteRecursively()
       }
-
-      releaseHandler.countDown()
-      val firstFile = firstFuture.get(5, TimeUnit.SECONDS)
-      assertTrue(firstFile.isFile)
-
-      // Lock must be released after completion so subsequent calls succeed.
-      val secondFile = ApkUpdateInstaller.downloadAndVerifyToFile(
-        client = client,
-        initialUri = uri,
-        expectedSha256Hex = expectedSha,
-        downloadsDir = tempDir,
-        versionLabel = "v0.3.0",
-        validateRedirects = false
-      )
-      assertEquals(firstFile.absolutePath, secondFile.absolutePath)
-    } finally {
-      releaseHandler.countDown()
-      pool.shutdownNow()
-      server.stop(0)
-      tempDir.deleteRecursively()
     }
   }
 
