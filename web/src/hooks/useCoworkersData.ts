@@ -5,51 +5,23 @@ import type {
   CoworkerScopeSummary,
   CoworkerSummary,
   CoworkerTemplate,
-  CreateWorkroomResponse,
-  EditWorkroomMessageResponse,
   HydraClient,
-  PostWorkroomMessageResponse,
-  WithdrawWorkroomMessageResponse,
   WorkroomFeedFilter,
   WorkroomMessage,
   WorkroomSchedule,
   WorkroomSummary,
 } from "@hydra/protocol";
-import {
-  DEFAULT_WORKROOM_FEED_FILTER,
-  matchesWorkroomFeedFilter,
-} from "../lib/workroomFeedFilter.js";
-import {
-  appendUniqueWorkroomMessage,
-  markRoomMessageSeen,
-  mergePostMessageWorkroomSnapshot,
-  mergeWorkroomInList,
-  mergeWorkroomSummary,
-  removeWorkroomMessage,
-  replaceWorkroomMessage,
-  unmarkRoomMessageSeen,
-} from "../lib/workroomState.js";
+import { DEFAULT_WORKROOM_FEED_FILTER } from "../lib/workroomFeedFilter.js";
 import { groupWorkroomsByAttention } from "../components/coworkers/coworkerUtils.js";
 import { countNeedsBossWorkrooms } from "./useCoworkerNotifications.js";
-import { captureCacheEpoch, isCacheEpochCurrent } from "../cache/cacheLifecycle.js";
-import { buildWorkroomCacheKey, workroomCache } from "../cache/workroomCache.js";
-import {
-  pickDefaultWorkroomId,
-  resolveWorkroomEffectLoad,
-  saveWorkroomSnapshotToCache,
-} from "./coworkersDataHelpers.js";
+import { workroomCache } from "../cache/workroomCache.js";
+import { pickDefaultWorkroomId } from "./coworkersDataHelpers.js";
 import { dispatchCoworkersEventFrame } from "./coworkersEventDispatch.js";
-import {
-  fetchCoworkersSnapshot,
-  fetchOlderWorkroomMessages,
-  fetchWorkroomDetail,
-  fetchWorkroomSchedules,
-  mergeCoworkerSummaries,
-  mergeKnownScopeSummaries,
-  type LoadWorkroomDetailOptions,
-} from "./coworkersDataFetchers.js";
-import { normalizeDirPath, pathBaseName } from "../utils/pathUtils.js";
-import { useUiModalStore } from "../stores/uiModalStore.js";
+import { fetchCoworkersSnapshot } from "./coworkersDataFetchers.js";
+import { useWorkroomSchedules } from "./useWorkroomSchedules.js";
+import { useCoworkersDiscovery } from "./useCoworkersDiscovery.js";
+import { useActiveWorkroomSlot } from "./useActiveWorkroomSlot.js";
+import { useWorkroomMutations } from "./useWorkroomMutations.js";
 
 export type { LoadWorkroomDetailOptions } from "./coworkersDataFetchers.js";
 
@@ -151,33 +123,12 @@ export function useCoworkersData({
   const [selectedWorkroomId, setSelectedWorkroomId] = useState<string | null>(
     resolvedInitialRoomId
   );
-  const [feedFilter, setFeedFilterState] = useState<WorkroomFeedFilter>(resolvedInitialFilter);
   const [selectedWorkroomDetail, setSelectedWorkroomDetail] = useState<WorkroomSummary | null>(
     () => {
       if (initialCachedRoom) return initialCachedRoom.workroom;
       return seedWorkrooms?.find((r) => r.id === resolvedInitialRoomId) ?? null;
     }
   );
-  const [messages, setMessages] = useState<WorkroomMessage[]>(
-    () => initialMessages ?? initialCachedRoom?.messages ?? []
-  );
-  const [referencedMessagesById, setReferencedMessagesById] = useState<
-    Record<number, WorkroomMessage>
-  >(() => initialCachedRoom?.referencedMessagesById ?? {});
-  const [historyExpanded, setHistoryExpanded] = useState<boolean>(
-    () => initialCachedRoom?.historyExpanded ?? false
-  );
-  const [hasMoreMessages, setHasMoreMessages] = useState<boolean>(
-    () => initialCachedRoom?.hasMore ?? false
-  );
-  const [loadingRoom, setLoadingRoom] = useState(false);
-  const [loadingMoreMessages, setLoadingMoreMessages] = useState(false);
-  const [workroomSchedules, setWorkroomSchedules] = useState<WorkroomSchedule[]>(
-    () => initialSchedules ?? []
-  );
-  const [loadingSchedules, setLoadingSchedules] = useState(false);
-  const workroomSchedulesRef = useRef(workroomSchedules);
-  workroomSchedulesRef.current = workroomSchedules;
 
   const onNeedsBossCountChangeRef = useRef(onNeedsBossCountChange);
   onNeedsBossCountChangeRef.current = onNeedsBossCountChange;
@@ -187,87 +138,13 @@ export function useCoworkersData({
   onExternalWorkroomSelectedRef.current = onExternalWorkroomSelected;
   const selectedWorkroomIdRef = useRef(selectedWorkroomId);
   selectedWorkroomIdRef.current = selectedWorkroomId;
-  const feedFilterRef = useRef<WorkroomFeedFilter>(feedFilter);
-  feedFilterRef.current = feedFilter;
-  const selectedWorkroomDetailRef = useRef(selectedWorkroomDetail);
-  selectedWorkroomDetailRef.current = selectedWorkroomDetail;
-  const messagesRef = useRef(messages);
-  messagesRef.current = messages;
-  const referencedMessagesRef = useRef(referencedMessagesById);
-  referencedMessagesRef.current = referencedMessagesById;
-  const historyExpandedRef = useRef(historyExpanded);
-  historyExpandedRef.current = historyExpanded;
-  const hasMoreMessagesRef = useRef(hasMoreMessages);
-  hasMoreMessagesRef.current = hasMoreMessages;
-  const appliedEpochByRoomRef = useRef<Map<string, number>>(
-    (() => {
-      const map = new Map<string, number>();
-      if (seedWorkrooms) {
-        for (const r of seedWorkrooms) {
-          if ((r.feed_epoch_msg_id ?? 0) > 0) {
-            map.set(r.id, r.feed_epoch_msg_id!);
-          }
-        }
-      }
-      if (initialCachedRoom) {
-        map.set(initialCachedRoom.roomId, initialCachedRoom.appliedEpochMsgId);
-      }
-      return map;
-    })()
-  );
-  const appliedEpochCountByRoomRef = useRef<Map<string, number>>(
-    (() => {
-      const map = new Map<string, number>();
-      if (seedWorkrooms) {
-        for (const r of seedWorkrooms) {
-          if ((r.feed_epoch_count ?? 0) > 0) {
-            map.set(r.id, r.feed_epoch_count!);
-          }
-        }
-      }
-      if (initialCachedRoom) {
-        map.set(initialCachedRoom.roomId, initialCachedRoom.appliedEpochCount);
-      }
-      return map;
-    })()
-  );
-  const nextRoomLoadHintRef = useRef<{ roomId: string; silent: boolean; incremental: boolean } | null>(
-    initialCachedRoom
-      ? { roomId: initialCachedRoom.roomId, silent: true, incremental: true }
-      : null
-  );
-  const templatesLoadingRef = useRef(false);
+
   const prevSnapshotSyncGenRef = useRef(syncGeneration);
-  const prevRoomSyncGenRef = useRef(syncGeneration);
-  const prevRoomIdForFilterRef = useRef<string | null>(resolvedInitialRoomId);
-  const hydratedSlotKeyRef = useRef<string | null>(
-    activeMachineId &&
-      resolvedInitialRoomId &&
-      (initialMessages !== undefined || initialCachedRoom !== undefined)
-      ? buildWorkroomCacheKey(activeMachineId, resolvedInitialRoomId, resolvedInitialFilter)
-      : null
-  );
   const unmountedRef = useRef(false);
   const loadAllSeqRef = useRef(0);
-  const loadRoomSeqRef = useRef(0);
-  const loadMoreSeqRef = useRef(0);
-  const loadSchedulesSeqRef = useRef(0);
-  const prevSchedulesSyncGenRef = useRef(syncGeneration);
-  const prevMachineIdForSchedulesRef = useRef(activeMachineId);
+  const prevMachineIdRef = useRef(activeMachineId);
   const workroomsInitializedForMachineRef = useRef<string | null>(
     seedWorkrooms !== undefined ? activeMachineId : null
-  );
-  const seenMessageIdsByRoomRef = useRef<Map<string, Set<number>>>(
-    (() => {
-      const map = new Map<string, Set<number>>();
-      const initMsgs = initialMessages ?? initialCachedRoom?.messages;
-      if (initMsgs) {
-        for (const msg of initMsgs) {
-          markRoomMessageSeen(map, msg.room_id, msg.id);
-        }
-      }
-      return map;
-    })()
   );
 
   useEffect(() => {
@@ -276,15 +153,6 @@ export function useCoworkersData({
       unmountedRef.current = true;
     };
   }, []);
-
-  const recordSeenMessages = useCallback(
-    (roomId: string, list: ReadonlyArray<Pick<WorkroomMessage, "id">>) => {
-      for (const msg of list) {
-        markRoomMessageSeen(seenMessageIdsByRoomRef.current, roomId, msg.id);
-      }
-    },
-    []
-  );
 
   const groupedWorkrooms = useMemo(() => groupWorkroomsByAttention(workrooms), [workrooms]);
   const needsBossCount = useMemo(() => countNeedsBossWorkrooms(workrooms), [workrooms]);
@@ -352,259 +220,106 @@ export function useCoworkersData({
     [client, activeMachineId, isOnline, fetchWorkroomsShared]
   );
 
-  // Scan an arbitrary allowed project directory on-demand for `.hydra/coworkers/` and merge results.
-  const scanProjectScope = useCallback(
-    async (
-      rawScopeRoot: string
-    ): Promise<{ ok: boolean; scopeRoot: string; foundCount: number; error?: string }> => {
-      const scopeRoot = normalizeDirPath(rawScopeRoot);
-      if (!activeMachineId || !isOnline || !scopeRoot) {
-        return { ok: false, scopeRoot, foundCount: 0, error: "Machine offline or empty path" };
-      }
-      const cacheEpoch = captureCacheEpoch(activeMachineId);
-      try {
-        const resp = await client.listCoworkers(activeMachineId, { scope_root: scopeRoot });
-        if (
-          unmountedRef.current ||
-          !isCacheEpochCurrent(activeMachineId, cacheEpoch)
-        ) {
-          return { ok: false, scopeRoot, foundCount: 0 };
-        }
-        if (resp.error || !resp.payload) {
-          return {
-            ok: false,
-            scopeRoot,
-            foundCount: 0,
-            error: resp.error?.message || "Failed to scan project directory",
-          };
-        }
-        const returnedCoworkers = resp.payload.coworkers ?? [];
-        const matchedInScope = returnedCoworkers.filter(
-          (c) => normalizeDirPath(c.scope_root) === scopeRoot
-        );
-        setCoworkers((prev) => mergeCoworkerSummaries(prev, returnedCoworkers));
-        const returnedScopes = resp.payload.known_scopes ?? [];
-        const fallbackScope: CoworkerScopeSummary = {
-          scope_root: scopeRoot,
-          name: pathBaseName(scopeRoot, scopeRoot) || scopeRoot,
-          is_git_repo: false,
-          coworker_count: matchedInScope.length,
-        };
-        const scopesToMerge = returnedScopes.some(
-          (s) => normalizeDirPath(s.scope_root) === scopeRoot
-        )
-          ? returnedScopes
-          : [...returnedScopes, fallbackScope];
-        setKnownScopes((prev) => mergeKnownScopeSummaries(prev, scopesToMerge));
-        return { ok: true, scopeRoot, foundCount: matchedInScope.length };
-      } catch (e: unknown) {
-        return {
-          ok: false,
-          scopeRoot,
-          foundCount: 0,
-          error: e instanceof Error ? e.message : "Failed to scan project directory",
-        };
-      }
-    },
-    [client, activeMachineId, isOnline]
-  );
-
-  // M13: Lazy-load recruit templates once per machine on modal open & keep in RAM cache.
-  const loadTemplatesOnDemand = useCallback(async () => {
-    if (!activeMachineId || !isOnline) return;
-    const cached = workroomCache.getCoworkerTemplates(activeMachineId);
-    if (cached && cached.length > 0) {
-      setTemplates(cached);
-      return;
-    }
-    if (templatesLoadingRef.current) return;
-    templatesLoadingRef.current = true;
-    const cacheEpoch = captureCacheEpoch(activeMachineId);
-    try {
-      const resp = await client.listCoworkers(activeMachineId, { include_templates: true });
-      if (unmountedRef.current || !isCacheEpochCurrent(activeMachineId, cacheEpoch)) {
-        return;
-      }
-      if (!resp.error && resp.payload?.templates) {
-        workroomCache.setCoworkerTemplates(activeMachineId, resp.payload.templates);
-        setTemplates(resp.payload.templates);
-      }
-    } catch {
-      // Keep starter fallback templates in RecruitCoworkerModal
-    } finally {
-      templatesLoadingRef.current = false;
-    }
-  }, [client, activeMachineId, isOnline]);
-
-  const applyEpochAdvanceIfNewer = useCallback(
-    (roomId: string, nextEpochMsgId: number, nextEpochCount = 0) => {
-      const prevEpochMsgId = appliedEpochByRoomRef.current.get(roomId) ?? 0;
-      const prevEpochCount = appliedEpochCountByRoomRef.current.get(roomId) ?? 0;
-      if (nextEpochMsgId <= prevEpochMsgId && nextEpochCount <= prevEpochCount) return;
-      appliedEpochByRoomRef.current.set(roomId, Math.max(prevEpochMsgId, nextEpochMsgId));
-      appliedEpochCountByRoomRef.current.set(roomId, Math.max(prevEpochCount, nextEpochCount));
-      if (selectedWorkroomIdRef.current === roomId) {
-        setMessages((prev) =>
-          nextEpochMsgId > 0 ? prev.filter((m) => m.id > nextEpochMsgId) : []
-        );
-        setHistoryExpanded(false);
-        setHasMoreMessages(false);
-      }
-    },
-    []
-  );
-
-  const loadWorkroomDetail = useCallback(
-    async (roomId: string, opts?: LoadWorkroomDetailOptions) => {
-      const targetFilter = opts?.filter ?? feedFilterRef.current;
-      await fetchWorkroomDetail({
-        client,
-        activeMachineId,
-        isOnline,
-        roomId,
-        filter: targetFilter,
-        getFeedFilter: () => feedFilterRef.current,
-        silent: opts?.silent,
-        incremental: opts?.incremental,
-        getMessages: () => messagesRef.current,
-        getHasMoreMessages: () => hasMoreMessagesRef.current,
-        getHistoryExpanded: () => historyExpandedRef.current,
-        getReferencedMessagesById: () => referencedMessagesRef.current,
-        getSelectedWorkroomDetail: () => selectedWorkroomDetailRef.current,
-        getAppliedEpochMsgId: (id) => appliedEpochByRoomRef.current.get(id) ?? 0,
-        setAppliedEpochMsgId: (id, epochId) => {
-          appliedEpochByRoomRef.current.set(id, epochId);
-        },
-        getAppliedEpochCount: (id) => appliedEpochCountByRoomRef.current.get(id) ?? 0,
-        setAppliedEpochCount: (id, epochCount) => {
-          appliedEpochCountByRoomRef.current.set(id, epochCount);
-        },
-        setHistoryExpanded,
-        setReferencedMessagesById,
-        refs: {
-          unmountedRef,
-          loadRoomSeqRef,
-          loadMoreSeqRef,
-          selectedWorkroomIdRef,
-          workroomsInitializedForMachineRef,
-        },
-        recordSeenMessages,
-        setLoadingRoom,
-        setLoadingMoreMessages,
-        setRoomActionErr,
-        setSelectedWorkroomDetail,
-        setMessages,
-        setHasMoreMessages,
-        setWorkrooms,
-        onHydrated: (slotKey) => {
-          hydratedSlotKeyRef.current = slotKey;
-        },
-      });
-    },
-    [client, activeMachineId, isOnline, recordSeenMessages]
-  );
-
-  const syncRoomActiveScheduleCount = useCallback((roomId: string, nextList: WorkroomSchedule[]) => {
-    const activeCount = nextList.filter((s) => s.enabled).length;
-    setWorkrooms((prev) =>
-      prev.map((r) => (r.id === roomId ? { ...r, active_schedule_count: activeCount } : r))
-    );
-    setSelectedWorkroomDetail((prev) =>
-      prev && prev.id === roomId ? { ...prev, active_schedule_count: activeCount } : prev
-    );
-  }, []);
-
-  const loadWorkroomSchedules = useCallback(
-    async (roomId: string | null) => {
-      await fetchWorkroomSchedules({
-        client,
-        activeMachineId,
-        isOnline,
-        roomId,
-        refs: {
-          unmountedRef,
-          loadSchedulesSeqRef,
-          selectedWorkroomIdRef,
-        },
-        setLoadingSchedules,
-        setWorkroomSchedules,
-        onSchedulesLoaded: syncRoomActiveScheduleCount,
-      });
-    },
-    [client, activeMachineId, isOnline, syncRoomActiveScheduleCount]
-  );
-
-  const applyScheduleUpsert = useCallback(
-    (schedule: WorkroomSchedule) => {
-      if (selectedWorkroomIdRef.current !== schedule.room_id) return;
-      const prev = workroomSchedulesRef.current;
-      const exists = prev.some((s) => s.id === schedule.id);
-      const next = exists
-        ? prev.map((s) => (s.id === schedule.id ? schedule : s))
-        : [...prev, schedule];
-      workroomSchedulesRef.current = next;
-      setWorkroomSchedules((cur) => {
-        const curExists = cur.some((s) => s.id === schedule.id);
-        return curExists
-          ? cur.map((s) => (s.id === schedule.id ? schedule : s))
-          : [...cur, schedule];
-      });
-      syncRoomActiveScheduleCount(schedule.room_id, next);
-    },
-    [syncRoomActiveScheduleCount]
-  );
-
-  const applyScheduleRemoved = useCallback(
-    (roomId: string, scheduleId: string) => {
-      if (selectedWorkroomIdRef.current !== roomId) return;
-      const next = workroomSchedulesRef.current.filter((s) => s.id !== scheduleId);
-      workroomSchedulesRef.current = next;
-      setWorkroomSchedules((cur) => cur.filter((s) => s.id !== scheduleId));
-      syncRoomActiveScheduleCount(roomId, next);
-    },
-    [syncRoomActiveScheduleCount]
-  );
-
-  const selectedWorkroomEpochMsgId = selectedWorkroom?.feed_epoch_msg_id ?? 0;
-
-  const handleLoadMoreMessages = useCallback(async () => {
-    const targetFilter = feedFilterRef.current;
-    await fetchOlderWorkroomMessages({
-      client,
-      activeMachineId,
-      roomId: selectedWorkroomId,
-      filter: targetFilter,
-      getFeedFilter: () => feedFilterRef.current,
-      loadingMoreMessages,
-      messages: messagesRef.current,
-      feedEpochMsgId: selectedWorkroomEpochMsgId,
-      refs: {
-        unmountedRef,
-        loadMoreSeqRef,
-        selectedWorkroomIdRef,
-      },
-      recordSeenMessages,
-      setLoadingMoreMessages,
-      setMessages,
-      setHasMoreMessages,
-      setHistoryExpanded,
-      setReferencedMessagesById,
-    });
-  }, [
+  const { scanProjectScope, loadTemplatesOnDemand } = useCoworkersDiscovery({
     client,
     activeMachineId,
-    selectedWorkroomId,
-    loadingMoreMessages,
-    selectedWorkroomEpochMsgId,
-    recordSeenMessages,
-  ]);
+    isOnline,
+    unmountedRef,
+    setCoworkers,
+    setKnownScopes,
+    setTemplates,
+  });
 
-  const handleCollapseHistory = useCallback(() => {
-    if (selectedWorkroomEpochMsgId <= 0) return;
-    setMessages((prev) => prev.filter((m) => m.id > selectedWorkroomEpochMsgId));
-    setHistoryExpanded(false);
-    setHasMoreMessages(false);
-  }, [selectedWorkroomEpochMsgId]);
+  const {
+    workroomSchedules,
+    setWorkroomSchedules,
+    loadingSchedules,
+    loadWorkroomSchedules,
+    applyScheduleUpsert,
+    applyScheduleRemoved,
+    resetSchedules,
+  } = useWorkroomSchedules({
+    client,
+    activeMachineId,
+    isOnline,
+    syncGeneration,
+    selectedWorkroomId,
+    selectedWorkroomIdRef,
+    unmountedRef,
+    initialSchedules,
+    initialSelectedWorkroomId,
+    setWorkrooms,
+    setSelectedWorkroomDetail,
+  });
+
+  const {
+    feedFilter,
+    feedFilterRef,
+    setFeedFilter,
+    setFeedFilterState,
+    messages,
+    setMessages,
+    referencedMessagesById,
+    historyExpanded,
+    hasMoreMessages,
+    setHasMoreMessages,
+    loadingRoom,
+    loadingMoreMessages,
+    hydratedSlotKeyRef,
+    seenMessageIdsByRoomRef,
+    applyEpochAdvanceIfNewer,
+    loadWorkroomDetail,
+    handleLoadMoreMessages,
+    handleCollapseHistory,
+    selectWorkroom,
+  } = useActiveWorkroomSlot({
+    client,
+    activeMachineId,
+    isOnline,
+    syncGeneration,
+    seedWorkrooms,
+    resolvedInitialRoomId,
+    resolvedInitialFilter,
+    initialCachedRoom,
+    initialSelectedWorkroomId,
+    initialMessages,
+    initialFeedFilter,
+    selectedWorkroomId,
+    selectedWorkroomIdRef,
+    selectedWorkroomDetail,
+    selectedWorkroomEpochMsgId: selectedWorkroom?.feed_epoch_msg_id ?? 0,
+    setSelectedWorkroomDetail,
+    setSelectedWorkroomId,
+    setWorkrooms,
+    setRoomActionErr,
+    unmountedRef,
+    workroomsInitializedForMachineRef,
+    onExternalWorkroomSelectedRef,
+    resetSchedules,
+  });
+
+  const {
+    handleWorkroomUpdated,
+    handleMessagePosted,
+    handleMessageUpdated,
+    handleMessageDeleted,
+    handleWorkroomCreated,
+  } = useWorkroomMutations({
+    activeMachineId,
+    selectedWorkroomIdRef,
+    feedFilterRef,
+    hydratedSlotKeyRef,
+    workroomsInitializedForMachineRef,
+    seenMessageIdsByRoomRef,
+    setWorkrooms,
+    setSelectedWorkroomId,
+    setSelectedWorkroomDetail,
+    setMessages,
+    setHasMoreMessages,
+    setFeedFilterState,
+    resetSchedules,
+    applyEpochAdvanceIfNewer,
+  });
 
   // Initial load on machine change / reconnect
   useEffect(() => {
@@ -616,150 +331,15 @@ export function useCoworkersData({
     void loadAll();
   }, [loadAll, syncGeneration, initialWorkrooms, initialCoworkers]);
 
-  // Remember last selected workroom per machine in RAM-only cache (cleared on logout/revoke).
+  // Clear knownScopes & groups strictly on machine switch to avoid cross-machine state leakage.
   useEffect(() => {
-    if (activeMachineId && selectedWorkroomId) {
-      workroomCache.setLastSelectedWorkroom(activeMachineId, selectedWorkroomId);
-    }
-  }, [activeMachineId, selectedWorkroomId]);
-
-  // Persist current active room state back into RAM cache on normal unmount / machine switch
-  // so returning is 0ms, while strictly skipping write-back if logout / 401 / machine revocation
-  // advanced the cache clear epoch ([C2-1]).
-  useEffect(() => {
-    const mountEpoch = captureCacheEpoch(activeMachineId);
-    return () => {
-      const curRoomId = selectedWorkroomIdRef.current;
-      const curSlotKey =
-        activeMachineId && curRoomId
-          ? buildWorkroomCacheKey(activeMachineId, curRoomId, feedFilterRef.current)
-          : null;
-      if (!curSlotKey || hydratedSlotKeyRef.current !== curSlotKey) {
-        return;
-      }
-      saveWorkroomSnapshotToCache({
-        machineId: activeMachineId,
-        roomId: curRoomId,
-        filter: feedFilterRef.current,
-        workroom: selectedWorkroomDetailRef.current,
-        messages: messagesRef.current,
-        referencedMessagesById: referencedMessagesRef.current,
-        hasMore: hasMoreMessagesRef.current,
-        appliedEpochMsgId: curRoomId ? (appliedEpochByRoomRef.current.get(curRoomId) ?? 0) : 0,
-        appliedEpochCount: curRoomId ? (appliedEpochCountByRoomRef.current.get(curRoomId) ?? 0) : 0,
-        historyExpanded: historyExpandedRef.current,
-        cacheEpoch: mountEpoch,
-      });
-    };
-  }, [activeMachineId]);
-
-  // Load selected workroom messages & member detail (and silently resync on reconnect/resume)
-  useEffect(() => {
-    const action = resolveWorkroomEffectLoad({
-      selectedWorkroomId,
-      syncGeneration,
-      prevSyncGeneration: prevRoomSyncGenRef.current,
-      initialMessagesProvided: initialMessages !== undefined,
-      initialSelectedWorkroomId,
-    });
-    prevRoomSyncGenRef.current = syncGeneration;
-    if (action === "clear") {
-      hydratedSlotKeyRef.current = null;
-      setSelectedWorkroomDetail(null);
-      setMessages([]);
-      setHasMoreMessages(false);
-      return;
-    }
-    if (action === "skip") {
-      return;
-    }
-    if (
-      selectedWorkroomId &&
-      prevRoomIdForFilterRef.current !== selectedWorkroomId &&
-      initialFeedFilter === undefined
-    ) {
-      prevRoomIdForFilterRef.current = selectedWorkroomId;
-      const rememberedFilter = activeMachineId
-        ? workroomCache.getRoomFeedFilter(activeMachineId, selectedWorkroomId)
-        : DEFAULT_WORKROOM_FEED_FILTER;
-      if (rememberedFilter !== feedFilterRef.current) {
-        feedFilterRef.current = rememberedFilter;
-        setFeedFilterState(rememberedFilter);
-      }
-    }
-    const hint = nextRoomLoadHintRef.current;
-    if (hint && hint.roomId === selectedWorkroomId) {
-      nextRoomLoadHintRef.current = null;
-      void loadWorkroomDetail(selectedWorkroomId!, {
-        filter: feedFilterRef.current,
-        silent: hint.silent || action === "silent_reload",
-        incremental: hint.incremental,
-      });
-      return;
-    }
-    if (
-      action !== "silent_reload" &&
-      activeMachineId &&
-      selectedWorkroomId &&
-      hydratedSlotKeyRef.current !==
-        buildWorkroomCacheKey(activeMachineId, selectedWorkroomId, feedFilterRef.current)
-    ) {
-      hydratedSlotKeyRef.current = null;
-    }
-    void loadWorkroomDetail(selectedWorkroomId!, {
-      filter: feedFilterRef.current,
-      silent: action === "silent_reload",
-      incremental: action === "silent_reload",
-    });
-  }, [
-    activeMachineId,
-    selectedWorkroomId,
-    syncGeneration,
-    loadWorkroomDetail,
-    initialMessages,
-    initialFeedFilter,
-    initialSelectedWorkroomId,
-  ]);
-
-  // Clear schedules, knownScopes & groups strictly on machine switch to avoid cross-machine state leakage.
-  useEffect(() => {
-    if (prevMachineIdForSchedulesRef.current !== activeMachineId) {
-      prevMachineIdForSchedulesRef.current = activeMachineId;
-      hydratedSlotKeyRef.current = null;
-      loadSchedulesSeqRef.current += 1;
-      setWorkroomSchedules([]);
-      setLoadingSchedules(false);
+    if (prevMachineIdRef.current !== activeMachineId) {
+      prevMachineIdRef.current = activeMachineId;
       setKnownScopes([]);
       setGroups([]);
       setGroupsSupported(true);
     }
   }, [activeMachineId]);
-
-  // Load selected workroom schedules whenever room selection or sync generation changes.
-  useEffect(() => {
-    const isSyncResync = syncGeneration !== prevSchedulesSyncGenRef.current;
-    prevSchedulesSyncGenRef.current = syncGeneration;
-    if (!selectedWorkroomId) {
-      loadSchedulesSeqRef.current += 1;
-      setWorkroomSchedules([]);
-      setLoadingSchedules(false);
-      return;
-    }
-    if (
-      !isSyncResync &&
-      initialSchedules !== undefined &&
-      selectedWorkroomId === initialSelectedWorkroomId
-    ) {
-      return;
-    }
-    void loadWorkroomSchedules(selectedWorkroomId);
-  }, [
-    selectedWorkroomId,
-    syncGeneration,
-    loadWorkroomSchedules,
-    initialSchedules,
-    initialSelectedWorkroomId,
-  ]);
 
   // Real-time WebSocket subscriptions
   useEffect(() => {
@@ -787,352 +367,15 @@ export function useCoworkersData({
         onWorkroomEpochAdvanced: applyEpochAdvanceIfNewer,
       });
     });
-  }, [client, activeMachineId, applyEpochAdvanceIfNewer]);
-
-  const handleWorkroomUpdated = useCallback(
-    (updated: WorkroomSummary) => {
-      workroomsInitializedForMachineRef.current = activeMachineId;
-      workroomCache.applyWorkroomUpdatedEvent(activeMachineId, updated);
-      setWorkrooms((prev) => mergeWorkroomInList(prev, updated));
-      if (selectedWorkroomIdRef.current === updated.id) {
-        setSelectedWorkroomDetail((prev) =>
-          prev && prev.id === updated.id ? mergeWorkroomSummary(prev, updated) : updated
-        );
-        const nextEpochMsgId = updated.feed_epoch_msg_id ?? 0;
-        const nextEpochCount = updated.feed_epoch_count ?? 0;
-        if (nextEpochMsgId > 0 || nextEpochCount > 0) {
-          applyEpochAdvanceIfNewer(updated.id, nextEpochMsgId, nextEpochCount);
-        }
-      }
-    },
-    [activeMachineId, applyEpochAdvanceIfNewer]
-  );
-
-  const handleMessagePosted = useCallback(
-    (resp: PostWorkroomMessageResponse) => {
-      if (resp.message) {
-        markRoomMessageSeen(
-          seenMessageIdsByRoomRef.current,
-          resp.message.room_id,
-          resp.message.id
-        );
-        workroomCache.applyWorkroomMessageEvent(
-          activeMachineId,
-          resp.message.room_id,
-          resp.message
-        );
-        if (
-          selectedWorkroomIdRef.current === resp.message.room_id &&
-          matchesWorkroomFeedFilter(resp.message, feedFilterRef.current)
-        ) {
-          setMessages((prev) => appendUniqueWorkroomMessage(prev, resp.message));
-        }
-      }
-      if (resp.workroom) {
-        const incoming = resp.workroom;
-        const postedMsgId = resp.message?.id;
-        workroomsInitializedForMachineRef.current = activeMachineId;
-        const cachedRoom = workroomCache.getWorkroom(
-          activeMachineId,
-          incoming.id,
-          feedFilterRef.current
-        )?.workroom;
-        workroomCache.applyWorkroomUpdatedEvent(
-          activeMachineId,
-          mergePostMessageWorkroomSnapshot(cachedRoom, incoming, postedMsgId)
-        );
-        setWorkrooms((prev) => {
-          const existing = prev.find((r) => r.id === incoming.id);
-          return mergeWorkroomInList(
-            prev,
-            mergePostMessageWorkroomSnapshot(existing, incoming, postedMsgId)
-          );
-        });
-        if (selectedWorkroomIdRef.current === incoming.id) {
-          setSelectedWorkroomDetail((prev) =>
-            mergePostMessageWorkroomSnapshot(prev, incoming, postedMsgId)
-          );
-        }
-      }
-    },
-    [activeMachineId]
-  );
-
-  const handleMessageUpdated = useCallback(
-    (resp: EditWorkroomMessageResponse) => {
-      if (resp.message) {
-        workroomCache.applyWorkroomMessageUpdatedEvent(
-          activeMachineId,
-          resp.message.room_id,
-          resp.message
-        );
-        if (selectedWorkroomIdRef.current === resp.message.room_id) {
-          setMessages((prev) =>
-            matchesWorkroomFeedFilter(resp.message, feedFilterRef.current)
-              ? replaceWorkroomMessage(prev, resp.message)
-              : removeWorkroomMessage(prev, resp.message.id)
-          );
-        }
-      }
-      if (resp.workroom) {
-        handleWorkroomUpdated(resp.workroom);
-      }
-    },
-    [activeMachineId, handleWorkroomUpdated]
-  );
-
-  const handleMessageDeleted = useCallback(
-    (resp: WithdrawWorkroomMessageResponse) => {
-      if (resp.room_id && resp.message_id) {
-        unmarkRoomMessageSeen(
-          seenMessageIdsByRoomRef.current,
-          resp.room_id,
-          resp.message_id
-        );
-        workroomCache.applyWorkroomMessageDeletedEvent(
-          activeMachineId,
-          resp.room_id,
-          resp.message_id
-        );
-        if (selectedWorkroomIdRef.current === resp.room_id) {
-          setMessages((prev) => removeWorkroomMessage(prev, resp.message_id));
-        }
-      }
-      if (resp.workroom) {
-        handleWorkroomUpdated(resp.workroom);
-      }
-    },
-    [activeMachineId, handleWorkroomUpdated]
-  );
-
-  const handleWorkroomCreated = useCallback(
-    (resp: CreateWorkroomResponse) => {
-      if (!resp.workroom) return;
-      workroomsInitializedForMachineRef.current = activeMachineId;
-      setWorkrooms((prev) => mergeWorkroomInList(prev, resp.workroom));
-      setSelectedWorkroomDetail(resp.workroom);
-      setSelectedWorkroomId(resp.workroom.id);
-      setWorkroomSchedules([]);
-      if (resp.initial_message) {
-        markRoomMessageSeen(
-          seenMessageIdsByRoomRef.current,
-          resp.workroom.id,
-          resp.initial_message.id
-        );
-      }
-      const initMsgs = resp.initial_message
-        ? matchesWorkroomFeedFilter(resp.initial_message, DEFAULT_WORKROOM_FEED_FILTER)
-          ? [resp.initial_message]
-          : []
-        : [];
-      workroomCache.setRoomFeedFilter(
-        activeMachineId,
-        resp.workroom.id,
-        DEFAULT_WORKROOM_FEED_FILTER
-      );
-      feedFilterRef.current = DEFAULT_WORKROOM_FEED_FILTER;
-      setFeedFilterState(DEFAULT_WORKROOM_FEED_FILTER);
-      setMessages(initMsgs);
-      setHasMoreMessages(false);
-      workroomCache.setLastSelectedWorkroom(activeMachineId, resp.workroom.id);
-      saveWorkroomSnapshotToCache({
-        machineId: activeMachineId,
-        roomId: resp.workroom.id,
-        filter: DEFAULT_WORKROOM_FEED_FILTER,
-        workroom: resp.workroom,
-        messages: initMsgs,
-        referencedMessagesById: {},
-        hasMore: false,
-        appliedEpochMsgId: resp.workroom.feed_epoch_msg_id ?? 0,
-        appliedEpochCount: resp.workroom.feed_epoch_count ?? 0,
-        historyExpanded: false,
-      });
-      hydratedSlotKeyRef.current = activeMachineId
-        ? buildWorkroomCacheKey(activeMachineId, resp.workroom.id, DEFAULT_WORKROOM_FEED_FILTER)
-        : null;
-    },
-    [activeMachineId]
-  );
-
-  const setFeedFilter = useCallback(
-    (nextFilter: WorkroomFeedFilter) => {
-      const roomId = selectedWorkroomIdRef.current;
-      const prevFilter = feedFilterRef.current;
-      if (nextFilter === prevFilter) return;
-
-      if (activeMachineId && roomId) {
-        const prevSlotKey = buildWorkroomCacheKey(activeMachineId, roomId, prevFilter);
-        if (hydratedSlotKeyRef.current === prevSlotKey) {
-          saveWorkroomSnapshotToCache({
-            machineId: activeMachineId,
-            roomId,
-            filter: prevFilter,
-            workroom: selectedWorkroomDetailRef.current,
-            messages: messagesRef.current,
-            referencedMessagesById: referencedMessagesRef.current,
-            hasMore: hasMoreMessagesRef.current,
-            appliedEpochMsgId: appliedEpochByRoomRef.current.get(roomId) ?? 0,
-            appliedEpochCount: appliedEpochCountByRoomRef.current.get(roomId) ?? 0,
-            historyExpanded: historyExpandedRef.current,
-          });
-        }
-        workroomCache.setRoomFeedFilter(activeMachineId, roomId, nextFilter);
-      }
-
-      feedFilterRef.current = nextFilter;
-      setFeedFilterState(nextFilter);
-      loadRoomSeqRef.current += 1;
-      loadMoreSeqRef.current += 1;
-      setLoadingMoreMessages(false);
-
-      if (!roomId) {
-        hydratedSlotKeyRef.current = null;
-        return;
-      }
-
-      const cached = activeMachineId
-        ? workroomCache.getWorkroom(activeMachineId, roomId, nextFilter)
-        : undefined;
-      if (cached) {
-        hydratedSlotKeyRef.current = activeMachineId
-          ? buildWorkroomCacheKey(activeMachineId, roomId, nextFilter)
-          : null;
-        appliedEpochByRoomRef.current.set(roomId, cached.appliedEpochMsgId);
-        appliedEpochCountByRoomRef.current.set(roomId, cached.appliedEpochCount);
-        recordSeenMessages(roomId, cached.messages);
-        messagesRef.current = cached.messages;
-        referencedMessagesRef.current = cached.referencedMessagesById;
-        historyExpandedRef.current = cached.historyExpanded;
-        hasMoreMessagesRef.current = cached.hasMore;
-        setMessages(cached.messages);
-        setReferencedMessagesById(cached.referencedMessagesById);
-        setHistoryExpanded(cached.historyExpanded);
-        setHasMoreMessages(cached.hasMore);
-        setLoadingRoom(false);
-        void loadWorkroomDetail(roomId, {
-          filter: nextFilter,
-          silent: true,
-          incremental: true,
-        });
-      } else {
-        hydratedSlotKeyRef.current = null;
-        messagesRef.current = [];
-        referencedMessagesRef.current = {};
-        historyExpandedRef.current = false;
-        hasMoreMessagesRef.current = false;
-        setMessages([]);
-        setReferencedMessagesById({});
-        setHistoryExpanded(false);
-        setHasMoreMessages(false);
-        void loadWorkroomDetail(roomId, {
-          filter: nextFilter,
-          silent: false,
-          incremental: false,
-        });
-      }
-    },
-    [activeMachineId, loadWorkroomDetail, recordSeenMessages]
-  );
-
-  const selectWorkroom = useCallback(
-    (roomId: string) => {
-      const prevRoomId = selectedWorkroomIdRef.current;
-      if (roomId !== prevRoomId) {
-        // Snapshot leaving room into RAM LRU cache before switching (only if hydrated).
-        const prevSlotKey =
-          activeMachineId && prevRoomId
-            ? buildWorkroomCacheKey(activeMachineId, prevRoomId, feedFilterRef.current)
-            : null;
-        if (prevSlotKey && hydratedSlotKeyRef.current === prevSlotKey) {
-          saveWorkroomSnapshotToCache({
-            machineId: activeMachineId,
-            roomId: prevRoomId,
-            filter: feedFilterRef.current,
-            workroom: selectedWorkroomDetailRef.current,
-            messages: messagesRef.current,
-            referencedMessagesById: referencedMessagesRef.current,
-            hasMore: hasMoreMessagesRef.current,
-            appliedEpochMsgId: prevRoomId ? (appliedEpochByRoomRef.current.get(prevRoomId) ?? 0) : 0,
-            appliedEpochCount: prevRoomId ? (appliedEpochCountByRoomRef.current.get(prevRoomId) ?? 0) : 0,
-            historyExpanded: historyExpandedRef.current,
-          });
-        }
-        loadRoomSeqRef.current += 1;
-        loadMoreSeqRef.current += 1;
-        loadSchedulesSeqRef.current += 1;
-        setLoadingMoreMessages(false);
-        setWorkroomSchedules([]);
-        setRoomActionErr("");
-
-        const nextFilter = activeMachineId
-          ? workroomCache.getRoomFeedFilter(activeMachineId, roomId)
-          : DEFAULT_WORKROOM_FEED_FILTER;
-        prevRoomIdForFilterRef.current = roomId;
-        feedFilterRef.current = nextFilter;
-        setFeedFilterState(nextFilter);
-
-        const cached = activeMachineId
-          ? workroomCache.getWorkroom(activeMachineId, roomId, nextFilter)
-          : undefined;
-        if (cached) {
-          // Cache hit: render in 0ms without clearing messages or flashing loadingRoom,
-          // then silently catch up via `after_msg_id` delta sync.
-          hydratedSlotKeyRef.current = activeMachineId
-            ? buildWorkroomCacheKey(activeMachineId, roomId, nextFilter)
-            : null;
-          appliedEpochByRoomRef.current.set(roomId, cached.appliedEpochMsgId);
-          appliedEpochCountByRoomRef.current.set(roomId, cached.appliedEpochCount);
-          recordSeenMessages(roomId, cached.messages);
-          selectedWorkroomDetailRef.current = cached.workroom;
-          messagesRef.current = cached.messages;
-          referencedMessagesRef.current = cached.referencedMessagesById;
-          historyExpandedRef.current = cached.historyExpanded;
-          hasMoreMessagesRef.current = cached.hasMore;
-          setSelectedWorkroomDetail(cached.workroom);
-          setMessages(cached.messages);
-          setReferencedMessagesById(cached.referencedMessagesById);
-          setHistoryExpanded(cached.historyExpanded);
-          setHasMoreMessages(cached.hasMore);
-          setLoadingRoom(false);
-          nextRoomLoadHintRef.current = { roomId, silent: true, incremental: true };
-        } else {
-          hydratedSlotKeyRef.current = null;
-          selectedWorkroomDetailRef.current = null;
-          messagesRef.current = [];
-          referencedMessagesRef.current = {};
-          historyExpandedRef.current = false;
-          hasMoreMessagesRef.current = false;
-          setSelectedWorkroomDetail(null);
-          setMessages([]);
-          setReferencedMessagesById({});
-          setHistoryExpanded(false);
-          setHasMoreMessages(false);
-          nextRoomLoadHintRef.current = null;
-        }
-      }
-      if (activeMachineId) {
-        workroomCache.setLastSelectedWorkroom(activeMachineId, roomId);
-      }
-      setSelectedWorkroomId(roomId);
-    },
-    [activeMachineId, recordSeenMessages]
-  );
-
-  useEffect(() => {
-    if (!activeMachineId) return;
-    const applyPendingTarget = (
-      target: ReturnType<typeof useUiModalStore.getState>["pendingWorkroomTarget"]
-    ) => {
-      if (!target || target.machineId !== activeMachineId) return;
-      selectWorkroom(target.roomId);
-      onExternalWorkroomSelectedRef.current?.();
-      useUiModalStore.getState().consumePendingWorkroomTarget(target.seq);
-    };
-    applyPendingTarget(useUiModalStore.getState().pendingWorkroomTarget);
-    return useUiModalStore.subscribe((state) => {
-      applyPendingTarget(state.pendingWorkroomTarget);
-    });
-  }, [activeMachineId, selectWorkroom]);
+  }, [
+    client,
+    activeMachineId,
+    feedFilterRef,
+    seenMessageIdsByRoomRef,
+    setMessages,
+    setWorkroomSchedules,
+    applyEpochAdvanceIfNewer,
+  ]);
 
   return {
     workrooms,
