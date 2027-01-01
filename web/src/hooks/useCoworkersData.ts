@@ -331,17 +331,15 @@ export function useCoworkersData({
     void loadAll();
   }, [loadAll, syncGeneration, initialWorkrooms, initialCoworkers]);
 
-  // Clear schedules, knownScopes & groups strictly on machine switch to avoid cross-machine state leakage.
+  // Clear knownScopes & groups strictly on machine switch to avoid cross-machine state leakage.
   useEffect(() => {
     if (prevMachineIdRef.current !== activeMachineId) {
       prevMachineIdRef.current = activeMachineId;
-      hydratedSlotKeyRef.current = null;
-      resetSchedules();
       setKnownScopes([]);
       setGroups([]);
       setGroupsSupported(true);
     }
-  }, [activeMachineId, hydratedSlotKeyRef, resetSchedules]);
+  }, [activeMachineId]);
 
   // Real-time WebSocket subscriptions
   useEffect(() => {

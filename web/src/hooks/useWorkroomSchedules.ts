@@ -37,6 +37,7 @@ export function useWorkroomSchedules({
   workroomSchedulesRef.current = workroomSchedules;
   const loadSchedulesSeqRef = useRef(0);
   const prevSchedulesSyncGenRef = useRef(syncGeneration);
+  const prevMachineIdRef = useRef(activeMachineId);
 
   const resetSchedules = useCallback(() => {
     loadSchedulesSeqRef.current += 1;
@@ -115,6 +116,15 @@ export function useWorkroomSchedules({
     },
     [selectedWorkroomIdRef, syncRoomActiveScheduleCount]
   );
+
+  // Clear schedules strictly on machine switch before the schedule-load effect below
+  // so the new machine's fetch is never invalidated by a late resetSchedules().
+  useEffect(() => {
+    if (prevMachineIdRef.current !== activeMachineId) {
+      prevMachineIdRef.current = activeMachineId;
+      resetSchedules();
+    }
+  }, [activeMachineId, resetSchedules]);
 
   // Load selected workroom schedules whenever room selection or sync generation changes.
   useEffect(() => {

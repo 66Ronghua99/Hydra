@@ -150,6 +150,7 @@ export function useActiveWorkroomSlot({
       : null
   );
   const prevRoomSyncGenRef = useRef(syncGeneration);
+  const prevMachineIdRef = useRef(activeMachineId);
   const prevRoomIdForFilterRef = useRef<string | null>(resolvedInitialRoomId);
   const hydratedSlotKeyRef = useRef<string | null>(
     activeMachineId &&
@@ -401,6 +402,15 @@ export function useActiveWorkroomSlot({
       );
     };
   }, [activeMachineId, selectedWorkroomIdRef, persistHydratedSlotSnapshot]);
+
+  // Clear hydratedSlotKeyRef strictly on machine switch after the previous machine's
+  // persist cleanup runs and before the new machine's load/target effects run.
+  useEffect(() => {
+    if (prevMachineIdRef.current !== activeMachineId) {
+      prevMachineIdRef.current = activeMachineId;
+      hydratedSlotKeyRef.current = null;
+    }
+  }, [activeMachineId]);
 
   // Load selected workroom messages & member detail (and silently resync on reconnect/resume)
   useEffect(() => {
