@@ -382,8 +382,8 @@ func buildLeadStaffingPreambleSection(allowLeadStaffing bool) string {
 	b.WriteString("- `<cw> status [--json]` — inspect live member statuses, running durations, unread counts, active turns, and context health.\n")
 	if allowLeadStaffing {
 		b.WriteString("- `<cw> runtime list [--json]` — inspect machine-allowed CLIs, models, efforts, permission ceiling, and concurrency limits.\n")
-		b.WriteString("- `<cw> talent list|show|update|delete` — browse global/room coworkers & templates, or maintain Lead-created blueprints.\n")
-		b.WriteString("- `<cw> member spawn <id> [--template <tpl>|--clone <id>] [--global] [--cli <cli>] [--model <m>] [--effort <e>] [--perm <p>] [--role member|sub_lead|assistant] [--reports-to @<id>] [--mandate \"...\"] [--access <ws>=ro|rw] [--task \"...\"]` — create and add a specialist (ephemeral room-scoped by default) and optionally dispatch its first task asynchronously.\n")
+		b.WriteString("- `<cw> talent list|show|update|delete [--scope global|room]` — browse global/room coworkers & templates, or maintain Lead-created blueprints.\n")
+		b.WriteString("- `<cw> member spawn <id> [--template <tpl>|--clone-from <id>] [--global] [--cli <cli>] [--model <m>] [--effort <e>] [--permission <p>] [--role member|sub_lead|assistant] [--reports-to @<id>] [--mandate \"...\"] [--access <ws>=ro|rw] [--task \"...\"]` — create and add a specialist (ephemeral room-scoped by default) and optionally dispatch its first task asynchronously.\n")
 		b.WriteString("- `<cw> member invite <id> [--role ...] [--reports-to @<id>] [--mandate \"...\"] [--access <ws>=ro|rw] [--task \"...\"]` — invite an existing trusted coworker into this workroom.\n")
 		b.WriteString("- `<cw> member update <id> [--role ...] [--reports-to @<id>] [--mandate \"...\"] [--access <ws>=ro|rw]` — update a member's role, reporting line, mandate, or workspace access.\n")
 		b.WriteString("- `<cw> member remove <id> [--destroy]` — remove a member from the room (`--destroy` deletes ephemeral or unused Lead-created blueprints; Owner-created global coworkers are protected).\n")

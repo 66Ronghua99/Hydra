@@ -535,8 +535,10 @@ func TestBuildBootstrapPreambleLeadStaffingGatingAndIdleRule(t *testing.T) {
 		"Lead Main-Thread Idle Iron Law",
 		"<cw> status",
 		"<cw> runtime list",
-		"<cw> talent list|show|update|delete",
+		"<cw> talent list|show|update|delete [--scope global|room]",
 		"<cw> member spawn",
+		"--clone-from <id>",
+		"--permission <p>",
 		"<cw> member invite",
 		"<cw> member update",
 		"<cw> member remove",
@@ -545,6 +547,11 @@ func TestBuildBootstrapPreambleLeadStaffingGatingAndIdleRule(t *testing.T) {
 	} {
 		if !strings.Contains(leadEnabled, want) {
 			t.Errorf("Lead preamble (allow_lead_staffing=true) missing %q", want)
+		}
+	}
+	for _, drifted := range []string{"--clone <id>", "--perm <p>"} {
+		if strings.Contains(leadEnabled, drifted) {
+			t.Errorf("Lead preamble must NOT contain drifted CLI flag %q", drifted)
 		}
 	}
 
