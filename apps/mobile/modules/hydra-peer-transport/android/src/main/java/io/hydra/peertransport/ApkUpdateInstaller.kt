@@ -130,7 +130,8 @@ object ApkUpdateInstaller {
     val cleaned = rawVersion
       ?.trim()
       ?.replace(Regex("[^A-Za-z0-9._-]"), "_")
-      ?.trim('.')
+      ?.replace(Regex("\\.{2,}"), "_")
+      ?.trim('.', '_')
       ?.take(MAX_VERSION_LEN)
       ?: ""
     if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {

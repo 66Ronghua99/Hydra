@@ -154,7 +154,11 @@ class ApkUpdateInstallerTest {
     }
 
     assertEquals("dev-20270101-abc1234", ApkUpdateInstaller.sanitizeVersionLabel("dev-20270101-abc1234"))
-    assertEquals("____etc_passwd", ApkUpdateInstaller.sanitizeVersionLabel("../../etc/passwd"))
+    assertEquals("v0.2.0", ApkUpdateInstaller.sanitizeVersionLabel("v0.2.0"))
+    val sanitizedTraversal = ApkUpdateInstaller.sanitizeVersionLabel("../../etc/passwd")
+    assertEquals("etc_passwd", sanitizedTraversal)
+    assertFalse(sanitizedTraversal.contains("/"))
+    assertFalse(sanitizedTraversal.contains(".."))
     assertEquals("latest", ApkUpdateInstaller.sanitizeVersionLabel(".."))
     assertEquals("latest", ApkUpdateInstaller.sanitizeVersionLabel(null))
   }
