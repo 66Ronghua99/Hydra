@@ -17,6 +17,14 @@ export interface DownloadUrlBridgeMessage {
   filename?: string;
 }
 
+export interface InstallApkUpdateBridgeMessage {
+  type: "install_apk_update";
+  id: string;
+  downloadUrl: string;
+  expectedSha256: string;
+  versionLabel?: string;
+}
+
 export interface BackResultBridgeMessage {
   type: "back_result";
   id: string;
@@ -27,14 +35,17 @@ export type MobileWebBridgeMessage =
   | SyncThemeBridgeMessage
   | ScanQrBridgeMessage
   | DownloadUrlBridgeMessage
+  | InstallApkUpdateBridgeMessage
   | BackResultBridgeMessage;
 
 export type NavigationDecision = "allow" | "external" | "block";
 
 const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 const MAX_BRIDGE_ID_LEN = 64;
 const MAX_BRIDGE_URL_LEN = 4096;
 const MAX_BRIDGE_FILENAME_LEN = 255;
+const MAX_BRIDGE_VERSION_LEN = 64;
 
 export const DEFAULT_DARK_BG = "#090a0d";
 export const DEFAULT_LIGHT_BG = "#f8fafc";
@@ -171,6 +182,30 @@ export function parseWebBridgeMessage(
         filename,
       };
     }
+    case "install_apk_update": {
+      if (!isValidBridgeId(rec.id)) return null;
+      if (
+        typeof rec.downloadUrl !== "string" ||
+        rec.downloadUrl.trim().length === 0 ||
+        rec.downloadUrl.length > MAX_BRIDGE_URL_LEN
+      ) {
+        return null;
+      }
+      if (typeof rec.expectedSha256 !== "string" || !SHA256_HEX_RE.test(rec.expectedSha256.trim())) {
+        return null;
+      }
+      const versionLabel =
+        typeof rec.versionLabel === "string" && rec.versionLabel.trim()
+          ? rec.versionLabel.trim().slice(0, MAX_BRIDGE_VERSION_LEN)
+          : undefined;
+      return {
+        type: "install_apk_update",
+        id: rec.id,
+        downloadUrl: rec.downloadUrl.trim(),
+        expectedSha256: rec.expectedSha256.trim().toLowerCase(),
+        versionLabel,
+      };
+    }
     case "back_result": {
       if (!isValidBridgeId(rec.id)) return null;
       return {
@@ -263,6 +298,16 @@ export function buildMobileBridgeInitScript(): string {
       return callNative("download_url", {
         url: resolved,
         filename: typeof filename === "string" ? filename : ""
+      });
+    },
+    installApkUpdate: function (downloadUrl, expectedSha256, versionLabel) {
+      if (typeof downloadUrl !== "string" || typeof expectedSha256 !== "string") {
+        return Promise.reject(new Error("Invalid APK update parameters"));
+      }
+      return callNative("install_apk_update", {
+        downloadUrl: downloadUrl.trim(),
+        expectedSha256: expectedSha256.trim(),
+        versionLabel: typeof versionLabel === "string" ? versionLabel.trim() : ""
       });
     }
   };

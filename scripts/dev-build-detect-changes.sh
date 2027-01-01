@@ -77,13 +77,26 @@ WIN_DESKTOP_PATHS=(
   .github/actions/
 )
 
-# Standalone Android P2P mobile APK (Expo React Native + @hydra/protocol/p2p).
+# Standalone Android P2P mobile APK (Expo shell + embedded Web UI + in-process Go mobile-local engine).
 MOBILE_ANDROID_PATHS=(
   apps/mobile/
+  web/
   packages/protocol-ts/
+  cmd/mobilehub/
+  internal/hub/
+  internal/discovery/
+  internal/protocol/
+  internal/crypto/
+  internal/fssec/
+  internal/tailscale/
+  internal/updater/
+  internal/version/
+  go.mod
+  go.sum
   pnpm-workspace.yaml
   pnpm-lock.yaml
   scripts/build-mobile-android.sh
+  scripts/build-mobile-go-libs.sh
   scripts/dev-build-detect-changes.sh
   .github/workflows/dev-build.yml
   .github/actions/

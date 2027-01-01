@@ -159,6 +159,19 @@ if [[ "${SKIP_GO_BUILD}" -eq 0 ]]; then
     out_so="${out_dir}/libhydra_mobile_hub.so"
 
     echo "Building ${out_so} (GOOS=android GOARCH=${local_goarch} -tags nosqlite)..." >&2
+    go_ldflags="-s -w"
+    if [[ -n "${HYDRA_VERSION:-}" ]]; then
+      go_ldflags="${go_ldflags} -X github.com/66Ronghua99/Hydra/internal/version.Version=${HYDRA_VERSION}"
+    fi
+    if [[ -n "${HYDRA_CHANNEL:-}" ]]; then
+      go_ldflags="${go_ldflags} -X github.com/66Ronghua99/Hydra/internal/version.Channel=${HYDRA_CHANNEL}"
+    fi
+    if [[ -n "${HYDRA_COMMIT:-}" ]]; then
+      go_ldflags="${go_ldflags} -X github.com/66Ronghua99/Hydra/internal/version.Commit=${HYDRA_COMMIT}"
+    fi
+    if [[ -n "${HYDRA_BUILD_TIME:-}" ]]; then
+      go_ldflags="${go_ldflags} -X github.com/66Ronghua99/Hydra/internal/version.BuildTime=${HYDRA_BUILD_TIME}"
+    fi
     (
       cd "${ROOT_DIR}"
       GOOS=android \
@@ -170,7 +183,7 @@ if [[ "${SKIP_GO_BUILD}" -eq 0 ]]; then
         -buildmode=c-shared \
         -tags nosqlite \
         -trimpath \
-        -ldflags="-s -w" \
+        -ldflags="${go_ldflags}" \
         -o "${out_so}" \
         ./cmd/mobilehub
     )

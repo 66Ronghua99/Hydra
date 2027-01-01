@@ -216,6 +216,34 @@ function HydraMobileShell() {
             });
           return;
         }
+        case "install_apk_update": {
+          const nativeEngine = getHydraMobileEngine();
+          if (!nativeEngine) {
+            webViewRef.current?.injectJavaScript(
+              buildResolveBridgeCallScript(
+                msg.id,
+                false,
+                "HydraMobileEngine native updater unavailable"
+              )
+            );
+            return;
+          }
+          void nativeEngine
+            .installApkUpdate(msg.downloadUrl, msg.expectedSha256, msg.versionLabel)
+            .then((res) => {
+              webViewRef.current?.injectJavaScript(
+                buildResolveBridgeCallScript(msg.id, true, res)
+              );
+            })
+            .catch((err) => {
+              const errMsg =
+                err instanceof Error ? err.message : "APK update installation failed";
+              webViewRef.current?.injectJavaScript(
+                buildResolveBridgeCallScript(msg.id, false, errMsg)
+              );
+            });
+          return;
+        }
         case "back_result": {
           const timer = pendingBackTimersRef.current.get(msg.id);
           if (timer) {

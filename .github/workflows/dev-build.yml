@@ -874,6 +874,10 @@ jobs:
       - name: Build Web UI & cross-compile pure-Go Android JNI libraries
         env:
           HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_VERSION: ${{ needs.changes.outputs.build_version }}
+          HYDRA_CHANNEL: dev
+          HYDRA_COMMIT: ${{ needs.changes.outputs.short_sha }}
+          HYDRA_BUILD_TIME: ${{ needs.changes.outputs.build_time }}
         run: |
           set -euo pipefail
           pnpm --dir web build

@@ -131,6 +131,12 @@ class HydraMobileEngineModule : Module() {
       LocalLoopbackDownloader.downloadAndShare(ctx, port, url, filename)
     }
 
+    AsyncFunction("installApkUpdate") { downloadUrl: String, expectedSha256: String, versionLabel: String? ->
+      val ctx = appContext.reactContext
+        ?: throw IllegalStateException("Android application context is unavailable")
+      ApkUpdateInstaller.downloadVerifyAndInstall(ctx, downloadUrl, expectedSha256, versionLabel)
+    }
+
     OnDestroy {
       mdnsManager.destroy()
       serviceNameToMachineId.clear()

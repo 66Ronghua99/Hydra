@@ -198,6 +198,34 @@ run_plan "schedule" "false" "${ASSETS_ALL}"
 assert_kv "hourly_mobile_only_change_rebuilds_android_only" "${OUT}" \
   core_unix=false desktop_darwin=false desktop_linux=false desktop_windows=false mobile_android=true
 
+# 6b. Only web/ changed since published mobile commit -> mobile_android=true (APK embeds Web UI)
+mkdir -p "${REPO}/web/src"
+printf 'export const ui = 1;\n' > "${REPO}/web/src/App.tsx"
+git -C "${REPO}" add web/src/App.tsx
+git -C "${REPO}" commit -q -m "feat(web): update mobile ui"
+WEB_ONLY_SHA="$(git -C "${REPO}" rev-parse HEAD)"
+WEB_ONLY_SHORT="$(git -C "${REPO}" rev-parse --short=7 HEAD)"
+write_meta "${WEB_ONLY_SHA}" "${WEB_ONLY_SHORT}" "${WEB_ONLY_SHORT}" "${WEB_ONLY_SHORT}" "${HEAD_SHORT}"
+run_plan "schedule" "false" "${ASSETS_ALL}"
+assert_kv "web_only_change_triggers_mobile_android_rebuild" "${OUT}" \
+  core_unix=false desktop_darwin=false desktop_linux=false desktop_windows=false mobile_android=true
+
+# 6c. Only internal/hub/ changed since published mobile commit -> mobile_android=true (APK embeds Go hub engine)
+mkdir -p "${REPO}/internal/hub/mobilebridge"
+printf 'package mobilebridge\n' > "${REPO}/internal/hub/mobilebridge/probe.go"
+git -C "${REPO}" add internal/hub/mobilebridge/probe.go
+git -C "${REPO}" commit -q -m "fix(hub): update mobile engine"
+HUB_ONLY_SHA="$(git -C "${REPO}" rev-parse HEAD)"
+HUB_ONLY_SHORT="$(git -C "${REPO}" rev-parse --short=7 HEAD)"
+write_meta "${HUB_ONLY_SHA}" "${HUB_ONLY_SHORT}" "${HUB_ONLY_SHORT}" "${HUB_ONLY_SHORT}" "${WEB_ONLY_SHORT}"
+run_plan "schedule" "false" "${ASSETS_ALL}"
+assert_kv "internal_hub_only_change_triggers_mobile_android_rebuild" "${OUT}" \
+  core_unix=false desktop_darwin=false desktop_linux=false desktop_windows=false mobile_android=true
+
+# Restore HEAD_SHA/HEAD_SHORT to latest commit in disposable repo for subsequent assertions
+HEAD_SHA="${HUB_ONLY_SHA}"
+HEAD_SHORT="${HUB_ONLY_SHORT}"
+
 # 7. force_rebuild=true -> forces all 5 targets true even when current & complete
 write_meta "${HEAD_SHA}" "${HEAD_SHORT}" "${HEAD_SHORT}" "${HEAD_SHORT}" "${HEAD_SHORT}"
 run_plan "workflow_dispatch" "true" "${ASSETS_ALL}"

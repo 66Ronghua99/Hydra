@@ -119,6 +119,40 @@ describe("mobileWebBridge", () => {
       handled: true,
     });
 
+    expect(
+      parseWebBridgeMessage(
+        JSON.stringify({
+          type: "install_apk_update",
+          id: "req_apk_1",
+          downloadUrl:
+            "https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-android.apk",
+          expectedSha256:
+            "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+          versionLabel: "dev-20270101-abc1234",
+        })
+      )
+    ).toEqual({
+      type: "install_apk_update",
+      id: "req_apk_1",
+      downloadUrl:
+        "https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-android.apk",
+      expectedSha256:
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      versionLabel: "dev-20270101-abc1234",
+    });
+
+    // Reject malformed install_apk_update SHA-256 or empty URL.
+    expect(
+      parseWebBridgeMessage(
+        JSON.stringify({
+          type: "install_apk_update",
+          id: "req_apk_bad",
+          downloadUrl: "https://github.com/66Ronghua99/Hydra/releases/download/dev-latest/hydra-android.apk",
+          expectedSha256: "not-a-sha256",
+        })
+      )
+    ).toBeNull();
+
     // Malformed IDs, unknown types, or invalid JSON are rejected cleanly.
     expect(parseWebBridgeMessage("{broken")).toBeNull();
     expect(parseWebBridgeMessage(JSON.stringify({ type: "scan_qr", id: "bad;alert(1)" }))).toBeNull();
@@ -147,6 +181,11 @@ describe("mobileWebBridge", () => {
     const bridge = mockWindow.__HYDRA_MOBILE_BRIDGE__ as {
       isNativeMobile: boolean;
       downloadUrl: (url: string, filename?: string) => boolean | Promise<boolean>;
+      installApkUpdate: (
+        downloadUrl: string,
+        expectedSha256: string,
+        versionLabel?: string
+      ) => Promise<unknown>;
     };
     expect(bridge.isNativeMobile).toBe(true);
 
@@ -164,6 +203,23 @@ describe("mobileWebBridge", () => {
       type: "download_url",
       url: "http://127.0.0.1:45123/api/machines/m1/files/raw?path=a.pdf",
       filename: "a.pdf",
+    });
+
+    // installApkUpdate posts validated install_apk_update bridge message.
+    const apkPromise = bridge.installApkUpdate(
+      "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-android.apk",
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "v0.2.0"
+    );
+    expect(apkPromise).toBeInstanceOf(Promise);
+    expect(posted).toHaveLength(2);
+    expect(parseWebBridgeMessage(posted[1]!)).toMatchObject({
+      type: "install_apk_update",
+      downloadUrl:
+        "https://github.com/66Ronghua99/Hydra/releases/download/v0.2.0/hydra-android.apk",
+      expectedSha256:
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      versionLabel: "v0.2.0",
     });
 
     const resolveScript = buildResolveBridgeCallScript("req_1", true, "hydra://pair?v=1");

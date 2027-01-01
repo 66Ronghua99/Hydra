@@ -10,11 +10,21 @@ import type { HydraMobileBridge } from "../theme/storage.js";
 
 export type { HydraMobileBridge };
 
+export interface NativeApkInstallResult {
+  status: "installer_launched" | "permission_required";
+  sha256?: string;
+}
+
 declare module "../theme/storage.js" {
   interface HydraMobileBridge {
     isNativeMobile?: boolean;
     scanQR?: () => Promise<string | null>;
     downloadUrl?: (url: string, filename: string) => Promise<boolean> | boolean;
+    installApkUpdate?: (
+      downloadUrl: string,
+      expectedSha256: string,
+      versionLabel?: string
+    ) => Promise<NativeApkInstallResult>;
   }
 }
 
@@ -97,6 +107,19 @@ export function isNativeMobileApp(targetWin?: NativeBackWindow | null): boolean 
  */
 export function hasNativeQRScan(targetWin?: NativeBackWindow | null): boolean {
   return typeof getMobileBridge(targetWin)?.scanQR === "function";
+}
+
+export async function requestNativeApkUpdateInstall(
+  downloadUrl: string,
+  expectedSha256: string,
+  versionLabel?: string,
+  targetWin?: NativeBackWindow | null
+): Promise<NativeApkInstallResult> {
+  const bridge = getMobileBridge(targetWin);
+  if (!bridge || typeof bridge.installApkUpdate !== "function") {
+    throw new Error("Native Android APK installer bridge is unavailable");
+  }
+  return bridge.installApkUpdate(downloadUrl, expectedSha256, versionLabel);
 }
 
 /**

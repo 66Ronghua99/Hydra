@@ -30,11 +30,13 @@ import {
 } from "../utils/systemUpdates.js";
 import { CodingCLIsUpdateCard } from "./system-updates/CodingCLIsUpdateCard.js";
 import { DesktopAppUpdateCard } from "./system-updates/DesktopAppUpdateCard.js";
+import { MobileAppUpdateCard } from "./system-updates/MobileAppUpdateCard.js";
 import { FleetRolloutProgressCard } from "./system-updates/FleetRolloutProgressCard.js";
 import { FleetTargetsChecklist } from "./system-updates/FleetTargetsChecklist.js";
 import { UpdateAccelerationPanel } from "./system-updates/UpdateAccelerationPanel.js";
 import { UpdateChannelDetails } from "./system-updates/UpdateChannelDetails.js";
 import { useHubReconnectMonitor } from "./system-updates/useHubReconnectMonitor.js";
+import { isNativeMobileApp } from "../utils/mobileBridge.js";
 import { useTranslation, type MessageKey } from "../i18n/index.js";
 
 const CHANNEL_LABEL_KEYS: Record<string, MessageKey> = {
@@ -448,6 +450,7 @@ export function SystemUpdatesSection({
 
   const releaseUpdateAvail = hasFleetUpdateAvailable(releaseState.data);
   const devUpdateAvail = hasFleetUpdateAvailable(devState.data);
+  const nativeMobile = isNativeMobileApp();
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
@@ -527,8 +530,16 @@ export function SystemUpdatesSection({
           compactMobileHeader ? "px-3 py-3" : "px-5 py-4"
         }`}
       >
+        {/* Local Hydra Android App In-App Updater (Native Mobile shell only) */}
+        {nativeMobile && (
+          <MobileAppUpdateCard
+            activeTab={activeTab}
+            refreshNonce={desktopRefreshNonce}
+          />
+        )}
+
         {/* Local Hydra Desktop App In-App Updater (Desktop local mode only) */}
-        {isDesktopLocal && (
+        {isDesktopLocal && !nativeMobile && (
           <DesktopAppUpdateCard
             activeTab={activeTab}
             refreshNonce={desktopRefreshNonce}

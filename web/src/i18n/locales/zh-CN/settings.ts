@@ -510,6 +510,25 @@ export const ZH_CN_SETTINGS = {
   "updates.desktopApp.errCheckFailed": "检查 Hydra 桌面端更新失败",
   "updates.desktopApp.errApplyFailed": "执行 Hydra 桌面端更新失败",
 
+  // MobileAppUpdateCard (Android in-app APK updater)
+  "updates.mobileApp.title": "Hydra 安卓客户端（本机）",
+  "updates.mobileApp.checking": "正在检查 Hydra 安卓客户端更新...",
+  "updates.mobileApp.currentLabel": "当前版本：",
+  "updates.mobileApp.downloadAndInstall": "下载并安装更新",
+  "updates.mobileApp.reinstallApk": "重新安装 APK",
+  "updates.mobileApp.downloadingAndVerifying": "正在下载并校验 SHA-256...",
+  "updates.mobileApp.installerLaunched":
+    "已完成 APK SHA-256 校验并拉起系统安装器，请确认安装以完成升级。",
+  "updates.mobileApp.permissionRequired":
+    "APK 已下载并校验通过。请在系统设置中开启“允许安装未知应用”权限，返回后再次点击“下载并安装更新”即可直接安装。",
+  "updates.mobileApp.noApkOnChannel":
+    "当前通道尚未发布安卓 APK 更新元数据，可切换“正式版 / 开发版”标签或稍后重试。",
+  "updates.mobileApp.sha256VerifyHint":
+    "APK 仅通过 HTTPS 从官方 GitHub Releases 下载，并在拉起安卓安装器前严格校验本地 SHA-256。",
+  "updates.mobileApp.openReleaseFallback": "在浏览器打开 Release 页",
+  "updates.mobileApp.errCheckFailed": "检查 Hydra 安卓客户端更新失败",
+  "updates.mobileApp.errInstallFailed": "下载或安装 Hydra 安卓更新失败",
+
   // FleetTargetsChecklist
   "updates.targets.heading": "更新目标（先更新各主机 → 最后更新 Hub）",
   "updates.targets.headingDesktop": "远端节点更新",
