@@ -592,11 +592,14 @@ export async function fetchWorkroomDetail(opts: {
         : cachedPrevRoom && cachedPrevRoom.id === loadedRoom.id
           ? cachedPrevRoom
           : null;
+    const staleReadMergeOpts = { preserveNewerRoomState: true };
     const mergedRoomForCache = basePrevRoom
-      ? mergeWorkroomSummary(basePrevRoom, loadedRoom)
+      ? mergeWorkroomSummary(basePrevRoom, loadedRoom, staleReadMergeOpts)
       : loadedRoom;
     setSelectedWorkroomDetail((prev) =>
-      prev && prev.id === loadedRoom.id ? mergeWorkroomSummary(prev, loadedRoom) : loadedRoom
+      prev && prev.id === loadedRoom.id
+        ? mergeWorkroomSummary(prev, loadedRoom, staleReadMergeOpts)
+        : loadedRoom
     );
 
     let nextReferenced = getReferencedMessagesById?.() ?? {};
@@ -610,7 +613,7 @@ export async function fetchWorkroomDetail(opts: {
     }
     setMessages(finalMessages);
     setHasMoreMessages(finalHasMore);
-    setWorkrooms((prev) => mergeWorkroomInList(prev, loadedRoom));
+    setWorkrooms((prev) => mergeWorkroomInList(prev, loadedRoom, staleReadMergeOpts));
 
     saveWorkroomSnapshotToCache({
       machineId: activeMachineId,

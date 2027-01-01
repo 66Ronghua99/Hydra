@@ -66,7 +66,9 @@ describe("mergeWorkroomSummary stale snapshot protection", () => {
       members: [makeMember({ status: "running", last_read_msg_id: 3 })],
     });
 
-    const merged = mergeWorkroomSummary(liveRoom, staleGetWorkroom);
+    const merged = mergeWorkroomSummary(liveRoom, staleGetWorkroom, {
+      preserveNewerRoomState: true,
+    });
     expect(merged.members[0]?.status).toBe("idle");
     expect(merged.message_count).toBe(4);
     expect(merged.updated_at).toBe(1798793516);
@@ -76,10 +78,49 @@ describe("mergeWorkroomSummary stale snapshot protection", () => {
     expect(merged.completion_summary).toBe("Finished step 1");
     expect(merged.autonomous_turns_since_owner).toBe(2);
 
-    const [mergedInList] = mergeWorkroomInList([liveRoom], staleGetWorkroom);
+    const [mergedInList] = mergeWorkroomInList([liveRoom], staleGetWorkroom, {
+      preserveNewerRoomState: true,
+    });
     expect(mergedInList?.members[0]?.status).toBe("idle");
     expect(mergedInList?.message_count).toBe(4);
     expect(mergedInList?.needs_owner_attention).toBe(true);
+  });
+
+  it("allows authoritative AcknowledgeWorkroom / workroom.updated to clear needs_owner_attention and heal +1 message_count inflation in the same second", () => {
+    // Reproduces browser-notifications.spec.ts:449 regression:
+    // PostWorkroomMessageResponse returned freshRoom (message_count=4) before WS
+    // workroom.message(id=4) ran applyWorkroomMessageToList (+1 -> 5) on workrooms[],
+    // leaving workrooms[0].message_count=5 while server & selectedDetail have 4.
+    const inflatedListRoom = makeRoom({
+      status: "active",
+      needs_owner_attention: true,
+      message_count: 5,
+      updated_at: 1798793516,
+      members: [makeMember({ status: "idle", last_read_msg_id: 3 })],
+    });
+    const ackedRoom = makeRoom({
+      status: "active",
+      needs_owner_attention: false,
+      message_count: 4,
+      updated_at: 1798793516,
+      members: [makeMember({ status: "idle", last_read_msg_id: 3 })],
+    });
+
+    const [healedListRoom] = mergeWorkroomInList([inflatedListRoom], ackedRoom);
+    expect(healedListRoom?.needs_owner_attention).toBe(false);
+    expect(healedListRoom?.message_count).toBe(4);
+
+    // Same-second WithdrawWorkroomMessage decrementing message_count (4 -> 3) must also apply.
+    const withdrawn = mergeWorkroomSummary(
+      ackedRoom,
+      makeRoom({
+        status: "active",
+        needs_owner_attention: false,
+        message_count: 3,
+        updated_at: 1798793516,
+      })
+    );
+    expect(withdrawn.message_count).toBe(3);
   });
 
   it("still applies authoritative newer snapshots (ack attention, pause/resume, new epoch)", () => {

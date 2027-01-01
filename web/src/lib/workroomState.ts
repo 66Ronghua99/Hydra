@@ -200,9 +200,20 @@ function finalizeMergedWorkroomSummary(opts: {
   };
 }
 
+interface MergeWorkroomSummaryOptions {
+  /**
+   * When true (stale-prone HTTP read snapshots such as `get_workroom`), preserve
+   * newer same-epoch room metadata instead of letting a late read regress live WS state.
+   * Keep false (default) for authoritative write responses (`acknowledge_workroom`,
+   * `withdraw_workroom_message`, etc.) and ordered live `workroom.updated` WS events.
+   */
+  preserveNewerRoomState?: boolean;
+}
+
 export function mergeWorkroomSummary(
   prev: WorkroomSummary | null | undefined,
-  incoming: WorkroomSummary
+  incoming: WorkroomSummary,
+  opts?: MergeWorkroomSummaryOptions
 ): WorkroomSummary {
   if (!prev || prev.id !== incoming.id) {
     return incoming;
@@ -212,7 +223,8 @@ export function mergeWorkroomSummary(
     (prev.message_count > incoming.message_count && prev.updated_at >= incoming.updated_at);
   const { members } = mergeWorkroomMembers(prev.members, incoming.members, { prevRoomNewer });
   const { prevEpochNewer, incEpochNewer, ...meta } = mergeWorkroomEpochAndRoster(prev, incoming);
-  const preservePrevRoomState = prevEpochNewer || (prevRoomNewer && !incEpochNewer);
+  const preservePrevRoomState =
+    prevEpochNewer || (Boolean(opts?.preserveNewerRoomState) && prevRoomNewer && !incEpochNewer);
 
   return finalizeMergedWorkroomSummary({
     prev,
@@ -226,14 +238,15 @@ export function mergeWorkroomSummary(
 
 export function mergeWorkroomInList(
   prev: ReadonlyArray<WorkroomSummary>,
-  updated: WorkroomSummary
+  updated: WorkroomSummary,
+  opts?: MergeWorkroomSummaryOptions
 ): WorkroomSummary[] {
   const idx = prev.findIndex((r) => r.id === updated.id);
   if (idx < 0) {
     return [updated, ...prev];
   }
   const next = [...prev];
-  next[idx] = mergeWorkroomSummary(prev[idx], updated);
+  next[idx] = mergeWorkroomSummary(prev[idx], updated, opts);
   return next;
 }
 
