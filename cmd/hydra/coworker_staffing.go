@@ -6,12 +6,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"text/tabwriter"
 
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
+
+const maxStaffingFlagFileBytes = 256 * 1024
 
 // cliOptionLabels unmarshals JSON arrays whose elements are either plain strings
 // (e.g. ["gpt-5", "gpt-5-mini"]) or option objects (e.g. [{"id":"gpt-5","name":"GPT-5"}]).
@@ -319,12 +320,18 @@ func (c *coworkerClient) readFlagOrFile(visited map[string]bool, inlineFlag, inl
 		err error
 	)
 	if fp == "-" {
-		b, err = io.ReadAll(c.stdin)
-	} else {
-		b, err = os.ReadFile(fp)
+		b, err = io.ReadAll(io.LimitReader(c.stdin, maxStaffingFlagFileBytes+1))
+		if err != nil {
+			return "", false, fmt.Errorf("read --%s stdin: %w", fileFlag, err)
+		}
+		if int64(len(b)) > maxStaffingFlagFileBytes {
+			return "", false, fmt.Errorf("invalid --%s stdin: exceeds %d KiB limit", fileFlag, maxStaffingFlagFileBytes/1024)
+		}
+		return string(b), true, nil
 	}
+	b, err = readBoundedRegularFile("--"+fileFlag, fp, maxStaffingFlagFileBytes)
 	if err != nil {
-		return "", false, fmt.Errorf("read --%s %q: %w", fileFlag, fp, err)
+		return "", false, err
 	}
 	return string(b), true, nil
 }

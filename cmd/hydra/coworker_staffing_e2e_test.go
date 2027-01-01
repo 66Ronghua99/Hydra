@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -155,7 +156,11 @@ func TestCoworkerCLI_CompiledBinaryRealEngineSandboxE2E(t *testing.T) {
 	devCtx := writeCtx("dev")
 
 	// Compile real `hydra` binary into temp dir.
-	binPath := filepath.Join(tmp, "hydra")
+	binName := "hydra"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(tmp, binName)
 	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build cmd/hydra failed: %v\n%s", err, string(out))

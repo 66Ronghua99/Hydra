@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -744,7 +745,11 @@ func TestCoworkerCLI_StaffingErrorPassthroughAndCompiledBinarySmoke(t *testing.T
 	}
 
 	// 2. Real compiled binary sandbox smoke test over real Unix socket
-	binPath := filepath.Join(t.TempDir(), "hydra-test-bin")
+	binName := "hydra-test-bin"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
 	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build cmd/hydra failed: %v\n%s", err, string(out))
@@ -779,5 +784,53 @@ func TestCoworkerCLI_StaffingErrorPassthroughAndCompiledBinarySmoke(t *testing.T
 	}
 	if !strings.Contains(string(out), "only workroom lead may manage staffing") {
 		t.Fatalf("expected error message in binary stderr/stdout, got: %s", string(out))
+	}
+}
+
+func TestCoworkerCLI_StaffingFlagFileGuards(t *testing.T) {
+	mock := startMockStaffingUDS(t, func(req capturedUDSRequest) (int, any) {
+		return http.StatusOK, map[string]any{"ok": true}
+	})
+
+	tmp := t.TempDir()
+	oversized := strings.Repeat("A", maxStaffingFlagFileBytes+1)
+	oversizedFile := filepath.Join(tmp, "too-big.md")
+	if err := os.WriteFile(oversizedFile, []byte(oversized), 0o600); err != nil {
+		t.Fatalf("write oversizedFile: %v", err)
+	}
+
+	// 1. Directory rejected before read
+	if _, err := mock.run("", "member", "spawn", "w1", "--soul-file", tmp); err == nil || !strings.Contains(err.Error(), "must be a regular file") {
+		t.Fatalf("expected regular-file error for directory --soul-file, got: %v", err)
+	}
+	if _, err := mock.run("", "member", "invite", "w1", "--task-file", tmp); err == nil || !strings.Contains(err.Error(), "must be a regular file") {
+		t.Fatalf("expected regular-file error for directory --task-file, got: %v", err)
+	}
+
+	// 2. FIFO rejected immediately without blocking
+	fifoPath := filepath.Join(tmp, "trap.fifo")
+	if supported, err := createTestFIFO(fifoPath); err != nil {
+		t.Fatalf("createTestFIFO: %v", err)
+	} else if supported {
+		if _, err := mock.run("", "member", "spawn", "w1", "--soul-file", fifoPath); err == nil || !strings.Contains(err.Error(), "must be a regular file") {
+			t.Fatalf("expected regular-file error for FIFO --soul-file, got: %v", err)
+		}
+		if _, err := mock.run("", "talent", "update", "w1", "--scope", "room", "--soul-file", fifoPath); err == nil || !strings.Contains(err.Error(), "must be a regular file") {
+			t.Fatalf("expected regular-file error for FIFO talent update --soul-file, got: %v", err)
+		}
+	}
+
+	// 3. Oversized regular file (> 256 KiB) rejected
+	if _, err := mock.run("", "member", "spawn", "w1", "--soul-file", oversizedFile); err == nil || !strings.Contains(err.Error(), "exceeds 256 KiB limit") {
+		t.Fatalf("expected size-limit error for oversized --soul-file, got: %v", err)
+	}
+
+	// 4. Oversized stdin (> 256 KiB) rejected
+	if _, err := mock.run(oversized, "member", "spawn", "w1", "--task-file", "-"); err == nil || !strings.Contains(err.Error(), "exceeds 256 KiB limit") {
+		t.Fatalf("expected size-limit error for oversized --task-file stdin, got: %v", err)
+	}
+
+	if got := mock.requestCount(); got != 0 {
+		t.Fatalf("flag file guard failures must not send HTTP requests, got %d", got)
 	}
 }

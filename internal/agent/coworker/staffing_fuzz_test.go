@@ -78,9 +78,10 @@ type staffingFuzzHarness struct {
 	maxConcTurns  int
 	activeTurns   atomic.Int64
 	peakTurns     atomic.Int64
-	inFlightKeys  sync.Map // map[runtime.SessionKey]struct{}
-	protected     []protectedAssetSnapshot
-	destroyedEph  sync.Map // map[string]struct{} of ephemeral IDs destroyed while not re-spawned
+	inFlightKeys      sync.Map // map[runtime.SessionKey]struct{}
+	protected         []protectedAssetSnapshot
+	trackDestroyedEph bool
+	destroyedEph      sync.Map // map[string]struct{} of ephemeral IDs destroyed while not re-spawned (single-threaded only)
 	autoFinish    bool
 	turnMu        sync.Mutex
 	stopped       bool
@@ -185,8 +186,9 @@ func newStaffingFuzzHarness(t *testing.T, maxSpawnsPerTurn, maxSpawnsPerHour, ma
 		rt:           rt,
 		mgr:          mgr,
 		uds:          NewUDSServer("", mgr),
-		maxConcTurns: maxConcTurns,
-		autoFinish:   autoFinish,
+		maxConcTurns:      maxConcTurns,
+		trackDestroyedEph: true,
+		autoFinish:        autoFinish,
 		finishStopCh: make(chan struct{}),
 	}
 
@@ -609,17 +611,19 @@ func (h *staffingFuzzHarness) assertAllInvariants(t *testing.T, contextLabel str
 	}
 
 	// 5. Destroyed ephemeral directories MUST NOT linger on disk; token files MUST NOT exist for non-members.
-	h.destroyedEph.Range(func(k, _ any) bool {
-		id := k.(string)
-		if mem, ok := inRoomSet[id]; ok && mem.Ephemeral {
+	if h.trackDestroyedEph {
+		h.destroyedEph.Range(func(k, _ any) bool {
+			id := k.(string)
+			if mem, ok := inRoomSet[id]; ok && mem.Ephemeral {
+				return true
+			}
+			dir := filepath.Join(h.tmp, "workrooms", h.room1ID, "coworkers", id)
+			if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+				t.Fatalf("[%s] INVARIANT VIOLATION: destroyed ephemeral dir %s still exists (err=%v)", contextLabel, dir, err)
+			}
 			return true
-		}
-		dir := filepath.Join(h.tmp, "workrooms", h.room1ID, "coworkers", id)
-		if _, err := os.Lstat(dir); !os.IsNotExist(err) {
-			t.Fatalf("[%s] INVARIANT VIOLATION: destroyed ephemeral dir %s still exists (err=%v)", contextLabel, dir, err)
-		}
-		return true
-	})
+		})
+	}
 
 	tokDir := filepath.Join(h.tmp, "workrooms", "_tokens")
 	if entries, err := os.ReadDir(tokDir); err == nil {
@@ -709,7 +713,7 @@ func (h *staffingFuzzHarness) executeOp(t *testing.T, opByte, argA, argB, argC b
 		}
 		code, _, _ := h.postRoom1("lead", "/v1/coworker/members", req)
 		assertWriteBlocked(code, "spawn")
-		if code == http.StatusOK && !isGlobal {
+		if h.trackDestroyedEph && code == http.StatusOK && !isGlobal {
 			h.destroyedEph.Delete(id)
 		}
 
@@ -732,7 +736,7 @@ func (h *staffingFuzzHarness) executeOp(t *testing.T, opByte, argA, argB, argC b
 		if src == "repo-untrusted" && code == http.StatusOK {
 			t.Fatalf("[%s] INVARIANT VIOLATION: cloned untrusted repo-local coworker", stepLabel)
 		}
-		if code == http.StatusOK && (argC%4) != 0 {
+		if h.trackDestroyedEph && code == http.StatusOK && (argC%4) != 0 {
 			h.destroyedEph.Delete(id)
 		}
 
@@ -750,7 +754,7 @@ func (h *staffingFuzzHarness) executeOp(t *testing.T, opByte, argA, argB, argC b
 			"reports_to": "lead",
 		})
 		assertWriteBlocked(code, "spawn-template")
-		if code == http.StatusOK {
+		if h.trackDestroyedEph && code == http.StatusOK {
 			h.destroyedEph.Delete(id)
 		}
 
@@ -803,7 +807,7 @@ func (h *staffingFuzzHarness) executeOp(t *testing.T, opByte, argA, argB, argC b
 
 	case 6, 7: // member remove / member remove --destroy
 		id := pickAny(argA)
-		destroy := (opByte == 7)
+		destroy := (opByte%22 == 7)
 		code, _, _ := h.postRoom1("lead", "/v1/coworker/members", map[string]any{
 			"action":  "remove",
 			"id":      id,
@@ -813,7 +817,7 @@ func (h *staffingFuzzHarness) executeOp(t *testing.T, opByte, argA, argB, argC b
 		if id == "lead" && code == http.StatusOK {
 			t.Fatalf("[%s] INVARIANT VIOLATION: Lead removed itself", stepLabel)
 		}
-		if code == http.StatusOK && destroy {
+		if h.trackDestroyedEph && code == http.StatusOK && destroy {
 			// Track if an ephemeral directory was destroyed.
 			dir := filepath.Join(h.tmp, "workrooms", h.room1ID, "coworkers", id)
 			if _, statErr := os.Lstat(dir); os.IsNotExist(statErr) {
@@ -890,6 +894,9 @@ func (h *staffingFuzzHarness) executeOp(t *testing.T, opByte, argA, argB, argC b
 			"scope":  sc,
 		})
 		if code == http.StatusOK {
+			if id == "repo-untrusted" {
+				t.Fatalf("[%s] INVARIANT VIOLATION: talent show exposed untrusted repo-local coworker %q", stepLabel, id)
+			}
 			rawStr := string(raw)
 			if strings.Contains(rawStr, `"memory_md"`) ||
 				strings.Contains(rawStr, fuzzLeadMemorySentinel) ||
@@ -1219,6 +1226,7 @@ func TestLeadStaffingStatefulFuzz_ConcurrentOperations(t *testing.T) {
 
 	t.Run("TOCTOU_TalentDeleteVsInvite", func(t *testing.T) {
 		h := newStaffingFuzzHarness(t, 100, 200, 4, true)
+		h.trackDestroyedEph = false
 		if code, raw, _ := h.postRoom1("lead", "/v1/coworker/members", map[string]any{
 			"action": "spawn",
 			"id":     "race-eph",
@@ -1276,6 +1284,7 @@ func TestLeadStaffingStatefulFuzz_ConcurrentOperations(t *testing.T) {
 
 	t.Run("MultiGoroutineRandomStateMachine", func(t *testing.T) {
 		h := newStaffingFuzzHarness(t, 100, 200, 4, true)
+		h.trackDestroyedEph = false
 		const (
 			workers      = 8
 			opsPerWorker = 45
