@@ -46,19 +46,50 @@ func (m *Manager) requireLeadStaffingWrite(roomID, coworkerID, auditAction strin
 		m.recordStaffingAudit(auditAction, "rejected", fmt.Sprintf("room_id=%s actor=%s reason=not_lead", roomID, coworkerID))
 		return protocol.WorkroomSummary{}, protocol.WorkroomMember{}, err
 	}
-	if m.isReadOnly() {
-		m.recordStaffingAudit(auditAction, "rejected", fmt.Sprintf("room_id=%s actor=%s reason=readonly_mode", roomID, coworkerID))
-		return protocol.WorkroomSummary{}, protocol.WorkroomMember{}, fmt.Errorf("%w: machine is in read-only mode", ErrReadOnly)
-	}
-	if room.Status != WorkroomStatusActive {
-		m.recordStaffingAudit(auditAction, "rejected", fmt.Sprintf("room_id=%s actor=%s reason=room_not_active status=%s", roomID, coworkerID, room.Status))
-		return protocol.WorkroomSummary{}, protocol.WorkroomMember{}, fmt.Errorf("%w: workroom %q is %s; staffing writes require an active workroom", ErrConflict, roomID, room.Status)
-	}
-	if !room.AllowLeadStaffing {
-		m.recordStaffingAudit(auditAction, "rejected", fmt.Sprintf("room_id=%s actor=%s reason=lead_staffing_disabled", roomID, coworkerID))
-		return protocol.WorkroomSummary{}, protocol.WorkroomMember{}, fmt.Errorf("%w: autonomous lead staffing is disabled for workroom %q", ErrForbidden, roomID)
+	if err := m.verifyLeadStaffingWriteState(room, coworkerID, auditAction); err != nil {
+		return protocol.WorkroomSummary{}, protocol.WorkroomMember{}, err
 	}
 	return room, leadMem, nil
+}
+
+func (m *Manager) verifyLeadStaffingWriteState(room protocol.WorkroomSummary, coworkerID, auditAction string) error {
+	if m.isReadOnly() {
+		m.recordStaffingAudit(auditAction, "rejected", fmt.Sprintf("room_id=%s actor=%s reason=readonly_mode", room.ID, coworkerID))
+		return fmt.Errorf("%w: machine is in read-only mode", ErrReadOnly)
+	}
+	if room.Status != WorkroomStatusActive {
+		m.recordStaffingAudit(auditAction, "rejected", fmt.Sprintf("room_id=%s actor=%s reason=room_not_active status=%s", room.ID, coworkerID, room.Status))
+		return fmt.Errorf("%w: workroom %q is %s; staffing writes require an active workroom", ErrConflict, room.ID, room.Status)
+	}
+	if !room.AllowLeadStaffing {
+		m.recordStaffingAudit(auditAction, "rejected", fmt.Sprintf("room_id=%s actor=%s reason=lead_staffing_disabled", room.ID, coworkerID))
+		return fmt.Errorf("%w: autonomous lead staffing is disabled for workroom %q", ErrForbidden, room.ID)
+	}
+	return nil
+}
+
+// lockAndVerifyLeadStaffingRoom acquires m.groupSyncMu, reloads freshRoom from SQLite,
+// and re-verifies all Lead RBAC + active/allow_lead_staffing/control-mode gates under the
+// lock to eliminate TOCTOU windows. On success, caller holds m.groupSyncMu and MUST unlock it.
+func (m *Manager) lockAndVerifyLeadStaffingRoom(roomID, leadID, auditAction string) (protocol.WorkroomSummary, protocol.WorkroomMember, error) {
+	m.groupSyncMu.Lock()
+	freshRoom, freshLeadMem, err := m.requireRoomLead(roomID, leadID)
+	if err != nil {
+		m.groupSyncMu.Unlock()
+		m.recordStaffingAudit(auditAction, "rejected", fmt.Sprintf("room_id=%s actor=%s reason=not_lead", roomID, leadID))
+		return protocol.WorkroomSummary{}, protocol.WorkroomMember{}, err
+	}
+	if err := m.verifyLeadStaffingWriteState(freshRoom, leadID, auditAction); err != nil {
+		m.groupSyncMu.Unlock()
+		return protocol.WorkroomSummary{}, protocol.WorkroomMember{}, err
+	}
+	return freshRoom, freshLeadMem, nil
+}
+
+func (m *Manager) clearRoomSpawnTimes(roomID string) {
+	m.mu.Lock()
+	delete(m.roomSpawnTimes, roomID)
+	m.mu.Unlock()
 }
 
 func isMemberAllMountsRO(room protocol.WorkroomSummary, member protocol.WorkroomMember) bool {

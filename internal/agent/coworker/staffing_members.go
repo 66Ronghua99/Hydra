@@ -153,18 +153,42 @@ func validateAddMemberOrgTree(room protocol.WorkroomSummary, id, roleTag, report
 	return roleTag, reportsTo, mandate, nil
 }
 
-func (m *Manager) lockAndLoadNonArchivedRoom(roomID string) (protocol.WorkroomSummary, error) {
-	m.groupSyncMu.Lock()
-	freshRoom, err := m.store.GetWorkroom(roomID)
+func (m *Manager) lockAndValidateLeadMemberAdd(
+	roomID, leadID, auditAction, targetID string,
+	reqAccess map[string]string,
+	rt protocol.CoworkerRuntimeSpec,
+	cliPerm, roleTag, reportsTo, mandate string,
+) (freshRoom protocol.WorkroomSummary, freshLeadMem protocol.WorkroomMember, wsAccess map[string]string, outRole, outReportsTo, outMandate string, err error) {
+	freshRoom, freshLeadMem, err = m.lockAndVerifyLeadStaffingRoom(roomID, leadID, auditAction)
 	if err != nil {
-		m.groupSyncMu.Unlock()
-		return protocol.WorkroomSummary{}, err
+		return protocol.WorkroomSummary{}, protocol.WorkroomMember{}, nil, "", "", "", err
 	}
-	if freshRoom.Status == WorkroomStatusArchived {
+	fail := func(auditReason string, ferr error) (protocol.WorkroomSummary, protocol.WorkroomMember, map[string]string, string, string, string, error) {
 		m.groupSyncMu.Unlock()
-		return protocol.WorkroomSummary{}, fmt.Errorf("%w: workroom %q is archived", ErrConflict, freshRoom.ID)
+		if auditReason != "" {
+			m.recordStaffingAudit(auditAction, "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=%s", freshRoom.ID, freshLeadMem.CoworkerID, targetID, auditReason))
+		}
+		return protocol.WorkroomSummary{}, protocol.WorkroomMember{}, nil, "", "", "", ferr
 	}
-	return freshRoom, nil
+	freshCeiling, _ := m.effectiveLeadPermissionCeiling(freshRoom, freshLeadMem)
+	wsAccess, err = validateAndCapWorkspaceAccess(freshRoom, freshLeadMem, reqAccess, nil)
+	if err != nil {
+		return fail("workspace_access_ceiling", err)
+	}
+	if err = m.validateStaffingRuntimeAndPerm(rt.CLI, rt.Model, rt.Effort, rt.AgentMode, cliPerm, areAccessMapMountsRO(freshRoom, wsAccess), freshCeiling); err != nil {
+		return fail("policy_or_ceiling", err)
+	}
+	if _, exists := findRoomMemberByID(freshRoom, targetID); exists {
+		return fail("", fmt.Errorf("%w: member %q is already in workroom %q", ErrConflict, targetID, freshRoom.ID))
+	}
+	if len(freshRoom.Members) >= MaxMembersPerWorkroom {
+		return fail("", fmt.Errorf("%w: workroom %q reached maximum member limit (%d)", ErrInvalidInput, freshRoom.ID, MaxMembersPerWorkroom))
+	}
+	outRole, outReportsTo, outMandate, err = validateAddMemberOrgTree(freshRoom, targetID, roleTag, reportsTo, mandate)
+	if err != nil {
+		return fail("", err)
+	}
+	return freshRoom, freshLeadMem, wsAccess, outRole, outReportsTo, outMandate, nil
 }
 
 func (m *Manager) dispatchInitialMemberTask(ctx context.Context, roomID, leadID string, member *protocol.WorkroomMember, room *protocol.WorkroomSummary, rawTask string) int64 {
@@ -345,29 +369,16 @@ func (m *Manager) leadMemberSpawn(ctx context.Context, room protocol.WorkroomSum
 
 	createdBy := "lead:" + leadMem.CoworkerID
 
-	// Serialize room membership & org-tree validation with blueprint creation so failed
-	// joins roll back written blueprint files cleanly with zero orphan directories.
-	freshRoom, err := m.lockAndLoadNonArchivedRoom(room.ID)
+	// Serialize room membership, fresh gate verification, ceiling re-check, org-tree validation,
+	// and blueprint creation under m.groupSyncMu to eliminate TOCTOU races and guarantee atomic rollback.
+	freshRoom, _, wsAccess, roleTag, reportsTo, mandate, err := m.lockAndValidateLeadMemberAdd(
+		room.ID, leadMem.CoworkerID, "coworker_member_spawn", id,
+		in.WorkspaceAccess, createReq.Runtime, createReq.Permissions.CLIPermission,
+		roleTag, reportsTo, mandate,
+	)
 	if err != nil {
 		refundQuota()
 		return CoworkerMemberActionResult{}, err
-	}
-	if _, exists := findRoomMemberByID(freshRoom, id); exists {
-		m.groupSyncMu.Unlock()
-		refundQuota()
-		return CoworkerMemberActionResult{}, fmt.Errorf("%w: member %q is already in workroom %q", ErrConflict, id, freshRoom.ID)
-	}
-	if len(freshRoom.Members) >= MaxMembersPerWorkroom {
-		m.groupSyncMu.Unlock()
-		refundQuota()
-		return CoworkerMemberActionResult{}, fmt.Errorf("%w: workroom %q reached maximum member limit (%d)", ErrInvalidInput, freshRoom.ID, MaxMembersPerWorkroom)
-	}
-
-	roleTag, reportsTo, mandate, orgErr := validateAddMemberOrgTree(freshRoom, id, roleTag, reportsTo, mandate)
-	if orgErr != nil {
-		m.groupSyncMu.Unlock()
-		refundQuota()
-		return CoworkerMemberActionResult{}, orgErr
 	}
 
 	var (
@@ -491,50 +502,24 @@ func (m *Manager) leadMemberInvite(ctx context.Context, room protocol.WorkroomSu
 	if err != nil {
 		return CoworkerMemberActionResult{}, err
 	}
-	if !isRoomScoped {
-		if detail.Summary.TrustStatus != TrustStatusTrusted {
-			return CoworkerMemberActionResult{}, fmt.Errorf("%w: coworker %q is %s and must be trusted before joining", ErrUntrusted, id, detail.Summary.TrustStatus)
-		}
-		if strings.TrimSpace(detail.Summary.ScopeRoot) != "" {
-			wsKeys := buildRoomWorkspaceScopeKeys(room.Workspaces)
-			if _, ok := wsKeys[canonicalScopeKey(detail.Summary.ScopeRoot)]; !ok {
-				return CoworkerMemberActionResult{}, fmt.Errorf("%w: project-local coworker %q scope does not match any mounted workspace", ErrForbidden, id)
-			}
-		}
+	if !isRoomScoped && detail.Summary.TrustStatus != TrustStatusTrusted {
+		return CoworkerMemberActionResult{}, fmt.Errorf("%w: coworker %q is %s and must be trusted before joining", ErrUntrusted, id, detail.Summary.TrustStatus)
 	}
 
-	leadCeiling, _ := m.effectiveLeadPermissionCeiling(room, leadMem)
-	wsAccess, err := validateAndCapWorkspaceAccess(room, leadMem, in.WorkspaceAccess, nil)
-	if err != nil {
-		m.recordStaffingAudit("coworker_member_invite", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=workspace_access_ceiling", room.ID, leadMem.CoworkerID, id))
-		return CoworkerMemberActionResult{}, err
-	}
-	if err := m.validateStaffingRuntimeAndPerm(
-		detail.Summary.Runtime.CLI,
-		detail.Summary.Runtime.Model,
-		detail.Summary.Runtime.Effort,
-		detail.Summary.Runtime.AgentMode,
-		detail.Summary.Permissions.CLIPermission,
-		areAccessMapMountsRO(room, wsAccess),
-		leadCeiling,
-	); err != nil {
-		m.recordStaffingAudit("coworker_member_invite", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=policy_or_ceiling", room.ID, leadMem.CoworkerID, id))
-		return CoworkerMemberActionResult{}, err
-	}
-
-	freshRoom, err := m.lockAndLoadNonArchivedRoom(room.ID)
+	freshRoom, _, wsAccess, roleTag, reportsTo, mandate, err := m.lockAndValidateLeadMemberAdd(
+		room.ID, leadMem.CoworkerID, "coworker_member_invite", id,
+		in.WorkspaceAccess, detail.Summary.Runtime, detail.Summary.Permissions.CLIPermission,
+		roleTag, reportsTo, mandate,
+	)
 	if err != nil {
 		return CoworkerMemberActionResult{}, err
 	}
-	if len(freshRoom.Members) >= MaxMembersPerWorkroom {
-		m.groupSyncMu.Unlock()
-		return CoworkerMemberActionResult{}, fmt.Errorf("%w: workroom %q reached maximum member limit (%d)", ErrInvalidInput, freshRoom.ID, MaxMembersPerWorkroom)
-	}
-
-	roleTag, reportsTo, mandate, orgErr := validateAddMemberOrgTree(freshRoom, id, roleTag, reportsTo, mandate)
-	if orgErr != nil {
-		m.groupSyncMu.Unlock()
-		return CoworkerMemberActionResult{}, orgErr
+	if !isRoomScoped && strings.TrimSpace(detail.Summary.ScopeRoot) != "" {
+		wsKeys := buildRoomWorkspaceScopeKeys(freshRoom.Workspaces)
+		if _, ok := wsKeys[canonicalScopeKey(detail.Summary.ScopeRoot)]; !ok {
+			m.groupSyncMu.Unlock()
+			return CoworkerMemberActionResult{}, fmt.Errorf("%w: project-local coworker %q scope does not match any mounted workspace", ErrForbidden, id)
+		}
 	}
 
 	member := protocol.WorkroomMember{

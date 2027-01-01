@@ -498,3 +498,48 @@ func minInt(a, b int) int {
 	}
 	return b
 }
+
+// DeleteWorkroom deletes a Workroom, tears down active member runtimes, cleans up
+// room-scoped disk state and spawn-quota buckets under m.groupSyncMu, and emits
+// roster updates when any pending memory candidates were cascade-deleted.
+func (m *Manager) DeleteWorkroom(roomID string) error {
+	roomID = strings.TrimSpace(roomID)
+	m.cancelAutoRotateForRoom(roomID)
+	m.clearPendingRoomDeliveries(roomID)
+	if m.store != nil {
+		if existing, rerr := m.store.GetWorkroom(roomID); rerr == nil {
+			for _, mem := range existing.Members {
+				m.teardownMemberRuntime(context.Background(), roomID, mem)
+			}
+		}
+	}
+
+	m.groupSyncMu.Lock()
+	var affectedScopes []string
+	if m.store != nil {
+		if pending, err := m.store.ListMemoryCandidates("", "", roomID, MemoryCandidateStatusPending); err == nil && len(pending) > 0 {
+			seen := make(map[string]struct{}, len(pending))
+			for _, cand := range pending {
+				if _, ok := seen[cand.ScopeRoot]; !ok {
+					seen[cand.ScopeRoot] = struct{}{}
+					affectedScopes = append(affectedScopes, cand.ScopeRoot)
+				}
+			}
+		}
+	}
+	if err := m.store.DeleteWorkroom(roomID); err != nil {
+		m.groupSyncMu.Unlock()
+		return err
+	}
+	m.CleanupRoomMemoryDir(roomID)
+	m.CleanupRoomTokenFile(roomID)
+	m.clearRoomSpawnTimes(roomID)
+	m.groupSyncMu.Unlock()
+
+	m.clearPendingRoomDeliveries(roomID)
+	m.refreshActiveRoomLeadCache(roomID)
+	for _, scopeRoot := range affectedScopes {
+		m.emitRosterUpdated(scopeRoot)
+	}
+	return nil
+}

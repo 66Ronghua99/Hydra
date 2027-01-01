@@ -98,44 +98,6 @@ func (m *Manager) GetWorkroom(_ context.Context, req protocol.GetWorkroomRequest
 	}, nil
 }
 
-// DeleteWorkroom deletes a Workroom, cleans up its room-scoped disk state, and
-// emits roster updates when any pending memory candidates were cascade-deleted.
-func (m *Manager) DeleteWorkroom(roomID string) error {
-	roomID = strings.TrimSpace(roomID)
-	m.cancelAutoRotateForRoom(roomID)
-	m.clearPendingRoomDeliveries(roomID)
-	if m.store != nil {
-		if existing, rerr := m.store.GetWorkroom(roomID); rerr == nil {
-			for _, mem := range existing.Members {
-				m.teardownMemberRuntime(context.Background(), roomID, mem)
-			}
-		}
-	}
-	var affectedScopes []string
-	if m.store != nil {
-		if pending, err := m.store.ListMemoryCandidates("", "", roomID, MemoryCandidateStatusPending); err == nil && len(pending) > 0 {
-			seen := make(map[string]struct{}, len(pending))
-			for _, cand := range pending {
-				if _, ok := seen[cand.ScopeRoot]; !ok {
-					seen[cand.ScopeRoot] = struct{}{}
-					affectedScopes = append(affectedScopes, cand.ScopeRoot)
-				}
-			}
-		}
-	}
-	if err := m.store.DeleteWorkroom(roomID); err != nil {
-		return err
-	}
-	m.clearPendingRoomDeliveries(roomID)
-	m.refreshActiveRoomLeadCache(roomID)
-	m.CleanupRoomMemoryDir(roomID)
-	m.CleanupRoomTokenFile(roomID)
-	for _, scopeRoot := range affectedScopes {
-		m.emitRosterUpdated(scopeRoot)
-	}
-	return nil
-}
-
 func (m *Manager) CreateWorkroom(ctx context.Context, req protocol.CreateWorkroomRequest) (*protocol.CreateWorkroomResponse, error) {
 	title := strings.TrimSpace(req.Title)
 	if title == "" {

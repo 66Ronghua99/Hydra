@@ -24,13 +24,9 @@ func (m *Manager) leadMemberUpdate(ctx context.Context, room protocol.WorkroomSu
 		}
 	}
 
-	freshRoom, err := m.lockAndLoadNonArchivedRoom(room.ID)
+	freshRoom, freshLeadMem, err := m.lockAndVerifyLeadStaffingRoom(room.ID, leadMem.CoworkerID, "coworker_member_update")
 	if err != nil {
 		return CoworkerMemberActionResult{}, err
-	}
-	if freshRoom.Status != WorkroomStatusActive {
-		m.groupSyncMu.Unlock()
-		return CoworkerMemberActionResult{}, fmt.Errorf("%w: workroom %q is %s", ErrConflict, freshRoom.ID, freshRoom.Status)
 	}
 	target, ok := findRoomMemberByID(freshRoom, id)
 	if !ok {
@@ -44,7 +40,7 @@ func (m *Manager) leadMemberUpdate(ctx context.Context, room protocol.WorkroomSu
 		rt, rerr := validateNonLeadRoleTag(in.RoleTag)
 		if rerr != nil {
 			m.groupSyncMu.Unlock()
-			m.recordStaffingAudit("coworker_member_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=role_lead_forbidden", freshRoom.ID, leadMem.CoworkerID, id))
+			m.recordStaffingAudit("coworker_member_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=role_lead_forbidden", freshRoom.ID, freshLeadMem.CoworkerID, id))
 			return CoworkerMemberActionResult{}, rerr
 		}
 		nextRole = &rt
@@ -53,17 +49,44 @@ func (m *Manager) leadMemberUpdate(ctx context.Context, room protocol.WorkroomSu
 	var nextAccess *map[string]string
 	accessTightened := false
 	if in.WorkspaceAccess != nil {
-		capped, aerr := validateAndCapWorkspaceAccess(freshRoom, leadMem, in.WorkspaceAccess, &target)
+		capped, aerr := validateAndCapWorkspaceAccess(freshRoom, freshLeadMem, in.WorkspaceAccess, &target)
 		if aerr != nil {
 			m.groupSyncMu.Unlock()
-			m.recordStaffingAudit("coworker_member_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=workspace_access_ceiling", freshRoom.ID, leadMem.CoworkerID, id))
+			m.recordStaffingAudit("coworker_member_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=workspace_access_ceiling", freshRoom.ID, freshLeadMem.CoworkerID, id))
 			return CoworkerMemberActionResult{}, aerr
 		}
+		accessWidened := false
 		for _, ws := range freshRoom.Workspaces {
 			prevEff := effectiveMemberMountAccess(ws, target)
 			if prevEff == WorkspaceAccessRW && capped[ws.ID] != WorkspaceAccessRW {
 				accessTightened = true
-				break
+			}
+			if prevEff != WorkspaceAccessRW && capped[ws.ID] == WorkspaceAccessRW {
+				accessWidened = true
+			}
+		}
+		// High #1: Widening ro->rw (or leaving target non-all-ro) unlocks the member's
+		// blueprint cli_permission; enforce blueprint permission <= Lead's effective ceiling!
+		allAfterRO := areAccessMapMountsRO(freshRoom, capped)
+		if accessWidened || !allAfterRO {
+			detail, derr := m.loadMemberBlueprint(freshRoom.ID, target)
+			if derr != nil {
+				m.groupSyncMu.Unlock()
+				return CoworkerMemberActionResult{}, derr
+			}
+			leadCeiling, _ := m.effectiveLeadPermissionCeiling(freshRoom, freshLeadMem)
+			if perr := m.validateStaffingRuntimeAndPerm(
+				detail.Summary.Runtime.CLI,
+				detail.Summary.Runtime.Model,
+				detail.Summary.Runtime.Effort,
+				detail.Summary.Runtime.AgentMode,
+				detail.Summary.Permissions.CLIPermission,
+				allAfterRO,
+				leadCeiling,
+			); perr != nil {
+				m.groupSyncMu.Unlock()
+				m.recordStaffingAudit("coworker_member_update", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=blueprint_permission_ceiling", freshRoom.ID, freshLeadMem.CoworkerID, id))
+				return CoworkerMemberActionResult{}, perr
 			}
 		}
 		nextAccess = &capped
@@ -173,20 +196,23 @@ func (m *Manager) leadMemberRemove(ctx context.Context, room protocol.WorkroomSu
 			m.recordStaffingAudit("coworker_member_remove", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=repo_local_protected_destroy", room.ID, leadMem.CoworkerID, id))
 			return CoworkerMemberActionResult{}, fmt.Errorf("%w: cannot destroy repo-local coworker %q", ErrForbidden, id)
 		}
-		m.groupSyncMu.Lock()
+		preRoom, preLead, lerr := m.lockAndVerifyLeadStaffingRoom(room.ID, leadMem.CoworkerID, "coworker_member_remove")
+		if lerr != nil {
+			return CoworkerMemberActionResult{}, lerr
+		}
 		detail, gerr := m.roster.Get(member.ScopeRoot, id)
 		if gerr != nil {
 			m.groupSyncMu.Unlock()
 			return CoworkerMemberActionResult{}, gerr
 		}
-		if !isLeadCreatedBy(detail.Summary.CreatedBy) || strings.TrimSpace(detail.Summary.OriginRoomID) != room.ID {
+		if !isLeadCreatedBy(detail.Summary.CreatedBy) || strings.TrimSpace(detail.Summary.OriginRoomID) != preRoom.ID {
 			m.groupSyncMu.Unlock()
-			m.recordStaffingAudit("coworker_member_remove", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=owner_or_foreign_room_protected_destroy", room.ID, leadMem.CoworkerID, id))
+			m.recordStaffingAudit("coworker_member_remove", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=owner_or_foreign_room_protected_destroy", preRoom.ID, preLead.CoworkerID, id))
 			return CoworkerMemberActionResult{}, fmt.Errorf("%w: cannot destroy global coworker %q not created by this workroom's Lead (remove without --destroy instead)", ErrForbidden, id)
 		}
-		if refErr := m.checkGlobalCoworkerUnreferencedLocked(member.ScopeRoot, id, room.ID); refErr != nil {
+		if refErr := m.checkGlobalCoworkerUnreferencedLocked(member.ScopeRoot, id, preRoom.ID); refErr != nil {
 			m.groupSyncMu.Unlock()
-			m.recordStaffingAudit("coworker_member_remove", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=referenced_elsewhere", room.ID, leadMem.CoworkerID, id))
+			m.recordStaffingAudit("coworker_member_remove", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=referenced_elsewhere", preRoom.ID, preLead.CoworkerID, id))
 			return CoworkerMemberActionResult{}, refErr
 		}
 		m.groupSyncMu.Unlock()
@@ -197,57 +223,65 @@ func (m *Manager) leadMemberRemove(ctx context.Context, room protocol.WorkroomSu
 	m.releaseEphemeralImagesForMember(room.ID, id)
 	m.CleanupMemberTokenFile(room.ID, id)
 
-	m.groupSyncMu.Lock()
-	reattached, err := m.store.RemoveWorkroomMemberWithReattach(room.ID, id)
+	freshRoom, freshLeadMem, err := m.lockAndVerifyLeadStaffingRoom(room.ID, leadMem.CoworkerID, "coworker_member_remove")
+	if err != nil {
+		return CoworkerMemberActionResult{}, err
+	}
+	freshMember, ok := findRoomMemberByID(freshRoom, id)
+	if !ok {
+		m.groupSyncMu.Unlock()
+		return CoworkerMemberActionResult{}, fmt.Errorf("%w: member %q in workroom %q", ErrNotFound, id, freshRoom.ID)
+	}
+	reattached, err := m.store.RemoveWorkroomMemberWithReattach(freshRoom.ID, id)
 	if err != nil {
 		m.groupSyncMu.Unlock()
 		return CoworkerMemberActionResult{}, err
 	}
-	m.refreshActiveRoomLeadCache(room.ID)
+	m.refreshActiveRoomLeadCache(freshRoom.ID)
 
 	eventKind := RosterEventKindMemberLeft
 	destroyedGlobal := false
 	var destroyConflictErr error
 	if in.Destroy {
-		if member.Ephemeral {
+		if freshMember.Ephemeral {
 			eventKind = RosterEventKindMemberDestroyed
-			_ = m.roster.DeleteRoomCoworker(room.ID, id)
+			_ = m.roster.DeleteRoomCoworker(freshRoom.ID, id)
 		} else {
 			// TOCTOU re-check under groupSyncMu after lock-free teardown: if another room or
 			// Work Group referenced this global coworker during teardown, do NOT delete disk.
-			if refErr := m.checkGlobalCoworkerUnreferencedLocked(member.ScopeRoot, id, room.ID); refErr != nil {
+			if refErr := m.checkGlobalCoworkerUnreferencedLocked(freshMember.ScopeRoot, id, freshRoom.ID); refErr != nil {
 				destroyConflictErr = refErr
 			} else {
 				eventKind = RosterEventKindMemberDestroyed
 				destroyedGlobal = true
-				_ = m.roster.Delete(member.ScopeRoot, id)
+				_ = m.roster.Delete(freshMember.ScopeRoot, id)
 			}
 		}
 	}
 
-	m.recordRosterChangeAndNotify(room.ID, eventKind, protocol.WorkroomMessageMeta{
+	m.recordRosterChangeAndNotify(freshRoom.ID, eventKind, protocol.WorkroomMessageMeta{
 		RosterEventKind: eventKind,
-		ActorID:         leadMem.CoworkerID,
+		ActorID:         freshLeadMem.CoworkerID,
 		RemovedMembers:  []string{id},
 		UpdatedMembers:  reattached,
 	}, false)
 
-	updatedRoom, rerr := m.store.GetWorkroom(room.ID)
+	updatedRoom, rerr := m.store.GetWorkroom(freshRoom.ID)
 	m.groupSyncMu.Unlock()
 	if rerr != nil {
 		return CoworkerMemberActionResult{}, rerr
 	}
 
-	m.drainPendingRoomDeliveries(room.ID)
+	m.drainPendingRoomDeliveries(freshRoom.ID)
 	if destroyedGlobal {
-		m.emitRosterUpdated(member.ScopeRoot)
+		m.emitRosterUpdated(freshMember.ScopeRoot)
 	}
 	m.emitWorkroomUpdated(updatedRoom)
 	if destroyConflictErr != nil {
-		m.recordStaffingAudit("coworker_member_remove", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=toctou_referenced_elsewhere", room.ID, leadMem.CoworkerID, id))
+		m.recordStaffingAudit("coworker_member_remove", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=toctou_referenced_elsewhere", freshRoom.ID, freshLeadMem.CoworkerID, id))
 		return CoworkerMemberActionResult{}, destroyConflictErr
 	}
-	m.recordStaffingAudit("coworker_member_remove", "ok", fmt.Sprintf("room_id=%s actor=%s target=%s destroy=%v ephemeral=%v", room.ID, leadMem.CoworkerID, id, in.Destroy, member.Ephemeral))
+	m.recordStaffingAudit("coworker_member_remove", "ok", fmt.Sprintf("room_id=%s actor=%s target=%s destroy=%v ephemeral=%v", freshRoom.ID, freshLeadMem.CoworkerID, id, in.Destroy, freshMember.Ephemeral))
 	return CoworkerMemberActionResult{
 		OK:       true,
 		Action:   "remove",

@@ -1391,5 +1391,194 @@ func TestUDSMemberSpawnCapacityCapRollbackNoOrphanDir(t *testing.T) {
 	}
 }
 
+func TestUDSStaffingAegisReview3681Fixes(t *testing.T) {
+	env := newStaffingTestEnv(t, func(mcfg *ManagerConfig, _ *config.Config) {
+		mcfg.MaxSpawnsPerTurn = 20
+		mcfg.MaxSpawnsPerHour = 20
+	})
+	ctx := context.Background()
+
+	// Lead has workspace-write on ws-1=rw; privileged-dev has full-access (added by Owner with ws-1=ro);
+	// peer-dev has workspace-write (added with ws-1=ro).
+	env.createGlobalCoworker(t, "lead", "Lead", "codex", PermissionWorkspaceWrite)
+	env.createGlobalCoworker(t, "privileged-dev", "Privileged Dev", "codex", PermissionFullAccess)
+	env.createGlobalCoworker(t, "peer-dev", "Peer Dev", "codex", PermissionWorkspaceWrite)
+
+	// Repo-local coworkers: one untrusted, one trusted.
+	if _, err := env.roster.Create(protocol.CreateCoworkerRequest{
+		ID:        "repo-untrusted",
+		ScopeRoot: env.wsDir,
+		Name:      "Untrusted Repo",
+		Runtime:   protocol.CoworkerRuntimeSpec{CLI: "codex"},
+		SoulMD:    "# Untrusted Repo",
+	}); err != nil {
+		t.Fatalf("create untrusted repo coworker: %v", err)
+	}
+	trustedRepo, err := env.roster.Create(protocol.CreateCoworkerRequest{
+		ID:        "repo-trusted",
+		ScopeRoot: env.wsDir,
+		Name:      "Trusted Repo",
+		Runtime:   protocol.CoworkerRuntimeSpec{CLI: "codex"},
+		SoulMD:    "# Trusted Repo",
+	})
+	if err != nil {
+		t.Fatalf("create trusted repo coworker: %v", err)
+	}
+	if _, err := env.roster.Trust(env.wsDir, "repo-trusted", trustedRepo.Summary.ConfigHash, true); err != nil {
+		t.Fatalf("trust repo coworker: %v", err)
+	}
+
+	res, err := env.mgr.CreateWorkroom(ctx, protocol.CreateWorkroomRequest{
+		Title:          "Review 3681 Room",
+		LeadCoworkerID: "lead",
+		Workspaces:     []protocol.WorkroomWorkspaceMount{{ID: "ws-1", Path: env.wsDir, Access: WorkspaceAccessRW, IsPrimary: true}},
+		Members: []protocol.WorkroomMemberInviteSpec{
+			{CoworkerID: "lead", WorkspaceAccess: map[string]string{"ws-1": WorkspaceAccessRW}},
+			{CoworkerID: "privileged-dev", ReportsTo: "lead", WorkspaceAccess: map[string]string{"ws-1": WorkspaceAccessRO}},
+			{CoworkerID: "peer-dev", ReportsTo: "lead", WorkspaceAccess: map[string]string{"ws-1": WorkspaceAccessRO}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom: %v", err)
+	}
+	roomID := res.Workroom.ID
+
+	// [High #1] Widening ro->rw on a member whose blueprint cli_permission (full-access) exceeds Lead ceiling (workspace-write) MUST return 403 and keep ws-1=ro!
+	if code, _ := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+		"action":           "update",
+		"id":               "privileged-dev",
+		"workspace_access": map[string]string{"ws-1": WorkspaceAccessRW},
+	}); code != http.StatusForbidden {
+		t.Fatalf("[High #1] widening ro->rw on full-access member above Lead ceiling expected 403, got %d", code)
+	}
+	privMem, err := env.store.GetWorkroomMember(roomID, "privileged-dev")
+	if err != nil || privMem.WorkspaceAccess["ws-1"] != WorkspaceAccessRO {
+		t.Fatalf("[High #1] privileged-dev must remain ws-1=ro after 403, got %+v err=%v", privMem.WorkspaceAccess, err)
+	}
+	// Positive check: widening ro->rw on peer-dev (workspace-write <= Lead ceiling) succeeds!
+	if code, body := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+		"action":           "update",
+		"id":               "peer-dev",
+		"workspace_access": map[string]string{"ws-1": WorkspaceAccessRW},
+	}); code != http.StatusOK {
+		t.Fatalf("[High #1] widening ro->rw within Lead ceiling expected 200, got %d: %v", code, body)
+	}
+
+	// [High #2] talent show on UNTRUSTED repo-local coworker MUST return 403 (ErrUntrusted);
+	// talent show on TRUSTED repo-local coworker returns 200 without memory_md.
+	if code, _ := env.postUDS(t, roomID, "lead", "/v1/coworker/talent", map[string]any{
+		"action":     "show",
+		"scope_root": env.wsDir,
+		"id":         "repo-untrusted",
+	}); code != http.StatusForbidden {
+		t.Fatalf("[High #2] talent show on untrusted repo-local coworker expected 403, got %d", code)
+	}
+	if code, body := env.postUDS(t, roomID, "lead", "/v1/coworker/talent", map[string]any{
+		"action":     "show",
+		"scope_root": env.wsDir,
+		"id":         "repo-trusted",
+	}); code != http.StatusOK {
+		t.Fatalf("[High #2] talent show on trusted repo-local coworker expected 200, got %d: %v", code, body)
+	} else if _, leaked := body["coworker"].(map[string]any)["memory_md"]; leaked {
+		t.Fatalf("[High #2] talent show leaked memory_md")
+	}
+
+	// [Medium #4] talent update preserves effort & agent_mode on same/blank CLI, and clears them on CLI switch.
+	if code, body := env.postUDS(t, roomID, "lead", "/v1/coworker/members", map[string]any{
+		"action": "spawn",
+		"id":     "rt-spec-worker",
+		"runtime": map[string]any{
+			"cli":        "codex",
+			"model":      "gpt-5",
+			"effort":     "high",
+			"agent_mode": "auto",
+		},
+	}); code != http.StatusOK {
+		t.Fatalf("spawn rt-spec-worker expected 200, got %d: %v", code, body)
+	}
+	// Update with SAME cli + new model -> effort & agent_mode MUST be preserved!
+	if code, body := env.postUDS(t, roomID, "lead", "/v1/coworker/talent", map[string]any{
+		"action": "update",
+		"scope":  "room",
+		"id":     "rt-spec-worker",
+		"runtime": map[string]any{
+			"cli":   "codex",
+			"model": "gpt-5-mini",
+		},
+	}); code != http.StatusOK {
+		t.Fatalf("[Medium #4] same-CLI talent update expected 200, got %d: %v", code, body)
+	}
+	rtAfterSame, err := env.roster.GetRoomCoworker(roomID, "rt-spec-worker")
+	if err != nil {
+		t.Fatalf("GetRoomCoworker after same-CLI update: %v", err)
+	}
+	if rtAfterSame.Summary.Runtime.CLI != "codex" ||
+		rtAfterSame.Summary.Runtime.Model != "gpt-5-mini" ||
+		rtAfterSame.Summary.Runtime.Effort != "high" ||
+		rtAfterSame.Summary.Runtime.AgentMode != "auto" {
+		t.Fatalf("[Medium #4] same-CLI update should preserve effort/agent_mode, got %+v", rtAfterSame.Summary.Runtime)
+	}
+	// Update with BLANK cli + new model -> effort & agent_mode MUST still be preserved!
+	if code, body := env.postUDS(t, roomID, "lead", "/v1/coworker/talent", map[string]any{
+		"action": "update",
+		"scope":  "room",
+		"id":     "rt-spec-worker",
+		"runtime": map[string]any{
+			"cli":   "   ",
+			"model": "gpt-5",
+		},
+	}); code != http.StatusOK {
+		t.Fatalf("[Medium #4] blank-CLI talent update expected 200, got %d: %v", code, body)
+	}
+	rtAfterBlank, err := env.roster.GetRoomCoworker(roomID, "rt-spec-worker")
+	if err != nil {
+		t.Fatalf("GetRoomCoworker after blank-CLI update: %v", err)
+	}
+	if rtAfterBlank.Summary.Runtime.Effort != "high" || rtAfterBlank.Summary.Runtime.AgentMode != "auto" {
+		t.Fatalf("[Medium #4] blank-CLI update should preserve effort/agent_mode, got %+v", rtAfterBlank.Summary.Runtime)
+	}
+	// Update switching to a DIFFERENT cli (codex -> agy) -> old codex model/effort/agent_mode MUST be cleared!
+	if code, body := env.postUDS(t, roomID, "lead", "/v1/coworker/talent", map[string]any{
+		"action": "update",
+		"scope":  "room",
+		"id":     "rt-spec-worker",
+		"runtime": map[string]any{
+			"cli": "agy",
+		},
+	}); code != http.StatusOK {
+		t.Fatalf("[Medium #4] CLI-switch talent update expected 200, got %d: %v", code, body)
+	}
+	rtAfterSwitch, err := env.roster.GetRoomCoworker(roomID, "rt-spec-worker")
+	if err != nil {
+		t.Fatalf("GetRoomCoworker after CLI switch: %v", err)
+	}
+	if rtAfterSwitch.Summary.Runtime.CLI != "agy" ||
+		rtAfterSwitch.Summary.Runtime.Model != "" ||
+		rtAfterSwitch.Summary.Runtime.Effort != "" ||
+		rtAfterSwitch.Summary.Runtime.AgentMode != "" {
+		t.Fatalf("[Medium #4] CLI switch must clear unspecified model/effort/agent_mode, got %+v", rtAfterSwitch.Summary.Runtime)
+	}
+
+	// [Medium #5] DeleteWorkroom cleans up m.roomSpawnTimes[roomID] and room-scoped coworkers under groupSyncMu.
+	env.mgr.mu.Lock()
+	_, hadBucket := env.mgr.roomSpawnTimes[roomID]
+	env.mgr.mu.Unlock()
+	if !hadBucket {
+		t.Fatalf("[Medium #5] expected roomSpawnTimes[%s] to be populated after spawn", roomID)
+	}
+	if err := env.mgr.DeleteWorkroom(roomID); err != nil {
+		t.Fatalf("[Medium #5] DeleteWorkroom: %v", err)
+	}
+	env.mgr.mu.Lock()
+	_, stillExists := env.mgr.roomSpawnTimes[roomID]
+	env.mgr.mu.Unlock()
+	if stillExists {
+		t.Fatalf("[Medium #5] DeleteWorkroom must delete roomSpawnTimes[%s]", roomID)
+	}
+	if _, err := os.Stat(filepath.Join(env.tmp, "workrooms", roomID, "coworkers")); !os.IsNotExist(err) {
+		t.Fatalf("[Medium #5] DeleteWorkroom must clean up room-scoped coworkers dir")
+	}
+}
+
 // Keep unused import check satisfied if runtime package is used for status/pending checks.
 var _ = runtime.SessionKey{}

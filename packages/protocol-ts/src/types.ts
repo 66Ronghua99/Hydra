@@ -259,11 +259,6 @@ export interface WithdrawWorkroomMessageResponse
   workroom?: WorkroomSummary;
 }
 
-export interface TriggerWorkroomScheduleResponse
-  extends Omit<Gen.TriggerWorkroomScheduleResponse, "message"> {
-  message: WorkroomMessage;
-}
-
 export interface WorkroomMemberStatusEvent
   extends Omit<Gen.WorkroomMemberStatusEvent, "member"> {
   member: WorkroomMember;
