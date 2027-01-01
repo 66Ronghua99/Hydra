@@ -1,6 +1,6 @@
 import type React from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { WorkroomMessage } from "@hydra/protocol";
+import type { WorkroomFeedFilter, WorkroomMessage } from "@hydra/protocol";
 import {
   FEED_BOTTOM_SMOOTH_LOCK_MS,
   FEED_BOTTOM_STICKY_PX,
@@ -36,6 +36,7 @@ export interface RoomFeedVirtualizerBridge extends BaseVirtualizerBridge {
 export interface UseRoomFeedScrollNavigationOptions {
   roomId: string;
   feedEpochMsgId?: number;
+  feedFilter?: WorkroomFeedFilter;
   messages: ReadonlyArray<WorkroomMessage>;
   loadingMore: boolean;
   onLoadMore?: () => void;
@@ -69,6 +70,7 @@ export interface RoomFeedScrollNavigation {
 export function useRoomFeedScrollNavigation({
   roomId,
   feedEpochMsgId = 0,
+  feedFilter = "all",
   messages,
   loadingMore,
   onLoadMore,
@@ -111,6 +113,7 @@ export function useRoomFeedScrollNavigation({
     roomId,
     epochMsgId: feedEpochMsgId,
   });
+  const prevFilterRef = useRef<WorkroomFeedFilter>(feedFilter);
   const prependAnchorRef = useRef<{
     roomId: string;
     prevScrollHeight: number;
@@ -747,7 +750,10 @@ export function useRoomFeedScrollNavigation({
       feedEpochMsgId > prevEpochRef.current.epochMsgId;
     prevEpochRef.current = { roomId, epochMsgId: feedEpochMsgId };
 
-    if (roomChanged || epochAdvanced) {
+    const filterChanged = prevFilterRef.current !== feedFilter;
+    prevFilterRef.current = feedFilter;
+
+    if (roomChanged || epochAdvanced || filterChanged) {
       clearHighlightTimer();
       clearPendingJumpSettle();
       clearBottomSettleRaf();
@@ -787,12 +793,14 @@ export function useRoomFeedScrollNavigation({
       } else {
         const isPrepend =
           !roomChanged &&
+          !filterChanged &&
           prev.firstId !== null &&
           firstId !== null &&
           firstId !== prev.firstId &&
           lastId === prev.lastId &&
           messages.length > prev.count;
-        const isAppend = !roomChanged && lastId !== null && lastId !== prev.lastId;
+        const isAppend =
+          !roomChanged && !filterChanged && lastId !== null && lastId !== prev.lastId;
 
         if (isPrepend) {
           const anchor =
@@ -876,7 +884,7 @@ export function useRoomFeedScrollNavigation({
       firstId,
       lastId,
     };
-  }, [effectiveVisible, roomId, feedEpochMsgId, messages, clearBottomSettleRaf, clearHighlightTimer, clearPendingJumpSettle, scrollToBottom, syncViewportIndicators]);
+  }, [effectiveVisible, roomId, feedEpochMsgId, feedFilter, messages, clearBottomSettleRaf, clearHighlightTimer, clearPendingJumpSettle, scrollToBottom, syncViewportIndicators]);
 
   // Restore sticky bottom immediately when a keep-alive Workroom tab transitions hidden -> visible.
   useEffect(() => {

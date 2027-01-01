@@ -176,6 +176,7 @@ test.describe("Workroom Graceful Refresh, Refresh All, Force Reset & Memory Evol
     await expect(page.locator('[data-testid^="context-refresh-marker-"]')).toHaveCount(0);
 
     // Re-open Refresh All and confirm -> triggers real Phase 1 wrap-up and rotation.
+    await page.getByTestId("room-feed-filter-all").click();
     await refreshAllBtn.click();
     await expect(confirmDialog).toBeVisible();
     await page.getByTestId("confirm-action-confirm-btn").click();

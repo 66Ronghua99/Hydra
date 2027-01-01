@@ -170,6 +170,9 @@ test.describe("Workroom End-to-End Audit & Regression Suite", () => {
       "Audit `internal/agent/coworker/dispatcher.go` with `$HOME` and `$(echo SHOULD_NOT_EXEC)` — handoff to danny: [cw-send:@lead|handoff:DANNY_HANDOFF_TO_AT_LEAD_OK] [cw-idle]";
     const trickyB64 = Buffer.from(trickyMarkdown, "utf8").toString("base64");
 
+    // Expand All filter so coworker-to-coworker handoffs (Professor -> Danny -> @lead) render in the feed.
+    await page.getByTestId("room-feed-filter-all").click();
+
     await sendFeedMessage(
       page,
       `Kick off audit [write-file:workroom-only.txt:isolated-worktree-payload] [cw-send-b64:@danny|handoff:${trickyB64}]`,

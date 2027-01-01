@@ -7,10 +7,12 @@ import type {
 import type {
   CreateWorkroomRequest,
   GetCoworkerResponse,
+  GetWorkroomRequest,
   GetWorkroomResponse,
   ListCoworkersResponse,
   ListWorkroomsResponse,
   UpdateWorkroomRequest,
+  WorkroomFeedFilter,
   WorkroomPauseReason,
   WorkroomSummary,
 } from "./types.js";
@@ -31,7 +33,6 @@ export type {
   GetCoworkerRequest,
   GetWorkroomMemoryRequest,
   GetWorkroomMemoryResponse,
-  GetWorkroomRequest,
   ListCoworkersRequest,
   ListMemoryCandidatesRequest,
   ListMemoryCandidatesResponse,
@@ -43,10 +44,12 @@ export type {
 export type {
   CreateWorkroomRequest,
   GetCoworkerResponse,
+  GetWorkroomRequest,
   GetWorkroomResponse,
   ListCoworkersResponse,
   ListWorkroomsResponse,
   UpdateWorkroomRequest,
+  WorkroomFeedFilter,
   WorkroomPauseReason,
 };
 

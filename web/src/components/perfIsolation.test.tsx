@@ -921,7 +921,7 @@ describe("Keep-Alive TabVisibilityContext isolation (P1 regressions)", () => {
     );
     clearMachineRuntimeMemoryCaches("m1");
     resetHarness();
-    expect(workroomCache.getWorkroom("m1", "wr-secret")).toBeUndefined();
+    expect(workroomCache.getWorkroom("m1", "wr-secret", "owner")).toBeUndefined();
 
     // (c) Normal unmount (without logout/revoke) still snapshots to RAM cache for 0ms re-entry.
     renderHarness(() =>
@@ -937,7 +937,7 @@ describe("Keep-Alive TabVisibilityContext isolation (P1 regressions)", () => {
       })
     );
     resetHarness();
-    expect(workroomCache.getWorkroom("m1", "wr-secret")?.messages).toHaveLength(1);
+    expect(workroomCache.getWorkroom("m1", "wr-secret", "owner")?.messages).toHaveLength(1);
     clearAllRuntimeMemoryCaches();
   });
 
@@ -1098,7 +1098,11 @@ describe("Keep-Alive TabVisibilityContext isolation (P1 regressions)", () => {
     expect(listWorkroomsCalls).toBe(1);
     expect(listWorkrooms).not.toHaveBeenCalled();
     expect(listCoworkers).toHaveBeenCalledWith("m1", { include_templates: false });
-    expect(getWorkroom).toHaveBeenCalledWith("m1", { room_id: "wr-prewarmed", limit: 80 });
+    expect(getWorkroom).toHaveBeenCalledWith("m1", {
+      room_id: "wr-prewarmed",
+      limit: 80,
+      filter: "owner",
+    });
 
     // Step 3: Manual refresh (forceWorkrooms: true) still fetches fresh workrooms.
     await hookState.loadAll({ forceWorkrooms: true });

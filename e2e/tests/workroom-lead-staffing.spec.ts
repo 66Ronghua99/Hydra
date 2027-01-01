@@ -213,7 +213,8 @@ test.describe("Workroom Lead Autonomous Staffing Settings & Real-Time Events (Fu
     await expect(page.getByTestId("workroom-settings-max-concurrent-turns")).toHaveValue("10");
     await page.getByRole("button", { name: "Close settings" }).click();
 
-    // 3. Real UDS Lead autonomous staffing lifecycle -> assert ZERO-MOCK, ZERO-REFRESH WS updates!
+    // 3. Real UDS Lead autonomous staffing lifecycle -> expand All to observe system roster notices live!
+    await page.getByTestId("room-feed-filter-all").click();
     // 3a. Spawn ephemeral member `perf-temp`.
     const spawnRes = await postCoworkerUDS<{
       ok: boolean;
@@ -330,6 +331,7 @@ test.describe("Workroom Lead Autonomous Staffing Settings & Real-Time Events (Fu
     await page.reload();
     await openCoworkersView(page);
     await page.getByText("Lead Staffing Real E2E Room").first().click();
+    await page.getByTestId("room-feed-filter-all").click();
     await expect(rightRail.getByTestId("rail-member-perf-temp")).toHaveCount(0);
     for (const kind of [
       "member_spawned",
@@ -350,6 +352,7 @@ test.describe("Workroom Lead Autonomous Staffing Settings & Real-Time Events (Fu
     await page.reload();
     await openCoworkersView(page);
     await page.getByText("Lead Staffing Real E2E Room").first().click();
+    await page.getByTestId("room-feed-filter-all").click();
 
     await expect(
       page.locator('[data-testid^="roster-notice-card-"][data-roster-event-kind="member_spawned"]').first()

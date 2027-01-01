@@ -1,5 +1,5 @@
 import React from "react";
-import { Loader2, MessageSquare, Plus, X } from "lucide-react";
+import { MessageSquare, Plus, X } from "lucide-react";
 import type {
   CoworkerGroup,
   CoworkerSummary,
@@ -10,6 +10,7 @@ import type {
   PostWorkroomMessageResponse,
   WriteSigner,
   WithdrawWorkroomMessageResponse,
+  WorkroomFeedFilter,
   WorkroomMember,
   WorkroomMessage,
   WorkroomSchedule,
@@ -44,6 +45,8 @@ export interface WorkroomsStagePaneProps {
   coworkers: CoworkerSummary[];
   groups: CoworkerGroup[];
   groupsSupported: boolean;
+  feedFilter: WorkroomFeedFilter;
+  onFeedFilterChange: (next: WorkroomFeedFilter) => void;
   messages: WorkroomMessage[];
   referencedMessagesById: Readonly<Record<number, WorkroomMessage>>;
   historyExpanded: boolean;
@@ -127,6 +130,8 @@ export function renderWorkroomsStagePane(props: WorkroomsStagePaneProps) {
     coworkers,
     groups,
     groupsSupported,
+    feedFilter,
+    onFeedFilterChange,
     messages,
     referencedMessagesById,
     historyExpanded,
@@ -368,37 +373,33 @@ export function renderWorkroomsStagePane(props: WorkroomsStagePaneProps) {
                   isWorkroomMobileImmersive ? "p-0" : "p-2 sm:p-3"
                 }`}
               >
-                {loadingRoom && messages.length === 0 ? (
-                  <div className="h-full flex items-center justify-center text-xs text-fg-muted gap-2">
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    <span>{t("coworkers.loadingFeed")}</span>
-                  </div>
-                ) : (
-                  <div className="h-full overflow-hidden">
-                    <RoomFeedPanel
-                      client={client}
-                      vault={vault}
-                      machineId={activeMachineId}
-                      workroom={selectedWorkroom}
-                      messages={messages}
-                      referencedMessagesById={referencedMessagesById}
-                      historyExpanded={historyExpanded}
-                      hasMore={hasMoreMessages}
-                      loadingMore={loadingMoreMessages}
-                      writesDisabled={writesDisabled}
-                      isMobileImmersive={isWorkroomMobileImmersive}
-                      onLoadMore={onLoadMoreFeed}
-                      onCollapseHistory={onCollapseHistory}
-                      onMessagePosted={onMessagePosted}
-                      onMessageUpdated={onMessageUpdated}
-                      onMessageDeleted={onMessageDeleted}
-                      onWorkroomUpdated={onWorkroomUpdated}
-                      onOpenGroupSync={onOpenGroupSync}
-                      onOpenFileLink={onOpenFeedFileLink}
-                      onRequestUnlock={onRequestUnlock}
-                    />
-                  </div>
-                )}
+                <div className="h-full overflow-hidden">
+                  <RoomFeedPanel
+                    client={client}
+                    vault={vault}
+                    machineId={activeMachineId}
+                    workroom={selectedWorkroom}
+                    messages={messages}
+                    feedFilter={feedFilter}
+                    onFeedFilterChange={onFeedFilterChange}
+                    loadingFeed={loadingRoom}
+                    referencedMessagesById={referencedMessagesById}
+                    historyExpanded={historyExpanded}
+                    hasMore={hasMoreMessages}
+                    loadingMore={loadingMoreMessages}
+                    writesDisabled={writesDisabled}
+                    isMobileImmersive={isWorkroomMobileImmersive}
+                    onLoadMore={onLoadMoreFeed}
+                    onCollapseHistory={onCollapseHistory}
+                    onMessagePosted={onMessagePosted}
+                    onMessageUpdated={onMessageUpdated}
+                    onMessageDeleted={onMessageDeleted}
+                    onWorkroomUpdated={onWorkroomUpdated}
+                    onOpenGroupSync={onOpenGroupSync}
+                    onOpenFileLink={onOpenFeedFileLink}
+                    onRequestUnlock={onRequestUnlock}
+                  />
+                </div>
               </div>
             ) : (
               <WorkroomMemberView

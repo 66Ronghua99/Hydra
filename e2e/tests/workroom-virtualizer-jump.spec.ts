@@ -479,6 +479,9 @@ test.describe("Workroom Virtualizer Jump & Latest Blank-Paint Stress Regression"
     const timeline = page.getByTestId("room-feed-timeline");
     await expect(timeline).toBeVisible();
 
+    // Switch to All filter so all 125 drastically variable-height messages (including MEGA_FILLER_*) render.
+    await page.getByTestId("room-feed-filter-all").click();
+
     // Wait for initial cold load (latest 80 messages + Load older messages button).
     await assertViewportNotBlank(timeline, "cold-load-bottom", "MEGA_FILLER_124");
 

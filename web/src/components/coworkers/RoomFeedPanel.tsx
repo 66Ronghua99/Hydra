@@ -12,6 +12,7 @@ import {
   type WriteSigner,
   type WithdrawWorkroomMessageResponse,
   type WorkroomActionResponse,
+  type WorkroomFeedFilter,
   type WorkroomMessage,
   type WorkroomSummary,
 } from "@hydra/protocol";
@@ -22,6 +23,7 @@ import {
 } from "./roomFeedHelpers.js";
 import { useRoomFeedScrollNavigation } from "./useRoomFeedScrollNavigation.js";
 import { RoomFeedBanners, type WorkroomBannerActionKind } from "./RoomFeedBanners.js";
+import { RoomFeedFilterBar, filterWorkroomMessages } from "./RoomFeedFilterBar.js";
 import { ConfirmActionModal } from "../ConfirmActionModal.js";
 import { buildWorkroomConfirmation } from "./workroomConfirmations.js";
 import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
@@ -39,6 +41,9 @@ export interface RoomFeedPanelProps {
   machineId: string;
   workroom: WorkroomSummary;
   messages: ReadonlyArray<WorkroomMessage>;
+  feedFilter?: WorkroomFeedFilter;
+  onFeedFilterChange?: (next: WorkroomFeedFilter) => void;
+  loadingFeed?: boolean;
   referencedMessagesById?: Readonly<Record<number, WorkroomMessage>>;
   historyExpanded?: boolean;
   hasMore?: boolean;
@@ -62,6 +67,9 @@ function RoomFeedPanelInner({
   machineId,
   workroom,
   messages,
+  feedFilter = "all",
+  onFeedFilterChange,
+  loadingFeed = false,
   referencedMessagesById,
   historyExpanded = false,
   hasMore = false,
@@ -95,7 +103,13 @@ function RoomFeedPanelInner({
   const editQueuedHandlerRef = useRef<((msg: WorkroomMessage) => void) | null>(null);
   const withdrawQueuedHandlerRef = useRef<((msg: WorkroomMessage) => void) | null>(null);
   const pendingJumpRefIdRef = useRef<number | null>(null);
+  const pendingJumpAwaitingAllRef = useRef<boolean>(false);
   const refNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const visibleMessages = useMemo(
+    () => filterWorkroomMessages(messages, feedFilter),
+    [messages, feedFilter]
+  );
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -134,7 +148,8 @@ function RoomFeedPanelInner({
   } = useRoomFeedScrollNavigation({
     roomId: workroom.id,
     feedEpochMsgId,
-    messages,
+    feedFilter,
+    messages: visibleMessages,
     loadingMore,
     onLoadMore,
   });
@@ -146,26 +161,27 @@ function RoomFeedPanelInner({
     setExpandedRefreshes({});
     setRefNotice("");
     pendingJumpRefIdRef.current = null;
+    pendingJumpAwaitingAllRef.current = false;
   }, [workroom.id, machineId]);
 
   const messagesById = useMemo(() => {
     const map = new Map<number, WorkroomMessage>();
-    for (const m of messages) map.set(m.id, m);
+    for (const m of visibleMessages) map.set(m.id, m);
     return map;
-  }, [messages]);
+  }, [visibleMessages]);
 
   const cycleNumberByMarkerId = useMemo(() => {
     const map = new Map<number, number>();
     let cycleNum = currentCycleNum;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i]!;
+    for (let i = visibleMessages.length - 1; i >= 0; i--) {
+      const m = visibleMessages[i]!;
       if (m.sender_type === "system" && m.kind === "context_refresh") {
         map.set(m.id, Math.max(2, cycleNum));
         cycleNum -= 1;
       }
     }
     return map;
-  }, [messages, currentCycleNum]);
+  }, [visibleMessages, currentCycleNum]);
 
   const showRefNotLoadedNotice = useCallback(
     (refId: number) => {
@@ -179,13 +195,6 @@ function RoomFeedPanelInner({
     [t]
   );
 
-  useEffect(() => {
-    const pendingId = pendingJumpRefIdRef.current;
-    if (pendingId === null || loadingMore) return;
-    pendingJumpRefIdRef.current = null;
-    if (!jumpToMessageById(pendingId)) showRefNotLoadedNotice(pendingId);
-  }, [loadingMore, messages, jumpToMessageById, showRefNotLoadedNotice]);
-
   const showEarlierEpochBar =
     !hasMore &&
     !historyExpanded &&
@@ -195,10 +204,57 @@ function RoomFeedPanelInner({
 
   const canLoadAnyEarlier = Boolean(onLoadMore) && (hasMore || showEarlierEpochBar);
 
+  useEffect(() => {
+    const pendingId = pendingJumpRefIdRef.current;
+    if (pendingId === null || loadingMore || loadingFeed) return;
+    if (pendingJumpAwaitingAllRef.current) {
+      if (feedFilter !== "all") return;
+      pendingJumpAwaitingAllRef.current = false;
+      if (jumpToMessageById(pendingId)) {
+        pendingJumpRefIdRef.current = null;
+        return;
+      }
+      if (canLoadAnyEarlier) {
+        handleLoadMoreClick();
+        return;
+      }
+      pendingJumpRefIdRef.current = null;
+      showRefNotLoadedNotice(pendingId);
+      return;
+    }
+    pendingJumpRefIdRef.current = null;
+    if (!jumpToMessageById(pendingId)) showRefNotLoadedNotice(pendingId);
+  }, [
+    loadingMore,
+    loadingFeed,
+    feedFilter,
+    visibleMessages,
+    canLoadAnyEarlier,
+    handleLoadMoreClick,
+    jumpToMessageById,
+    showRefNotLoadedNotice,
+  ]);
+
+  const handleManualFeedFilterChange = useCallback(
+    (next: WorkroomFeedFilter) => {
+      pendingJumpRefIdRef.current = null;
+      pendingJumpAwaitingAllRef.current = false;
+      setRefNotice("");
+      onFeedFilterChange?.(next);
+    },
+    [onFeedFilterChange]
+  );
+
   const handleJumpToRef = useCallback(
     (refMsgId: number) => {
       setRefNotice("");
       if (jumpToMessageById(refMsgId)) return;
+      if (feedFilter !== "all" && onFeedFilterChange) {
+        pendingJumpRefIdRef.current = refMsgId;
+        pendingJumpAwaitingAllRef.current = true;
+        onFeedFilterChange("all");
+        return;
+      }
       if (canLoadAnyEarlier && !loadingMore) {
         pendingJumpRefIdRef.current = refMsgId;
         handleLoadMoreClick();
@@ -206,7 +262,15 @@ function RoomFeedPanelInner({
       }
       showRefNotLoadedNotice(refMsgId);
     },
-    [canLoadAnyEarlier, handleLoadMoreClick, jumpToMessageById, loadingMore, showRefNotLoadedNotice]
+    [
+      canLoadAnyEarlier,
+      feedFilter,
+      handleLoadMoreClick,
+      jumpToMessageById,
+      loadingMore,
+      onFeedFilterChange,
+      showRefNotLoadedNotice,
+    ]
   );
 
   const handleCollapseHistoryClick = useCallback(() => {
@@ -220,13 +284,13 @@ function RoomFeedPanelInner({
     typeof window !== "undefined" && typeof ResizeObserver !== "undefined";
 
   const hasCurrentEpochMarkerInMessages =
-    feedEpochMsgId > 0 && messages.some((m) => m.id === feedEpochMsgId);
+    feedEpochMsgId > 0 && visibleMessages.some((m) => m.id === feedEpochMsgId);
   const showTrailingBoundaryDivider =
     historyExpanded &&
     feedEpochMsgId > 0 &&
-    messages.length > 0 &&
+    visibleMessages.length > 0 &&
     !hasCurrentEpochMarkerInMessages &&
-    messages[messages.length - 1]!.id < feedEpochMsgId;
+    visibleMessages[visibleMessages.length - 1]!.id < feedEpochMsgId;
 
   const primaryPath = useMemo(() => getPrimaryWorkspacePath(workroom), [workroom]);
   const showActionBanner = shouldShowWorkroomActionBanner(workroom);
@@ -421,6 +485,17 @@ function RoomFeedPanelInner({
         />
       )}
 
+      {onFeedFilterChange && (
+        <RoomFeedFilterBar
+          filter={feedFilter}
+          totalMessageCount={workroom.message_count}
+          loading={loadingFeed}
+          isMobile={isMobile}
+          t={t}
+          onChange={handleManualFeedFilterChange}
+        />
+      )}
+
       <div className="relative flex-1 min-h-0 flex flex-col">
         <WorkroomRosterToast client={client} machineId={machineId} roomId={workroom.id} />
         <div
@@ -494,9 +569,38 @@ function RoomFeedPanelInner({
             </div>
           )}
 
-          {messages.length === 0 ? (
-            <div className="flex-1 flex flex-col items-center justify-center py-12 text-center gap-1.5">
-              {feedEpochMsgId > 0 ? (
+          {loadingFeed && visibleMessages.length === 0 ? (
+            <div className="flex-1 flex items-center justify-center py-12 text-xs text-fg-muted gap-2">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              <span>{t("coworkers.loadingFeed")}</span>
+            </div>
+          ) : visibleMessages.length === 0 ? (
+            <div className="flex-1 flex flex-col items-center justify-center py-12 text-center gap-2">
+              {feedFilter !== "all" && workroom.message_count > 0 && onFeedFilterChange ? (
+                <>
+                  <p
+                    data-testid="feed-filter-empty-title"
+                    className="text-xs font-medium text-fg-secondary"
+                  >
+                    {feedFilter === "to_owner"
+                      ? t("feed.filter.emptyToOwnerTitle")
+                      : feedFilter === "from_owner"
+                        ? t("feed.filter.emptyFromOwnerTitle")
+                        : t("feed.filter.emptyOwnerTitle")}
+                  </p>
+                  <p className="text-[11px] text-fg-muted max-w-sm">
+                    {t("feed.filter.emptyHiddenDesc", { count: workroom.message_count })}
+                  </p>
+                  <button
+                    type="button"
+                    data-testid="feed-filter-empty-show-all"
+                    onClick={() => onFeedFilterChange("all")}
+                    className="mt-1 inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface hover:bg-hover px-3 py-1.5 text-xs font-medium text-fg transition"
+                  >
+                    <span>{t("feed.filter.showAllBtn")}</span>
+                  </button>
+                </>
+              ) : feedEpochMsgId > 0 ? (
                 <>
                   <p
                     data-testid="feed-empty-current-cycle"
@@ -523,7 +627,7 @@ function RoomFeedPanelInner({
             </div>
           ) : useVirtualized ? (
             <VirtualizedRoomMessages
-              messages={messages}
+              messages={visibleMessages}
               timelineRef={timelineRef}
               virtualizerBridgeRef={virtualizerBridgeRef}
               onVirtualSizeChange={notifyVirtualSizeChange}
@@ -531,7 +635,7 @@ function RoomFeedPanelInner({
               renderCard={renderMessageCard}
             />
           ) : (
-            messages.map(renderMessageCard)
+            visibleMessages.map(renderMessageCard)
           )}
 
           {showTrailingBoundaryDivider && (

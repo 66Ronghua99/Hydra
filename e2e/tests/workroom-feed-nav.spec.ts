@@ -238,6 +238,9 @@ test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick
     const rightRail = page.getByTestId("workrooms-right-rail");
     await expect(rightRail.getByTestId("lead-badge-lead-fox")).toBeVisible();
 
+    // Expand All filter so internal coworker chatter and @all broadcasts render alongside @owner messages.
+    await page.getByTestId("room-feed-filter-all").click();
+
     // Seed the first Owner message so the dispatcher materializes the room's UDS token file.
     await sendOwnerFeedMessage(page, "@lead-fox OWNER_SELF_1: kick off feed audit [cw-idle]");
     await expect(
@@ -360,6 +363,7 @@ test.describe("Issue #76: Workroom Feed Auto-Scroll, @owner Highlighting & Quick
     await expect(page.getByTestId("coworkers-view")).toBeVisible();
     await page.getByRole("button", { name: /Feed Nav Audit Room/i }).first().click();
     await expect(timeline).toBeVisible();
+    await page.getByTestId("room-feed-filter-all").click();
     await expect(
       page
         .locator('article[data-testid^="workroom-message-"]')
