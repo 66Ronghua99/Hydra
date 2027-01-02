@@ -1,5 +1,6 @@
 import type { FileContentResponse } from "@hydra/protocol";
 import { decodeBase64ToBlob, PREVIEWABLE_PDF_MIME } from "../../utils/mediaPreview.js";
+import { isNativeWebViewShell, type NativeWebViewShellWindow } from "../../utils/pwa.js";
 
 export const PDF_ZOOM_MIN = 0.5;
 export const PDF_ZOOM_MAX = 2.5;
@@ -218,10 +219,12 @@ export function computeRenderedPageWindow(
 export function supportsNativePdfViewer(
   nav: { pdfViewerEnabled?: boolean; userAgent?: string } | undefined =
     typeof navigator !== "undefined" ? navigator : undefined,
-  win: Record<string, unknown> | undefined =
-    typeof window !== "undefined" ? (window as unknown as Record<string, unknown>) : undefined
+  win: NativeWebViewShellWindow | undefined =
+    typeof window !== "undefined"
+      ? (window as unknown as NativeWebViewShellWindow)
+      : undefined
 ): boolean {
-  if (win && ("__TAURI_INTERNALS__" in win || "__HYDRA_MOBILE_BRIDGE__" in win)) {
+  if (isNativeWebViewShell(win)) {
     return false;
   }
   if (!nav) return false;

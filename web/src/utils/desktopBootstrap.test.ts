@@ -164,10 +164,12 @@ describe("desktopBootstrap utilities", () => {
     expect(getRegistrationsMock).toHaveBeenCalledTimes(2);
     expect(unregisterAndroid).toHaveBeenCalledTimes(1);
 
-    // 3. Standard browser secure context -> registers /sw.js normally on load.
+    // 3. Non-native browser (including undefined __TAURI_INTERNALS__ or theme-only bridge) -> registers /sw.js normally.
     listeners.length = 0;
     addEventListener.mockClear();
     vi.stubGlobal("window", {
+      __TAURI_INTERNALS__: undefined,
+      __HYDRA_MOBILE_BRIDGE__: {},
       isSecureContext: true,
       addEventListener,
     });

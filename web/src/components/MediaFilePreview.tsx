@@ -9,6 +9,7 @@ import {
   type MediaPreviewKind,
 } from "../utils/mediaPreview.js";
 import { fileBlobCache } from "../cache/fileBlobCache.js";
+import { isNativeWebViewShell, type NativeWebViewShellWindow } from "../utils/pwa.js";
 import { DEFAULT_LOCALE, translate, useTranslation, type Locale } from "../i18n/index.js";
 import type { PdfCanvasViewerProps } from "./pdf/PdfCanvasViewer.js";
 import { attachPinchZoomAndPan } from "./MediaFilePreviewGestures.js";
@@ -323,15 +324,13 @@ export function openBlobUrlInNewTab(
   blobUrl: string,
   win: (Pick<Window, "open"> & {
     location?: Pick<Location, "origin">;
-    __TAURI_INTERNALS__?: unknown;
-    __HYDRA_MOBILE_BRIDGE__?: unknown;
-  }) | undefined = typeof window !== "undefined" ? window : undefined,
+  } & NativeWebViewShellWindow) | undefined = typeof window !== "undefined" ? window : undefined,
   doc: Pick<Document, "createElement" | "body"> | undefined = typeof document !== "undefined"
     ? document
     : undefined
 ): boolean {
   if (!blobUrl || !blobUrl.startsWith("blob:")) return false;
-  if (win && ("__TAURI_INTERNALS__" in win || "__HYDRA_MOBILE_BRIDGE__" in win)) {
+  if (isNativeWebViewShell(win)) {
     return false;
   }
   const currentOrigin = win?.location?.origin;

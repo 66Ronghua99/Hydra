@@ -749,6 +749,30 @@ describe("openBlobUrlInNewTab (iOS Safari / PWA Bug A fix)", () => {
       expect(androidDownloadUrl).not.toHaveBeenCalled();
       expect(createElementSpy).not.toHaveBeenCalled();
 
+      // 2b. Android shell fail-closed guards: 0-byte Blob never calls saveFileBase64, and
+      //     saveFileBase64 returning false/throwing returns false (never falls through to <a download>)
+      saveFileBase64.mockClear();
+      const emptyBlob = new Blob([], { type: "application/pdf" });
+      expect(await triggerBlobDownload(emptyBlob, "docs/empty.pdf", "application/pdf")).toBe(false);
+      expect(saveFileBase64).not.toHaveBeenCalled();
+      expect(createElementSpy).not.toHaveBeenCalled();
+
+      saveFileBase64.mockResolvedValueOnce(false);
+      expect(await triggerBlobDownload(pdfBlob, "docs/denied.pdf", "application/pdf")).toBe(false);
+      expect(createElementSpy).not.toHaveBeenCalled();
+
+      saveFileBase64.mockRejectedValueOnce(new Error("storage full"));
+      expect(await triggerBlobDownload(pdfBlob, "docs/error.pdf", "application/pdf")).toBe(false);
+      expect(createElementSpy).not.toHaveBeenCalled();
+
+      // 2c. Non-native theme-only bridge (without isNativeMobile) is not misclassified as native shell
+      expect(
+        supportsNativePdfViewer(
+          { pdfViewerEnabled: true, userAgent: "Mozilla/5.0" },
+          { __TAURI_INTERNALS__: undefined, __HYDRA_MOBILE_BRIDGE__: {} }
+        )
+      ).toBe(true);
+
       // 3. Android shell: loopback HTTP URL still delegates to downloadUrl
       expect(
         await triggerBlobDownload("/api/machines/m1/files/stream?download=1", "clips/demo.mp4")

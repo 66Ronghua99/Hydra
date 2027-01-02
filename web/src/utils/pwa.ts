@@ -27,15 +27,53 @@ export function isCacheableStaticAssetPath(pathname: string, search = ""): boole
   return pathname.startsWith("/assets/") || pathname.startsWith("/icons/");
 }
 
+export interface NativeWebViewShellWindow {
+  __TAURI_INTERNALS__?: unknown;
+  __HYDRA_MOBILE_BRIDGE__?: {
+    isNativeMobile?: unknown;
+  } | null;
+}
+
+function resolveShellWindow(
+  targetWin?: NativeWebViewShellWindow | null
+): NativeWebViewShellWindow | null {
+  if (targetWin !== undefined) {
+    return targetWin;
+  }
+  return typeof window !== "undefined"
+    ? (window as unknown as NativeWebViewShellWindow)
+    : null;
+}
+
 /**
- * Returns true when running inside a native Hydra shell (Desktop Tauri v2 or Android WebView)
- * that serves local bundled assets and must never install a PWA Service Worker.
+ * Returns true when running inside the native Android WebView shell.
  */
-export function isNativeWebViewShell(): boolean {
-  return (
-    typeof window !== "undefined" &&
-    ("__TAURI_INTERNALS__" in window || "__HYDRA_MOBILE_BRIDGE__" in window)
-  );
+export function isNativeAndroidShell(
+  targetWin?: NativeWebViewShellWindow | null
+): boolean {
+  const win = resolveShellWindow(targetWin);
+  return Boolean(win?.__HYDRA_MOBILE_BRIDGE__?.isNativeMobile);
+}
+
+/**
+ * Returns true when running inside the native Desktop Tauri v2 shell.
+ */
+export function isNativeDesktopShell(
+  targetWin?: NativeWebViewShellWindow | null
+): boolean {
+  const win = resolveShellWindow(targetWin);
+  return !isNativeAndroidShell(win) && Boolean(win?.__TAURI_INTERNALS__);
+}
+
+/**
+ * Single source of truth for whether Hydra is running inside a native WebView shell
+ * (Desktop Tauri v2 or Android native mobile shell) rather than a standard browser.
+ */
+export function isNativeWebViewShell(
+  targetWin?: NativeWebViewShellWindow | null
+): boolean {
+  const win = resolveShellWindow(targetWin);
+  return isNativeDesktopShell(win) || isNativeAndroidShell(win);
 }
 
 /**
