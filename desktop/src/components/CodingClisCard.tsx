@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DesktopMessages } from "../i18n/en";
+import { copyTextWithFallback } from "../utils/clipboard";
 import {
   cancelCodingCliInstall,
   checkCodingCliUpdates,
@@ -157,16 +158,13 @@ export function CodingClisCard({
   }, [confirmMajorItem]);
 
   const handleCopyText = async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => {
-        if (mountedRef.current) setCopiedKey(null);
-      }, 1800);
-    } catch {
-      // Clipboard unavailable in headless environments
-    }
+    const ok = await copyTextWithFallback(text);
+    if (!ok) return;
+    setCopiedKey(key);
+    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setCopiedKey(null);
+    }, 1800);
   };
 
   const runSingleCliAction = async (

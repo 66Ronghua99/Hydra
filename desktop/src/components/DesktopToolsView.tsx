@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { detectDefaultLocale, getMessages, type Locale } from "../i18n";
 import type { DesktopMessages } from "../i18n/en";
+import { copyTextWithFallback } from "../utils/clipboard";
 import {
   getCompanionPreferences,
   getDesktopRuntimeState,
@@ -74,8 +75,8 @@ export async function copyRedactedDiagnosticsAction(deps?: {
     await deps.writeClipboard(diagText);
     return diagText;
   }
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(diagText);
+  const copied = await copyTextWithFallback(diagText);
+  if (copied) {
     return diagText;
   }
   throw new Error(deps?.clipboardUnavailableError ?? "Clipboard unavailable");

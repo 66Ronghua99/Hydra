@@ -190,7 +190,7 @@ pub(crate) fn is_allowed_notification_origin(
     is_trusted_bundled_app_url(url) || is_allowed_main_window_navigation(url, active_gateway_port)
 }
 
-fn ensure_allowed_notification_window(
+pub(crate) fn ensure_allowed_notification_window(
     window: &WebviewWindow,
     runtime: &DesktopRuntime,
 ) -> Result<(), String> {
@@ -207,9 +207,10 @@ fn ensure_allowed_notification_window(
     Ok(())
 }
 
-/// Builds a strict port-pinned runtime capability granting ONLY the 4 validated notification
-/// bridge commands (`allow-native-notifications`) to the active loopback Desktop Gateway origin
-/// on window `"main"` (zero raw `plugin:notification|*` permissions, zero `core:default`).
+/// Builds a strict port-pinned runtime capability granting ONLY the validated notification
+/// bridge (`allow-native-notifications`) and native download (`allow-native-downloads`) commands
+/// to the active loopback Desktop Gateway origin on window `"main"` (zero raw `plugin:notification|*`
+/// permissions, zero `core:default`, zero privileged local workbench commands).
 pub(crate) fn build_gateway_notification_capability(port: u16) -> Result<CapabilityBuilder, String> {
     if port < 1024 {
         return Err(format!(
@@ -221,7 +222,8 @@ pub(crate) fn build_gateway_notification_capability(port: u16) -> Result<Capabil
             .local(false)
             .remote(format!("http://127.0.0.1:{port}"))
             .window("main")
-            .permission("allow-native-notifications"),
+            .permission("allow-native-notifications")
+            .permission("allow-native-downloads"),
     )
 }
 
@@ -509,13 +511,19 @@ mod tests {
         assert!(cap.webviews.is_empty());
         let remote = cap.remote.expect("remote URLs must be set");
         assert_eq!(remote.urls, vec!["http://127.0.0.1:18443".to_string()]);
-        assert_eq!(cap.permissions.len(), 1);
-        match &cap.permissions[0] {
-            PermissionEntry::PermissionRef(id) => {
-                assert_eq!(id.get(), "allow-native-notifications");
-            }
-            other => panic!("unexpected permission entry: {other:?}"),
-        }
+        assert_eq!(cap.permissions.len(), 2);
+        let perm_ids: Vec<&str> = cap
+            .permissions
+            .iter()
+            .map(|entry| match entry {
+                PermissionEntry::PermissionRef(id) => id.get(),
+                other => panic!("unexpected permission entry: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            perm_ids,
+            vec!["allow-native-notifications", "allow-native-downloads"]
+        );
 
         // Verify capabilities/default.json never exposes raw plugin:notification|* IPC or remote URLs.
         let default_cap: serde_json::Value =
@@ -531,6 +539,7 @@ mod tests {
                 serde_json::json!("core:default"),
                 serde_json::json!("allow-local-workbench"),
                 serde_json::json!("allow-native-notifications"),
+                serde_json::json!("allow-native-downloads"),
             ]
         );
     }

@@ -12,6 +12,7 @@ pub mod security;
 pub mod service_install;
 pub mod system;
 pub mod uninstall;
+pub mod webview_handlers;
 pub mod win_api;
 pub mod window_state;
 
@@ -45,7 +46,7 @@ use crate::installer::{
 };
 use crate::process_manager::ProcessManager;
 use crate::security::{
-    has_control_chars, hydra_home_dir, is_sandboxed_service_env, open_hydra_logs_dir,
+    hydra_home_dir, is_sandboxed_service_env, open_hydra_logs_dir,
     open_validated_url_in_browser, ZeroizeSecretGuard,
 };
 use crate::system::build_desktop_diagnostics_summary;
@@ -130,14 +131,10 @@ pub(crate) fn is_allowed_tools_window_navigation(url: &Url) -> bool {
     is_trusted_bundled_app_url(url)
 }
 
-/// Checks whether a blocked external navigation target is a safe `https://` link suitable for
-/// handing off to the user's system browser.
+/// Checks whether a blocked external navigation target is a safe `https://` or `mailto:` link
+/// suitable for handing off to the user's system browser / mail client.
 pub(crate) fn is_safe_external_https_url(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.host_str().is_some()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && !has_control_chars(url.as_str())
+    webview_handlers::is_safe_external_open_url(url)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,7 +165,7 @@ pub(crate) fn decide_window_navigation(
     NavigationDecision::Block
 }
 
-fn apply_window_navigation_decision(decision: NavigationDecision, url: &Url) -> bool {
+pub(crate) fn apply_window_navigation_decision(decision: NavigationDecision, url: &Url) -> bool {
     match decision {
         NavigationDecision::AllowInWebview => true,
         NavigationDecision::OpenExternalHttps => {
@@ -209,22 +206,7 @@ fn open_or_focus_tools_window(app: &AppHandle) -> Result<(), String> {
         let _ = window.set_focus();
         return Ok(());
     }
-    tauri::WebviewWindowBuilder::new(
-        app,
-        "tools",
-        tauri::WebviewUrl::App("index.html?view=tools".into()),
-    )
-    .title("Hydra — Updates & System Tools")
-    .inner_size(820.0, 680.0)
-    .min_inner_size(640.0, 520.0)
-    .resizable(true)
-    .visible(true)
-    .on_navigation(|url| {
-        apply_window_navigation_decision(decide_window_navigation("tools", url, None), url)
-    })
-    .build()
-    .map_err(|e| format!("Failed to open Updates & System Tools window: {e}"))?;
-    Ok(())
+    webview_handlers::build_tools_window(app)
 }
 
 async fn run_desktop_workbench_bootstrap(
@@ -696,6 +678,7 @@ pub fn run() {
     }
 
     let setup_window_state = Arc::clone(&window_state);
+    let setup_runtime = Arc::clone(&desktop_runtime);
     let event_window_state = Arc::clone(&window_state);
     let app = builder
         .setup(move |app| {
@@ -704,9 +687,9 @@ pub fn run() {
                 // Run as a regular desktop app visible in the Dock and Cmd+Tab switcher.
                 app.set_activation_policy(tauri::ActivationPolicy::Regular);
             }
-            if let Some(main_win) = app.get_webview_window("main") {
-                setup_window_state.restore_and_arm(&main_win);
-            }
+            let main_win =
+                webview_handlers::build_main_window_from_config(app, Arc::clone(&setup_runtime))?;
+            setup_window_state.restore_and_arm(&main_win);
             notifications::register_notification_action_handler(app.handle());
             build_tray(app)?;
             Ok(())
@@ -767,6 +750,7 @@ pub fn run() {
             notifications::request_native_notification_permission,
             notifications::send_native_notification,
             notifications::focus_main_window,
+            webview_handlers::save_desktop_download,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Hydra Desktop");

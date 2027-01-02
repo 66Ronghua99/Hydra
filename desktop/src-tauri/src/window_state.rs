@@ -33,11 +33,11 @@ const DEBOUNCE_SAVE_DELAY: Duration = Duration::from_millis(300);
 const RESTORE_SETTLE_WINDOW: Duration = Duration::from_millis(400);
 
 #[cfg(target_os = "macos")]
-const UNIX_O_NOFOLLOW: i32 = 0x0100;
+pub(crate) const UNIX_O_NOFOLLOW: i32 = 0x0100;
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-const UNIX_O_NOFOLLOW: i32 = 0o400000;
+pub(crate) const UNIX_O_NOFOLLOW: i32 = 0o400000;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const UNIX_O_NOFOLLOW: i32 = 0o100000;
+pub(crate) const UNIX_O_NOFOLLOW: i32 = 0o100000;
 #[cfg(all(
     unix,
     not(target_os = "macos"),
@@ -51,7 +51,7 @@ const UNIX_O_NOFOLLOW: i32 = 0o100000;
         )
     ))
 ))]
-const UNIX_O_NOFOLLOW: i32 = 0;
+pub(crate) const UNIX_O_NOFOLLOW: i32 = 0;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 

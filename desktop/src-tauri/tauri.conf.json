@@ -20,6 +20,7 @@
         "minHeight": 600,
         "resizable": true,
         "visible": true,
+        "create": false,
         "dragDropEnabled": false
       }
     ],

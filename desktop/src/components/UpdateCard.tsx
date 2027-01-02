@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import type { DesktopMessages } from "../i18n/en";
+import { copyTextWithFallback } from "../utils/clipboard";
 import {
   applyCompanionUpdate,
   checkCompanionUpdate,
@@ -71,13 +72,10 @@ export function UpdateCard({
   };
 
   const handleCopyDebCmd = async (cmd: string) => {
-    try {
-      await navigator.clipboard.writeText(cmd);
-      setCopiedCmd(true);
-      setTimeout(() => setCopiedCmd(false), 1800);
-    } catch {
-      // Clipboard may be unavailable in headless tests
-    }
+    const ok = await copyTextWithFallback(cmd);
+    if (!ok) return;
+    setCopiedCmd(true);
+    setTimeout(() => setCopiedCmd(false), 1800);
   };
 
   const applyButtonLabel = (strategy: string): string => {
