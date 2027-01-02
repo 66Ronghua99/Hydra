@@ -1306,3 +1306,117 @@ func TestSecurity_C1AndC4_InFlightCreateSessionDestroyedOnDeleteOrPolicyTighten(
 		env.mgr.mu.Unlock()
 	})
 }
+
+func TestScheduleDelivery_SingleMemberRemovedPreservesActiveRoomLeadAndPendingQueue(t *testing.T) {
+	ctx := context.Background()
+	var (
+		removeOnce sync.Once
+		targetRoom string
+		envRef     *staffingTestEnv
+	)
+	env := newStaffingTestEnv(t, func(mcfg *ManagerConfig, _ *config.Config) {
+		origOnEvent := mcfg.OnEvent
+		mcfg.OnEvent = func(eventType string, payload any) {
+			if origOnEvent != nil {
+				origOnEvent(eventType, payload)
+			}
+			// Fires deterministically inside checkAndAdvanceFuse (between claimDeliverySlot
+			// and store.UpdateWorkroomMember) when soft escalation notice is emitted.
+			if eventType == protocol.EventWorkroomMessage && targetRoom != "" && envRef != nil {
+				if ev, ok := payload.(protocol.WorkroomMessageEvent); ok && ev.RoomID == targetRoom && ev.Message.Kind == MessageKindSystemNotice {
+					removeOnce.Do(func() {
+						_ = envRef.store.RemoveWorkroomMember(targetRoom, "dev-1")
+					})
+				}
+			}
+		}
+	})
+	envRef = env
+
+	for _, id := range []string{"lead-a", "dev-1", "dev-2"} {
+		if _, err := env.mgr.CreateCoworker(ctx, protocol.CreateCoworkerRequest{
+			ID:          id,
+			Name:        id,
+			Runtime:     protocol.CoworkerRuntimeSpec{CLI: "codex", Model: "gpt-5"},
+			Permissions: protocol.CoworkerPermissionsSpec{CLIPermission: PermissionWorkspaceWrite},
+			SoulMD:      "# " + id,
+			AutoTrust:   true,
+		}); err != nil {
+			t.Fatalf("CreateCoworker(%s): %v", id, err)
+		}
+	}
+
+	created, err := env.mgr.CreateWorkroom(ctx, protocol.CreateWorkroomRequest{
+		Title:              "Single Member Remove Race",
+		LeadCoworkerID:     "lead-a",
+		MaxAutonomousTurns: 10,
+		SoftEscalateTurns:  1,
+		Workspaces: []protocol.WorkroomWorkspaceMount{
+			{ID: "ws-main", Path: env.wsDir, Access: WorkspaceAccessRW, IsPrimary: true},
+		},
+		Members: []protocol.WorkroomMemberInviteSpec{
+			{CoworkerID: "lead-a"},
+			{CoworkerID: "dev-1"},
+			{CoworkerID: "dev-2"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom: %v", err)
+	}
+	roomID := created.Workroom.ID
+
+	// Seed unread messages for dev-1 and dev-2 without triggering delivery yet.
+	if _, err := env.store.AppendMessage(protocol.WorkroomMessage{
+		RoomID:     roomID,
+		SenderType: SenderTypeCoworker,
+		SenderID:   "lead-a",
+		Recipients: []string{"dev-1", "dev-2"},
+		Kind:       MessageKindMessage,
+		BodyMD:     "Queued work for dev-1 and dev-2",
+	}); err != nil {
+		t.Fatalf("AppendMessage: %v", err)
+	}
+
+	// Pre-populate activeRoomLead and a pending queued delivery for dev-2 (simulating concurrency cap).
+	// Also keep lead-a inFlight so soft escalation doesn't launch lead-a during the test.
+	env.mgr.mu.Lock()
+	env.mgr.activeRoomLead[roomID] = "lead-a"
+	env.mgr.ensureMemberStateLocked(memberKey{roomID: roomID, coworkerID: "lead-a"}).inFlight = true
+	env.mgr.enqueuePendingDeliveryLocked(&queuedDelivery{
+		roomID:            roomID,
+		coworkerID:        "dev-2",
+		priority:          3,
+		coworkerTriggered: false,
+	})
+	env.mgr.mu.Unlock()
+
+	targetRoom = roomID
+	// Trigger scheduleDelivery for dev-1: soft escalation hook removes ONLY dev-1 from the still-active
+	// room right before store.UpdateWorkroomMember returns ErrNotFound.
+	env.mgr.scheduleDelivery(roomID, "dev-1", true)
+
+	// 1. activeRoomLead MUST still be "lead-a".
+	env.mgr.mu.Lock()
+	gotLead := env.mgr.activeRoomLead[roomID]
+	_, dev1StillInMembers := env.mgr.members[memberKey{roomID: roomID, coworkerID: "dev-1"}]
+	env.mgr.mu.Unlock()
+	if gotLead != "lead-a" {
+		t.Fatalf("removing single member dev-1 wiped activeRoomLead=%q, want %q", gotLead, "lead-a")
+	}
+	if dev1StillInMembers {
+		t.Fatalf("removed member dev-1 leaked in m.members")
+	}
+
+	// 2. Queued dev-2 MUST have been drained and delivered cleanly!
+	calls := waitForRecordedCalls(t, env.rt.mockRuntimeBridge, 1)
+	if !strings.Contains(calls[0].Prompt, "You are**: dev-2") {
+		t.Fatalf("expected queued dev-2 to be drained and delivered, got prompt:\n%s", calls[0].Prompt)
+	}
+	waitUntil(t, 2*time.Second, "dev-2 session recorded", func() bool {
+		m, gerr := env.store.GetWorkroomMember(roomID, "dev-2")
+		return gerr == nil && m.SessionID == calls[0].SessionID
+	})
+	_ = env.mgr.MarkCoworkerIdle(roomID, "dev-2")
+	env.rt.EmitTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: calls[0].SessionID}, nil)
+	waitForSettingsMemberStatus(t, env.store, roomID, "dev-2", MemberStatusIdle)
+}
