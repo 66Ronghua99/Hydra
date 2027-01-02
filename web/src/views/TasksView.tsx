@@ -1,23 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React from "react";
 import type {
   HydraClient,
   MachineInfo,
   SessionSummary,
-  TaskHubDraftMode,
   WriteSigner,
 } from "@hydra/protocol";
-import { BotMemoryModal } from "../components/BotMemoryModal.js";
-import { NewTaskModal } from "../components/NewTaskModal.js";
-import { TaskDetailDrawer } from "../components/TaskDetailDrawer.js";
-import {
-  AIDraftTaskHubModal,
-  type AIDraftModalInitialIntent,
-} from "../components/tasks/AIDraftTaskHubModal.js";
 import { NeedsYouBanner } from "../components/tasks/NeedsYouBanner.js";
 import { TaskHubDraftJobsStrip } from "../components/tasks/TaskHubDraftJobsStrip.js";
 import { TasksGlobalContent } from "../components/tasks/TasksGlobalContent.js";
 import { TasksHeaderBar } from "../components/tasks/TasksHeaderBar.js";
-import { TasksMobileFilterSheet } from "../components/tasks/TasksMobileFilterSheet.js";
+import { TasksModalsHost } from "../components/tasks/TasksModalsHost.js";
 import {
   filterActiveWorktrees,
   TasksProjectContent,
@@ -31,35 +23,10 @@ import {
   writeStoredTasksViewMode,
   type TasksViewMode,
 } from "../components/tasks/TasksViewModeSwitcher.js";
+import { useTasksViewState } from "../components/tasks/useTasksViewState.js";
 import { useIsCompactMobile } from "../components/mobile/useIsMobile.js";
 import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
-import {
-  buildPendingGroupsByScope,
-  buildTaskCountByScope,
-  groupGlobalTasksByProject,
-  indexBotsByScopeAndId,
-  indexTasksById,
-  resolveActiveMachine,
-  resolveTaskScopes,
-  selectPendingApprovalGroups,
-  selectScopedBots,
-  selectScopedGroups,
-  selectScopedOpenAsks,
-  selectScopedTaskGroups,
-  selectScopedTasks,
-} from "../components/tasks/tasksSelectors.js";
-import { useTasksActions } from "../components/tasks/useTasksActions.js";
-import { useTasksData } from "../components/tasks/useTasksData.js";
-import {
-  copyBotInitPrompt,
-  filterVisibleTaskScopes,
-  getTaskStatusFilterOptions,
-} from "../components/tasks/tasksUtils.js";
 import { useTranslation } from "../i18n/index.js";
-import {
-  MOBILE_BACK_PRIORITY,
-  useMobileBackLayer,
-} from "../components/mobile/MobileBackStackContext.js";
 
 export {
   filterActiveWorktrees,
@@ -116,198 +83,32 @@ export function TasksView({
   const detectedCompactMobile = useIsCompactMobile();
   const isMobile = forceMobile ?? detectedCompactMobile;
   const isTabVisible = useTabVisibility();
-  const [mobileFilterOpen, setMobileFilterOpen] = useState(initialMobileFilterSheetOpen);
-  const statusFilterOptions = useMemo(() => getTaskStatusFilterOptions(locale), [locale]);
-  const activeMachine = useMemo(
-    () => resolveActiveMachine(machines, selectedMachineId),
-    [machines, selectedMachineId]
-  );
 
-  const machineId = activeMachine?.machine_id ?? "";
-  const prevMachineIdRef = useRef<string>(machineId);
-
-  useEffect(() => {
-    if (!isTabVisible) {
-      setMobileFilterOpen(false);
-      setConfirmArchive(false);
-    }
-  }, [isTabVisible]);
-
-  useEffect(() => {
-    if (prevMachineIdRef.current !== machineId) {
-      prevMachineIdRef.current = machineId;
-      setMobileFilterOpen(false);
-      setConfirmArchive(false);
-    }
-  }, [machineId]);
-
-  // "" means Global view; non-empty string means a canonical Project / Git Repo root.
-  const [selectedScope, setSelectedScope] = useState<string>(defaultScope);
-  const [projectSubTab, setProjectSubTab] = useState<ProjectSubTab>(defaultProjectSubTab);
-  const [viewMode, setViewMode] = useState<TasksViewMode>(() => readStoredTasksViewMode());
-  const [statusFilter, setStatusFilter] = useState<string>("all");
-  const [groupFilter, setGroupFilter] = useState<string>("all");
-  const [causalMode, setCausalMode] = useState<boolean>(true);
-
-  const handleViewModeChange = useCallback((next: TasksViewMode) => {
-    setViewMode(next);
-    writeStoredTasksViewMode(next);
-  }, []);
-
-  const [collapsedTaskGroups, setCollapsedTaskGroups] = useState<Record<string, boolean>>({});
-  const [copiedPrompt, setCopiedPrompt] = useState(false);
-  const [bulkTrustTarget, setBulkTrustTarget] = useState<string | null>(null);
-
-  const [detailTaskId, setDetailTaskId] = useState<string | null>(null);
-  const closeTaskDetailDrawer = useCallback(() => setDetailTaskId(null), []);
-
-  useMobileBackLayer({
-    id: "tasks:detail-drawer",
-    active: isTabVisible && Boolean(detailTaskId),
-    priority: MOBILE_BACK_PRIORITY.drawer,
-    onBack: closeTaskDetailDrawer,
-  });
-  const [newTaskDefaults, setNewTaskDefaults] = useState<{
-    scopeRoot: string;
-    taskType?: string;
-    taskGroupId?: string;
-  } | null>(null);
-  const [aiDraftIntent, setAiDraftIntent] = useState<AIDraftModalInitialIntent | null>(null);
-  const [memoryTarget, setMemoryTarget] = useState<{
-    scopeRoot: string;
-    botId: string;
-  } | null>(null);
-  const [confirmArchive, setConfirmArchive] = useState(initialConfirmArchive);
-  const [confirmCancelGroupId, setConfirmCancelGroupId] = useState<string | null>(null);
-  const [globalBotsExpandedOverride, setGlobalBotsExpandedOverride] = useState<boolean | null>(
-    null
-  );
-
-  const copiedPromptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (copiedPromptTimerRef.current !== null) {
-        clearTimeout(copiedPromptTimerRef.current);
-      }
-    };
-  }, []);
-
-  const handleMachineSwitch = useCallback(() => {
-    setCollapsedTaskGroups({});
-    setSelectedScope("");
-    setGroupFilter("all");
-    setDetailTaskId(null);
-    setNewTaskDefaults(null);
-    setAiDraftIntent(null);
-    setMemoryTarget(null);
-    setConfirmArchive(false);
-    setConfirmCancelGroupId(null);
-    setGlobalBotsExpandedOverride(null);
-  }, []);
-
-  const {
-    botsData,
-    tasksData,
-    taskGroups,
-    draftJobs,
-    worktrees,
-    metrics,
-    loading,
-    err,
-    setErr,
-    refreshAll,
-    upsertDraftJob,
-    removeDraftJob,
-  } = useTasksData({
-    client,
-    machineId,
-    machineOnline: Boolean(activeMachine?.online),
-    selectedScope,
-    syncGeneration,
-    onNeedsYouCountChange,
-    onMachineSwitch: handleMachineSwitch,
-    t,
-  });
-
-  const isReadOnly = activeMachine?.mode === "readonly";
-  const isOffline = !activeMachine?.online;
-
-  const handleOpenAICreate = useCallback(
-    (mode: TaskHubDraftMode, scopeRoot: string) => {
-      setAiDraftIntent({ kind: "compose", mode, scopeRoot });
-    },
-    []
-  );
-
-  const activeWorktrees = useMemo(() => filterActiveWorktrees(worktrees), [worktrees]);
-
-  const {
-    busyAction,
-    busyDraftJobId,
-    sendSigned,
-    sendSignedBatch,
-    cancelDraftJob,
-    dismissDraftJob,
-  } = useTasksActions({
+  const state = useTasksViewState({
     client,
     vault,
-    machineId,
-    refreshAll,
+    machines,
+    selectedMachineId,
+    isTabVisible,
+    syncGeneration,
+    defaultScope,
+    defaultProjectSubTab,
+    initialMobileFilterSheetOpen,
+    initialConfirmArchive,
     onRequestUnlock,
-    setErr,
+    onNeedsYouCountChange,
+    locale,
     t,
-    upsertDraftJob,
-    removeDraftJob,
   });
 
-  const scopes = useMemo(() => resolveTaskScopes(botsData), [botsData]);
-  const allTasks = tasksData?.tasks ?? [];
-  const allOpenAsks = tasksData?.open_asks ?? [];
-  const allBots = botsData?.bots ?? [];
-  const allGroups = botsData?.groups ?? [];
-  const allTaskTypes = botsData?.task_types ?? [];
-  const isGlobalView = selectedScope === "";
-
-  const visibleScopes = useMemo(
-    () => filterVisibleTaskScopes(scopes, allTasks, taskGroups, selectedScope),
-    [scopes, allTasks, taskGroups, selectedScope]
-  );
-  const taskCountByScope = useMemo(() => buildTaskCountByScope(allTasks), [allTasks]);
-  const scopedBots = useMemo(() => selectScopedBots(allBots, selectedScope), [allBots, selectedScope]);
-  const scopedGroups = useMemo(() => selectScopedGroups(allGroups, selectedScope), [allGroups, selectedScope]);
-  const scopedTaskGroups = useMemo(() => selectScopedTaskGroups(taskGroups, selectedScope), [taskGroups, selectedScope]);
-  const allPendingApprovalGroups = useMemo(() => selectPendingApprovalGroups(taskGroups), [taskGroups]);
-  const scopedPendingApprovalGroups = useMemo(() => selectPendingApprovalGroups(scopedTaskGroups), [scopedTaskGroups]);
-  const pendingGroupsByScope = useMemo(() => buildPendingGroupsByScope(allPendingApprovalGroups), [allPendingApprovalGroups]);
-  const scopedTasks = useMemo(
-    () => selectScopedTasks(allTasks, selectedScope, statusFilter, groupFilter),
-    [allTasks, selectedScope, statusFilter, groupFilter]
-  );
-  const scopedOpenAsks = useMemo(
-    () => selectScopedOpenAsks(allOpenAsks, allTasks, selectedScope),
-    [allOpenAsks, allTasks, selectedScope]
-  );
-  const taskById = useMemo(() => indexTasksById(allTasks), [allTasks]);
-  const botById = useMemo(() => indexBotsByScopeAndId(scopedBots), [scopedBots]);
-  const globalTasksByProject = useMemo(
-    () => groupGlobalTasksByProject(scopedTasks, taskGroups, statusFilter, t("common.global")),
-    [scopedTasks, taskGroups, statusFilter, t]
-  );
-
-  const copyInitPrompt = () => {
-    void copyBotInitPrompt().then((ok) => {
-      if (!ok) return;
-      setCopiedPrompt(true);
-      if (copiedPromptTimerRef.current !== null) {
-        clearTimeout(copiedPromptTimerRef.current);
-      }
-      copiedPromptTimerRef.current = setTimeout(() => {
-        copiedPromptTimerRef.current = null;
-        setCopiedPrompt(false);
-      }, 2000);
-    });
-  };
+  const {
+    activeMachine,
+    machineId,
+    isReadOnly,
+    isOffline,
+    isGlobalView,
+    isWorkflowActive,
+  } = state;
 
   if (!activeMachine) {
     return (
@@ -328,64 +129,38 @@ export function TasksView({
     );
   }
 
-  const handleSelectScope = (scopeRoot: string) => {
-    setSelectedScope(scopeRoot);
-    setGroupFilter("all");
-  };
-  const handleArchiveTasks = (closeMobileSheet = false) => {
-    setConfirmArchive(false);
-    if (closeMobileSheet) setMobileFilterOpen(false);
-    void sendSigned("archive_tasks", {
-      project_root: selectedScope || undefined,
-      older_than_hours: 0,
-    });
-  };
-  const toggleTaskGroupCollapsed = (groupId: string) => {
-    setCollapsedTaskGroups((prev) => ({ ...prev, [groupId]: !prev[groupId] }));
-  };
-  const isWorkflowActive = viewMode === "workflow" && (isGlobalView || projectSubTab === "tasks");
-  const clearFilters = () => {
-    setStatusFilter("all");
-    setGroupFilter("all");
-  };
-  const mobileFilterCount =
-    (statusFilter !== "all" ? 1 : 0) +
-    (!isGlobalView && groupFilter !== "all" ? 1 : 0) +
-    (viewMode !== "blocks" ? 1 : 0) +
-    (!isGlobalView && projectSubTab !== "tasks" ? 1 : 0);
-
   return (
     <div className="h-full flex flex-col bg-canvas text-fg overflow-hidden">
       <TasksHeaderBar
         isMobile={isMobile}
         isGlobalView={isGlobalView}
-        selectedScope={selectedScope}
-        projectSubTab={projectSubTab}
-        visibleScopes={visibleScopes}
-        allTasksCount={allTasks.length}
-        scopedTasksCount={scopedTasks.length}
-        taskCountByScope={taskCountByScope}
-        metrics={metrics}
-        loading={loading}
-        busyAction={busyAction}
+        selectedScope={state.selectedScope}
+        projectSubTab={state.projectSubTab}
+        visibleScopes={state.visibleScopes}
+        allTasksCount={state.allTasks.length}
+        scopedTasksCount={state.scopedTasks.length}
+        taskCountByScope={state.taskCountByScope}
+        metrics={state.metrics}
+        loading={state.loading}
+        busyAction={state.busyAction}
         isReadOnly={isReadOnly}
         isOffline={isOffline}
         skillsNeedsUpdate={skillsNeedsUpdate}
-        confirmArchive={confirmArchive}
-        mobileFilterCount={mobileFilterCount}
-        onSelectScope={handleSelectScope}
-        onRefresh={() => void refreshAll()}
-        onOpenAICreate={handleOpenAICreate}
-        onOpenNewTask={() => setNewTaskDefaults({ scopeRoot: selectedScope })}
-        onOpenMobileFilter={() => setMobileFilterOpen(true)}
+        confirmArchive={state.confirmArchive}
+        mobileFilterCount={state.mobileFilterCount}
+        onSelectScope={state.handleSelectScope}
+        onRefresh={() => void state.refreshAll()}
+        onOpenAICreate={state.handleOpenAICreate}
+        onOpenNewTask={() => state.setNewTaskDefaults({ scopeRoot: state.selectedScope })}
+        onOpenMobileFilter={() => state.setMobileFilterOpen(true)}
         onOpenMachineSettings={onOpenMachineSettings}
-        onConfirmArchiveChange={setConfirmArchive}
-        onArchiveTasks={() => handleArchiveTasks(false)}
+        onConfirmArchiveChange={state.setConfirmArchive}
+        onArchiveTasks={() => state.handleArchiveTasks(false)}
       />
 
-      {err && (
+      {state.err && (
         <div className="mx-4 mt-3 rounded-lg border border-danger-line bg-danger-subtle px-3 py-2 text-xs text-danger shrink-0">
-          {err}
+          {state.err}
         </div>
       )}
 
@@ -394,14 +169,14 @@ export function TasksView({
         {/* Left/Top Scope Navigation Rail (Desktop/Tablet; Mobile uses compact top scope dropdown) */}
         {!isMobile && (
           <TasksScopeRail
-            visibleScopes={visibleScopes}
-            selectedScope={selectedScope}
-            allTasksCount={allTasks.length}
-            allOpenAsks={allOpenAsks}
-            taskGroups={taskGroups}
-            taskCountByScope={taskCountByScope}
-            pendingGroupsByScope={pendingGroupsByScope}
-            onSelectScope={handleSelectScope}
+            visibleScopes={state.visibleScopes}
+            selectedScope={state.selectedScope}
+            allTasksCount={state.allTasks.length}
+            allOpenAsks={state.allOpenAsks}
+            taskGroups={state.taskGroups}
+            taskCountByScope={state.taskCountByScope}
+            pendingGroupsByScope={state.pendingGroupsByScope}
+            onSelectScope={state.handleSelectScope}
           />
         )}
 
@@ -416,26 +191,26 @@ export function TasksView({
           }
         >
           <NeedsYouBanner
-            asks={scopedOpenAsks}
-            pendingGroups={scopedPendingApprovalGroups}
-            allTasks={allTasks}
-            taskById={taskById}
-            busyAction={busyAction}
+            asks={state.scopedOpenAsks}
+            pendingGroups={state.scopedPendingApprovalGroups}
+            allTasks={state.allTasks}
+            taskById={state.taskById}
+            busyAction={state.busyAction}
             compactCollapsible={isWorkflowActive}
-            onSelectTask={setDetailTaskId}
-            onSignedAction={sendSigned}
+            onSelectTask={state.setDetailTaskId}
+            onSignedAction={state.sendSigned}
           />
 
           <TaskHubDraftJobsStrip
-            jobs={draftJobs}
-            selectedScope={selectedScope}
+            jobs={state.draftJobs}
+            selectedScope={state.selectedScope}
             isReadOnly={isReadOnly}
-            busyJobId={busyDraftJobId}
-            onOpenProgress={(job) => setAiDraftIntent({ kind: "progress", job })}
-            onOpenPreview={(job) => setAiDraftIntent({ kind: "preview", job })}
-            onEditAndRetry={(job) => setAiDraftIntent({ kind: "retry", job })}
-            onCancelJob={cancelDraftJob}
-            onDismissJob={dismissDraftJob}
+            busyJobId={state.busyDraftJobId}
+            onOpenProgress={(job) => state.setAiDraftIntent({ kind: "progress", job })}
+            onOpenPreview={(job) => state.setAiDraftIntent({ kind: "preview", job })}
+            onEditAndRetry={(job) => state.setAiDraftIntent({ kind: "retry", job })}
+            onCancelJob={state.cancelDraftJob}
+            onDismissJob={state.dismissDraftJob}
           />
 
           {isGlobalView ? (
@@ -443,42 +218,42 @@ export function TasksView({
               isMobile={isMobile}
               isWorkflowActive={isWorkflowActive}
               machineId={machineId}
-              selectedScope={selectedScope}
-              viewMode={viewMode}
-              statusFilter={statusFilter}
-              statusFilterOptions={statusFilterOptions}
-              causalMode={causalMode}
-              scopedTasks={scopedTasks}
-              scopedTaskGroups={scopedTaskGroups}
-              globalTasksByProject={globalTasksByProject}
-              allBots={allBots}
-              allTasksCount={allTasks.length}
-              taskGroupsCount={taskGroups.length}
-              collapsedTaskGroups={collapsedTaskGroups}
-              confirmCancelGroupId={confirmCancelGroupId}
-              globalBotsExpandedOverride={globalBotsExpandedOverride}
-              copiedPrompt={copiedPrompt}
-              busyAction={busyAction}
+              selectedScope={state.selectedScope}
+              viewMode={state.viewMode}
+              statusFilter={state.statusFilter}
+              statusFilterOptions={state.statusFilterOptions}
+              causalMode={state.causalMode}
+              scopedTasks={state.scopedTasks}
+              scopedTaskGroups={state.scopedTaskGroups}
+              globalTasksByProject={state.globalTasksByProject}
+              allBots={state.allBots}
+              allTasksCount={state.allTasks.length}
+              taskGroupsCount={state.taskGroups.length}
+              collapsedTaskGroups={state.collapsedTaskGroups}
+              confirmCancelGroupId={state.confirmCancelGroupId}
+              globalBotsExpandedOverride={state.globalBotsExpandedOverride}
+              copiedPrompt={state.copiedPrompt}
+              busyAction={state.busyAction}
               isReadOnly={isReadOnly}
               isOffline={isOffline}
-              bulkTrustOpen={bulkTrustTarget === "__global"}
-              onStatusFilterChange={setStatusFilter}
-              onViewModeChange={handleViewModeChange}
-              onSelectScope={setSelectedScope}
-              onSelectTask={setDetailTaskId}
+              bulkTrustOpen={state.bulkTrustTarget === "__global"}
+              onStatusFilterChange={state.setStatusFilter}
+              onViewModeChange={state.handleViewModeChange}
+              onSelectScope={state.setSelectedScope}
+              onSelectTask={state.setDetailTaskId}
               onOpenBotSession={onOpenBotSession}
-              onSignedAction={sendSigned}
-              onSignedBatchAction={sendSignedBatch}
-              onCreateTask={setNewTaskDefaults}
-              onOpenAICreate={handleOpenAICreate}
-              onClearFilters={clearFilters}
-              onToggleTaskGroupCollapsed={toggleTaskGroupCollapsed}
-              onConfirmCancelGroupChange={setConfirmCancelGroupId}
-              onToggleGlobalBotsExpanded={setGlobalBotsExpandedOverride}
-              onCopyInitPrompt={copyInitPrompt}
-              onOpenMemory={setMemoryTarget}
+              onSignedAction={state.sendSigned}
+              onSignedBatchAction={state.sendSignedBatch}
+              onCreateTask={state.setNewTaskDefaults}
+              onOpenAICreate={state.handleOpenAICreate}
+              onClearFilters={state.clearFilters}
+              onToggleTaskGroupCollapsed={state.toggleTaskGroupCollapsed}
+              onConfirmCancelGroupChange={state.setConfirmCancelGroupId}
+              onToggleGlobalBotsExpanded={state.setGlobalBotsExpandedOverride}
+              onCopyInitPrompt={state.copyInitPrompt}
+              onOpenMemory={state.setMemoryTarget}
               onBulkTrustOpenChange={(open) =>
-                setBulkTrustTarget(open ? "__global" : null)
+                state.setBulkTrustTarget(open ? "__global" : null)
               }
             />
           ) : (
@@ -486,155 +261,101 @@ export function TasksView({
               isMobile={isMobile}
               isWorkflowActive={isWorkflowActive}
               machineId={machineId}
-              selectedScope={selectedScope}
-              projectSubTab={projectSubTab}
-              viewMode={viewMode}
-              statusFilter={statusFilter}
-              groupFilter={groupFilter}
-              statusFilterOptions={statusFilterOptions}
-              causalMode={causalMode}
-              scopedTasks={scopedTasks}
-              scopedTaskGroups={scopedTaskGroups}
-              scopedBots={scopedBots}
-              scopedGroups={scopedGroups}
-              botById={botById}
-              activeWorktrees={activeWorktrees}
-              collapsedTaskGroups={collapsedTaskGroups}
-              confirmCancelGroupId={confirmCancelGroupId}
-              copiedPrompt={copiedPrompt}
-              busyAction={busyAction}
+              selectedScope={state.selectedScope}
+              projectSubTab={state.projectSubTab}
+              viewMode={state.viewMode}
+              statusFilter={state.statusFilter}
+              groupFilter={state.groupFilter}
+              statusFilterOptions={state.statusFilterOptions}
+              causalMode={state.causalMode}
+              scopedTasks={state.scopedTasks}
+              scopedTaskGroups={state.scopedTaskGroups}
+              scopedBots={state.scopedBots}
+              scopedGroups={state.scopedGroups}
+              botById={state.botById}
+              activeWorktrees={state.activeWorktrees}
+              collapsedTaskGroups={state.collapsedTaskGroups}
+              confirmCancelGroupId={state.confirmCancelGroupId}
+              copiedPrompt={state.copiedPrompt}
+              busyAction={state.busyAction}
               isReadOnly={isReadOnly}
               isOffline={isOffline}
-              bulkTrustTarget={bulkTrustTarget}
-              onProjectSubTabChange={setProjectSubTab}
-              onGroupFilterChange={setGroupFilter}
-              onStatusFilterChange={setStatusFilter}
-              onToggleCausalMode={() => setCausalMode((v) => !v)}
-              onViewModeChange={handleViewModeChange}
-              onSelectTask={setDetailTaskId}
+              bulkTrustTarget={state.bulkTrustTarget}
+              onProjectSubTabChange={state.setProjectSubTab}
+              onGroupFilterChange={state.setGroupFilter}
+              onStatusFilterChange={state.setStatusFilter}
+              onToggleCausalMode={state.toggleCausalMode}
+              onViewModeChange={state.handleViewModeChange}
+              onSelectTask={state.setDetailTaskId}
               onOpenBotSession={onOpenBotSession}
-              onSignedAction={sendSigned}
-              onSignedBatchAction={sendSignedBatch}
-              onCreateTask={setNewTaskDefaults}
-              onOpenAICreate={handleOpenAICreate}
-              onClearFilters={clearFilters}
-              onToggleTaskGroupCollapsed={toggleTaskGroupCollapsed}
-              onConfirmCancelGroupChange={setConfirmCancelGroupId}
-              onCopyInitPrompt={copyInitPrompt}
-              onOpenMemory={setMemoryTarget}
-              onBulkTrustTargetChange={setBulkTrustTarget}
+              onSignedAction={state.sendSigned}
+              onSignedBatchAction={state.sendSignedBatch}
+              onCreateTask={state.setNewTaskDefaults}
+              onOpenAICreate={state.handleOpenAICreate}
+              onClearFilters={state.clearFilters}
+              onToggleTaskGroupCollapsed={state.toggleTaskGroupCollapsed}
+              onConfirmCancelGroupChange={state.setConfirmCancelGroupId}
+              onCopyInitPrompt={state.copyInitPrompt}
+              onOpenMemory={state.setMemoryTarget}
+              onBulkTrustTargetChange={state.setBulkTrustTarget}
             />
           )}
         </div>
       </div>
 
-      {/* Drawers & Modals */}
-      {detailTaskId && (
-        <TaskDetailDrawer
-          client={client}
-          vault={vault}
-          machineId={machineId}
-          taskId={detailTaskId}
-          onClose={() => setDetailTaskId(null)}
-          onSelectTask={setDetailTaskId}
-          onOpenBotSession={(opts) => {
-            setDetailTaskId(null);
-            onOpenBotSession(opts);
-          }}
-          onRequestUnlock={onRequestUnlock}
-          onMutated={() => void refreshAll()}
-        />
-      )}
-
-      {newTaskDefaults && (
-        <NewTaskModal
-          client={client}
-          vault={vault}
-          machineId={machineId}
-          scopes={scopes}
-          taskTypes={allTaskTypes}
-          taskGroups={taskGroups}
-          defaultScopeRoot={newTaskDefaults.scopeRoot}
-          defaultTaskType={newTaskDefaults.taskType}
-          defaultTaskGroupId={newTaskDefaults.taskGroupId}
-          onClose={() => setNewTaskDefaults(null)}
-          onCreated={() => void refreshAll()}
-          onRequestUnlock={onRequestUnlock}
-          onSwitchToAI={(scope) => {
-            setNewTaskDefaults(null);
-            handleOpenAICreate("task", scope);
-          }}
-        />
-      )}
-
-      {aiDraftIntent && (
-        <AIDraftTaskHubModal
-          client={client}
-          vault={vault}
-          machineId={machineId}
-          isReadOnly={isReadOnly}
-          scopes={scopes}
-          draftJobs={draftJobs}
-          initialIntent={aiDraftIntent}
-          onClose={() => setAiDraftIntent(null)}
-          onJobUpdated={upsertDraftJob}
-          onJobRemoved={removeDraftJob}
-          onApplied={() => void refreshAll()}
-          onRequestUnlock={onRequestUnlock}
-        />
-      )}
-
-      {memoryTarget && (
-        <BotMemoryModal
-          client={client}
-          vault={vault}
-          machineId={machineId}
-          scopeRoot={memoryTarget.scopeRoot}
-          botId={memoryTarget.botId}
-          onClose={() => setMemoryTarget(null)}
-          onRequestUnlock={onRequestUnlock}
-        />
-      )}
-
-      {/* Mobile Tasks Filter & View Bottom Sheet */}
-      {isMobile && (
-        <TasksMobileFilterSheet
-          open={mobileFilterOpen && isTabVisible}
-          isGlobalView={isGlobalView}
-          projectSubTab={projectSubTab}
-          scopedTasksCount={scopedTasks.length}
-          scopedGroups={scopedGroups}
-          activeWorktreesCount={activeWorktrees.length}
-          statusFilter={statusFilter}
-          groupFilter={groupFilter}
-          statusFilterOptions={statusFilterOptions}
-          viewMode={viewMode}
-          causalMode={causalMode}
-          mobileFilterCount={mobileFilterCount}
-          skillsNeedsUpdate={skillsNeedsUpdate}
-          confirmArchive={confirmArchive}
-          busyAction={busyAction}
-          isReadOnly={isReadOnly}
-          isOffline={isOffline}
-          onClose={() => {
-            setMobileFilterOpen(false);
-            setConfirmArchive(false);
-          }}
-          onResetFilters={() => {
-            clearFilters();
-            handleViewModeChange("blocks");
-            setProjectSubTab("tasks");
-          }}
-          onProjectSubTabChange={setProjectSubTab}
-          onStatusFilterChange={setStatusFilter}
-          onGroupFilterChange={setGroupFilter}
-          onViewModeChange={handleViewModeChange}
-          onToggleCausalMode={() => setCausalMode((v) => !v)}
-          onOpenMachineSettings={onOpenMachineSettings}
-          onConfirmArchiveChange={setConfirmArchive}
-          onConfirmArchiveSubmit={() => handleArchiveTasks(true)}
-        />
-      )}
+      <TasksModalsHost
+        client={client}
+        vault={vault}
+        machineId={machineId}
+        isMobile={isMobile}
+        isTabVisible={isTabVisible}
+        isGlobalView={isGlobalView}
+        isReadOnly={isReadOnly}
+        isOffline={isOffline}
+        scopes={state.scopes}
+        allTaskTypes={state.allTaskTypes}
+        taskGroups={state.taskGroups}
+        draftJobs={state.draftJobs}
+        projectSubTab={state.projectSubTab}
+        scopedTasksCount={state.scopedTasks.length}
+        scopedGroups={state.scopedGroups}
+        activeWorktreesCount={state.activeWorktrees.length}
+        statusFilter={state.statusFilter}
+        groupFilter={state.groupFilter}
+        statusFilterOptions={state.statusFilterOptions}
+        viewMode={state.viewMode}
+        causalMode={state.causalMode}
+        mobileFilterOpen={state.mobileFilterOpen}
+        mobileFilterCount={state.mobileFilterCount}
+        skillsNeedsUpdate={skillsNeedsUpdate}
+        confirmArchive={state.confirmArchive}
+        busyAction={state.busyAction}
+        detailTaskId={state.detailTaskId}
+        newTaskDefaults={state.newTaskDefaults}
+        aiDraftIntent={state.aiDraftIntent}
+        memoryTarget={state.memoryTarget}
+        onSelectTask={state.setDetailTaskId}
+        onCloseDetailTask={state.closeDetailTask}
+        onOpenBotSession={onOpenBotSession}
+        onRequestUnlock={onRequestUnlock}
+        onRefreshAll={() => void state.refreshAll()}
+        onCloseNewTask={() => state.setNewTaskDefaults(null)}
+        onOpenAICreate={state.handleOpenAICreate}
+        onCloseAIDraft={() => state.setAiDraftIntent(null)}
+        onDraftJobUpdated={state.upsertDraftJob}
+        onDraftJobRemoved={state.removeDraftJob}
+        onCloseMemory={() => state.setMemoryTarget(null)}
+        onCloseMobileFilter={state.closeMobileFilter}
+        onResetMobileFilters={state.resetMobileFilters}
+        onProjectSubTabChange={state.setProjectSubTab}
+        onStatusFilterChange={state.setStatusFilter}
+        onGroupFilterChange={state.setGroupFilter}
+        onViewModeChange={state.handleViewModeChange}
+        onToggleCausalMode={state.toggleCausalMode}
+        onOpenMachineSettings={onOpenMachineSettings}
+        onConfirmArchiveChange={state.setConfirmArchive}
+        onConfirmArchiveSubmit={() => state.handleArchiveTasks(true)}
+      />
     </div>
   );
 }

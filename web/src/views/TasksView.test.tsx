@@ -26,6 +26,7 @@ import {
   TasksView,
   TasksViewModeSwitcher,
   writeStoredTasksViewMode,
+  type TasksViewMode,
 } from "./TasksView.js";
 import tasksViewSource from "./TasksView.tsx?raw";
 import tasksHeaderBarSource from "../components/tasks/TasksHeaderBar.tsx?raw";
@@ -1501,9 +1502,10 @@ describe("TasksView [Blocks | Workflow] switcher & localStorage persistence", ()
     const store = makeMemoryStorage();
     expect(readStoredTasksViewMode(store)).toBe("blocks");
 
-    writeStoredTasksViewMode("workflow", store);
-    expect(store.setItem).toHaveBeenCalledWith("actrls.tasks.viewMode", "workflow");
-    expect(readStoredTasksViewMode(store)).toBe("workflow");
+    const workflowMode: TasksViewMode = "workflow";
+    writeStoredTasksViewMode(workflowMode, store);
+    expect(store.setItem).toHaveBeenCalledWith("actrls.tasks.viewMode", workflowMode);
+    expect(readStoredTasksViewMode(store)).toBe(workflowMode);
 
     writeStoredTasksViewMode("blocks", store);
     expect(readStoredTasksViewMode(store)).toBe("blocks");
