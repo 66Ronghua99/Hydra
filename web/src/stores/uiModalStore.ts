@@ -59,6 +59,7 @@ export interface UiModalState {
   consumePendingWorkroomTarget: (seq: number) => void;
   prunePendingWorkroomTarget: (validIds: ReadonlySet<string>) => void;
   clearPendingWorkroomTargetForMachine: (machineId: string) => void;
+  clearPendingWorkroomTargetIfRoom: (machineId: string, roomId: string) => void;
   clearPendingWorkroomTargetIfOtherMachine: (selectedMachineId: string) => void;
   resetModals: () => void;
 }
@@ -141,6 +142,15 @@ export const useUiModalStore = create<UiModalState>((set) => ({
   clearPendingWorkroomTargetForMachine: (machineId) =>
     set((state) =>
       state.pendingWorkroomTarget && state.pendingWorkroomTarget.machineId === machineId
+        ? { pendingWorkroomTarget: null }
+        : state
+    ),
+
+  clearPendingWorkroomTargetIfRoom: (machineId, roomId) =>
+    set((state) =>
+      state.pendingWorkroomTarget &&
+      state.pendingWorkroomTarget.roomId === roomId &&
+      (!machineId || state.pendingWorkroomTarget.machineId === machineId)
         ? { pendingWorkroomTarget: null }
         : state
     ),

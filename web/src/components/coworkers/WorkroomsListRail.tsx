@@ -1,6 +1,8 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
+  ChevronDown,
+  ChevronRight,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
@@ -55,6 +57,17 @@ export function WorkroomsListRail({
   onExpandRail,
 }: WorkroomsListRailProps) {
   const { t, locale } = useTranslation();
+  const selectedIsArchived = Boolean(
+    selectedWorkroomId &&
+      groupedWorkrooms.archived.some((r) => r.id === selectedWorkroomId)
+  );
+  const [archivedExpanded, setArchivedExpanded] = useState(selectedIsArchived);
+
+  useEffect(() => {
+    if (selectedIsArchived) {
+      setArchivedExpanded(true);
+    }
+  }, [selectedWorkroomId, selectedIsArchived]);
 
   const resolveRoomStatusLabel = (room: WorkroomSummary): string =>
     room.needs_owner_attention && room.status !== "archived"
@@ -67,7 +80,8 @@ export function WorkroomsListRail({
     const orderedRooms = [
       ...groupedWorkrooms.needsBoss,
       ...groupedWorkrooms.active,
-      ...groupedWorkrooms.pausedArchived,
+      ...groupedWorkrooms.paused,
+      ...groupedWorkrooms.archived,
     ];
 
     return (
@@ -344,19 +358,50 @@ export function WorkroomsListRail({
               </section>
             )}
 
-            {groupedWorkrooms.pausedArchived.length > 0 && (
+            {groupedWorkrooms.paused.length > 0 && (
+              <section
+                aria-label={t("workrooms.group.pausedAria")}
+                data-testid="workroom-group-paused"
+                className="space-y-1.5"
+              >
+                <div className="px-1 flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider text-fg-muted">
+                  <span>{t("workrooms.group.paused")}</span>
+                  <span className="tabular-nums">{groupedWorkrooms.paused.length}</span>
+                </div>
+                <div className="space-y-1.5">
+                  {groupedWorkrooms.paused.map(renderWorkroomCard)}
+                </div>
+              </section>
+            )}
+
+            {groupedWorkrooms.archived.length > 0 && (
               <section
                 aria-label={t("workrooms.group.archivedAria")}
                 data-testid="workroom-group-archived"
                 className="space-y-1.5"
               >
-                <div className="px-1 flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider text-fg-muted">
-                  <span>{t("workrooms.group.archived")}</span>
-                  <span className="tabular-nums">{groupedWorkrooms.pausedArchived.length}</span>
-                </div>
-                <div className="space-y-1.5 opacity-80">
-                  {groupedWorkrooms.pausedArchived.map(renderWorkroomCard)}
-                </div>
+                <button
+                  type="button"
+                  data-testid="workroom-group-archived-toggle"
+                  aria-expanded={archivedExpanded}
+                  onClick={() => setArchivedExpanded((v) => !v)}
+                  className="w-full px-1 py-0.5 rounded-md flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider text-fg-muted hover:text-fg hover:bg-hover transition"
+                >
+                  <span className="inline-flex items-center gap-1">
+                    {archivedExpanded ? (
+                      <ChevronDown className="h-3 w-3 shrink-0" />
+                    ) : (
+                      <ChevronRight className="h-3 w-3 shrink-0" />
+                    )}
+                    <span>{t("workrooms.group.archived")}</span>
+                  </span>
+                  <span className="tabular-nums">{groupedWorkrooms.archived.length}</span>
+                </button>
+                {archivedExpanded && (
+                  <div className="space-y-1.5 opacity-80">
+                    {groupedWorkrooms.archived.map(renderWorkroomCard)}
+                  </div>
+                )}
               </section>
             )}
           </>

@@ -1,16 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   EventCoworkerRosterUpdated,
+  EventWorkroomDeleted,
   EventWorkroomMemberStatus,
   EventWorkroomMessage,
   EventWorkroomUpdated,
   type HydraClient,
   type WireFrame,
+  type WorkroomDeletedEvent,
   type WorkroomSummary,
   type WorkroomUpdatedEvent,
 } from "@hydra/protocol";
 
 import { mergeWorkroomInList } from "../lib/workroomState.js";
+import { useUiModalStore } from "../stores/uiModalStore.js";
 
 export function countNeedsBossWorkrooms(
   rooms: ReadonlyArray<Pick<WorkroomSummary, "status" | "needs_owner_attention">>
@@ -66,10 +69,10 @@ export function countAttentionMap(map: Readonly<Record<string, boolean>>): numbe
 /**
  * Anti-noise contract: routine internal coworker messages, member status pulses,
  * and roster updates NEVER increment owner badges or fire toasts.
- * Only `workroom.updated` frames carrying `needs_owner_attention` may update the badge.
+ * Only `workroom.updated` and `workroom.deleted` frames may update the badge.
  */
 export function isCoworkerBadgeEvent(action?: string): boolean {
-  return action === EventWorkroomUpdated;
+  return action === EventWorkroomUpdated || action === EventWorkroomDeleted;
 }
 
 export function isCoworkerAntiNoiseIgnoredEvent(action?: string): boolean {
@@ -95,6 +98,35 @@ export function applyCoworkerWireFrameToAttentionState(
   if (isCoworkerAntiNoiseIgnoredEvent(frame.action) || !isCoworkerBadgeEvent(frame.action)) {
     return { changed: false, nextByMachine: { ...prevByMachine } };
   }
+  if (frame.action === EventWorkroomDeleted) {
+    const payload = frame.payload as WorkroomDeletedEvent | undefined;
+    const roomId = payload?.room_id;
+    const machineId = payload?.machine_id || frame.machine_id;
+    if (!machineId || !roomId) {
+      return { changed: false, nextByMachine: { ...prevByMachine } };
+    }
+    const prevMap = prevByMachine[machineId] ?? {};
+    const prevCount = countAttentionMap(prevMap);
+    const nextMap: Record<string, boolean> = { ...prevMap };
+    const hadRoom = Object.hasOwn(nextMap, roomId);
+    delete nextMap[roomId];
+    const mapCount = countAttentionMap(nextMap);
+    const nextCount =
+      Object.keys(prevMap).length === 0 && typeof payload.needs_boss_count === "number"
+        ? Math.max(0, Math.floor(payload.needs_boss_count))
+        : mapCount;
+    const nextByMachine: Record<string, Record<string, boolean>> = {
+      ...prevByMachine,
+      [machineId]: nextMap,
+    };
+    return {
+      changed: hadRoom || nextCount !== prevCount,
+      machineId,
+      nextByMachine,
+      nextCount,
+    };
+  }
+
   const payload = frame.payload as WorkroomUpdatedEvent | undefined;
   const room = payload?.workroom;
   const machineId = payload?.machine_id || frame.machine_id;
@@ -448,6 +480,20 @@ export function useCoworkerNotifications(
         setCoworkersNeedsBossByMachine((prev) =>
           prev[mid] === count ? prev : { ...prev, [mid]: count }
         );
+      }
+      if (frame.action === EventWorkroomDeleted) {
+        const deletedRoomId = (frame.payload as WorkroomDeletedEvent | undefined)?.room_id;
+        if (deletedRoomId) {
+          const mid = result.machineId;
+          useUiModalStore.getState().clearPendingWorkroomTargetIfRoom(mid, deletedRoomId);
+          setWorkroomsByMachine((prev) => {
+            const existing = prev[mid];
+            if (!existing) return prev;
+            const filtered = existing.filter((r) => r.id !== deletedRoomId);
+            return filtered.length === existing.length ? prev : { ...prev, [mid]: filtered };
+          });
+        }
+        return;
       }
       const updatedRoom = (frame.payload as WorkroomUpdatedEvent | undefined)?.workroom;
       if (updatedRoom?.id) {

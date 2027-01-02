@@ -1,9 +1,22 @@
-import React from "react";
-import { RefreshCw, RotateCcw, Square, Star, UserMinus } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import {
+  ChevronDown,
+  ChevronUp,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  Square,
+  Star,
+  UserMinus,
+} from "lucide-react";
 import type { WorkroomMember, WorkroomSummary } from "@hydra/protocol";
 import { Tooltip } from "../Tooltip.js";
 import type { RightRailPendingConfirm } from "./useWorkroomRightRailActions.js";
 import { MemberOriginBadge } from "./WorkroomStaffingBadges.js";
+import {
+  buildNextMemberWorkspaceAccess,
+  resolveEffectiveMemberMountAccess,
+} from "./workroomSettingsHelpers.js";
 import {
   contextHealthBadgeClass,
   formatContextHealthBadgeText,
@@ -11,6 +24,7 @@ import {
   formatWorkroomMemberStatus,
   getCoworkerColorToken,
   getCoworkerInitials,
+  shortenPathLabel,
   workroomMemberStatusDotClass,
 } from "./coworkerUtils.js";
 import type { Locale, TranslateFn } from "../../i18n/index.js";
@@ -24,6 +38,10 @@ export interface WorkroomRightRailMemberListProps {
   onInspectMember: (member: WorkroomMember) => void;
   onRequestConfirm: (confirm: RightRailPendingConfirm) => void;
   onSetLead: (memberId: string) => void;
+  onUpdateMemberAccess?: (
+    coworkerId: string,
+    workspaceAccess: Record<string, "rw" | "ro">
+  ) => Promise<{ ok: boolean; sessionReset?: boolean }>;
   locale: Locale;
   t: TranslateFn;
 }
@@ -37,9 +55,19 @@ export function WorkroomRightRailMemberList({
   onInspectMember,
   onRequestConfirm,
   onSetLead,
+  onUpdateMemberAccess,
   locale,
   t,
 }: WorkroomRightRailMemberListProps) {
+  const [expandedAccessId, setExpandedAccessId] = useState<string | null>(null);
+  const [resetNoticedIds, setResetNoticedIds] = useState<Record<string, boolean>>({});
+  const canEditWorkspaceAccess =
+    !isArchived && workroom.workspaces.length > 0 && Boolean(onUpdateMemberAccess);
+
+  useEffect(() => {
+    setExpandedAccessId(null);
+    setResetNoticedIds({});
+  }, [workroom.id]);
   return (
     <div className="flex flex-col gap-2">
       {workroom.members.map((member) => {
@@ -143,25 +171,167 @@ export function WorkroomRightRailMemberList({
               </button>
 
               {(() => {
-                const accessValues = member.workspace_access
-                  ? Object.values(member.workspace_access)
-                  : [];
                 const isRO =
-                  accessValues.length > 0 && accessValues.every((v) => v === "ro");
+                  workroom.workspaces.length > 0
+                    ? workroom.workspaces.every(
+                        (ws) => resolveEffectiveMemberMountAccess(ws, member.workspace_access) === "ro"
+                      )
+                    : (() => {
+                        const accessValues = member.workspace_access
+                          ? Object.values(member.workspace_access)
+                          : [];
+                        return accessValues.length > 0 && accessValues.every((v) => v === "ro");
+                      })();
                 const label = isRO ? "RO" : "RW";
+                const isExpanded = canEditWorkspaceAccess && expandedAccessId === member.coworker_id;
+                const pillToneClass = !isRO
+                  ? "border-info-line bg-info-subtle text-info"
+                  : "border-line bg-elevated text-fg-secondary";
+
+                if (canEditWorkspaceAccess) {
+                  return (
+                    <button
+                      type="button"
+                      data-testid={`member-access-toggle-${member.coworker_id}`}
+                      aria-expanded={isExpanded}
+                      title={t("rightRail.memberAccessToggleTitle")}
+                      onClick={() =>
+                        setExpandedAccessId((cur) =>
+                          cur === member.coworker_id ? null : member.coworker_id
+                        )
+                      }
+                      className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium shrink-0 hover:opacity-85 transition ${pillToneClass}`}
+                    >
+                      <span>{label}</span>
+                      {isExpanded ? (
+                        <ChevronUp className="h-2.5 w-2.5 shrink-0" />
+                      ) : (
+                        <ChevronDown className="h-2.5 w-2.5 shrink-0" />
+                      )}
+                    </button>
+                  );
+                }
+
                 return (
                   <span
-                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium shrink-0 ${
-                      !isRO
-                        ? "border-info-line bg-info-subtle text-info"
-                        : "border-line bg-elevated text-fg-secondary"
-                    }`}
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium shrink-0 ${pillToneClass}`}
                   >
                     {label}
                   </span>
                 );
               })()}
             </div>
+
+            {canEditWorkspaceAccess && expandedAccessId === member.coworker_id && (
+              <div
+                data-testid={`member-access-panel-${member.coworker_id}`}
+                className="rounded-lg border border-line-subtle bg-surface-subtle p-2 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2 text-[10px] font-medium text-fg-muted">
+                  <span>{t("rightRail.memberAccessHeading")}</span>
+                  {busyKey === `member-access-${member.coworker_id}` && (
+                    <Loader2 className="h-3 w-3 animate-spin text-accent-text shrink-0" />
+                  )}
+                </div>
+                <div className="space-y-1">
+                  {workroom.workspaces.map((ws) => {
+                    const effective = resolveEffectiveMemberMountAccess(
+                      ws,
+                      member.workspace_access
+                    );
+                    const roomIsRo = ws.access === "ro";
+                    const memberAccessBusy = busyKey !== null || writesDisabled;
+
+                    const handleSelect = (nextAccess: "rw" | "ro") => {
+                      if (memberAccessBusy || nextAccess === effective || !onUpdateMemberAccess) {
+                        return;
+                      }
+                      if (nextAccess === "rw" && roomIsRo) return;
+                      const nextMap = buildNextMemberWorkspaceAccess(
+                        workroom.workspaces,
+                        member.workspace_access,
+                        ws.id,
+                        nextAccess
+                      );
+                      void onUpdateMemberAccess(member.coworker_id, nextMap).then((res) => {
+                        if (res.ok && res.sessionReset) {
+                          setResetNoticedIds((prev) => ({
+                            ...prev,
+                            [member.coworker_id]: true,
+                          }));
+                        }
+                      });
+                    };
+
+                    return (
+                      <div
+                        key={ws.id}
+                        className="flex items-center justify-between gap-2 rounded-md border border-line-subtle bg-surface px-2 py-1"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1 min-w-0">
+                            <span className="text-[11px] font-medium text-fg truncate">
+                              {ws.label}
+                            </span>
+                            {roomIsRo && (
+                              <span
+                                title={t("rightRail.memberAccessRoomRoHint")}
+                                className="rounded border border-line bg-elevated px-1 py-0.25 text-[9px] text-fg-muted shrink-0"
+                              >
+                                {t("rightRail.memberAccessRoomRoBadge")}
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-mono text-[9.5px] text-fg-muted truncate">
+                            {shortenPathLabel(ws.path)}
+                          </div>
+                        </div>
+
+                        <div className="inline-flex items-center rounded border border-line bg-canvas p-0.5 shrink-0">
+                          <button
+                            type="button"
+                            data-testid={`member-access-${member.coworker_id}-${ws.id}-ro`}
+                            disabled={memberAccessBusy}
+                            aria-pressed={effective === "ro"}
+                            onClick={() => handleSelect("ro")}
+                            className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium transition ${
+                              effective === "ro"
+                                ? "bg-surface text-fg shadow-xs"
+                                : "text-fg-muted hover:text-fg"
+                            }`}
+                          >
+                            RO
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`member-access-${member.coworker_id}-${ws.id}-rw`}
+                            disabled={memberAccessBusy || roomIsRo}
+                            aria-pressed={effective === "rw"}
+                            title={roomIsRo ? t("rightRail.memberAccessRoomRoHint") : undefined}
+                            onClick={() => handleSelect("rw")}
+                            className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-medium disabled:opacity-40 transition ${
+                              effective === "rw"
+                                ? "bg-info-subtle text-info"
+                                : "text-fg-muted hover:text-fg"
+                            }`}
+                          >
+                            RW
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                {resetNoticedIds[member.coworker_id] && (
+                  <p
+                    data-testid={`member-access-reset-notice-${member.coworker_id}`}
+                    className="text-[10px] text-info leading-snug"
+                  >
+                    {t("rightRail.memberAccessSessionReset")}
+                  </p>
+                )}
+              </div>
+            )}
 
             {member.last_error && (
               <div className="rounded-md border border-danger-line bg-danger-subtle px-2 py-1 text-[10.5px] text-danger line-clamp-2">

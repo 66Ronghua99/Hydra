@@ -191,15 +191,16 @@ describe("coworkerUtils", () => {
     const grouped = groupWorkroomsByAttention(rooms);
     expect(grouped.needsBoss.map((r) => r.id)).toEqual(["rm-done-boss", "rm-boss"]);
     expect(grouped.active.map((r) => r.id)).toEqual(["rm-active"]);
-    expect(grouped.pausedArchived.map((r) => r.id)).toEqual(["rm-arch", "rm-paused"]);
+    expect(grouped.paused.map((r) => r.id)).toEqual(["rm-paused"]);
+    expect(grouped.archived.map((r) => r.id)).toEqual(["rm-arch"]);
 
     const flat = sortWorkroomsForDashboard(rooms);
     expect(flat.map((r) => r.id)).toEqual([
       "rm-done-boss",
       "rm-boss",
       "rm-active",
-      "rm-arch",
       "rm-paused",
+      "rm-arch",
     ]);
   });
 

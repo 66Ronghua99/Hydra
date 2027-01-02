@@ -194,6 +194,7 @@ test.describe("Workroom Lead Autonomous Staffing Settings & Real-Time Events (Fu
     await openCoworkersView(page);
     await page.getByText("Lead Staffing Real E2E Room").first().click();
     await page.getByTestId("workroom-settings-btn").click();
+    await page.getByTestId("workroom-settings-tab-guardrails").click();
     const settingsAllow = page.getByTestId("workroom-settings-allow-lead-staffing");
     const settingsMax = page.getByTestId("workroom-settings-max-concurrent-turns");
     await expect(settingsAllow).not.toBeChecked();
@@ -209,6 +210,7 @@ test.describe("Workroom Lead Autonomous Staffing Settings & Real-Time Events (Fu
     await openCoworkersView(page);
     await page.getByText("Lead Staffing Real E2E Room").first().click();
     await page.getByTestId("workroom-settings-btn").click();
+    await page.getByTestId("workroom-settings-tab-guardrails").click();
     await expect(page.getByTestId("workroom-settings-allow-lead-staffing")).toBeChecked();
     await expect(page.getByTestId("workroom-settings-max-concurrent-turns")).toHaveValue("10");
     await page.getByRole("button", { name: "Close settings" }).click();
@@ -362,6 +364,7 @@ test.describe("Workroom Lead Autonomous Staffing Settings & Real-Time Events (Fu
     ).toContainText("@xqc 移出并销毁了 @perf-temp");
 
     await page.getByTestId("workroom-settings-btn").click();
+    await page.getByTestId("workroom-settings-tab-guardrails").click();
     await expect(page.getByText("允许 Lead 自主编制")).toBeVisible();
     await expect(page.getByText("并发活跃成员上限（1–16）")).toBeVisible();
     await expect(page.locator("body")).not.toContainText("workroom.settings.");

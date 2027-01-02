@@ -216,12 +216,10 @@ describe("WorkroomsListRail", () => {
 });
 
 describe("WorkroomStageHeader", () => {
-  it("renders perspective tabs, lifecycle controls, error banner, and inline settings form", () => {
+  it("renders perspective tabs, lifecycle controls, settings trigger, and error banner", () => {
     const room = makeRoom({ status: "active" });
     const html = renderToStaticMarkup(
       <WorkroomStageHeader
-        client={createMockClient()}
-        vault={createMockVault()}
         machineId="m1"
         workroom={room}
         perspective="feed"
@@ -232,33 +230,25 @@ describe("WorkroomStageHeader", () => {
         onSelectFeed={vi.fn()}
         onSelectMemberView={vi.fn()}
         onOpenMobileRightRail={vi.fn()}
+        onOpenSettings={vi.fn()}
         onRunLifecycleAction={vi.fn().mockResolvedValue(true)}
-        onWorkroomUpdated={vi.fn()}
         onRoomActionErr={vi.fn()}
-        onRequestUnlock={vi.fn()}
-        initialSettingsOpen={true}
       />
     );
 
     expect(html).toContain('data-testid="perspective-tab-feed"');
     expect(html).toContain('data-testid="perspective-tab-member"');
     expect(html).toContain('data-testid="workroom-refresh-all-btn"');
+    expect(html).toContain('data-testid="workroom-settings-btn"');
     expect(html).toContain('title="Pause autonomous turns"');
     expect(html).toContain('title="Archive workroom"');
     expect(html).toContain("Failed to pause room");
-    expect(html).toContain("Workroom Settings");
-    expect(html).toContain('value="Release Triage"');
-    expect(html).toContain('value="Ship v1.2 cleanly"');
-    expect(html).toContain('data-testid="workroom-settings-auto-rotate"');
-    expect(html).toContain("Save Settings");
   });
 
-  it("hides Archive for archived rooms and disables Save Settings when writesDisabled", () => {
+  it("hides Archive for archived rooms and disables lifecycle/settings actions when writesDisabled", () => {
     const room = makeRoom({ status: "archived", members: [] });
     const html = renderToStaticMarkup(
       <WorkroomStageHeader
-        client={createMockClient()}
-        vault={createMockVault()}
         machineId="m1"
         workroom={room}
         perspective="feed"
@@ -269,11 +259,9 @@ describe("WorkroomStageHeader", () => {
         onSelectFeed={vi.fn()}
         onSelectMemberView={vi.fn()}
         onOpenMobileRightRail={vi.fn()}
+        onOpenSettings={vi.fn()}
         onRunLifecycleAction={vi.fn().mockResolvedValue(true)}
-        onWorkroomUpdated={vi.fn()}
         onRoomActionErr={vi.fn()}
-        onRequestUnlock={vi.fn()}
-        initialSettingsOpen={true}
       />
     );
 
@@ -283,15 +271,13 @@ describe("WorkroomStageHeader", () => {
     expect(html).toContain('title="Unarchive workroom"');
     expect(html).toMatch(/<button\b[^>]*data-testid="header-unarchive-btn"[^>]*disabled=""/);
     expect(html).toMatch(/<button\b[^>]*data-testid="perspective-tab-member"[^>]*disabled=""/);
-    expect(html).toMatch(/<button\b[^>]*type="submit"[^>]*disabled=""/);
+    expect(html).toMatch(/<button\b[^>]*data-testid="workroom-settings-btn"[^>]*disabled=""/);
   });
 
-  it("enables header-unarchive-btn for archived rooms when writes are allowed", () => {
+  it("enables header-unarchive-btn and workroom-settings-btn for archived rooms when writes are allowed", () => {
     const room = makeRoom({ status: "archived" });
     const html = renderToStaticMarkup(
       <WorkroomStageHeader
-        client={createMockClient()}
-        vault={createMockVault()}
         machineId="m1"
         workroom={room}
         perspective="feed"
@@ -302,23 +288,21 @@ describe("WorkroomStageHeader", () => {
         onSelectFeed={vi.fn()}
         onSelectMemberView={vi.fn()}
         onOpenMobileRightRail={vi.fn()}
+        onOpenSettings={vi.fn()}
         onRunLifecycleAction={vi.fn().mockResolvedValue(true)}
-        onWorkroomUpdated={vi.fn()}
         onRoomActionErr={vi.fn()}
-        onRequestUnlock={vi.fn()}
       />
     );
 
     expect(html).toContain('data-testid="header-unarchive-btn"');
     expect(html).not.toMatch(/<button\b[^>]*data-testid="header-unarchive-btn"[^>]*disabled=""/);
+    expect(html).not.toMatch(/<button\b[^>]*data-testid="workroom-settings-btn"[^>]*disabled=""/);
   });
 
   it("hides only the stage header bar on mobile when hideBarOnMobile is true while keeping roomActionErr visible", () => {
     const room = makeRoom({ status: "active" });
     const html = renderToStaticMarkup(
       <WorkroomStageHeader
-        client={createMockClient()}
-        vault={createMockVault()}
         machineId="m1"
         workroom={room}
         perspective="member"
@@ -331,9 +315,7 @@ describe("WorkroomStageHeader", () => {
         onSelectMemberView={vi.fn()}
         onOpenMobileRightRail={vi.fn()}
         onRunLifecycleAction={vi.fn().mockResolvedValue(true)}
-        onWorkroomUpdated={vi.fn()}
         onRoomActionErr={vi.fn()}
-        onRequestUnlock={vi.fn()}
       />
     );
 
@@ -351,8 +333,6 @@ describe("WorkroomStageHeader", () => {
     });
     const expandedHtml = renderToStaticMarkup(
       <WorkroomStageHeader
-        client={createMockClient()}
-        vault={createMockVault()}
         machineId="m1"
         workroom={runningRoom}
         perspective="feed"
@@ -366,9 +346,7 @@ describe("WorkroomStageHeader", () => {
         onOpenMobileRightRail={vi.fn()}
         onToggleRightRail={vi.fn()}
         onRunLifecycleAction={vi.fn().mockResolvedValue(true)}
-        onWorkroomUpdated={vi.fn()}
         onRoomActionErr={vi.fn()}
-        onRequestUnlock={vi.fn()}
       />
     );
     expect(expandedHtml).toContain('data-testid="toggle-right-rail-btn"');
@@ -378,8 +356,6 @@ describe("WorkroomStageHeader", () => {
 
     const collapsedHtml = renderToStaticMarkup(
       <WorkroomStageHeader
-        client={createMockClient()}
-        vault={createMockVault()}
         machineId="m1"
         workroom={runningRoom}
         perspective="feed"
@@ -393,9 +369,7 @@ describe("WorkroomStageHeader", () => {
         onOpenMobileRightRail={vi.fn()}
         onToggleRightRail={vi.fn()}
         onRunLifecycleAction={vi.fn().mockResolvedValue(true)}
-        onWorkroomUpdated={vi.fn()}
         onRoomActionErr={vi.fn()}
-        onRequestUnlock={vi.fn()}
       />
     );
     expect(collapsedHtml).toContain('aria-pressed="false"');

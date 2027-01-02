@@ -19,7 +19,8 @@ export function pickDefaultWorkroomId(
   return (
     ordered.needsBoss[0]?.id ??
     ordered.active[0]?.id ??
-    ordered.pausedArchived[0]?.id ??
+    ordered.paused[0]?.id ??
+    ordered.archived[0]?.id ??
     null
   );
 }

@@ -3,8 +3,10 @@ import {
   Folder,
   FolderGit2,
   FolderOpen,
+  FolderPlus,
   GitBranch,
   GitCompareArrows,
+  Settings2,
 } from "lucide-react";
 import type { WorkroomWorkspaceMount } from "@hydra/protocol";
 import { resolveEffectiveWorkspacePath } from "../../lib/workroomState.js";
@@ -15,6 +17,9 @@ import type { TranslateFn } from "../../i18n/index.js";
 export interface WorkroomRightRailWorkspacesProps {
   workspaces: ReadonlyArray<WorkroomWorkspaceMount>;
   activeWorkspaceMountId: string | null;
+  isArchived?: boolean;
+  writesDisabled?: boolean;
+  onManageWorkspaces?: () => void;
   onBrowseWorkspace?: (mount: WorkroomWorkspaceMount) => void;
   onOpenWorkspaceDiff?: (mount: WorkroomWorkspaceMount) => void;
   t: TranslateFn;
@@ -23,6 +28,9 @@ export interface WorkroomRightRailWorkspacesProps {
 export function WorkroomRightRailWorkspaces({
   workspaces,
   activeWorkspaceMountId,
+  isArchived = false,
+  writesDisabled = false,
+  onManageWorkspaces,
   onBrowseWorkspace,
   onOpenWorkspaceDiff,
   t,
@@ -33,6 +41,26 @@ export function WorkroomRightRailWorkspaces({
         <h3 className="text-xs font-semibold text-fg">
           {t("rightRail.workspaces", { count: workspaces.length })}
         </h3>
+        {!isArchived && onManageWorkspaces && (
+          <button
+            type="button"
+            data-testid="right-rail-manage-workspaces-btn"
+            disabled={writesDisabled}
+            onClick={onManageWorkspaces}
+            className="h-6 whitespace-nowrap inline-flex items-center gap-1 rounded-md border border-line bg-canvas hover:bg-hover disabled:opacity-45 px-1.5 text-[10.5px] font-medium text-fg-secondary hover:text-fg transition shrink-0"
+          >
+            {workspaces.length === 0 ? (
+              <FolderPlus className="h-3 w-3 shrink-0" />
+            ) : (
+              <Settings2 className="h-3 w-3 shrink-0" />
+            )}
+            <span>
+              {workspaces.length === 0
+                ? t("rightRail.bindWorkspace")
+                : t("rightRail.manageWorkspaces")}
+            </span>
+          </button>
+        )}
       </div>
 
       {workspaces.length === 0 ? (

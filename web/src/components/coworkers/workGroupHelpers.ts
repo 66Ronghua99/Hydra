@@ -307,6 +307,8 @@ export function formatRosterEventCopy(
     } else {
       headline = t("org.rosterEvent.orgUpdatedGeneric");
     }
+  } else if (kind === "workspaces_updated") {
+    headline = fallbackHeadline || t("groups.rosterEvent.workspacesUpdated");
   }
 
   return {

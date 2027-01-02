@@ -101,6 +101,9 @@ class WorkroomCacheStore {
       }
     }
     this.roomFeedFilters.delete(buildRoomFilterKey(machineId, roomId));
+    if (this.lastSelectedWorkroom.get(machineId) === roomId) {
+      this.lastSelectedWorkroom.delete(machineId);
+    }
   }
 
   getRoomFeedFilter(machineId: string, roomId: string): WorkroomFeedFilter {

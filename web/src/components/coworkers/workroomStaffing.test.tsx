@@ -26,7 +26,7 @@ import {
 import { formatRosterEventCopy, isRosterSystemNoticeMessage } from "./workGroupHelpers.js";
 import { buildComposerMentionMenu } from "./workroomOrgHelpers.js";
 import { NewWorkroomModal } from "./NewWorkroomModal.js";
-import { WorkroomStageHeader } from "./WorkroomStageHeader.js";
+import { WorkroomSettingsModal } from "./WorkroomSettingsModal.js";
 import { WorkroomStaffingFields } from "./WorkroomStaffingBadges.js";
 import { WorkroomRightRailMemberList } from "./WorkroomRightRailMemberList.js";
 import { WorkroomRightRailOrgTree } from "./WorkroomRightRailOrgTree.js";
@@ -57,12 +57,20 @@ vi.mock("react", async (importOriginal) => {
   }) as unknown as typeof actual.useState;
   const useMemo = ((fn: () => unknown) => fn()) as unknown as typeof actual.useMemo;
   const useEffect = (() => {}) as unknown as typeof actual.useEffect;
+  const useRef = ((init: unknown) => {
+    const idx = hookState.cursor++;
+    if (idx >= hookState.slots.length) {
+      hookState.slots.push({ current: init });
+    }
+    return hookState.slots[idx];
+  }) as unknown as typeof actual.useRef;
   return {
     ...actual,
-    default: { ...actual, useState, useMemo, useEffect },
+    default: { ...actual, useState, useMemo, useEffect, useRef },
     useState,
     useMemo,
     useEffect,
+    useRef,
   };
 });
 
@@ -226,7 +234,7 @@ describe("workroomStaffingConfig pure helpers", () => {
   });
 });
 
-describe("NewWorkroomModal & WorkroomStageHeader staffing settings", () => {
+describe("NewWorkroomModal & WorkroomSettingsModal staffing settings", () => {
   it("NewWorkroomModal defaults allow_lead_staffing=true and max_concurrent_turns=6 and submits updated values", async () => {
     const rpc = vi.fn().mockResolvedValue({
       type: "rpc_response",
@@ -303,7 +311,7 @@ describe("NewWorkroomModal & WorkroomStageHeader staffing settings", () => {
     expect(payload.max_concurrent_turns).toBe(10);
   });
 
-  it("WorkroomStageHeader echoes allow_lead_staffing & max_concurrent_turns (including 0->6) and submits signed update_workroom", async () => {
+  it("WorkroomSettingsModal echoes allow_lead_staffing & max_concurrent_turns (including 0->6) and submits signed update_workroom", async () => {
     resetHooks();
     const rpc = vi.fn().mockResolvedValue({
       type: "rpc_response",
@@ -324,30 +332,24 @@ describe("NewWorkroomModal & WorkroomStageHeader staffing settings", () => {
     const onWorkroomUpdated = vi.fn();
 
     const room = makeWorkroom({ allow_lead_staffing: true, max_concurrent_turns: 0 });
-    const renderHeader = () => {
+    const renderModal = () => {
       hookState.cursor = 0;
-      return WorkroomStageHeader({
+      return WorkroomSettingsModal({
+        open: true,
+        initialSection: "guardrails",
         client: { rpc } as unknown as HydraClient,
         vault: { isUnlocked: () => true, signWriteEnvelope } as unknown as VaultKeyManager,
         machineId: "m1",
         workroom: room,
-        perspective: "feed",
-        inspectedMember: null,
         writesDisabled: false,
-        roomActionBusy: null,
-        roomActionErr: "",
-        onSelectFeed: vi.fn(),
-        onSelectMemberView: vi.fn(),
-        onOpenMobileRightRail: vi.fn(),
-        onRunLifecycleAction: vi.fn().mockResolvedValue(true),
+        onClose: vi.fn(),
         onWorkroomUpdated,
-        onRoomActionErr: vi.fn(),
+        onWorkroomDeleted: vi.fn(),
         onRequestUnlock: vi.fn(),
-        initialSettingsOpen: true,
       });
     };
 
-    let tree = renderHeader();
+    let tree = renderModal();
     const allowCheckbox = findElement(
       tree,
       (el) => el.props["data-testid"] === "workroom-settings-allow-lead-staffing"
@@ -366,7 +368,7 @@ describe("NewWorkroomModal & WorkroomStageHeader staffing settings", () => {
       target: { value: "12" },
     });
 
-    tree = renderHeader();
+    tree = renderModal();
     const form = findElement(tree, (el) => el.type === "form");
     await (form?.props.onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({
       preventDefault: vi.fn(),

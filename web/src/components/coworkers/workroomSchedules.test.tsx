@@ -635,13 +635,10 @@ describe("Workroom Schedules UI & Event Flows", () => {
   });
 
   it("renders WorkroomStageHeader clock button with active count badge when count > 0", () => {
-    const { client, vault } = makeFakeClientAndVault();
     const room = makeWorkroom();
 
     const withCount = renderToStaticMarkup(
       <WorkroomStageHeader
-        client={client}
-        vault={vault}
         machineId="m-1"
         workroom={room}
         perspective="feed"
@@ -655,9 +652,7 @@ describe("Workroom Schedules UI & Event Flows", () => {
         activeScheduleCount={3}
         onOpenSchedules={() => {}}
         onRunLifecycleAction={async () => true}
-        onWorkroomUpdated={() => {}}
         onRoomActionErr={() => {}}
-        onRequestUnlock={() => {}}
       />
     );
     expect(withCount).toContain('data-testid="workroom-schedules-header-btn"');
@@ -666,8 +661,6 @@ describe("Workroom Schedules UI & Event Flows", () => {
 
     const zeroCount = renderToStaticMarkup(
       <WorkroomStageHeader
-        client={client}
-        vault={vault}
         machineId="m-1"
         workroom={room}
         perspective="feed"
@@ -681,9 +674,7 @@ describe("Workroom Schedules UI & Event Flows", () => {
         activeScheduleCount={0}
         onOpenSchedules={() => {}}
         onRunLifecycleAction={async () => true}
-        onWorkroomUpdated={() => {}}
         onRoomActionErr={() => {}}
-        onRequestUnlock={() => {}}
       />
     );
     expect(zeroCount).toContain('data-testid="workroom-schedules-header-btn"');

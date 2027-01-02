@@ -8,6 +8,7 @@ import {
   type WorkroomSchedule,
 } from "@hydra/protocol";
 import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
+import type { WorkroomSettingsSection } from "./workroomSettingsHelpers.js";
 import type { TranslateFn } from "../../i18n/index.js";
 
 export interface UseCoworkersModalStateParams {
@@ -18,6 +19,7 @@ export interface UseCoworkersModalStateParams {
   onRequestUnlock: () => void;
   setGroups: React.Dispatch<React.SetStateAction<CoworkerGroup[]>>;
   closeLeftDrawer: () => void;
+  closeRightDrawer?: () => void;
   expandRightRail: () => void;
   updateWorkroomSchedule: (req: {
     room_id: string;
@@ -44,6 +46,7 @@ export function useCoworkersModalState({
   onRequestUnlock,
   setGroups,
   closeLeftDrawer,
+  closeRightDrawer,
   expandRightRail,
   updateWorkroomSchedule,
   triggerWorkroomSchedule,
@@ -72,6 +75,11 @@ export function useCoworkersModalState({
     groupName: string;
   } | null>(null);
   const [showOrgModal, setShowOrgModal] = useState(false);
+  const [settingsModal, setSettingsModal] = useState<{
+    open: boolean;
+    section: WorkroomSettingsSection;
+  } | null>(null);
+  const [deleteWorkroomModalOpen, setDeleteWorkroomModalOpen] = useState(false);
   const [showRecruitModal, setShowRecruitModal] = useState(false);
   const [recruitDefaultScopeRoot, setRecruitDefaultScopeRoot] = useState("");
   const [scheduleModal, setScheduleModal] = useState<{
@@ -84,6 +92,8 @@ export function useCoworkersModalState({
     setScheduleModal(null);
     setGroupSyncModal(null);
     setShowOrgModal(false);
+    setSettingsModal(null);
+    setDeleteWorkroomModalOpen(false);
   }, [activeMachineId, selectedWorkroomId]);
 
   useEffect(() => {
@@ -137,6 +147,19 @@ export function useCoworkersModalState({
     setGroupSyncModal({ groupId, groupName });
   }, []);
   const handleOpenOrgModal = useCallback(() => setShowOrgModal(true), []);
+  const handleOpenSettings = useCallback(
+    (section: WorkroomSettingsSection = "general") => {
+      closeRightDrawer?.();
+      setSettingsModal({ open: true, section });
+    },
+    [closeRightDrawer]
+  );
+  const handleCloseSettings = useCallback(() => setSettingsModal(null), []);
+  const handleOpenDeleteWorkroom = useCallback(() => {
+    closeRightDrawer?.();
+    setDeleteWorkroomModalOpen(true);
+  }, [closeRightDrawer]);
+  const handleCloseDeleteWorkroom = useCallback(() => setDeleteWorkroomModalOpen(false), []);
   const handleOpenSchedules = useCallback(() => {
     expandRightRail();
     setSchedulesFocusSeq((n) => n + 1);
@@ -186,6 +209,8 @@ export function useCoworkersModalState({
     setGroupSyncModal,
     showOrgModal,
     setShowOrgModal,
+    settingsModal,
+    deleteWorkroomModalOpen,
     showRecruitModal,
     setShowRecruitModal,
     recruitDefaultScopeRoot,
@@ -199,6 +224,10 @@ export function useCoworkersModalState({
     handleDeleteGroup,
     handleOpenGroupSync,
     handleOpenOrgModal,
+    handleOpenSettings,
+    handleCloseSettings,
+    handleOpenDeleteWorkroom,
+    handleCloseDeleteWorkroom,
     handleOpenSchedules,
     handleOpenNewSchedule,
     handleEditSchedule,

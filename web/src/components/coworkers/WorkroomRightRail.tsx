@@ -1,12 +1,16 @@
 import React, { useMemo, useState } from "react";
 import {
   AlertTriangle,
+  Archive,
   List,
   Loader2,
   Network,
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
+  Settings2,
+  Trash2,
   UserPlus,
   Users,
 } from "lucide-react";
@@ -29,6 +33,7 @@ import { WorkroomRightRailOrgTree } from "./WorkroomRightRailOrgTree.js";
 import { WorkroomRightRailMemberList } from "./WorkroomRightRailMemberList.js";
 import { WorkroomRightRailLinkedGroups } from "./WorkroomRightRailLinkedGroups.js";
 import { WorkroomRightRailWorkspaces } from "./WorkroomRightRailWorkspaces.js";
+import type { WorkroomSettingsSection } from "./workroomSettingsHelpers.js";
 import {
   computeMemberUnreadCount,
   computeWorkroomUnreadCountsByMember,
@@ -58,6 +63,8 @@ export interface WorkroomRightRailProps {
   onWorkroomUpdated?: (room: WorkroomSummary) => void;
   onOpenGroupSync?: (groupId: string, groupName: string) => void;
   onOpenOrgModal?: () => void;
+  onOpenSettings?: (section?: WorkroomSettingsSection) => void;
+  onRequestDeleteWorkroom?: () => void;
   initialMemberViewMode?: "list" | "org_tree";
   onBrowseWorkspace?: (mount: WorkroomWorkspaceMount) => void;
   onOpenWorkspaceDiff?: (mount: WorkroomWorkspaceMount) => void;
@@ -90,6 +97,8 @@ function WorkroomRightRailInner({
   onWorkroomUpdated,
   onOpenGroupSync,
   onOpenOrgModal,
+  onOpenSettings,
+  onRequestDeleteWorkroom,
   initialMemberViewMode = "list",
   onBrowseWorkspace,
   onOpenWorkspaceDiff,
@@ -313,6 +322,7 @@ function WorkroomRightRailInner({
             onInspectMember={onInspectMember}
             onRequestConfirm={actions.setPendingConfirm}
             onSetLead={actions.handleSetLead}
+            onUpdateMemberAccess={actions.handleUpdateMemberAccess}
             locale={locale}
             t={t}
           />
@@ -345,6 +355,9 @@ function WorkroomRightRailInner({
       <WorkroomRightRailWorkspaces
         workspaces={workroom.workspaces}
         activeWorkspaceMountId={activeWorkspaceMountId}
+        isArchived={isArchived}
+        writesDisabled={writesDisabled}
+        onManageWorkspaces={onOpenSettings ? () => onOpenSettings("workspaces") : undefined}
         onBrowseWorkspace={onBrowseWorkspace}
         onOpenWorkspaceDiff={onOpenWorkspaceDiff}
         t={t}
@@ -380,39 +393,113 @@ function WorkroomRightRailInner({
           />
         )}
 
-      {/* Room Controls Footer */}
-      {!isArchived && (
-        <section className="mt-auto shrink-0 pt-2 border-t border-line-subtle flex items-center justify-between gap-2 text-[11px] text-fg-muted">
-          <span className="font-mono">
-            {t("rightRail.turnsLabel", {
-              current: workroom.autonomous_turns_since_owner,
-              max: workroom.max_autonomous_turns,
-            })}
-          </span>
-          {workroom.status === "paused" ? (
+      {/* Room Controls Footer (Desktop + Mobile full parity) */}
+      <section
+        data-testid="right-rail-room-controls"
+        className="mt-auto shrink-0 pt-2.5 border-t border-line-subtle flex flex-col gap-2 text-[11px] text-fg-muted"
+      >
+        {!isArchived ? (
+          <>
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-mono">
+                {t("rightRail.turnsLabel", {
+                  current: workroom.autonomous_turns_since_owner,
+                  max: workroom.max_autonomous_turns,
+                })}
+              </span>
+              {workroom.status === "paused" ? (
+                <button
+                  type="button"
+                  data-testid="right-rail-resume-btn"
+                  disabled={actions.busyKey !== null || writesDisabled}
+                  onClick={actions.handleResumeRoom}
+                  className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg disabled:opacity-50"
+                >
+                  <Play className="h-3 w-3" />
+                  <span>{t("workroom.action.resume")}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="right-rail-pause-btn"
+                  disabled={actions.busyKey !== null || writesDisabled}
+                  onClick={() => actions.setPendingConfirm({ kind: "pause" })}
+                  className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg disabled:opacity-50"
+                >
+                  <Pause className="h-3 w-3" />
+                  <span>{t("workroom.action.pause")}</span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  data-testid="right-rail-settings-btn"
+                  disabled={writesDisabled}
+                  onClick={() => onOpenSettings("general")}
+                  className="flex-1 inline-flex items-center justify-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg disabled:opacity-50 transition"
+                >
+                  <Settings2 className="h-3 w-3 shrink-0" />
+                  <span>{t("rightRail.settingsBtn")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="right-rail-archive-btn"
+                disabled={actions.busyKey !== null || writesDisabled}
+                onClick={() => actions.setPendingConfirm({ kind: "archive" })}
+                className="flex-1 inline-flex items-center justify-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg disabled:opacity-50 transition"
+              >
+                <Archive className="h-3 w-3 shrink-0" />
+                <span>{t("workroom.action.archive")}</span>
+              </button>
+            </div>
+          </>
+        ) : (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {onOpenSettings && (
+              <button
+                type="button"
+                data-testid="right-rail-settings-btn"
+                disabled={writesDisabled}
+                onClick={() => onOpenSettings("danger")}
+                className="inline-flex items-center justify-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg disabled:opacity-50 transition"
+              >
+                <Settings2 className="h-3 w-3 shrink-0" />
+                <span>{t("rightRail.settingsBtn")}</span>
+              </button>
+            )}
             <button
               type="button"
+              data-testid="right-rail-unarchive-btn"
               disabled={actions.busyKey !== null || writesDisabled}
-              onClick={actions.handleResumeRoom}
-              className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg disabled:opacity-50"
+              onClick={actions.handleUnarchiveRoom}
+              className="flex-1 inline-flex items-center justify-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg disabled:opacity-50 transition"
             >
-              <Play className="h-3 w-3" />
-              <span>{t("workroom.action.resume")}</span>
+              {actions.busyKey === "unarchive-room" ? (
+                <Loader2 className="h-3 w-3 animate-spin shrink-0" />
+              ) : (
+                <RotateCcw className="h-3 w-3 shrink-0" />
+              )}
+              <span>{t("workroom.action.unarchive")}</span>
             </button>
-          ) : (
-            <button
-              type="button"
-              data-testid="right-rail-pause-btn"
-              disabled={actions.busyKey !== null || writesDisabled}
-              onClick={() => actions.setPendingConfirm({ kind: "pause" })}
-              className="inline-flex items-center gap-1 rounded-md border border-line bg-surface hover:bg-hover px-2 py-1 text-[11px] font-medium text-fg-secondary hover:text-fg disabled:opacity-50"
-            >
-              <Pause className="h-3 w-3" />
-              <span>{t("workroom.action.pause")}</span>
-            </button>
-          )}
-        </section>
-      )}
+            {onRequestDeleteWorkroom && (
+              <button
+                type="button"
+                data-testid="right-rail-delete-btn"
+                disabled={actions.busyKey !== null || writesDisabled}
+                onClick={onRequestDeleteWorkroom}
+                className="flex-1 inline-flex items-center justify-center gap-1 rounded-md border border-danger-line bg-danger-subtle hover:opacity-90 px-2 py-1 text-[11px] font-semibold text-danger disabled:opacity-50 transition"
+              >
+                <Trash2 className="h-3 w-3 shrink-0" />
+                <span>{t("rightRail.deleteBtn")}</span>
+              </button>
+            )}
+          </div>
+        )}
+      </section>
 
       {actions.pendingConfirm && actions.pendingConfirmSpec && (
         <ConfirmActionModal

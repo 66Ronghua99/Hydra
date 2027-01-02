@@ -1,5 +1,5 @@
 import React from "react";
-import { MessageSquare, Plus, X } from "lucide-react";
+import { Info, MessageSquare, Plus, X } from "lucide-react";
 import type {
   CoworkerGroup,
   CoworkerSummary,
@@ -26,6 +26,11 @@ import { WorkroomMobileHeader } from "./WorkroomMobileHeader.js";
 import { WorkroomRightRail } from "./WorkroomRightRail.js";
 import { WorkroomStageHeader } from "./WorkroomStageHeader.js";
 import { WorkroomsListRail } from "./WorkroomsListRail.js";
+import {
+  WorkroomSettingsModal,
+  type WorkroomSettingsSection,
+} from "./WorkroomSettingsModal.js";
+import { WorkroomDeleteConfirmModal } from "./WorkroomDeleteConfirmModal.js";
 import type { TranslateFn } from "../../i18n/index.js";
 
 export interface WorkroomsStagePaneProps {
@@ -63,6 +68,9 @@ export interface WorkroomsStagePaneProps {
   inspectedMemberId: string | null;
   roomActionBusy: string | null;
   roomActionErr: string;
+  roomActionNotice?: string;
+  settingsModal?: { open: boolean; section: WorkroomSettingsSection } | null;
+  deleteWorkroomModalOpen?: boolean;
   hasMeasuredContainer: boolean;
   railLayout: CoworkersRailLayout;
   mobileLeftOpen: boolean;
@@ -87,12 +95,18 @@ export interface WorkroomsStagePaneProps {
   onSelectMemberId: (id: string) => void;
   onInspectMember: (member: WorkroomMember) => void;
   onOpenSchedules: () => void;
+  onOpenSettings?: (section?: WorkroomSettingsSection) => void;
+  onCloseSettings?: () => void;
+  onRequestDeleteWorkroom?: () => void;
+  onCloseDeleteWorkroom?: () => void;
   onRunLifecycleAction: (key: string, action: string, payload: unknown) => Promise<boolean>;
-  onWorkroomUpdated: (room: WorkroomSummary) => void;
+  onWorkroomUpdated: (room: WorkroomSummary, notice?: string) => void;
+  onWorkroomDeleted?: (roomId: string) => void;
   onMessagePosted: (resp: PostWorkroomMessageResponse) => void;
   onMessageUpdated?: (resp: EditWorkroomMessageResponse) => void;
   onMessageDeleted?: (resp: WithdrawWorkroomMessageResponse) => void;
   onRoomActionErr: (msg: string) => void;
+  onDismissRoomActionNotice?: () => void;
   onReloadWorkroom: () => void;
   onLoadMoreFeed: () => void;
   onCollapseHistory: () => void;
@@ -147,6 +161,9 @@ export function renderWorkroomsStagePane(props: WorkroomsStagePaneProps) {
     inspectedMember,
     roomActionBusy,
     roomActionErr,
+    roomActionNotice = "",
+    settingsModal = null,
+    deleteWorkroomModalOpen = false,
     hasMeasuredContainer,
     railLayout,
     mobileLeftOpen,
@@ -171,12 +188,18 @@ export function renderWorkroomsStagePane(props: WorkroomsStagePaneProps) {
     onSelectMemberId,
     onInspectMember,
     onOpenSchedules,
+    onOpenSettings,
+    onCloseSettings,
+    onRequestDeleteWorkroom,
+    onCloseDeleteWorkroom,
     onRunLifecycleAction,
     onWorkroomUpdated,
+    onWorkroomDeleted,
     onMessagePosted,
     onMessageUpdated,
     onMessageDeleted,
     onRoomActionErr,
+    onDismissRoomActionNotice,
     onReloadWorkroom,
     onLoadMoreFeed,
     onCollapseHistory,
@@ -208,6 +231,8 @@ export function renderWorkroomsStagePane(props: WorkroomsStagePaneProps) {
         onWorkroomUpdated={onWorkroomUpdated}
         onOpenGroupSync={onOpenGroupSync}
         onOpenOrgModal={onOpenOrgModal}
+        onOpenSettings={onOpenSettings}
+        onRequestDeleteWorkroom={onRequestDeleteWorkroom}
         onBrowseWorkspace={onBrowseWorkspaceMount}
         onOpenWorkspaceDiff={onOpenWorkspaceMountDiff}
         activeWorkspaceMountId={includeActiveMountId ? activeWorkspaceMountId : undefined}
@@ -342,8 +367,6 @@ export function renderWorkroomsStagePane(props: WorkroomsStagePaneProps) {
               />
             ) : (
               <WorkroomStageHeader
-                client={client}
-                vault={vault}
                 machineId={activeMachineId}
                 workroom={selectedWorkroom}
                 perspective={perspective}
@@ -356,15 +379,37 @@ export function renderWorkroomsStagePane(props: WorkroomsStagePaneProps) {
                 onOpenMobileRightRail={onOpenRightDrawer}
                 activeScheduleCount={activeScheduleCount}
                 onOpenSchedules={onOpenSchedules}
+                onOpenSettings={onOpenSettings}
                 isRightRailVisible={isRightRailVisible}
                 onToggleRightRail={onToggleRightRail}
                 onRunLifecycleAction={onRunLifecycleAction}
-                onWorkroomUpdated={onWorkroomUpdated}
                 onRoomActionErr={onRoomActionErr}
-                onRequestUnlock={onRequestUnlock}
                 hideBarOnMobile={!hasMeasuredContainer && isMemberImmersive}
                 hideBarCompletely={hasMeasuredContainer && isMemberImmersive}
               />
+            )}
+
+            {roomActionNotice && (
+              <div
+                role="status"
+                data-testid="workroom-settings-notice"
+                className="shrink-0 flex items-center justify-between gap-2 border-b border-info-line bg-info-subtle px-3 py-1.5 text-xs text-info"
+              >
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <Info className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">{roomActionNotice}</span>
+                </span>
+                {onDismissRoomActionNotice && (
+                  <button
+                    type="button"
+                    onClick={onDismissRoomActionNotice}
+                    aria-label={t("coworkers.dismissNotifAria")}
+                    className="shrink-0 text-info hover:opacity-80"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
             )}
 
             {perspective === "feed" ? (
@@ -395,6 +440,7 @@ export function renderWorkroomsStagePane(props: WorkroomsStagePaneProps) {
                     onMessageUpdated={onMessageUpdated}
                     onMessageDeleted={onMessageDeleted}
                     onWorkroomUpdated={onWorkroomUpdated}
+                    onRequestDeleteWorkroom={onRequestDeleteWorkroom}
                     onOpenGroupSync={onOpenGroupSync}
                     onOpenFileLink={onOpenFeedFileLink}
                     onRequestUnlock={onRequestUnlock}
@@ -475,6 +521,43 @@ export function renderWorkroomsStagePane(props: WorkroomsStagePaneProps) {
             <div className="flex-1 min-h-0 overflow-y-auto p-2.5">{renderRightRail(false)}</div>
           </aside>
         </div>
+      )}
+
+      {selectedWorkroom && settingsModal?.open && onCloseSettings && (
+        <WorkroomSettingsModal
+          open={settingsModal.open}
+          initialSection={settingsModal.section}
+          client={client}
+          vault={vault}
+          machineId={activeMachineId}
+          workroom={selectedWorkroom}
+          coworkers={coworkers}
+          writesDisabled={writesDisabled}
+          onClose={onCloseSettings}
+          onWorkroomUpdated={onWorkroomUpdated}
+          onWorkroomDeleted={(roomId) => {
+            onWorkroomDeleted?.(roomId);
+            onCloseSettings();
+          }}
+          onRequestUnlock={onRequestUnlock}
+        />
+      )}
+
+      {selectedWorkroom && deleteWorkroomModalOpen && onCloseDeleteWorkroom && (
+        <WorkroomDeleteConfirmModal
+          open={deleteWorkroomModalOpen}
+          client={client}
+          vault={vault}
+          machineId={activeMachineId}
+          workroom={selectedWorkroom}
+          onCancel={onCloseDeleteWorkroom}
+          onDeleted={(roomId) => {
+            onWorkroomDeleted?.(roomId);
+            onCloseDeleteWorkroom();
+          }}
+          onError={onRoomActionErr}
+          onRequestUnlock={onRequestUnlock}
+        />
       )}
     </div>
   );

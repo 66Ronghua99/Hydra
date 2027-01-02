@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   ActionAbortWorkroomMember,
+  ActionArchiveWorkroom,
   ActionImportGroupToWorkroom,
   ActionInviteWorkroomMember,
   ActionPauseWorkroom,
@@ -9,12 +10,15 @@ import {
   ActionRemoveWorkroomMember,
   ActionResumeWorkroom,
   ActionSetWorkroomLead,
+  ActionUnarchiveWorkroom,
   ActionUpdateWorkroomGroupLink,
+  ActionUpdateWorkroomMemberAccess,
   type CoworkerGroup,
   type CoworkerSummary,
   type HydraClient,
   type ImportGroupToWorkroomResponse,
   type UpdateWorkroomGroupLinkResponse,
+  type UpdateWorkroomMemberAccessResponse,
   type WriteSigner,
   type WorkroomActionResponse,
   type WorkroomGroupSyncMode,
@@ -105,6 +109,7 @@ export function computeWorkroomUnreadCountsByMember(
 export type RightRailPendingConfirm =
   | { kind: "refresh_all" }
   | { kind: "pause" }
+  | { kind: "archive" }
   | { kind: "refresh_member"; memberId: string; memberName: string }
   | { kind: "force_reset"; memberId: string; memberName: string }
   | { kind: "abort_member"; memberId: string; memberName: string }
@@ -124,6 +129,9 @@ export function resolveRightRailConfirmSpec(
   }
   if (pendingConfirm.kind === "pause") {
     return buildWorkroomConfirmation({ kind: "pause", workroomTitle }, t);
+  }
+  if (pendingConfirm.kind === "archive") {
+    return buildWorkroomConfirmation({ kind: "archive", workroomTitle }, t);
   }
   if (pendingConfirm.kind === "unbind_group") {
     return {
@@ -214,6 +222,9 @@ export function useWorkroomRightRailActions({
     }
     if (pendingConfirm.kind === "pause") {
       if (workroom.status === "paused") setPendingConfirm(null);
+      return;
+    }
+    if (pendingConfirm.kind === "archive") {
       return;
     }
     if (pendingConfirm.kind === "unbind_group") {
@@ -384,6 +395,11 @@ export function useWorkroomRightRailActions({
           room_id: workroom.id,
         });
         break;
+      case "archive":
+        void runAction("archive-room", ActionArchiveWorkroom, {
+          room_id: workroom.id,
+        });
+        break;
       case "refresh_member":
         void runAction(
           `refresh-${action.memberId}`,
@@ -445,6 +461,42 @@ export function useWorkroomRightRailActions({
     });
   };
 
+  const handleUnarchiveRoom = () => {
+    void runAction("unarchive-room", ActionUnarchiveWorkroom, {
+      room_id: workroom.id,
+    });
+  };
+
+  const handleUpdateMemberAccess = async (
+    coworkerId: string,
+    workspaceAccess: Record<string, "rw" | "ro">
+  ): Promise<{ ok: boolean; sessionReset?: boolean }> => {
+    setBusyKey(`member-access-${coworkerId}`);
+    setError("");
+    const res = await dispatchSignedCoworkerAction<UpdateWorkroomMemberAccessResponse>({
+      client,
+      vault,
+      machineId,
+      action: ActionUpdateWorkroomMemberAccess,
+      payload: {
+        room_id: workroom.id,
+        coworker_id: coworkerId,
+        workspace_access: workspaceAccess,
+      },
+      onRequestUnlock,
+    });
+    setBusyKey(null);
+    if (res.locked) return { ok: false };
+    if (!res.ok) {
+      setError(res.error ?? t("rightRail.errUpdateMemberAccess"));
+      return { ok: false };
+    }
+    if (res.payload?.workroom) {
+      onWorkroomUpdated?.(res.payload.workroom);
+    }
+    return { ok: true, sessionReset: Boolean(res.payload?.session_reset) };
+  };
+
   const toggleInviteAccess = () =>
     setInviteAccess((prev) => (prev === "rw" ? "ro" : "rw"));
 
@@ -479,6 +531,8 @@ export function useWorkroomRightRailActions({
     handleUpdateGroupLink,
     handleSetLead,
     handleResumeRoom,
+    handleUnarchiveRoom,
+    handleUpdateMemberAccess,
     handleConfirmPending,
   };
 }
