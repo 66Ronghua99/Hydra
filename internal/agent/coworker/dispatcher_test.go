@@ -3071,6 +3071,12 @@ func TestAbortMemberWithoutSessionIndexDoesNotOvercountStaleFinishes(t *testing.
 	call1 := h.rt.WaitForCall(t, 2*time.Second)
 	key := runtime.SessionKey{AgentType: "codex", SessionID: call1.SessionID}
 
+	// Wait until Turn 1 has finished persisting member.SessionID before simulating a restart.
+	waitUntil(t, 2*time.Second, "member.SessionID persisted before simulated restart", func() bool {
+		m, err := h.store.GetWorkroomMember(room.ID, "dev")
+		return err == nil && m.SessionID == call1.SessionID
+	})
+
 	// 2. Simulate restart on a previously paused room where sessionIndex[key] is absent
 	//    even though member.SessionID is persisted and runtime session is busy.
 	mk := memberKey{roomID: room.ID, coworkerID: "dev"}

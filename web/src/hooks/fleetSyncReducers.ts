@@ -3,6 +3,7 @@ import {
   EventCoworkerGroupsUpdated,
   EventCoworkerRosterUpdated,
   EventCoworkerSetupSessionUpdated,
+  EventWorkroomDeleted,
   EventWorkroomMemberStatus,
   EventWorkroomMessage,
   EventWorkroomNeedsAttention,
@@ -37,6 +38,7 @@ export function isCoworkerOrWorkroomEvent(action: string | undefined): boolean {
     action === EventWorkroomMessage ||
     action === EventWorkroomMemberStatus ||
     action === EventWorkroomUpdated ||
+    action === EventWorkroomDeleted ||
     action === EventWorkroomNeedsAttention ||
     action === EventWorkroomSchedulesUpdated ||
     action === EventCoworkerRosterUpdated ||

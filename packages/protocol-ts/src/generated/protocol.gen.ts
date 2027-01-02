@@ -965,7 +965,9 @@ export interface UpdateWorkroomRequest {
   room_id: string;
   title?: string;
   goal?: string;
+  charter?: string;
   workspaces?: WorkroomWorkspaceMount[];
+  remove_removed_worktrees?: boolean;
   max_autonomous_turns?: number /* int */;
   soft_escalate_turns?: number /* int */;
   turn_stall_warn_sec?: number /* int */;
@@ -980,6 +982,8 @@ export interface UpdateWorkroomRequest {
 export interface UpdateWorkroomResponse {
   ok: boolean;
   workroom: WorkroomSummary;
+  reset_members?: string[];
+  removed_worktrees?: string[];
 }
 /**
  * PostWorkroomMessageRequest posts a message from the Owner into a Workroom.
@@ -1068,6 +1072,46 @@ export interface UnarchiveWorkroomRequest {
 export interface UnarchiveWorkroomResponse {
   ok: boolean;
   workroom: WorkroomSummary;
+}
+/**
+ * DeleteWorkroomRequest permanently deletes a Workroom and optionally cleans up its managed Git worktrees.
+ */
+export interface DeleteWorkroomRequest {
+  room_id: string;
+  remove_worktrees?: boolean;
+}
+/**
+ * DeleteWorkroomResponse confirms permanent deletion of a Workroom.
+ */
+export interface DeleteWorkroomResponse {
+  ok: boolean;
+  room_id: string;
+  removed_worktrees?: string[];
+}
+/**
+ * WorkroomDeletedEvent notifies clients when a Workroom has been permanently deleted.
+ */
+export interface WorkroomDeletedEvent {
+  machine_id: string;
+  room_id: string;
+  needs_boss_count: number /* int */;
+}
+/**
+ * UpdateWorkroomMemberAccessRequest updates an existing member's per-mount workspace access overrides.
+ */
+export interface UpdateWorkroomMemberAccessRequest {
+  room_id: string;
+  coworker_id: string;
+  workspace_access: { [key: string]: 'rw' | 'ro' };
+}
+/**
+ * UpdateWorkroomMemberAccessResponse returns the updated member and Workroom summary.
+ */
+export interface UpdateWorkroomMemberAccessResponse {
+  ok: boolean;
+  member: WorkroomMember;
+  workroom: WorkroomSummary;
+  session_reset?: boolean;
 }
 /**
  * InviteWorkroomMemberRequest adds a Coworker to an existing Workroom.
@@ -3335,8 +3379,10 @@ export const ActionResumeWorkroom = "resume_workroom";
 export const ActionAcknowledgeWorkroom = "acknowledge_workroom";
 export const ActionArchiveWorkroom = "archive_workroom";
 export const ActionUnarchiveWorkroom = "unarchive_workroom";
+export const ActionDeleteWorkroom = "delete_workroom";
 export const ActionInviteWorkroomMember = "invite_workroom_member";
 export const ActionRemoveWorkroomMember = "remove_workroom_member";
+export const ActionUpdateWorkroomMemberAccess = "update_workroom_member_access";
 export const ActionSetWorkroomLead = "set_workroom_lead";
 export const ActionRefreshWorkroomMember = "refresh_workroom_member";
 export const ActionRefreshWorkroomAll = "refresh_workroom_all";
@@ -3370,6 +3416,7 @@ export const EventCoworkerGroupsUpdated = "coworker.groups_updated";
 export const EventCoworkerDraftJobUpdated = "coworker.draft_job_updated";
 export const EventCoworkerSetupSessionUpdated = "coworker.setup_session_updated";
 export const EventWorkroomUpdated = "workroom.updated";
+export const EventWorkroomDeleted = "workroom.deleted";
 export const EventWorkroomMessage = "workroom.message";
 export const EventWorkroomMemberStatus = "workroom.member_status";
 export const EventWorkroomNeedsAttention = "workroom.needs_attention";

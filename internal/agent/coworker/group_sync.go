@@ -561,6 +561,8 @@ func formatRosterSystemNoticeBody(kind string, meta protocol.WorkroomMessageMeta
 		} else {
 			summary = "Workroom organization updated."
 		}
+	case RosterEventKindWorkspacesUpdated:
+		summary = "Workroom workspaces updated."
 	default:
 		summary = "Workroom roster updated."
 	}
@@ -641,6 +643,9 @@ func (m *Manager) BuildRosterDeltaPrompt(room protocol.WorkroomSummary, afterRev
 				} else if ev.Kind == RosterEventKindLeadChanged {
 					b.WriteString("- * Room Lead assignment was cleared\n")
 				}
+			}
+			if ev.Kind == RosterEventKindWorkspacesUpdated {
+				b.WriteString("- * Workroom mounted workspaces were updated\n")
 			}
 		}
 		b.WriteString("- Run `<cw> roster` anytime for the full current roster.")

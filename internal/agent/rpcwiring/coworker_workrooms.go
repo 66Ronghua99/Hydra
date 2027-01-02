@@ -173,6 +173,19 @@ func (d *Dispatcher) registerCoworkerWorkroomHandlers(tc *client.TunnelClient) {
 		return resp, nil
 	})
 
+	registerCoworkerWrite(d, tc, protocol.ActionDeleteWorkroom, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.DeleteWorkroomRequest) (*protocol.DeleteWorkroomResponse, *protocol.RPCError) {
+		req.RoomID = strings.TrimSpace(req.RoomID)
+		if req.RoomID == "" {
+			return nil, d.auditedBadRequest(env.Action, "missing_room_id", "room_id is required")
+		}
+		resp, err := cw.DeleteWorkroomRPC(ctx, req)
+		if err != nil {
+			return nil, d.coworkerWriteError(env.Action, "room_id="+req.RoomID, err)
+		}
+		d.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("room_id=%s remove_worktrees=%v", req.RoomID, req.RemoveWorktrees))
+		return resp, nil
+	})
+
 	registerCoworkerWrite(d, tc, protocol.ActionInviteWorkroomMember, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.InviteWorkroomMemberRequest) (*protocol.InviteWorkroomMemberResponse, *protocol.RPCError) {
 		req.RoomID, req.CoworkerID, req.ScopeRoot = strings.TrimSpace(req.RoomID), strings.TrimSpace(req.CoworkerID), strings.TrimSpace(req.ScopeRoot)
 		if req.RoomID == "" || req.CoworkerID == "" {
@@ -201,6 +214,20 @@ func (d *Dispatcher) registerCoworkerWorkroomHandlers(tc *client.TunnelClient) {
 			return nil, d.coworkerWriteError(env.Action, auditPrefix, err)
 		}
 		d.guard.RecordAudit(env.Action, "ok", auditPrefix)
+		return resp, nil
+	})
+
+	registerCoworkerWrite(d, tc, protocol.ActionUpdateWorkroomMemberAccess, 0, func(ctx context.Context, cw CoworkerService, env protocol.SignedWriteEnvelope, req protocol.UpdateWorkroomMemberAccessRequest) (*protocol.UpdateWorkroomMemberAccessResponse, *protocol.RPCError) {
+		req.RoomID, req.CoworkerID = strings.TrimSpace(req.RoomID), strings.TrimSpace(req.CoworkerID)
+		if req.RoomID == "" || req.CoworkerID == "" {
+			return nil, d.auditedBadRequest(env.Action, "missing_required_fields", "room_id and coworker_id are required")
+		}
+		auditPrefix := fmt.Sprintf("room_id=%s coworker=%s", req.RoomID, req.CoworkerID)
+		resp, err := cw.UpdateWorkroomMemberAccess(ctx, req)
+		if err != nil {
+			return nil, d.coworkerWriteError(env.Action, auditPrefix, err)
+		}
+		d.guard.RecordAudit(env.Action, "ok", fmt.Sprintf("%s session_reset=%v", auditPrefix, resp.SessionReset))
 		return resp, nil
 	})
 

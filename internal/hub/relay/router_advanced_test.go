@@ -79,8 +79,10 @@ func TestIsKnownActionCoversCoworkerRPCs(t *testing.T) {
 		protocol.ActionAcknowledgeWorkroom,
 		protocol.ActionArchiveWorkroom,
 		protocol.ActionUnarchiveWorkroom,
+		protocol.ActionDeleteWorkroom,
 		protocol.ActionInviteWorkroomMember,
 		protocol.ActionRemoveWorkroomMember,
+		protocol.ActionUpdateWorkroomMemberAccess,
 		protocol.ActionSetWorkroomLead,
 		protocol.ActionRefreshWorkroomMember,
 		protocol.ActionRefreshWorkroomAll,
@@ -107,8 +109,8 @@ func TestIsKnownActionCoversCoworkerRPCs(t *testing.T) {
 		protocol.ActionAbortCoworkerSetupTurn,
 		protocol.ActionCloseCoworkerSetupSession,
 	}
-	if len(allowed) != 46 {
-		t.Fatalf("expected 46 coworker actions, got %d", len(allowed))
+	if len(allowed) != 48 {
+		t.Fatalf("expected 48 coworker actions, got %d", len(allowed))
 	}
 	for _, action := range allowed {
 		if !isMachineRelayAction(action) {
@@ -121,6 +123,7 @@ func TestIsKnownActionCoversCoworkerRPCs(t *testing.T) {
 		protocol.EventCoworkerDraftJobUpdated,
 		protocol.EventCoworkerSetupSessionUpdated,
 		protocol.EventWorkroomUpdated,
+		protocol.EventWorkroomDeleted,
 		protocol.EventWorkroomMessage,
 		protocol.EventWorkroomMemberStatus,
 		protocol.EventWorkroomNeedsAttention,

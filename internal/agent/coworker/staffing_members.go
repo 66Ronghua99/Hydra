@@ -377,24 +377,25 @@ func (m *Manager) leadMemberSpawn(ctx context.Context, room protocol.WorkroomSum
 		return CoworkerMemberActionResult{}, err
 	}
 
-	// Reserve spawn rate-limit quota (refunded on any failure below).
-	refundQuota, err := m.reserveSpawnQuota(room.ID, leadMem.CoworkerID)
-	if err != nil {
-		m.recordStaffingAudit("coworker_member_spawn", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=rate_limited", room.ID, leadMem.CoworkerID, id))
-		return CoworkerMemberActionResult{}, err
-	}
-
 	createdBy := "lead:" + leadMem.CoworkerID
 
 	// Serialize room membership, fresh gate verification, ceiling re-check, org-tree validation,
-	// and blueprint creation under m.groupSyncMu to eliminate TOCTOU races and guarantee atomic rollback.
+	// spawn rate-limit reservation, and blueprint creation under m.groupSyncMu to eliminate TOCTOU
+	// races (including DeleteWorkroomRPC resurrection of m.members/m.roomSpawnTimes) and guarantee atomic rollback.
 	freshRoom, _, wsAccess, roleTag, reportsTo, mandate, err := m.lockAndValidateLeadMemberAdd(
 		room.ID, leadMem.CoworkerID, "coworker_member_spawn", id,
 		in.WorkspaceAccess, createReq.Runtime, createReq.Permissions.CLIPermission,
 		roleTag, reportsTo, mandate,
 	)
 	if err != nil {
-		refundQuota()
+		return CoworkerMemberActionResult{}, err
+	}
+
+	// Reserve spawn rate-limit quota under m.groupSyncMu -> m.mu (refunded on any failure below).
+	refundQuota, err := m.reserveSpawnQuota(freshRoom.ID, leadMem.CoworkerID)
+	if err != nil {
+		m.groupSyncMu.Unlock()
+		m.recordStaffingAudit("coworker_member_spawn", "rejected", fmt.Sprintf("room_id=%s actor=%s target=%s reason=rate_limited", freshRoom.ID, leadMem.CoworkerID, id))
 		return CoworkerMemberActionResult{}, err
 	}
 

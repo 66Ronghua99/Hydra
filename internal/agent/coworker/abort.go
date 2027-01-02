@@ -34,8 +34,16 @@ func (m *Manager) abortMemberInternal(ctx context.Context, roomID, coworkerID st
 	st.refreshPhase = refreshPhaseNone
 	st.pendingRefreshNote = ""
 	wasActive := st.inFlight || member.Status == MemberStatusRunning || member.Status == MemberStatusWaitingInput
+	var abortedMaxClaimedID int64
 	if wasActive {
 		st.aborted = true
+		if drainUnread {
+			for msgID := range st.claimedMsgIDs {
+				if msgID > abortedMaxClaimedID {
+					abortedMaxClaimedID = msgID
+				}
+			}
+		}
 	}
 	if member.SessionID != "" && member.SessionAgentType != "" {
 		key := runtime.SessionKey{AgentType: member.SessionAgentType, SessionID: member.SessionID}
@@ -118,6 +126,14 @@ func (m *Manager) abortMemberInternal(ctx context.Context, roomID, coworkerID st
 				}
 			}
 		}
+	}
+
+	// When Owner explicitly aborts an active in-flight turn (e.g. during cold-start CreateSession
+	// before finishBatchWatermarkAdvance runs), advance the watermark past the aborted turn's
+	// already-claimed messages so drainUnread below only drains truly newer messages rather than
+	// immediately re-dispatching the exact turn the Owner just aborted.
+	if drainUnread && abortedMaxClaimedID > 0 {
+		_, _ = m.store.AdvanceMemberWatermark(roomID, coworkerID, abortedMaxClaimedID)
 	}
 
 	idle := MemberStatusIdle

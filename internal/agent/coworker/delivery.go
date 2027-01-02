@@ -64,14 +64,40 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 		LastActiveAt: &now,
 	})
 	if uerr != nil {
+		notFound := errors.Is(uerr, ErrNotFound)
+		roomGone := false
+		if notFound {
+			_, rerr := m.store.GetWorkroom(roomID)
+			roomGone = errors.Is(rerr, ErrNotFound)
+		}
 		m.mu.Lock()
 		if cur, ok := m.members[mk]; ok && cur.turnGen == turnGen {
-			cur.inFlight = false
-			cur.turnDispatched = false
-			cur.claimedMsgIDs = nil
+			if notFound {
+				if cur.sessionKey.AgentType != "" && cur.sessionKey.SessionID != "" {
+					delete(m.sessionIndex, cur.sessionKey)
+				}
+				delete(m.members, mk)
+			} else {
+				cur.inFlight = false
+				cur.turnDispatched = false
+				cur.claimedMsgIDs = nil
+			}
+		}
+		if roomGone {
+			delete(m.activeRoomLead, roomID)
+			delete(m.pendingDeliveries, roomID)
+		} else if notFound {
+			if roomQ, ok := m.pendingDeliveries[roomID]; ok {
+				delete(roomQ, coworkerID)
+				if len(roomQ) == 0 {
+					delete(m.pendingDeliveries, roomID)
+				}
+			}
 		}
 		m.mu.Unlock()
-		m.drainPendingRoomDeliveries(roomID)
+		if !roomGone {
+			m.drainPendingRoomDeliveries(roomID)
+		}
 		return
 	}
 	m.emitMemberStatus(roomID, updatedMember)
@@ -357,9 +383,31 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 			m.handleDeliveryErrorForGen(room, member, errors.New(rpcErr.Message), turnGen)
 			return
 		}
+		// [C1]/[C4] Post-CreateSession stale guard: if the workroom was deleted or the
+		// member's runtime was reset/aborted while CreateSession was in flight, immediately
+		// destroy the newly created process so no zombie or stale-privilege session survives.
+		m.mu.Lock()
+		stPost, okPost := m.members[mk]
+		staleAfterCreate := !okPost || stPost.turnGen != turnGen || !stPost.inFlight || stPost.aborting
+		m.mu.Unlock()
+		if staleAfterCreate {
+			m.rt.CloseSession(context.Background(), cli, sessionID)
+			return
+		}
 		if _, err := m.store.RecordMemberSession(room.ID, member.CoworkerID, cli, sessionID, handoffSummary); err != nil {
 			m.rt.CloseSession(context.Background(), cli, sessionID)
-			m.handleDeliveryErrorForGen(room, member, fmt.Errorf("record member session: %w", err), turnGen)
+			if !errors.Is(err, ErrNotFound) {
+				m.handleDeliveryErrorForGen(room, member, fmt.Errorf("record member session: %w", err), turnGen)
+			}
+			return
+		}
+		m.mu.Lock()
+		stAfterRec, okAfterRec := m.members[mk]
+		staleAfterRecord := !okAfterRec || stAfterRec.turnGen != turnGen || !stAfterRec.inFlight || stAfterRec.aborting
+		m.mu.Unlock()
+		if staleAfterRecord {
+			m.rt.CloseSession(context.Background(), cli, sessionID)
+			_ = m.store.ArchiveActiveMemberSession(room.ID, member.CoworkerID, "Session discarded after concurrent room/policy change.")
 			return
 		}
 		m.recordKnownSession(cli, sessionID)
@@ -672,82 +720,4 @@ func (m *Manager) activeRoomTurnsLocked(roomID string) int {
 		}
 	}
 	return count
-}
-
-func (m *Manager) enqueuePendingDeliveryLocked(item *queuedDelivery) {
-	roomQ := m.pendingDeliveries[item.roomID]
-	if roomQ == nil {
-		roomQ = make(map[string]*queuedDelivery)
-		m.pendingDeliveries[item.roomID] = roomQ
-	}
-	if existing, ok := roomQ[item.coworkerID]; ok {
-		if item.priority < existing.priority {
-			existing.priority = item.priority
-		}
-		if !item.coworkerTriggered {
-			existing.coworkerTriggered = false
-		}
-		if strings.TrimSpace(item.handoffSummary) != "" {
-			existing.handoffSummary = item.handoffSummary
-		}
-		if strings.TrimSpace(item.extraPrompt) != "" {
-			existing.extraPrompt = item.extraPrompt
-		}
-		existing.watchdogTurn = existing.watchdogTurn && item.watchdogTurn
-		return
-	}
-	m.pendingDeliverySeq++
-	item.seq = m.pendingDeliverySeq
-	roomQ[item.coworkerID] = item
-}
-
-func (m *Manager) clearPendingRoomDeliveries(roomID string) {
-	m.mu.Lock()
-	delete(m.pendingDeliveries, roomID)
-	m.mu.Unlock()
-}
-
-func (m *Manager) drainPendingRoomDeliveries(roomID string) {
-	maxConc := m.effectiveMaxConcurrentTurnsForRoom(roomID)
-	for {
-		m.mu.Lock()
-		if m.shuttingDown || m.readOnly || (m.ctx != nil && m.ctx.Err() != nil) {
-			delete(m.pendingDeliveries, roomID)
-			m.mu.Unlock()
-			return
-		}
-		roomQ := m.pendingDeliveries[roomID]
-		if len(roomQ) == 0 {
-			m.mu.Unlock()
-			return
-		}
-		if maxConc > 0 && m.activeRoomTurnsLocked(roomID) >= maxConc {
-			m.mu.Unlock()
-			return
-		}
-		var best *queuedDelivery
-		for _, cand := range roomQ {
-			if best == nil || cand.priority < best.priority || (cand.priority == best.priority && cand.seq < best.seq) {
-				best = cand
-			}
-		}
-		if best == nil {
-			m.mu.Unlock()
-			return
-		}
-		delete(roomQ, best.coworkerID)
-		if len(roomQ) == 0 {
-			delete(m.pendingDeliveries, roomID)
-		}
-		m.mu.Unlock()
-
-		m.scheduleDeliveryWithOptions(
-			best.roomID,
-			best.coworkerID,
-			best.coworkerTriggered,
-			best.handoffSummary,
-			best.extraPrompt,
-			best.watchdogTurn,
-		)
-	}
 }

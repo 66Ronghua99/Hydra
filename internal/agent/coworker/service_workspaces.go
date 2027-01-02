@@ -11,7 +11,42 @@ import (
 	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
 
+func sameResolvedPath(a, b string) bool {
+	ra := filepath.Clean(strings.TrimSpace(a))
+	rb := filepath.Clean(strings.TrimSpace(b))
+	if evalA, err := filepath.EvalSymlinks(ra); err == nil {
+		ra = filepath.Clean(evalA)
+	}
+	if evalB, err := filepath.EvalSymlinks(rb); err == nil {
+		rb = filepath.Clean(evalB)
+	}
+	return samePathFold(ra, rb)
+}
+
+func (m *Manager) isForbiddenInternalWorkroomPath(cleanPath string) bool {
+	if strings.TrimSpace(m.globalDir) == "" || strings.TrimSpace(cleanPath) == "" {
+		return false
+	}
+	globalResolved := filepath.Clean(m.globalDir)
+	if eval, err := filepath.EvalSymlinks(m.globalDir); err == nil {
+		globalResolved = filepath.Clean(eval)
+	}
+	targetResolved := filepath.Clean(cleanPath)
+	if eval, err := filepath.EvalSymlinks(targetResolved); err == nil {
+		targetResolved = filepath.Clean(eval)
+	}
+	workroomsDir := filepath.Join(globalResolved, "workrooms")
+	wtDir := filepath.Join(globalResolved, workroomWorktreesDirName)
+	return isPathWithinFold(workroomsDir, targetResolved) ||
+		isPathWithinFold(wtDir, targetResolved) ||
+		samePathFold(workroomsDir, targetResolved) ||
+		samePathFold(wtDir, targetResolved)
+}
+
 func (m *Manager) prepareWorkroomMounts(ctx context.Context, roomID string, mounts []protocol.WorkroomWorkspaceMount, existing []protocol.WorkroomWorkspaceMount) ([]protocol.WorkroomWorkspaceMount, []RemoveWorktreeOptions, error) {
+	if len(mounts) > MaxWorkspacesPerWorkroom {
+		return nil, nil, fmt.Errorf("%w: too many workspace mounts (%d > %d)", ErrInvalidInput, len(mounts), MaxWorkspacesPerWorkroom)
+	}
 	existingByID := make(map[string]protocol.WorkroomWorkspaceMount, len(existing))
 	for _, ws := range existing {
 		existingByID[ws.ID] = ws
@@ -28,10 +63,23 @@ func (m *Manager) prepareWorkroomMounts(ctx context.Context, roomID string, moun
 	}
 
 	policy := m.fsPolicy()
-	for i, ws := range mounts {
+	nextAutoIdx := 1
+	for _, ws := range mounts {
 		ws.ID = strings.TrimSpace(ws.ID)
-		if ws.ID == "" {
-			ws.ID = fmt.Sprintf("ws-%d", i+1)
+		explicitID := ws.ID != ""
+		if !explicitID {
+			for {
+				cand := fmt.Sprintf("ws-%d", nextAutoIdx)
+				nextAutoIdx++
+				if _, inExisting := existingByID[cand]; inExisting {
+					continue
+				}
+				if _, inSeen := seenIDs[cand]; inSeen {
+					continue
+				}
+				ws.ID = cand
+				break
+			}
 		}
 		if err := ValidateMountID(ws.ID); err != nil {
 			cleanupCreated()
@@ -48,13 +96,31 @@ func (m *Manager) prepareWorkroomMounts(ctx context.Context, roomID string, moun
 			cleanupCreated()
 			return nil, nil, fmt.Errorf("%w: workspace mount %q path must be absolute", ErrInvalidInput, ws.ID)
 		}
+		cleanPath, rerr := validateRepoPath(ws.Path, policy)
+		if rerr != nil {
+			cleanupCreated()
+			return nil, nil, rerr
+		}
 		if m.guard != nil {
-			if rpcErr := m.guard.ValidateCLIAndPath("", ws.Path); rpcErr != nil {
+			if rpcErr := m.guard.ValidateCLIAndPath("", cleanPath); rpcErr != nil {
 				cleanupCreated()
 				return nil, nil, rpcErr
 			}
 		}
-		ws.Path = filepath.Clean(ws.Path)
+		if m.isForbiddenInternalWorkroomPath(cleanPath) {
+			cleanupCreated()
+			return nil, nil, fmt.Errorf("%w: workspace mount %q cannot target internal workroom directories", ErrInvalidInput, ws.ID)
+		}
+		info, statErr := os.Stat(cleanPath)
+		if statErr != nil {
+			cleanupCreated()
+			return nil, nil, fmt.Errorf("%w: workspace mount %q path does not exist: %v", ErrInvalidInput, ws.ID, statErr)
+		}
+		if !info.IsDir() {
+			cleanupCreated()
+			return nil, nil, fmt.Errorf("%w: workspace mount %q path must be a directory", ErrInvalidInput, ws.ID)
+		}
+		ws.Path = cleanPath
 		ws.Access = strings.TrimSpace(ws.Access)
 		if ws.Access == "" {
 			ws.Access = WorkspaceAccessRW
@@ -66,8 +132,24 @@ func (m *Manager) prepareWorkroomMounts(ctx context.Context, roomID string, moun
 		ws.Label = strings.TrimSpace(ws.Label)
 
 		if ws.GitWorktree != nil && ws.GitWorktree.Enabled {
+			// Unconditionally ignore any client-supplied WorktreePath; only server-derived
+			// or verified existing worktree paths are trusted.
+			reqBranch := strings.TrimSpace(ws.GitWorktree.Branch)
+			reqBaseRef := strings.TrimSpace(ws.GitWorktree.BaseRef)
 			prev, hasPrev := existingByID[ws.ID]
-			if hasPrev && prev.GitWorktree != nil && prev.GitWorktree.Enabled && strings.TrimSpace(prev.GitWorktree.WorktreePath) != "" {
+			if explicitID && hasPrev && prev.GitWorktree != nil && prev.GitWorktree.Enabled && strings.TrimSpace(prev.GitWorktree.WorktreePath) != "" {
+				if !sameResolvedPath(prev.Path, ws.Path) {
+					cleanupCreated()
+					return nil, nil, fmt.Errorf("%w: cannot change repo path of active git worktree mount %q in place; remove and add a new mount instead", ErrInvalidInput, ws.ID)
+				}
+				if reqBranch != "" && reqBranch != strings.TrimSpace(prev.GitWorktree.Branch) {
+					cleanupCreated()
+					return nil, nil, fmt.Errorf("%w: cannot change branch of active git worktree mount %q in place", ErrInvalidInput, ws.ID)
+				}
+				if reqBaseRef != "" && reqBaseRef != strings.TrimSpace(prev.GitWorktree.BaseRef) {
+					cleanupCreated()
+					return nil, nil, fmt.Errorf("%w: cannot change base_ref of active git worktree mount %q in place", ErrInvalidInput, ws.ID)
+				}
 				ws.GitWorktree = &protocol.WorkroomGitWorktree{
 					Enabled:      true,
 					Branch:       prev.GitWorktree.Branch,
@@ -80,8 +162,8 @@ func (m *Manager) prepareWorkroomMounts(ctx context.Context, roomID string, moun
 					RoomID:    roomID,
 					MountID:   ws.ID,
 					RepoPath:  ws.Path,
-					Branch:    strings.TrimSpace(ws.GitWorktree.Branch),
-					BaseRef:   strings.TrimSpace(ws.GitWorktree.BaseRef),
+					Branch:    reqBranch,
+					BaseRef:   reqBaseRef,
 					Policy:    policy,
 				})
 				if err != nil {
@@ -104,6 +186,9 @@ func (m *Manager) prepareWorkroomMounts(ctx context.Context, roomID string, moun
 					Policy:       policy,
 				})
 			}
+		} else if ws.GitWorktree != nil {
+			// Normalize disabled GitWorktree to nil so stale client paths never persist.
+			ws.GitWorktree = nil
 		}
 		prepared = append(prepared, ws)
 	}
@@ -137,7 +222,7 @@ func (m *Manager) validateWorkroomWorkspacesForUnarchive(ctx context.Context, ro
 			if wtPath == "" {
 				return fmt.Errorf("%w: managed worktree path for workspace %q is missing; cannot unarchive", ErrConflict, ws.ID)
 			}
-			validWT, wtErr := IsManagedWorkroomWorktree(ctx, m.globalDir, wtPath, policy)
+			validWT, wtErr := IsManagedWorkroomWorktreeForRoom(ctx, m.globalDir, room.ID, wtPath, policy)
 			if wtErr != nil {
 				return fmt.Errorf("%w: managed worktree for workspace %q failed validation (%v); cannot unarchive", ErrConflict, ws.ID, wtErr)
 			}

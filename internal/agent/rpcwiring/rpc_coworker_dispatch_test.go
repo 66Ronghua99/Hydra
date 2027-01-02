@@ -97,8 +97,8 @@ func TestRegisteredCapabilitiesParityAndUnknownAction(t *testing.T) {
 	if len(caps.ReadActions) != 50 {
 		t.Fatalf("registered read actions = %d, want 50: %v", len(caps.ReadActions), caps.ReadActions)
 	}
-	if len(caps.WriteActions) != 104 {
-		t.Fatalf("registered write actions = %d, want 104: %v", len(caps.WriteActions), caps.WriteActions)
+	if len(caps.WriteActions) != 106 {
+		t.Fatalf("registered write actions = %d, want 106: %v", len(caps.WriteActions), caps.WriteActions)
 	}
 	for _, a := range caps.ReadActions {
 		if protocol.IsControlWriteAction(a) {

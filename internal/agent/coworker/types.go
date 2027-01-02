@@ -65,6 +65,7 @@ const (
 	MaxGroupsPerMachine        = 64
 	MaxMembersPerGroup         = 12
 	MaxMembersPerWorkroom      = 16
+	MaxWorkspacesPerWorkroom   = 16
 	MaxGroupNameRunes          = 64
 	MaxGroupDescriptionBytes   = 512
 	MaxGroupCharterBytes            = 4 * 1024
@@ -96,8 +97,9 @@ const (
 	RosterEventKindMemberRefreshed = "member_refreshed"
 	RosterEventKindGroupImported   = "group_imported"
 	RosterEventKindGroupSynced     = "group_synced"
-	RosterEventKindLeadChanged     = "lead_changed"
-	RosterEventKindOrgUpdated      = "org_updated"
+	RosterEventKindLeadChanged       = "lead_changed"
+	RosterEventKindOrgUpdated        = "org_updated"
+	RosterEventKindWorkspacesUpdated = "workspaces_updated"
 
 	MessageKindMessage        = "message"
 	MessageKindHandoff        = "handoff"

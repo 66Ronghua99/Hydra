@@ -571,3 +571,81 @@ func (m *Manager) emitWorkroomMessageDeleted(roomID string, messageID int64) {
 		MessageID: messageID,
 	})
 }
+
+func (m *Manager) enqueuePendingDeliveryLocked(item *queuedDelivery) {
+	roomQ := m.pendingDeliveries[item.roomID]
+	if roomQ == nil {
+		roomQ = make(map[string]*queuedDelivery)
+		m.pendingDeliveries[item.roomID] = roomQ
+	}
+	if existing, ok := roomQ[item.coworkerID]; ok {
+		if item.priority < existing.priority {
+			existing.priority = item.priority
+		}
+		if !item.coworkerTriggered {
+			existing.coworkerTriggered = false
+		}
+		if strings.TrimSpace(item.handoffSummary) != "" {
+			existing.handoffSummary = item.handoffSummary
+		}
+		if strings.TrimSpace(item.extraPrompt) != "" {
+			existing.extraPrompt = item.extraPrompt
+		}
+		existing.watchdogTurn = existing.watchdogTurn && item.watchdogTurn
+		return
+	}
+	m.pendingDeliverySeq++
+	item.seq = m.pendingDeliverySeq
+	roomQ[item.coworkerID] = item
+}
+
+func (m *Manager) clearPendingRoomDeliveries(roomID string) {
+	m.mu.Lock()
+	delete(m.pendingDeliveries, roomID)
+	m.mu.Unlock()
+}
+
+func (m *Manager) drainPendingRoomDeliveries(roomID string) {
+	maxConc := m.effectiveMaxConcurrentTurnsForRoom(roomID)
+	for {
+		m.mu.Lock()
+		if m.shuttingDown || m.readOnly || (m.ctx != nil && m.ctx.Err() != nil) {
+			delete(m.pendingDeliveries, roomID)
+			m.mu.Unlock()
+			return
+		}
+		roomQ := m.pendingDeliveries[roomID]
+		if len(roomQ) == 0 {
+			m.mu.Unlock()
+			return
+		}
+		if maxConc > 0 && m.activeRoomTurnsLocked(roomID) >= maxConc {
+			m.mu.Unlock()
+			return
+		}
+		var best *queuedDelivery
+		for _, cand := range roomQ {
+			if best == nil || cand.priority < best.priority || (cand.priority == best.priority && cand.seq < best.seq) {
+				best = cand
+			}
+		}
+		if best == nil {
+			m.mu.Unlock()
+			return
+		}
+		delete(roomQ, best.coworkerID)
+		if len(roomQ) == 0 {
+			delete(m.pendingDeliveries, roomID)
+		}
+		m.mu.Unlock()
+
+		m.scheduleDeliveryWithOptions(
+			best.roomID,
+			best.coworkerID,
+			best.coworkerTriggered,
+			best.handoffSummary,
+			best.extraPrompt,
+			best.watchdogTurn,
+		)
+	}
+}

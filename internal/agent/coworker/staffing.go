@@ -301,17 +301,29 @@ func (m *Manager) checkGlobalCoworkerUnreferencedLocked(scopeRoot, id, excludeRo
 	return nil
 }
 
-// resetMemberSessionOnPolicyChange tears down and archives a member's active CLI session
-// when permissions/mounts are tightened or runtime.cli is changed so the old long-lived
-// process never retains stale writableRoots or elevated capabilities.
+// resetMemberSessionOnPolicyChange tears down and archives a member's active or cold-starting
+// CLI session when permissions/mounts change or runtime.cli changes so no long-lived or
+// in-flight CreateSession process ever retains stale writableRoots or elevated capabilities.
+// Returns true if an active or in-flight session/runtime was reset.
 // Caller MUST NOT hold m.groupSyncMu.
-func (m *Manager) resetMemberSessionOnPolicyChange(ctx context.Context, roomID string, member protocol.WorkroomMember, reason string) {
-	if strings.TrimSpace(member.SessionID) == "" {
-		return
+func (m *Manager) resetMemberSessionOnPolicyChange(ctx context.Context, roomID string, member protocol.WorkroomMember, reason string) bool {
+	hasSession := strings.TrimSpace(member.SessionID) != ""
+	isActiveRuntime := m.isMemberInFlight(roomID, member.CoworkerID) ||
+		member.Status == MemberStatusRunning ||
+		member.Status == MemberStatusWaitingInput
+	if !hasSession && !isActiveRuntime {
+		return false
 	}
 	m.cancelAutoRotateForMember(roomID, member.CoworkerID)
 	m.teardownMemberRuntime(ctx, roomID, member)
 	_ = m.store.ArchiveActiveMemberSession(roomID, member.CoworkerID, reason)
+
+	// Re-check DB in case an in-flight CreateSession committed a SessionID just before teardown.
+	if postMem, err := m.store.GetWorkroomMember(roomID, member.CoworkerID); err == nil && strings.TrimSpace(postMem.SessionID) != "" {
+		m.teardownMemberRuntime(ctx, roomID, postMem)
+		_ = m.store.ArchiveActiveMemberSession(roomID, member.CoworkerID, reason)
+	}
+	return true
 }
 
 // reserveSpawnQuota checks and reserves a Lead spawn slot under m.mu.
@@ -343,13 +355,17 @@ func (m *Manager) reserveSpawnQuota(roomID, leadID string) (func(), error) {
 			pruned = append(pruned, ts)
 		}
 	}
-	m.roomSpawnTimes[roomID] = pruned
+	if len(pruned) == 0 {
+		delete(m.roomSpawnTimes, roomID)
+	} else {
+		m.roomSpawnTimes[roomID] = pruned
+	}
 	if len(pruned) >= maxHour {
 		return nil, fmt.Errorf("%w: room hourly spawn quota exceeded (max %d per hour)", ErrRateLimited, maxHour)
 	}
 
 	st.spawnsInTurn++
-	m.roomSpawnTimes[roomID] = append(m.roomSpawnTimes[roomID], now)
+	m.roomSpawnTimes[roomID] = append(pruned, now)
 	recordedTurnGen := st.turnGen
 	refunded := false
 
@@ -366,9 +382,14 @@ func (m *Manager) reserveSpawnQuota(roomID, leadID string) (func(), error) {
 		times := m.roomSpawnTimes[roomID]
 		for i := len(times) - 1; i >= 0; i-- {
 			if times[i].Equal(now) {
-				m.roomSpawnTimes[roomID] = append(times[:i], times[i+1:]...)
+				times = append(times[:i], times[i+1:]...)
 				break
 			}
+		}
+		if len(times) == 0 {
+			delete(m.roomSpawnTimes, roomID)
+		} else {
+			m.roomSpawnTimes[roomID] = times
 		}
 	}, nil
 }

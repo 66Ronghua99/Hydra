@@ -468,6 +468,18 @@ func (m *Manager) emitWorkroomUpdated(room protocol.WorkroomSummary) {
 	})
 }
 
+func (m *Manager) emitWorkroomDeleted(roomID string) {
+	if m.onEvent == nil {
+		return
+	}
+	_, needsBoss, _ := m.store.ListWorkrooms("", false)
+	m.onEvent(protocol.EventWorkroomDeleted, protocol.WorkroomDeletedEvent{
+		MachineID:      m.machineID,
+		RoomID:         roomID,
+		NeedsBossCount: needsBoss,
+	})
+}
+
 func (m *Manager) emitMemberStatus(roomID string, member protocol.WorkroomMember) {
 	if m.onEvent == nil {
 		return
@@ -501,47 +513,10 @@ func minInt(a, b int) int {
 
 // DeleteWorkroom deletes a Workroom, tears down active member runtimes, cleans up
 // room-scoped disk state and spawn-quota buckets under m.groupSyncMu, and emits
-// roster updates when any pending memory candidates were cascade-deleted.
+// workroom.deleted + roster updates when any pending memory candidates were cascade-deleted.
 func (m *Manager) DeleteWorkroom(roomID string) error {
-	roomID = strings.TrimSpace(roomID)
-	m.cancelAutoRotateForRoom(roomID)
-	m.clearPendingRoomDeliveries(roomID)
-	if m.store != nil {
-		if existing, rerr := m.store.GetWorkroom(roomID); rerr == nil {
-			for _, mem := range existing.Members {
-				m.teardownMemberRuntime(context.Background(), roomID, mem)
-			}
-		}
-	}
-
-	m.groupSyncMu.Lock()
-	var affectedScopes []string
-	if m.store != nil {
-		if pending, err := m.store.ListMemoryCandidates("", "", roomID, MemoryCandidateStatusPending); err == nil && len(pending) > 0 {
-			seen := make(map[string]struct{}, len(pending))
-			for _, cand := range pending {
-				if _, ok := seen[cand.ScopeRoot]; !ok {
-					seen[cand.ScopeRoot] = struct{}{}
-					affectedScopes = append(affectedScopes, cand.ScopeRoot)
-				}
-			}
-		}
-	}
-	if err := m.store.DeleteWorkroom(roomID); err != nil {
-		m.groupSyncMu.Unlock()
-		return err
-	}
-	m.CleanupRoomMemoryDir(roomID)
-	m.CleanupRoomTokenFile(roomID)
-	m.clearRoomSpawnTimes(roomID)
-	m.groupSyncMu.Unlock()
-
-	m.clearPendingRoomDeliveries(roomID)
-	m.refreshActiveRoomLeadCache(roomID)
-	for _, scopeRoot := range affectedScopes {
-		m.emitRosterUpdated(scopeRoot)
-	}
-	return nil
+	_, err := m.deleteWorkroomInternal(context.Background(), roomID, false)
+	return err
 }
 
 func (m *Manager) lockNonArchivedWorkroom(roomID string) (protocol.WorkroomSummary, error) {

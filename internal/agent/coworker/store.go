@@ -623,6 +623,9 @@ func isForeignKeyError(err error) bool {
 }
 
 func validateWorkspaces(workspaces []protocol.WorkroomWorkspaceMount) error {
+	if len(workspaces) > MaxWorkspacesPerWorkroom {
+		return fmt.Errorf("%w: too many workspace mounts (%d > %d)", ErrInvalidInput, len(workspaces), MaxWorkspacesPerWorkroom)
+	}
 	seen := make(map[string]struct{}, len(workspaces))
 	for _, ws := range workspaces {
 		if err := ValidateMountID(ws.ID); err != nil {

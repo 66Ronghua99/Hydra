@@ -116,6 +116,20 @@ func IsGitRepo(ctx context.Context, dir string, policy *fspolicy.Policy) (bool, 
 // IsManagedWorkroomWorktree reports whether wtPath is an existing, non-symlink
 // Git working tree strictly contained under `<globalDir>/workroom-worktrees/`.
 func IsManagedWorkroomWorktree(ctx context.Context, globalDir, wtPath string, policy *fspolicy.Policy) (bool, error) {
+	return isManagedWorkroomWorktree(ctx, globalDir, "", wtPath, policy)
+}
+
+// IsManagedWorkroomWorktreeForRoom reports whether wtPath is an existing, non-symlink
+// Git working tree strictly contained under `<globalDir>/workroom-worktrees/<roomID>/<mountID>`.
+// Enforces room ownership (`parts[0] == roomID`) to prevent cross-room worktree deletion.
+func IsManagedWorkroomWorktreeForRoom(ctx context.Context, globalDir, roomID, wtPath string, policy *fspolicy.Policy) (bool, error) {
+	if err := ValidateRoomID(strings.TrimSpace(roomID)); err != nil {
+		return false, err
+	}
+	return isManagedWorkroomWorktree(ctx, globalDir, strings.TrimSpace(roomID), wtPath, policy)
+}
+
+func isManagedWorkroomWorktree(ctx context.Context, globalDir, expectedRoomID, wtPath string, policy *fspolicy.Policy) (bool, error) {
 	trimmed := strings.TrimSpace(wtPath)
 	if trimmed == "" || !filepath.IsAbs(trimmed) {
 		return false, fmt.Errorf("%w: worktree_path must be absolute", ErrInvalidInput)
@@ -126,6 +140,25 @@ func IsManagedWorkroomWorktree(ctx context.Context, globalDir, wtPath string, po
 	}
 	if err := ensureContainedPath(wtRoot, trimmed); err != nil {
 		return false, err
+	}
+	resolvedRoot, err := resolveExistingPrefix(wtRoot)
+	if err != nil {
+		return false, err
+	}
+	resolvedTarget, err := resolveExistingPrefix(trimmed)
+	if err != nil {
+		return false, err
+	}
+	rel, err := filepath.Rel(resolvedRoot, resolvedTarget)
+	if err != nil {
+		return false, fmt.Errorf("%w: invalid worktree_path %q", ErrInvalidInput, trimmed)
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	if rel == "." || len(parts) != 2 || ValidateRoomID(parts[0]) != nil || ValidateMountID(parts[1]) != nil {
+		return false, fmt.Errorf("%w: worktree_path must be a <room-id>/<mount-id> leaf under %q", ErrInvalidInput, wtRoot)
+	}
+	if expectedRoomID != "" && parts[0] != expectedRoomID {
+		return false, fmt.Errorf("%w: worktree_path %q does not belong to workroom %q", ErrInvalidInput, trimmed, expectedRoomID)
 	}
 	linfo, err := os.Lstat(trimmed)
 	if err != nil {
@@ -291,6 +324,12 @@ func RemoveWorkroomWorktree(ctx context.Context, opts RemoveWorktreeOptions) err
 		parts := strings.Split(filepath.ToSlash(rel), "/")
 		if rel == "." || len(parts) != 2 || ValidateRoomID(parts[0]) != nil || ValidateMountID(parts[1]) != nil {
 			return fmt.Errorf("%w: worktree_path must be a <room-id>/<mount-id> leaf under %q", ErrInvalidInput, wtRoot)
+		}
+		if expectedRoom := strings.TrimSpace(opts.RoomID); expectedRoom != "" && parts[0] != expectedRoom {
+			return fmt.Errorf("%w: worktree_path %q belongs to workroom %q, not %q", ErrInvalidInput, wtPath, parts[0], expectedRoom)
+		}
+		if linfo, lerr := os.Lstat(wtPath); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: worktree path %q must not be a symlink", ErrInvalidInput, wtPath)
 		}
 	}
 

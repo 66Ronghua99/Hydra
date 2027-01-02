@@ -251,6 +251,12 @@ export interface UpdateWorkroomResponse extends Omit<Gen.UpdateWorkroomResponse,
   workroom: WorkroomSummary;
 }
 
+export interface UpdateWorkroomMemberAccessResponse
+  extends Omit<Gen.UpdateWorkroomMemberAccessResponse, "member" | "workroom"> {
+  member: WorkroomMember;
+  workroom: WorkroomSummary;
+}
+
 export interface PostWorkroomMessageResponse
   extends Omit<Gen.PostWorkroomMessageResponse, "workroom"> {
   workroom?: WorkroomSummary;
