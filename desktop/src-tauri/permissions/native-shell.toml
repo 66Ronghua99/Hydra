@@ -1,0 +1,6 @@
+[[permission]]
+identifier = "allow-native-downloads"
+description = "Allows Hydra's validated native file download save command into the OS Downloads directory."
+commands.allow = [
+  "save_desktop_download",
+]

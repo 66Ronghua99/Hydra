@@ -6,6 +6,7 @@
   "permissions": [
     "core:default",
     "allow-local-workbench",
-    "allow-native-notifications"
+    "allow-native-notifications",
+    "allow-native-downloads"
   ]
 }
