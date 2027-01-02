@@ -45,7 +45,6 @@ FANOUT_RATCHET = {
     "web/src/components/coworkers/CoworkersModalsHost.tsx": 17,
     "web/src/views/CoworkersView.tsx": 17,
     "web/src/views/SessionChatView.tsx": 17,
-    "web/src/components/NewSessionModal.tsx": 16,
 }
 
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
