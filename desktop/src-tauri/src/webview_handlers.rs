@@ -35,31 +35,42 @@ pub struct SaveDesktopDownloadPayload {
     pub mime_type: Option<String>,
 }
 
-fn contains_percent_encoded_control(s: &str) -> bool {
+/// Strictly percent-decodes a `mailto:` component (or query value, treating `+` literally when
+/// `plus_as_space` is false), rejecting malformed `%` escapes (incomplete or non-hex), invalid
+/// UTF-8 sequences, and any decoded control characters / CRLF / NUL.
+fn has_invalid_or_control_percent_encoding(s: &str) -> bool {
     let bytes = s.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
-    while i + 2 < bytes.len() {
+    while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hi = (bytes[i + 1] as char).to_digit(16);
-            let lo = (bytes[i + 2] as char).to_digit(16);
-            if let (Some(h), Some(l)) = (hi, lo) {
-                let val = ((h << 4) | l) as u8;
-                if val < 0x20 || val == 0x7f {
-                    return true;
-                }
+            if i + 2 >= bytes.len() {
+                return true;
             }
+            let Some(hi) = (bytes[i + 1] as char).to_digit(16) else {
+                return true;
+            };
+            let Some(lo) = (bytes[i + 2] as char).to_digit(16) else {
+                return true;
+            };
+            decoded.push(((hi << 4) | lo) as u8);
             i += 3;
-            continue;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
         }
-        i += 1;
     }
-    false
+    match std::str::from_utf8(&decoded) {
+        Ok(text) => text.chars().any(char::is_control),
+        Err(_) => true,
+    }
 }
 
 /// Validates whether a URL is safe to hand off to the OS default browser or mail client.
 /// Strictly permits ONLY `https://` (with host, no userinfo) and hardened `mailto:`
-/// (`len <= 2048`, no CRLF/control chars, non-empty recipient without leading `-`, and query
-/// parameters strictly whitelisted to `subject`/`body`/`cc`/`bcc`, rejecting `attach`/`attachment`).
+/// (`len <= 2048`, no fragment, no CRLF/control chars or malformed `%` escapes in path/query,
+/// non-empty recipient without leading `-`, and query keys strictly whitelisted to
+/// `subject`/`body`/`cc`/`bcc`, rejecting `attach`/`attachment`).
 pub(crate) fn is_safe_external_open_url(url: &Url) -> bool {
     let raw = url.as_str();
     if raw.is_empty()
@@ -75,18 +86,21 @@ pub(crate) fn is_safe_external_open_url(url: &Url) -> bool {
     match url.scheme() {
         "https" => url.host_str().is_some(),
         "mailto" => {
-            if raw.len() > MAX_MAILTO_URL_BYTES || url.host_str().is_some() {
+            if raw.len() > MAX_MAILTO_URL_BYTES
+                || url.host_str().is_some()
+                || url.fragment().is_some()
+            {
                 return false;
             }
             let target = url.path().trim();
             if target.is_empty()
                 || target.starts_with('-')
-                || contains_percent_encoded_control(target)
+                || has_invalid_or_control_percent_encoding(target)
             {
                 return false;
             }
             if let Some(raw_q) = url.query() {
-                if contains_percent_encoded_control(raw_q) {
+                if has_invalid_or_control_percent_encoding(raw_q) {
                     return false;
                 }
                 for (k, v) in url.query_pairs() {
@@ -619,6 +633,12 @@ mod tests {
             "mailto:ops@example.com?subject=Hi&unknown=1",
             "mailto:ops@example.com?subject=Hi%0d%0aBcc:evil@x.com",
             "mailto:ops%0a@example.com",
+            "mailto:ops@example.com#section",
+            "mailto:ops@example.com#",
+            "mailto:ops%ZZ@example.com",
+            "mailto:ops@example.com?subject=Hi%2",
+            "mailto:ops@example.com?subject=Hi%",
+            "mailto:ops@example.com?subject=Hi%c2%85",
             "tauri://localhost/index.html",
         ] {
             let url = Url::parse(blocked).expect("parse url");
