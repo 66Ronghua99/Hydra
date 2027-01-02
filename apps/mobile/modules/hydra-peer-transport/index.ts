@@ -13,6 +13,16 @@ export interface HydraApkInstallResult {
   sha256: string;
 }
 
+export type NativeNotificationPermission =
+  | "granted"
+  | "denied"
+  | "default"
+  | "unsupported";
+
+export interface HydraNotificationClickedEvent {
+  targetJson: string;
+}
+
 export interface HydraMobileEngineNative {
   startEngine(
     seedHex: string,
@@ -27,6 +37,19 @@ export interface HydraMobileEngineNative {
     expectedSha256: string,
     versionLabel?: string
   ): Promise<HydraApkInstallResult>;
+  getNotificationPermission(): Promise<NativeNotificationPermission>;
+  requestNotificationPermission(): Promise<NativeNotificationPermission>;
+  sendNotification(
+    title: string,
+    body: string,
+    tag?: string | null,
+    targetJson?: string | null
+  ): Promise<boolean>;
+  consumePendingNotificationTarget(): Promise<string | null>;
+  addListener?(
+    eventName: "onNotificationClicked",
+    listener: (event: HydraNotificationClickedEvent) => void
+  ): { remove: () => void };
 }
 
 let cachedEngineModule: HydraMobileEngineNative | null | undefined;

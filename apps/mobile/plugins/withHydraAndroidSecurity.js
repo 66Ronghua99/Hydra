@@ -65,16 +65,21 @@ function withHydraAndroidSecurity(config) {
     delete app.$["android:usesCleartextTraffic"];
     app.$["android:networkSecurityConfig"] = "@xml/network_security_config";
 
-    const installPerm = "android.permission.REQUEST_INSTALL_PACKAGES";
+    const requiredPerms = [
+      "android.permission.REQUEST_INSTALL_PACKAGES",
+      "android.permission.POST_NOTIFICATIONS",
+    ];
     manifest.manifest["uses-permission"] =
       manifest.manifest["uses-permission"] || [];
-    const hasInstallPerm = manifest.manifest["uses-permission"].some(
-      (p) => p?.$?.["android:name"] === installPerm
-    );
-    if (!hasInstallPerm) {
-      manifest.manifest["uses-permission"].push({
-        $: { "android:name": installPerm },
-      });
+    for (const perm of requiredPerms) {
+      const hasPerm = manifest.manifest["uses-permission"].some(
+        (p) => p?.$?.["android:name"] === perm
+      );
+      if (!hasPerm) {
+        manifest.manifest["uses-permission"].push({
+          $: { "android:name": perm },
+        });
+      }
     }
 
     const authority = "${applicationId}.hydra.fileprovider";
