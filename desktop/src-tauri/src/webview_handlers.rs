@@ -14,10 +14,15 @@ use crate::security::{
     assert_not_reparse_or_symlink, has_control_chars, hydra_home_dir, is_sandboxed_service_env,
     open_validated_url_in_browser,
 };
+#[cfg(unix)]
+use crate::window_state::UNIX_O_NOFOLLOW;
 
 pub const MAX_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
+/// Exact standard RFC 4648 base64 encoded length for `MAX_DOWNLOAD_BYTES` (ceil(10 MiB / 3) * 4).
+pub const MAX_DOWNLOAD_BASE64_BYTES: usize = 13_981_016;
 pub const MAX_DOWNLOAD_FILENAME_CHARS: usize = 128;
 pub const MAX_EXTERNAL_URL_BYTES: usize = 4096;
+pub const MAX_MAILTO_URL_BYTES: usize = 2048;
 pub const MAX_MIME_TYPE_BYTES: usize = 128;
 pub const DEFAULT_DOWNLOAD_FILENAME: &str = "hydra-download";
 const MAX_COLLISION_ATTEMPTS: usize = 1000;
@@ -30,10 +35,31 @@ pub struct SaveDesktopDownloadPayload {
     pub mime_type: Option<String>,
 }
 
+fn contains_percent_encoded_control(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                let val = ((h << 4) | l) as u8;
+                if val < 0x20 || val == 0x7f {
+                    return true;
+                }
+            }
+            i += 3;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Validates whether a URL is safe to hand off to the OS default browser or mail client.
-/// Strictly permits ONLY `https://` (with host, no userinfo) and `mailto:` (with non-empty
-/// recipient/path, no host/userinfo), rejecting `http://`, `file://`, `javascript:`, `data:`,
-/// `blob:`, control characters, and leading `-` argument-injection payloads.
+/// Strictly permits ONLY `https://` (with host, no userinfo) and hardened `mailto:`
+/// (`len <= 2048`, no CRLF/control chars, non-empty recipient without leading `-`, and query
+/// parameters strictly whitelisted to `subject`/`body`/`cc`/`bcc`, rejecting `attach`/`attachment`).
 pub(crate) fn is_safe_external_open_url(url: &Url) -> bool {
     let raw = url.as_str();
     if raw.is_empty()
@@ -49,11 +75,31 @@ pub(crate) fn is_safe_external_open_url(url: &Url) -> bool {
     match url.scheme() {
         "https" => url.host_str().is_some(),
         "mailto" => {
-            if url.host_str().is_some() {
+            if raw.len() > MAX_MAILTO_URL_BYTES || url.host_str().is_some() {
                 return false;
             }
             let target = url.path().trim();
-            !target.is_empty() && !target.starts_with('-')
+            if target.is_empty()
+                || target.starts_with('-')
+                || contains_percent_encoded_control(target)
+            {
+                return false;
+            }
+            if let Some(raw_q) = url.query() {
+                if contains_percent_encoded_control(raw_q) {
+                    return false;
+                }
+                for (k, v) in url.query_pairs() {
+                    let key_lower = k.to_ascii_lowercase();
+                    if !matches!(key_lower.as_str(), "subject" | "body" | "cc" | "bcc") {
+                        return false;
+                    }
+                    if has_control_chars(&v) {
+                        return false;
+                    }
+                }
+            }
+            true
         }
         _ => false,
     }
@@ -72,8 +118,23 @@ pub(crate) fn handle_new_window_request(url: &Url) -> NewWindowResponse<tauri::W
     NewWindowResponse::Deny
 }
 
+/// Returns true ONLY for downloads originating from the `"main"` window against the active
+/// local Desktop Gateway (`http://127.0.0.1:<active_port>/...`) or a `blob:` URL whose nested
+/// origin passes `is_allowed_main_window_navigation`. The `"tools"` window is unconditionally denied.
+pub(crate) fn is_allowed_download_request(
+    window_label: &str,
+    url: &Url,
+    active_gateway_port: Option<u16>,
+) -> bool {
+    if window_label != "main" {
+        return false;
+    }
+    is_allowed_download_url(url, active_gateway_port)
+}
+
 /// Returns true ONLY for downloads originating from the active local Desktop Gateway
-/// (`http://127.0.0.1:<active_port>/...` or `blob:http://127.0.0.1:<active_port>/...`).
+/// (`http://127.0.0.1:<active_port>/...`) or a `blob:` URL whose inner origin passes
+/// `is_allowed_main_window_navigation(&inner, active_gateway_port)`.
 pub(crate) fn is_allowed_download_url(url: &Url, active_gateway_port: Option<u16>) -> bool {
     let Some(active_port) = active_gateway_port.filter(|&p| p >= 1024) else {
         return false;
@@ -92,11 +153,7 @@ pub(crate) fn is_allowed_download_url(url: &Url, active_gateway_port: Option<u16
             let Ok(inner) = Url::parse(url.path()) else {
                 return false;
             };
-            inner.scheme() == "http"
-                && inner.username().is_empty()
-                && inner.password().is_none()
-                && inner.host_str() == Some("127.0.0.1")
-                && inner.port() == Some(active_port)
+            crate::is_allowed_main_window_navigation(&inner, Some(active_port))
         }
         _ => false,
     }
@@ -283,7 +340,8 @@ pub(crate) fn resolve_collision_safe_download_path(
 }
 
 /// Atomically creates and writes a download file strictly inside `dir` using `create_new(true)`
-/// (`O_EXCL` / `CREATE_NEW`), preventing symlink overwrite and collision TOCTOU races.
+/// (`O_EXCL` / `CREATE_NEW`, plus `O_NOFOLLOW` on Unix), preventing symlink overwrite and
+/// collision TOCTOU races.
 pub(crate) fn write_download_atomic_no_overwrite(
     dir: &Path,
     sanitized_filename: &str,
@@ -297,11 +355,16 @@ pub(crate) fn write_download_atomic_no_overwrite(
         if candidate_path.parent() != Some(dir) {
             return Err("Refusing download path outside Downloads directory".to_string());
         }
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate_path)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            if UNIX_O_NOFOLLOW != 0 {
+                opts.custom_flags(UNIX_O_NOFOLLOW);
+            }
+        }
+        match opts.open(&candidate_path) {
             Ok(mut file) => {
                 if let Err(err) = file.write_all(data).and_then(|_| file.flush()) {
                     let _ = fs::remove_file(&candidate_path);
@@ -316,14 +379,20 @@ pub(crate) fn write_download_atomic_no_overwrite(
     Err("Too many files with the same name in Downloads directory".to_string())
 }
 
-/// Strict RFC 4648 standard Base64 decoder with upfront size bound check so oversized payloads
-/// are rejected BEFORE allocating large buffers.
+/// Strict RFC 4648 standard Base64 decoder with upfront encoded-length and decoded-size caps
+/// (`<= MAX_DOWNLOAD_BASE64_BYTES` / `<= max_decoded_bytes`) checked BEFORE allocating buffers.
+/// Rejects `data:` prefixes, whitespace, control characters, and non-canonical padding.
 pub(crate) fn decode_bounded_base64(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, String> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
+    let max_encoded_bytes = max_decoded_bytes.div_ceil(3).saturating_mul(4);
+    if input.len() > max_encoded_bytes || input.len() > MAX_DOWNLOAD_BASE64_BYTES {
+        return Err(format!(
+            "Download base64 payload exceeds maximum size ({max_decoded_bytes} bytes)"
+        ));
+    }
+    if input.is_empty() {
         return Ok(Vec::new());
     }
-    let bytes = trimmed.as_bytes();
+    let bytes = input.as_bytes();
     #[allow(clippy::manual_is_multiple_of)]
     if bytes.len() % 4 != 0 {
         return Err("Invalid base64 payload length".to_string());
@@ -424,7 +493,7 @@ pub(crate) fn handle_download_event(
     match event {
         DownloadEvent::Requested { url, destination } => {
             let active_port = desktop_runtime.snapshot().gateway_port;
-            if !is_allowed_download_url(&url, active_port) {
+            if !is_allowed_download_request(webview.label(), &url, active_port) {
                 return false;
             }
             let raw_name = suggested_name_from_download(&url, destination);
@@ -468,12 +537,9 @@ pub(crate) fn build_main_window_from_config(
         .build()
 }
 
-/// Constructs the secondary `"tools"` window with strict navigation, new-window, and download guards.
-pub(crate) fn build_tools_window(
-    app: &AppHandle,
-    desktop_runtime: Arc<DesktopRuntime>,
-) -> Result<(), String> {
-    let dl_runtime = Arc::clone(&desktop_runtime);
+/// Constructs the secondary `"tools"` window with strict navigation, new-window, and download
+/// guards (WebView downloads are unconditionally denied on the `"tools"` window).
+pub(crate) fn build_tools_window(app: &AppHandle) -> Result<(), String> {
     tauri::WebviewWindowBuilder::new(
         app,
         "tools",
@@ -491,7 +557,7 @@ pub(crate) fn build_tools_window(
         )
     })
     .on_new_window(|url, _features| handle_new_window_request(&url))
-    .on_download(move |webview, event| handle_download_event(&webview, event, &dl_runtime))
+    .on_download(|_webview, _event| false)
     .build()
     .map_err(|e| format!("Failed to open Updates & System Tools window: {e}"))?;
     Ok(())
@@ -530,7 +596,7 @@ mod tests {
             "https://github.com/66Ronghua99/Hydra",
             "https://docs.example.com/guide?a=1#top",
             "mailto:support@hydra.dev",
-            "mailto:ops@example.com?subject=Hydra",
+            "mailto:ops@example.com?subject=Hydra&body=Hello&cc=a@b.com&bcc=c@d.com",
         ] {
             let url = Url::parse(ok).expect("parse valid url");
             assert!(is_safe_external_open_url(&url), "expected allowed: {ok}");
@@ -547,15 +613,23 @@ mod tests {
             "mailto:",
             "mailto:-flag@example.com",
             "mailto://evil.com/a@b.com",
+            "mailto:ops@example.com?attach=/etc/passwd",
+            "mailto:ops@example.com?attachment=C:\\Windows\\win.ini",
+            "mailto:ops@example.com?ATTACH=/etc/shadow",
+            "mailto:ops@example.com?subject=Hi&unknown=1",
+            "mailto:ops@example.com?subject=Hi%0d%0aBcc:evil@x.com",
+            "mailto:ops%0a@example.com",
             "tauri://localhost/index.html",
         ] {
             let url = Url::parse(blocked).expect("parse url");
             assert!(!is_safe_external_open_url(&url), "expected blocked: {blocked}");
         }
 
-        let too_long = format!("https://example.com/{}", "a".repeat(MAX_EXTERNAL_URL_BYTES));
-        let url_long = Url::parse(&too_long).unwrap();
-        assert!(!is_safe_external_open_url(&url_long));
+        let too_long_https = format!("https://example.com/{}", "a".repeat(MAX_EXTERNAL_URL_BYTES));
+        assert!(!is_safe_external_open_url(&Url::parse(&too_long_https).unwrap()));
+
+        let too_long_mailto = format!("mailto:ops@example.com?body={}", "a".repeat(MAX_MAILTO_URL_BYTES));
+        assert!(!is_safe_external_open_url(&Url::parse(&too_long_mailto).unwrap()));
     }
 
     #[test]
@@ -563,8 +637,11 @@ mod tests {
         let ok_http = Url::parse("http://127.0.0.1:18443/api/coworkers/export?id=dev").unwrap();
         let ok_blob = Url::parse("blob:http://127.0.0.1:18443/550e8400-e29b-41d4-a716-446655440000")
             .unwrap();
-        assert!(is_allowed_download_url(&ok_http, Some(18443)));
-        assert!(is_allowed_download_url(&ok_blob, Some(18443)));
+        assert!(is_allowed_download_request("main", &ok_http, Some(18443)));
+        assert!(is_allowed_download_request("main", &ok_blob, Some(18443)));
+        // "tools" window must unconditionally deny WebView downloads.
+        assert!(!is_allowed_download_request("tools", &ok_http, Some(18443)));
+        assert!(!is_allowed_download_request("tools", &ok_blob, Some(18443)));
 
         for bad in [
             "http://127.0.0.1:18444/api/export",
@@ -573,12 +650,16 @@ mod tests {
             "file:///etc/passwd",
             "data:text/plain;base64,SGVsbG8=",
             "blob:https://evil.example.com/abc",
+            "blob:http://127.0.0.1:18443@evil.com/abc",
             "blob:http://127.0.0.1:18444/abc",
             "blob:null/abc",
             "http://user:pass@127.0.0.1:18443/api/export",
         ] {
             let u = Url::parse(bad).unwrap();
-            assert!(!is_allowed_download_url(&u, Some(18443)), "must reject: {bad}");
+            assert!(
+                !is_allowed_download_request("main", &u, Some(18443)),
+                "must reject: {bad}"
+            );
         }
         assert!(!is_allowed_download_url(&ok_http, None));
         assert!(!is_allowed_download_url(&ok_http, Some(80)));
@@ -593,6 +674,11 @@ mod tests {
         assert_eq!(sanitize_download_filename("../../.."), "hydra-download");
         assert_eq!(sanitize_download_filename("foo/.."), "hydra-download");
 
+        // Leading dots (dotfiles) and trailing dots/spaces stripped.
+        assert_eq!(sanitize_download_filename(".env"), "env");
+        assert_eq!(sanitize_download_filename(".bashrc"), "bashrc");
+        assert_eq!(sanitize_download_filename("report.md. "), "report.md");
+
         // Path traversal strips directories cleanly.
         assert_eq!(sanitize_download_filename("../../etc/passwd"), "passwd");
         assert_eq!(
@@ -605,8 +691,21 @@ mod tests {
             "hiddenbadname.json"
         );
 
-        // Windows reserved device names neutralized (case-insensitive, with or without extension).
-        for reserved in ["CON", "con.txt", "PRN", "AUX.json", "NUL", "COM1", "com9.md", "LPT1", "lpt9.log"] {
+        // Windows reserved device names neutralized (case-insensitive, first-dot stem).
+        for reserved in [
+            "CON",
+            "CON.txt",
+            "con.txt",
+            "..CON.txt",
+            "PRN",
+            "AUX.json",
+            "NUL",
+            "nul.json",
+            "COM1",
+            "com9.md",
+            "LPT1",
+            "lpt9.log",
+        ] {
             let out = sanitize_download_filename(reserved);
             assert!(
                 out.starts_with("hydra-"),
@@ -636,16 +735,16 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
 
-        let (p0, n0) = write_download_atomic_no_overwrite(&dir, "export.json", b"first").unwrap();
-        assert_eq!(n0, "export.json");
+        let (p0, n0) = write_download_atomic_no_overwrite(&dir, "coworker.json", b"first").unwrap();
+        assert_eq!(n0, "coworker.json");
         assert_eq!(fs::read(&p0).unwrap(), b"first");
 
-        let (p1, n1) = write_download_atomic_no_overwrite(&dir, "export.json", b"second").unwrap();
-        assert_eq!(n1, "export-1.json");
+        let (p1, n1) = write_download_atomic_no_overwrite(&dir, "coworker.json", b"second").unwrap();
+        assert_eq!(n1, "coworker-1.json");
         assert_eq!(fs::read(&p1).unwrap(), b"second");
 
-        let (p2, n2) = write_download_atomic_no_overwrite(&dir, "export.json", b"third").unwrap();
-        assert_eq!(n2, "export-2.json");
+        let (p2, n2) = write_download_atomic_no_overwrite(&dir, "coworker.json", b"third").unwrap();
+        assert_eq!(n2, "coworker-2.json");
         assert_eq!(fs::read(&p2).unwrap(), b"third");
 
         // Original file was never overwritten.
@@ -657,6 +756,26 @@ mod tests {
         fs::write(dir.join(&e0), b"a").unwrap();
         let (_, e1) = resolve_collision_safe_download_path(&dir, "README").unwrap();
         assert_eq!(e1, "README-1");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Dangling symlink at target filename must NEVER be followed or overwritten.
+            let victim = dir.join("nonexistent-victim.txt");
+            let dangling = dir.join("dangling.json");
+            symlink(&victim, &dangling).unwrap();
+            assert!(!dangling.exists()); // .exists() is false for dangling symlinks!
+
+            let (_, resolved_name) =
+                resolve_collision_safe_download_path(&dir, "dangling.json").unwrap();
+            assert_eq!(resolved_name, "dangling-1.json");
+
+            let (written_path, written_name) =
+                write_download_atomic_no_overwrite(&dir, "dangling.json", b"safe").unwrap();
+            assert_eq!(written_name, "dangling-1.json");
+            assert_eq!(fs::read(&written_path).unwrap(), b"safe");
+            assert!(!victim.exists(), "dangling symlink target must not be created");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -681,23 +800,41 @@ mod tests {
             b"a"
         );
 
-        // Invalid length / chars / non-canonical padding rejected.
-        assert!(decode_bounded_base64("abc", MAX_DOWNLOAD_BYTES).is_err());
-        assert!(decode_bounded_base64("SGVs*G8=", MAX_DOWNLOAD_BYTES).is_err());
-        assert!(decode_bounded_base64("YR==", MAX_DOWNLOAD_BYTES).is_err());
-        assert!(decode_bounded_base64("YQ==YQ==", MAX_DOWNLOAD_BYTES).is_err());
+        // Reject data: URI prefixes, whitespace, control chars, invalid length/chars, non-canonical padding.
+        for bad in [
+            "abc",
+            "SGVs*G8=",
+            "YR==",
+            "YQ==YQ==",
+            "data:application/json;base64,SGVsbG8=",
+            " SGVsbG8=",
+            "SGVsbG8= ",
+            "SGVs\nbG8=",
+            "SGVs\r\nbG8=",
+            "SGVs\tbG8=",
+        ] {
+            assert!(
+                decode_bounded_base64(bad, MAX_DOWNLOAD_BYTES).is_err(),
+                "must reject invalid base64: {bad:?}"
+            );
+        }
 
-        // Exact 10 MiB limit passes; 10 MiB + 1 byte is rejected upfront.
-        // 10485760 = 3 * 3495253 + 1 => 3495253 full 4-char blocks + 1 byte ("AA==").
+        // Exact 10 MiB limit passes (encoded length == 13_981_016 bytes); 10 MiB + 1 byte and
+        // encoded length > 13_981_016 bytes are rejected upfront.
         let full_blocks = MAX_DOWNLOAD_BYTES / 3;
         let rem = MAX_DOWNLOAD_BYTES % 3;
         assert_eq!(rem, 1);
         let exact_b64 = format!("{}AA==", "AAAA".repeat(full_blocks));
+        assert_eq!(exact_b64.len(), MAX_DOWNLOAD_BASE64_BYTES);
         let decoded = decode_bounded_base64(&exact_b64, MAX_DOWNLOAD_BYTES).unwrap();
         assert_eq!(decoded.len(), MAX_DOWNLOAD_BYTES);
 
-        let over_b64 = format!("{}AAA=", "AAAA".repeat(full_blocks));
-        assert!(decode_bounded_base64(&over_b64, MAX_DOWNLOAD_BYTES).is_err());
+        let over_1_byte_b64 = format!("{}AAA=", "AAAA".repeat(full_blocks));
+        assert!(decode_bounded_base64(&over_1_byte_b64, MAX_DOWNLOAD_BYTES).is_err());
+
+        let over_encoded_cap = format!("{exact_b64}AAAA");
+        assert!(over_encoded_cap.len() > MAX_DOWNLOAD_BASE64_BYTES);
+        assert!(decode_bounded_base64(&over_encoded_cap, MAX_DOWNLOAD_BYTES).is_err());
     }
 
     #[cfg(unix)]

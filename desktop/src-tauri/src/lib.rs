@@ -206,11 +206,7 @@ fn open_or_focus_tools_window(app: &AppHandle) -> Result<(), String> {
         let _ = window.set_focus();
         return Ok(());
     }
-    let runtime = app
-        .try_state::<Arc<DesktopRuntime>>()
-        .map(|s| Arc::clone(s.inner()))
-        .unwrap_or_else(|| Arc::new(DesktopRuntime::new()));
-    webview_handlers::build_tools_window(app, runtime)
+    webview_handlers::build_tools_window(app)
 }
 
 async fn run_desktop_workbench_bootstrap(
