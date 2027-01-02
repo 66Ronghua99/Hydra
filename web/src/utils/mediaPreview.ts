@@ -283,6 +283,30 @@ export function buildRawFileDownloadUrl(
 }
 
 export const MAX_NATIVE_BLOB_DOWNLOAD_BYTES = 10 * 1024 * 1024;
+/** Maximum encoded length for pure standard Base64 representing <= 10 MiB (ceil(10_485_760 / 3) * 4). */
+export const MAX_NATIVE_BLOB_BASE64_LENGTH = 13_981_016;
+
+const STRICT_STANDARD_BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+const SAFE_NATIVE_MIME_RE =
+  /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/;
+
+export function isStrictStandardBase64(value: string): boolean {
+  return (
+    typeof value === "string" &&
+    value.length <= MAX_NATIVE_BLOB_BASE64_LENGTH &&
+    value.length % 4 === 0 &&
+    STRICT_STANDARD_BASE64_RE.test(value)
+  );
+}
+
+/**
+ * Strips MIME parameters (e.g. `;charset=utf-8`) and validates against the strict
+ * native bridge allowlist regex (`type/subtype`), falling back to `application/octet-stream`.
+ */
+export function normalizeNativeDownloadMimeType(raw?: string): string {
+  const base = (raw ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  return SAFE_NATIVE_MIME_RE.test(base) ? base : "application/octet-stream";
+}
 
 export interface HydraMobileBridge {
   isNativeMobile?: boolean;
@@ -360,29 +384,32 @@ async function blobToBase64(blob: Blob): Promise<string | null> {
     return null;
   }
   try {
+    let encoded: string | null = null;
     if (typeof blob.arrayBuffer === "function") {
       const buf = await blob.arrayBuffer();
       if (buf.byteLength > MAX_NATIVE_BLOB_DOWNLOAD_BYTES) {
         return null;
       }
-      return encodeBytesToBase64(new Uint8Array(buf));
-    }
-    if (typeof FileReader !== "undefined") {
-      return await new Promise<string | null>((resolve) => {
+      encoded = encodeBytesToBase64(new Uint8Array(buf));
+    } else if (typeof FileReader !== "undefined") {
+      encoded = await new Promise<string | null>((resolve) => {
         const reader = new FileReader();
         reader.onload = () => {
           const result = typeof reader.result === "string" ? reader.result : "";
           const commaIdx = result.indexOf(",");
-          resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : null);
+          resolve(commaIdx >= 0 ? result.slice(commaIdx + 1).replace(/\s+/g, "") : null);
         };
         reader.onerror = () => resolve(null);
         reader.readAsDataURL(blob);
       });
     }
+    if (encoded === null || !isStrictStandardBase64(encoded)) {
+      return null;
+    }
+    return encoded;
   } catch {
     return null;
   }
-  return null;
 }
 
 async function resolveBlobForNativeDownload(blobOrUrl: Blob | string): Promise<Blob | null> {
@@ -422,11 +449,15 @@ function triggerAnchorFromBlob(blob: Blob, filename: string): boolean {
   }
 }
 
+export interface TriggerBlobDownloadOptions {
+  onTooLarge?: (maxBytes: number) => void;
+}
+
 /**
  * Unified three-shell file download router:
  * - Android native shell: streams loopback HTTP URLs via `downloadUrl` and saves
- *   in-memory Blobs (`<= 10 MiB`) via `saveFileBase64(base64, filename, mimeType)`.
- * - Desktop Tauri v2 shell: saves in-memory Blobs (`<= 10 MiB`) via
+ *   in-memory Blobs (`<= 10 MiB`) as pure standard Base64 via `saveFileBase64`.
+ * - Desktop Tauri v2 shell: saves in-memory Blobs (`<= 10 MiB`) as pure standard Base64 via
  *   `invoke("save_desktop_download", { payload: { filename, data_base64, mime_type } })`
  *   (falling back to `<a download>` on older shells); loopback `/api/...?download=1`
  *   URLs use `<a download>` intercepted by Tauri's `.on_download`.
@@ -435,7 +466,8 @@ function triggerAnchorFromBlob(blob: Blob, filename: string): boolean {
 export async function triggerBlobDownload(
   blobOrUrl: Blob | string,
   filePath: string,
-  mimeType?: string
+  mimeType?: string,
+  opts?: TriggerBlobDownloadOptions
 ): Promise<boolean> {
   const filename = sanitizeDownloadFilename(filePath);
   const win = typeof window !== "undefined" ? (window as NativeDownloadWindow) : undefined;
@@ -462,10 +494,14 @@ export async function triggerBlobDownload(
   if (bridge) {
     if (typeof bridge.saveFileBase64 === "function") {
       const blob = await resolveBlobForNativeDownload(blobOrUrl);
-      if (blob && blob.size <= MAX_NATIVE_BLOB_DOWNLOAD_BYTES) {
+      if (blob && blob.size > MAX_NATIVE_BLOB_DOWNLOAD_BYTES) {
+        opts?.onTooLarge?.(MAX_NATIVE_BLOB_DOWNLOAD_BYTES);
+        return false;
+      }
+      if (blob) {
         const base64 = await blobToBase64(blob);
         if (base64 !== null) {
-          const resolvedMime = mimeType?.trim() || blob.type || "application/octet-stream";
+          const resolvedMime = normalizeNativeDownloadMimeType(mimeType || blob.type);
           try {
             const saved = await bridge.saveFileBase64(base64, filename, resolvedMime);
             if (saved !== false) {
@@ -492,16 +528,20 @@ export async function triggerBlobDownload(
   // 3. Desktop Tauri v2 shell for in-memory Blob / blob: URL
   if (!bridge && typeof tauri?.invoke === "function") {
     const blob = await resolveBlobForNativeDownload(blobOrUrl);
-    if (blob && blob.size <= MAX_NATIVE_BLOB_DOWNLOAD_BYTES) {
+    if (blob && blob.size > MAX_NATIVE_BLOB_DOWNLOAD_BYTES) {
+      opts?.onTooLarge?.(MAX_NATIVE_BLOB_DOWNLOAD_BYTES);
+      return false;
+    }
+    if (blob) {
       const base64 = await blobToBase64(blob);
       if (base64 !== null) {
-        const resolvedMime = mimeType?.trim() || blob.type || undefined;
+        const resolvedMime = normalizeNativeDownloadMimeType(mimeType || blob.type);
         try {
           await tauri.invoke("save_desktop_download", {
             payload: {
               filename,
               data_base64: base64,
-              ...(resolvedMime ? { mime_type: resolvedMime } : {}),
+              mime_type: resolvedMime,
             },
           });
           return true;

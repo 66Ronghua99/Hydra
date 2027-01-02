@@ -101,6 +101,8 @@ export const ZH_CN_SETTINGS = {
   "media.openPdfNewTabTitle": "在新标签页打开 PDF",
   "media.openInNewTab": "在新标签页打开",
   "media.downloadTitle": "下载 {{name}}",
+  "media.downloadTooLargeNative":
+    "文件超过当前客户端 10 MB 内存下载上限，已中止编码以保护内存。",
   "media.download": "下载",
   "media.preparingPdf": "正在准备 PDF 预览...",
   "media.pdfZoomControlsAria": "PDF 缩放控制",

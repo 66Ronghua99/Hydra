@@ -683,9 +683,12 @@ describe("openBlobUrlInNewTab (iOS Safari / PWA Bug A fix)", () => {
   });
 
   it("routes triggerBlobDownload across Android saveFileBase64, Desktop Tauri save_desktop_download, 10 MiB guard, and browser fallback", async () => {
-    const { MAX_NATIVE_BLOB_DOWNLOAD_BYTES, triggerBlobDownload } = await import(
-      "../utils/mediaPreview.js"
-    );
+    const {
+      MAX_NATIVE_BLOB_DOWNLOAD_BYTES,
+      isStrictStandardBase64,
+      normalizeNativeDownloadMimeType,
+      triggerBlobDownload,
+    } = await import("../utils/mediaPreview.js");
     const { supportsNativePdfViewer } = await import("./pdf/pdfViewerState.js");
     const origWin = (globalThis as Record<string, unknown>).window;
     const origDoc = (globalThis as Record<string, unknown>).document;
@@ -772,6 +775,14 @@ describe("openBlobUrlInNewTab (iOS Safari / PWA Bug A fix)", () => {
         )
       ).toBe(false);
 
+      expect(isStrictStandardBase64(btoa("%PDF-1.4\nhello"))).toBe(true);
+      expect(isStrictStandardBase64("data:application/pdf;base64,AAAA")).toBe(false);
+      expect(isStrictStandardBase64("AAAA\nBBBB")).toBe(false);
+      expect(normalizeNativeDownloadMimeType("application/json;charset=utf-8")).toBe(
+        "application/json"
+      );
+      expect(normalizeNativeDownloadMimeType("bad mime")).toBe("application/octet-stream");
+
       const jsonBlob = new Blob(['{"ok":true}'], { type: "application/json;charset=utf-8" });
       expect(
         await triggerBlobDownload(jsonBlob, "export/bundle.json", "application/json;charset=utf-8")
@@ -780,7 +791,7 @@ describe("openBlobUrlInNewTab (iOS Safari / PWA Bug A fix)", () => {
         payload: {
           filename: "bundle.json",
           data_base64: btoa('{"ok":true}'),
-          mime_type: "application/json;charset=utf-8",
+          mime_type: "application/json",
         },
       });
 
@@ -812,16 +823,22 @@ describe("openBlobUrlInNewTab (iOS Safari / PWA Bug A fix)", () => {
       expect(anchor.download).toBe("fallback.json");
       expect(removeSpy).toHaveBeenCalledTimes(1);
 
-      // Oversized (> 10 MiB) blob never invokes save_desktop_download
+      // Oversized (> 10 MiB) blob aborts BEFORE arrayBuffer/base64 encoding and invokes onTooLarge
       tauriInvoke.mockClear();
+      const onTooLarge = vi.fn();
+      const hugeArrayBufferSpy = vi.fn();
       const hugeBlob = {
         size: MAX_NATIVE_BLOB_DOWNLOAD_BYTES + 1,
         type: "application/octet-stream",
-        arrayBuffer: vi.fn(),
+        arrayBuffer: hugeArrayBufferSpy,
       } as unknown as Blob;
-      expect(await triggerBlobDownload(hugeBlob, "huge.bin")).toBe(true);
+      expect(await triggerBlobDownload(hugeBlob, "huge.bin", undefined, { onTooLarge })).toBe(
+        false
+      );
+      expect(hugeArrayBufferSpy).not.toHaveBeenCalled();
       expect(tauriInvoke).not.toHaveBeenCalled();
-      expect(clickSpy).toHaveBeenCalledTimes(2);
+      expect(onTooLarge).toHaveBeenCalledWith(MAX_NATIVE_BLOB_DOWNLOAD_BYTES);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
     } finally {
       Object.defineProperty(globalThis, "window", {
         value: origWin,

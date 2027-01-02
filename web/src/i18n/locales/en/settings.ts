@@ -100,6 +100,8 @@ export const EN_SETTINGS = {
   "media.openPdfNewTabTitle": "Open PDF in a new browser tab",
   "media.openInNewTab": "Open in New Tab",
   "media.downloadTitle": "Download {{name}}",
+  "media.downloadTooLargeNative":
+    "File exceeds the 10 MB in-memory download limit in this app shell.",
   "media.download": "Download",
   "media.preparingPdf": "Preparing PDF preview...",
   "media.pdfZoomControlsAria": "PDF zoom controls",

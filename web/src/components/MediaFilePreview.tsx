@@ -368,11 +368,12 @@ export function MediaFilePreview({
   cachedDecodeErr,
   machineId,
 }: MediaFilePreviewProps) {
-  const { locale } = useTranslation();
+  const { locale, t } = useTranslation();
   const usesExternalCache = cachedBlobUrl !== undefined || cachedDecodeErr !== undefined;
   const [localBlobUrl, setLocalBlobUrl] = useState<string | null>(null);
   const [localBlob, setLocalBlob] = useState<Blob | null>(null);
   const [localDecodeErr, setLocalDecodeErr] = useState("");
+  const [downloadWarn, setDownloadWarn] = useState("");
   const [imgLoadErr, setImgLoadErr] = useState(false);
   const [zoomMode, setZoomMode] = useState<ImageZoomMode>("fit");
   const [zoomScale, setZoomScale] = useState(1);
@@ -380,6 +381,7 @@ export function MediaFilePreview({
 
   useEffect(() => {
     setImgLoadErr(false);
+    setDownloadWarn("");
     setNaturalSize(null);
     setZoomMode("fit");
     setZoomScale(1);
@@ -417,7 +419,10 @@ export function MediaFilePreview({
 
   const handleDownload = () => {
     if (!blob && !blobUrl) return;
-    void triggerBlobDownload(blob ?? blobUrl!, filePath, file.mime_type);
+    setDownloadWarn("");
+    void triggerBlobDownload(blob ?? blobUrl!, filePath, file.mime_type, {
+      onTooLarge: () => setDownloadWarn(t("media.downloadTooLargeNative")),
+    });
   };
 
   const handleOpenNewTab = () => {
@@ -426,26 +431,37 @@ export function MediaFilePreview({
   };
 
   return (
-    <MediaFilePreviewView
-      file={file}
-      filePath={filePath}
-      kind={kind}
-      blob={blob}
-      blobUrl={blobUrl}
-      decodeErr={decodeErr}
-      imgLoadErr={imgLoadErr}
-      zoomMode={zoomMode}
-      zoomScale={zoomScale}
-      naturalSize={naturalSize}
-      onZoomChange={(mode) => {
-        setZoomMode(mode);
-        setZoomScale(1);
-      }}
-      onZoomScaleChange={setZoomScale}
-      onImageLoad={setNaturalSize}
-      onImageError={() => setImgLoadErr(true)}
-      onDownload={handleDownload}
-      onOpenNewTab={handleOpenNewTab}
-    />
+    <div className="flex flex-col h-full min-h-0">
+      {downloadWarn && (
+        <div
+          role="alert"
+          data-testid="media-download-warning"
+          className="shrink-0 border-b border-warning-line bg-warning-subtle px-3 py-1.5 text-[11px] text-warning"
+        >
+          {downloadWarn}
+        </div>
+      )}
+      <MediaFilePreviewView
+        file={file}
+        filePath={filePath}
+        kind={kind}
+        blob={blob}
+        blobUrl={blobUrl}
+        decodeErr={decodeErr}
+        imgLoadErr={imgLoadErr}
+        zoomMode={zoomMode}
+        zoomScale={zoomScale}
+        naturalSize={naturalSize}
+        onZoomChange={(mode) => {
+          setZoomMode(mode);
+          setZoomScale(1);
+        }}
+        onZoomScaleChange={setZoomScale}
+        onImageLoad={setNaturalSize}
+        onImageError={() => setImgLoadErr(true)}
+        onDownload={handleDownload}
+        onOpenNewTab={handleOpenNewTab}
+      />
+    </div>
   );
 }
