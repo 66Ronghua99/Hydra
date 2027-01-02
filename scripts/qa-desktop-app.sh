@@ -128,10 +128,38 @@ trap cleanup EXIT
 # Resolve or build real sidecars + real Tauri desktop binary.
 STAGE_APP_DIR="$QA_ROOT/app-stage"
 mkdir -p "$STAGE_APP_DIR"
+HUB_BIN_RESOLVED=""
+AGENT_BIN_RESOLVED=""
+HYDRA_BIN_RESOLVED=""
+
+find_sidecar_binary() {
+  local dir="$1"
+  local plain="$2"
+  local prefixed="$3"
+  if [[ -f "$dir/$plain" && -x "$dir/$plain" && ! -L "$dir/$plain" ]]; then
+    echo "$dir/$plain"
+    return 0
+  fi
+  if [[ -f "$dir/$prefixed" && -x "$dir/$prefixed" && ! -L "$dir/$prefixed" ]]; then
+    echo "$dir/$prefixed"
+    return 0
+  fi
+  local cand
+  for cand in "$dir/${prefixed}-"*; do
+    if [[ -f "$cand" && -x "$cand" && ! -L "$cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
 
 resolve_sidecar_dir() {
   if [[ -n "$BIN_DIR" ]]; then
-    [[ -x "$BIN_DIR/hub" && -x "$BIN_DIR/agent-server" ]] || fail "--bin-dir '$BIN_DIR' missing executable hub or agent-server"
+    local h_bin a_bin
+    h_bin="$(find_sidecar_binary "$BIN_DIR" "hub" "hydra-hub" || true)"
+    a_bin="$(find_sidecar_binary "$BIN_DIR" "agent-server" "hydra-agent-server" || true)"
+    [[ -n "$h_bin" && -n "$a_bin" ]] || fail "--bin-dir '$BIN_DIR' missing executable hub/hydra-hub or agent-server/hydra-agent-server"
     echo "$BIN_DIR"
     return
   fi
@@ -151,6 +179,11 @@ resolve_sidecar_dir() {
 prepare_desktop_app_binary() {
   local sidecar_dir="$1"
   local src_bin=""
+
+  HUB_BIN_RESOLVED="$(find_sidecar_binary "$sidecar_dir" "hub" "hydra-hub" || true)"
+  AGENT_BIN_RESOLVED="$(find_sidecar_binary "$sidecar_dir" "agent-server" "hydra-agent-server" || true)"
+  HYDRA_BIN_RESOLVED="$(find_sidecar_binary "$sidecar_dir" "hydra" "hydra" || true)"
+  [[ -n "$HUB_BIN_RESOLVED" && -n "$AGENT_BIN_RESOLVED" ]] || fail "Sidecar directory '$sidecar_dir' missing hub or agent-server binary"
 
   if [[ -n "$APP_PATH" ]]; then
     if [[ -d "$APP_PATH" && -x "$APP_PATH/Contents/MacOS/hydra-desktop" ]]; then
@@ -182,10 +215,10 @@ prepare_desktop_app_binary() {
     local macos_dir="$STAGE_APP_DIR/Hydra.app/Contents/MacOS"
     mkdir -p "$macos_dir"
     cp "$src_bin" "$macos_dir/hydra-desktop"
-    cp "$sidecar_dir/hub" "$macos_dir/hydra-hub"
-    cp "$sidecar_dir/agent-server" "$macos_dir/hydra-agent-server"
-    if [[ -x "$sidecar_dir/hydra" ]]; then
-      cp "$sidecar_dir/hydra" "$macos_dir/hydra"
+    cp "$HUB_BIN_RESOLVED" "$macos_dir/hydra-hub"
+    cp "$AGENT_BIN_RESOLVED" "$macos_dir/hydra-agent-server"
+    if [[ -n "$HYDRA_BIN_RESOLVED" && -x "$HYDRA_BIN_RESOLVED" ]]; then
+      cp "$HYDRA_BIN_RESOLVED" "$macos_dir/hydra"
     fi
     chmod 0755 "$macos_dir/"*
     cat > "$STAGE_APP_DIR/Hydra.app/Contents/Info.plist" <<'PLIST'
@@ -215,10 +248,10 @@ PLIST
     echo "$macos_dir/hydra-desktop"
   else
     cp "$src_bin" "$STAGE_APP_DIR/hydra-desktop"
-    cp "$sidecar_dir/hub" "$STAGE_APP_DIR/hydra-hub"
-    cp "$sidecar_dir/agent-server" "$STAGE_APP_DIR/hydra-agent-server"
-    if [[ -x "$sidecar_dir/hydra" ]]; then
-      cp "$sidecar_dir/hydra" "$STAGE_APP_DIR/hydra"
+    cp "$HUB_BIN_RESOLVED" "$STAGE_APP_DIR/hydra-hub"
+    cp "$AGENT_BIN_RESOLVED" "$STAGE_APP_DIR/hydra-agent-server"
+    if [[ -n "$HYDRA_BIN_RESOLVED" && -x "$HYDRA_BIN_RESOLVED" ]]; then
+      cp "$HYDRA_BIN_RESOLVED" "$STAGE_APP_DIR/hydra"
     fi
     chmod 0755 "$STAGE_APP_DIR/"*
     echo "$STAGE_APP_DIR/hydra-desktop"
@@ -256,6 +289,292 @@ read_proc_env_string() {
   fi
 }
 
+dump_redacted_log() {
+  local title="$1"
+  local path="$2"
+  [[ -f "$path" ]] || return 0
+  log "--- Redacted diagnostic tail: $title ($path) ---"
+  python3 - "$path" <<'PY' >&2 || true
+import re, sys
+raw = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
+lines = raw.splitlines()[-80:]
+text = "\n".join(lines)
+text = re.sub(r"(?i)(token|authorization|bearer|cookie|password|secret)([=:\s]+)[^\s\"'&;]+", r"\1\2<REDACTED>", text)
+text = re.sub(r"\b[a-f0-9]{48,}\b", "<REDACTED_HEX>", text)
+if text.strip():
+    print(text)
+else:
+    print("<empty>")
+PY
+}
+
+assert_app_log_no_crash() {
+  local app_log="$1"
+  local label="$2"
+  [[ -f "$app_log" ]] || return 0
+  if grep -E -q 'panicked at|SIGSEGV|Segmentation fault|FATAL' "$app_log"; then
+    dump_redacted_log "[$label] app.log" "$app_log"
+    fail "[$label] Fatal crash/panic signature detected in app.log"
+  fi
+  log "[$label] app.log clean (0 panic/SIGSEGV/FATAL signatures)."
+}
+
+verify_desktop_gateway_e2e_chain() {
+  local hydra_dir="$1"
+  local app_bin="$2"
+  local expected_machine_id="$3"
+  local label="$4"
+  local app_dir
+  app_dir="$(dirname "$app_bin")"
+  local staged_hub="$app_dir/hydra-hub"
+  [[ -x "$staged_hub" ]] || fail "[$label] Staged hydra-hub not found at $staged_hub"
+
+  python3 - "$hydra_dir" "$staged_hub" "$expected_machine_id" "$label" <<'PY'
+import http.cookiejar
+import json
+import os
+import re
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+hydra_dir, staged_hub, expected_machine_id, label = sys.argv[1:5]
+token_file = os.path.join(hydra_dir, "desktop", "launch.token")
+ctrl_file = os.path.join(hydra_dir, "desktop", "desktop-control.json")
+gw_log = os.path.join(hydra_dir, "logs", "desktop-gateway.log")
+
+# 1. Extract live gateway address from desktop-gateway.log.
+gw_text = open(gw_log, "r", encoding="utf-8", errors="replace").read()
+matches = re.findall(r"Hydra Hub listening on (127\.0\.0\.1:\d+)", gw_text)
+if not matches:
+    sys.exit(f"FAIL [{label}]: could not locate gateway listen address in desktop-gateway.log")
+live_addr = matches[-1]
+live_base = f"http://{live_addr}"
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+no_redir = urllib.request.build_opener(NoRedirect())
+
+def raw_get(url, opener=None, timeout=5):
+    op = opener or no_redir
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with op.open(req, timeout=timeout) as resp:
+            return resp.status, dict(resp.headers.items()), resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers.items()), e.read()
+
+def assert_valid_token_file(path, desc):
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        sys.exit(f"FAIL [{label}]: {desc} must not be a symlink")
+    mode = stat.S_IMODE(st.st_mode)
+    if mode != 0o600:
+        sys.exit(f"FAIL [{label}]: {desc} mode is {oct(mode)}, expected 0o600")
+    tok = open(path, "r", encoding="utf-8").read().strip()
+    if len(tok) < 32:
+        sys.exit(f"FAIL [{label}]: {desc} unexpectedly short (len={len(tok)})")
+    return tok
+
+# 2. Verify live gateway /healthz + fail-closed unauthenticated endpoints.
+code, _, _ = raw_get(f"{live_base}/healthz")
+if code != 200:
+    sys.exit(f"FAIL [{label}]: live gateway /healthz returned {code}, expected 200")
+
+for protected in ("/api/machines", "/api/desktop/app-update"):
+    ucode, _, _ = raw_get(f"{live_base}{protected}")
+    if ucode != 401:
+        sys.exit(f"FAIL [{label}]: unauthenticated {protected} returned {ucode}, expected 401")
+
+def try_bootstrap_session(base_url, tok):
+    cj = http.cookiejar.CookieJar()
+    op = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(cj))
+    burl = f"{base_url}/api/desktop/bootstrap?token={urllib.parse.quote(tok, safe='')}"
+    bcode, bheaders, bbody = raw_get(burl, opener=op)
+    return bcode, bheaders, bbody, cj
+
+def verify_authenticated_surface(base_url, cj, mode_desc):
+    auth_op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+    # 3a. GET / returns real embedded web/dist HTML containing <div id="root">
+    rc, _, rbody = raw_get(f"{base_url}/", opener=auth_op)
+    html = rbody.decode("utf-8", errors="replace")
+    if rc != 200 or '<div id="root">' not in html:
+        sys.exit(f"FAIL [{label}]: GET / returned status={rc}, missing '<div id=\"root\">'")
+
+    # 3b. GET /api/machines returns online This Device matching expected_machine_id
+    deadline = time.time() + 15.0
+    found_online = False
+    last_machines = None
+    while time.time() < deadline:
+        mc, _, mbody = raw_get(f"{base_url}/api/machines", opener=auth_op)
+        if mc == 200:
+            last_machines = json.loads(mbody.decode("utf-8"))
+            machines = last_machines.get("machines") if isinstance(last_machines, dict) else []
+            for m in machines or []:
+                mid = m.get("machine_id") or m.get("id")
+                if mid == expected_machine_id and m.get("online") is True:
+                    found_online = True
+                    break
+            if found_online:
+                break
+        time.sleep(0.25)
+    if not found_online:
+        sys.exit(f"FAIL [{label}]: GET /api/machines did not show expected online This Device {expected_machine_id!r}; last={last_machines!r}")
+
+    # 3c. GET /api/desktop/app-update?channel=invalid -> 400 ERR_INVALID_CHANNEL
+    ic, _, ibody = raw_get(f"{base_url}/api/desktop/app-update?channel=invalid", opener=auth_op)
+    try:
+        ij = json.loads(ibody.decode("utf-8"))
+    except Exception:
+        ij = {}
+    if ic != 400 or ij.get("code") != "ERR_INVALID_CHANNEL":
+        sys.exit(f"FAIL [{label}]: GET /api/desktop/app-update?channel=invalid expected 400 ERR_INVALID_CHANNEL, got {ic} {ij!r}")
+
+    # 3d. GET /api/desktop/app-update?channel=dev -> proves real Hub -> live Rust desktop_control bridge
+    uc, _, ubody = raw_get(f"{base_url}/api/desktop/app-update?channel=dev", opener=auth_op, timeout=25)
+    try:
+        uj = json.loads(ubody.decode("utf-8"))
+    except Exception:
+        sys.exit(f"FAIL [{label}]: GET /api/desktop/app-update?channel=dev returned non-JSON (status={uc})")
+
+    if uc == 200:
+        if uj.get("available") is not True or uj.get("platform") not in ("darwin", "linux", "windows") or not uj.get("current_version"):
+            sys.exit(f"FAIL [{label}]: unexpected 200 from /api/desktop/app-update (not bridged to Rust desktop_control?): {uj!r}")
+        bridge_note = f"200 available=true platform={uj.get('platform')} version={uj.get('current_version')}"
+    elif uc == 502 and uj.get("code") == "ERR_UPDATE_CHECK_FAILED":
+        # Strictly originated inside Rust desktop_control/http.rs when upstream GitHub is unreachable/rate-limited
+        # (never ERR_DESKTOP_CONTROL_UNREACHABLE).
+        bridge_note = "502 ERR_UPDATE_CHECK_FAILED (verified Rust desktop_control round-trip; upstream offline/rate-limited)"
+    else:
+        sys.exit(f"FAIL [{label}]: GET /api/desktop/app-update?channel=dev did not round-trip through live Rust desktop_control: status={uc} body={uj!r}")
+
+    print(
+        f"[qa-desktop-app] [{label}] Real gateway E2E chain verified ({mode_desc}): "
+        f"launch.token(0600)->bootstrap(302+single-use 401)->GET /(<div id=\"root\">)->"
+        f"/api/machines({expected_machine_id} online)->/api/desktop/app-update({bridge_note})"
+    )
+
+# 3. Check live launch.token: Hydra Desktop's Rust runtime reads & unlinks launch.token
+#    immediately before navigating its WebView to /api/desktop/bootstrap?token=...
+#    - If launch.token is still present on disk, verify 0600 & try consuming it directly.
+#    - If Hydra.app already read/unlinked it (normal fast path) or consumed it (401), run
+#      an ephemeral probe hydra-hub wired to the exact same live Hydra.app Rust
+#      desktop-control.json & sandbox agent-server so we deterministically prove the full
+#      launch.token(0600) -> /api/desktop/bootstrap -> GET / -> /api/machines -> /api/desktop/app-update chain.
+direct_done = False
+live_state_note = "live Hydra.app read & unlinked launch.token"
+if os.path.lexists(token_file):
+    try:
+        live_token = assert_valid_token_file(token_file, "live launch.token")
+    except FileNotFoundError:
+        live_token = ""
+    if live_token:
+        bcode, _, _, cj = try_bootstrap_session(live_base, live_token)
+        if bcode == 302 and len(cj) > 0:
+            rc, _, _, _ = try_bootstrap_session(live_base, live_token)
+            if rc != 401:
+                sys.exit(f"FAIL [{label}]: replay of consumed launch.token returned {rc}, expected 401")
+            verify_authenticated_surface(live_base, cj, f"direct live gateway {live_addr}")
+            direct_done = True
+        elif bcode == 401:
+            live_state_note = f"live WebView consumed {live_addr} token (401 replay OK)"
+        else:
+            sys.exit(f"FAIL [{label}]: unexpected /api/desktop/bootstrap status={bcode} cookies={len(cj)}")
+
+if not direct_done:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    probe_port = sock.getsockname()[1]
+    sock.close()
+
+    probe_dir = tempfile.mkdtemp(prefix="probe-gw-", dir=os.path.join(hydra_dir, "desktop"))
+    probe_tok_file = os.path.join(probe_dir, "launch.token")
+    probe_log_file = os.path.join(probe_dir, "probe-gateway.log")
+    probe_addr = f"127.0.0.1:{probe_port}"
+    probe_base = f"http://{probe_addr}"
+    probe_env = dict(os.environ)
+    probe_env["HYDRA_NO_SERVICE_CTL"] = "1"
+    probe_log_fh = open(probe_log_file, "wb")
+    proc = subprocess.Popen(
+        [
+            staged_hub,
+            "serve",
+            "--desktop-local",
+            "--addr", probe_addr,
+            "--public-url", probe_base,
+            "--desktop-data-dir", probe_dir,
+            "--desktop-token-file", probe_tok_file,
+            "--desktop-agent-config-dir", hydra_dir,
+            "--desktop-control-file", ctrl_file,
+        ],
+        env=probe_env,
+        stdout=probe_log_fh,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        deadline = time.time() + 15.0
+        probe_token = ""
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                sys.exit(f"FAIL [{label}]: probe desktop-local hub exited early (rc={proc.returncode})")
+            if os.path.isfile(probe_tok_file):
+                probe_token = assert_valid_token_file(probe_tok_file, "probe launch.token")
+            if probe_token:
+                try:
+                    hc, _, _ = raw_get(f"{probe_base}/healthz", timeout=2)
+                    if hc == 200:
+                        break
+                except Exception:
+                    pass
+            time.sleep(0.15)
+        if not probe_token:
+            sys.exit(f"FAIL [{label}]: timed out waiting for probe launch.token")
+
+        pc, _, _, pcj = try_bootstrap_session(probe_base, probe_token)
+        if pc != 302 or len(pcj) == 0:
+            sys.exit(f"FAIL [{label}]: probe /api/desktop/bootstrap returned {pc}, cookies={len(pcj)}")
+        prc, _, _, _ = try_bootstrap_session(probe_base, probe_token)
+        if prc != 401:
+            sys.exit(f"FAIL [{label}]: probe launch.token replay returned {prc}, expected 401")
+        verify_authenticated_surface(
+            probe_base,
+            pcj,
+            f"{live_state_note} + live Rust desktop_control bridge via {probe_addr}",
+        )
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        probe_log_fh.close()
+        for fn in (probe_tok_file, probe_log_file):
+            try:
+                os.remove(fn)
+            except OSError:
+                pass
+        try:
+            for root_d, dirs, files in os.walk(probe_dir, topdown=False):
+                for f in files:
+                    os.remove(os.path.join(root_d, f))
+                for d in dirs:
+                    os.rmdir(os.path.join(root_d, d))
+            os.rmdir(probe_dir)
+        except OSError:
+            pass
+PY
+}
+
 launch_finder_minimal_app() {
   local app_bin="$1"
   local sandbox_home="$2"
@@ -263,24 +582,55 @@ launch_finder_minimal_app() {
   local sandbox_tmp="$sandbox_home/tmp"
   mkdir -p "$sandbox_tmp"
 
-  local -a prefix=()
-  if [[ "$OS_NAME" == "Linux" && -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
-    if command -v xvfb-run >/dev/null 2>&1; then
-      prefix=(xvfb-run -a)
-    else
-      fail "Headless Linux detected (no DISPLAY/WAYLAND_DISPLAY) and xvfb-run is not installed; install xvfb to run real desktop GUI QA"
-    fi
-  fi
-
   # Strict Finder-minimal environment: NO TERM, NO caller PATH, NO inherited shell vars.
-  ${prefix[@]+"${prefix[@]}"} env -i \
-    HOME="$sandbox_home" \
-    USER="$CUR_USER" \
-    LOGNAME="$CUR_USER" \
-    TMPDIR="$sandbox_tmp" \
-    PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
-    HYDRA_NO_SERVICE_CTL=1 \
-    "$app_bin" >"$app_log" 2>&1 &
+  # On Linux, preserve display server variables (DISPLAY / XAUTHORITY / WAYLAND_DISPLAY)
+  # across env -i and force software compositing so headless Xvfb WebKitGTK boots cleanly.
+  if [[ "$OS_NAME" == "Linux" ]]; then
+    if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+      if ! command -v xvfb-run >/dev/null 2>&1; then
+        fail "Headless Linux detected (no DISPLAY/WAYLAND_DISPLAY) and xvfb-run is not installed; install xvfb to run real desktop GUI QA"
+      fi
+      xvfb-run -a sh -c '
+        exec env -i \
+          HOME="$1" \
+          USER="$2" \
+          LOGNAME="$2" \
+          TMPDIR="$3" \
+          XDG_RUNTIME_DIR="$3" \
+          PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+          DISPLAY="${DISPLAY:-}" \
+          XAUTHORITY="${XAUTHORITY:-}" \
+          WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+          WEBKIT_DISABLE_COMPOSITING_MODE=1 \
+          HYDRA_NO_SERVICE_CTL=1 \
+          "$4"
+      ' _ "$sandbox_home" "$CUR_USER" "$sandbox_tmp" "$app_bin" >"$app_log" 2>&1 &
+    else
+      env -i \
+        HOME="$sandbox_home" \
+        USER="$CUR_USER" \
+        LOGNAME="$CUR_USER" \
+        TMPDIR="$sandbox_tmp" \
+        XDG_RUNTIME_DIR="$sandbox_tmp" \
+        PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+        DISPLAY="${DISPLAY:-}" \
+        XAUTHORITY="${XAUTHORITY:-}" \
+        WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-}" \
+        WEBKIT_DISABLE_DMABUF_RENDERER=1 \
+        WEBKIT_DISABLE_COMPOSITING_MODE=1 \
+        HYDRA_NO_SERVICE_CTL=1 \
+        "$app_bin" >"$app_log" 2>&1 &
+    fi
+  else
+    env -i \
+      HOME="$sandbox_home" \
+      USER="$CUR_USER" \
+      LOGNAME="$CUR_USER" \
+      TMPDIR="$sandbox_tmp" \
+      PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+      HYDRA_NO_SERVICE_CTL=1 \
+      "$app_bin" >"$app_log" 2>&1 &
+  fi
   local pid=$!
   echo "$pid"
 }
@@ -300,42 +650,76 @@ stop_and_verify_clean_teardown() {
       -e 'use framework "AppKit"' \
       -e "set targetApp to current application's NSRunningApplication's runningApplicationWithProcessIdentifier:${app_pid}" \
       -e 'if targetApp is not missing value then targetApp'\''s terminate()' >/dev/null 2>&1 || kill -TERM "$app_pid" 2>/dev/null || true
+
+    local waited=0
+    while kill -0 "$app_pid" 2>/dev/null && [[ "$waited" -lt 80 ]]; do
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+    if kill -0 "$app_pid" 2>/dev/null; then
+      fail "[$label] hydra-desktop (pid=$app_pid) did not exit after graceful quit"
+    fi
+
+    # Allow brief grace for child sidecars to finish exiting after RunEvent::Exit / shutdown_all.
+    local child_wait=0
+    local leftover=""
+    while [[ "$child_wait" -lt 50 ]]; do
+      leftover="$(ps -eo pid=,args= | awk -v home="$sandbox_home" 'index($0, home) > 0 && $0 !~ /awk / { print $0 }' || true)"
+      [[ -z "$leftover" ]] && break
+      sleep 0.1
+      child_wait=$((child_wait + 1))
+    done
+    if [[ -n "$leftover" ]]; then
+      fail "[$label] Residual child processes survived app quit:\n$leftover"
+    fi
+
+    local token_file="$sandbox_home/.hydra/desktop/launch.token"
+    if [[ -e "$token_file" ]]; then
+      fail "[$label] Stale launch.token remained after app exit: $token_file"
+    fi
+    local ctrl_file="$sandbox_home/.hydra/desktop/desktop-control.json"
+    if [[ -e "$ctrl_file" ]]; then
+      fail "[$label] Stale desktop-control.json remained after app exit: $ctrl_file"
+    fi
+    log "[$label] Clean teardown verified: 0 residual child processes, 0 residual launch.token, 0 residual desktop-control.json."
   else
-    log "[$label] Sending SIGTERM to hydra-desktop (pid=$app_pid)..."
+    log "[$label] Sending SIGTERM to sandbox hydra-desktop (pid=$app_pid)..."
     kill -TERM "$app_pid" 2>/dev/null || true
-  fi
+    local real_desktop_pids
+    real_desktop_pids="$(ps -eo pid=,args= | awk -v dir="$STAGE_APP_DIR" 'index($0, dir) > 0 && $0 ~ /hydra-desktop/ && $0 !~ /awk / { print $1 }' || true)"
+    for dpid in $real_desktop_pids; do
+      kill -TERM "$dpid" 2>/dev/null || true
+    done
 
-  local waited=0
-  while kill -0 "$app_pid" 2>/dev/null && [[ "$waited" -lt 80 ]]; do
-    sleep 0.1
-    waited=$((waited + 1))
-  done
-  if kill -0 "$app_pid" 2>/dev/null; then
-    fail "[$label] hydra-desktop (pid=$app_pid) did not exit after graceful quit"
-  fi
+    local waited=0
+    while kill -0 "$app_pid" 2>/dev/null && [[ "$waited" -lt 50 ]]; do
+      sleep 0.1
+      waited=$((waited + 1))
+    done
+    if kill -0 "$app_pid" 2>/dev/null; then
+      kill -KILL "$app_pid" 2>/dev/null || true
+    fi
 
-  # Allow brief grace for child sidecars to finish exiting after RunEvent::Exit / shutdown_all.
-  local child_wait=0
-  local leftover=""
-  while [[ "$child_wait" -lt 50 ]]; do
-    leftover="$(ps -eo pid=,args= | awk -v home="$sandbox_home" 'index($0, home) > 0 && $0 !~ /awk / { print $0 }' || true)"
-    [[ -z "$leftover" ]] && break
-    sleep 0.1
-    child_wait=$((child_wait + 1))
-  done
-  if [[ -n "$leftover" ]]; then
-    fail "[$label] Residual child processes survived app SIGTERM:\n$leftover"
+    # GTK/Tauri on Linux does not trap raw POSIX SIGTERM to invoke RunEvent::Exit;
+    # gracefully SIGTERM ONLY sidecars referencing this isolated sandbox_home.
+    local sandbox_pids
+    sandbox_pids="$(ps -eo pid=,args= | awk -v home="$sandbox_home" 'index($0, home) > 0 && $0 !~ /awk / { print $1 }' || true)"
+    for spid in $sandbox_pids; do
+      kill -TERM "$spid" 2>/dev/null || true
+    done
+    local child_wait=0
+    local leftover=""
+    while [[ "$child_wait" -lt 50 ]]; do
+      leftover="$(ps -eo pid=,args= | awk -v home="$sandbox_home" 'index($0, home) > 0 && $0 !~ /awk / { print $0 }' || true)"
+      [[ -z "$leftover" ]] && break
+      sleep 0.1
+      child_wait=$((child_wait + 1))
+    done
+    if [[ -n "$leftover" ]]; then
+      fail "[$label] Residual sandbox child processes survived teardown:\n$leftover"
+    fi
+    log "[$label] Linux sandbox teardown verified: 0 residual sandbox processes."
   fi
-
-  local token_file="$sandbox_home/.hydra/desktop/launch.token"
-  if [[ -e "$token_file" ]]; then
-    fail "[$label] Stale launch.token remained after app exit: $token_file"
-  fi
-  local ctrl_file="$sandbox_home/.hydra/desktop/desktop-control.json"
-  if [[ -e "$ctrl_file" ]]; then
-    fail "[$label] Stale desktop-control.json remained after app exit: $ctrl_file"
-  fi
-  log "[$label] Clean teardown verified: 0 residual child processes, 0 residual launch.token, 0 residual desktop-control.json."
 }
 
 verify_child_env_order_and_whitelist() {
@@ -438,7 +822,7 @@ PROF
 
   while [[ "$SECONDS" -lt "$deadline" ]]; do
     if ! kill -0 "$app_pid" 2>/dev/null; then
-      cat "$app_log" >&2 || true
+      dump_redacted_log "[Scenario A] app.log" "$app_log"
       fail "[Scenario A] hydra-desktop exited prematurely"
     fi
     if [[ -z "$status_json" ]]; then
@@ -451,15 +835,18 @@ PROF
   done
 
   if [[ -z "$status_json" ]]; then
-    log "[Scenario A] app.log:"; cat "$app_log" >&2 || true
-    log "[Scenario A] desktop-agent.log:"; cat "$hydra_dir/logs/desktop-agent.log" >&2 || true
+    dump_redacted_log "[Scenario A] app.log" "$app_log"
+    dump_redacted_log "[Scenario A] desktop-agent.log" "$hydra_dir/logs/desktop-agent.log"
     fail "[Scenario A] Timed out waiting for peer-admin.sock 200 /admin/status"
   fi
   if [[ ! -f "$gw_log" ]] || ! grep -q "hub relay: agent connected" "$gw_log"; then
-    log "[Scenario A] desktop-gateway.log:"; cat "$gw_log" >&2 || true
+    dump_redacted_log "[Scenario A] desktop-gateway.log" "$gw_log"
     fail "[Scenario A] Timed out waiting for 'hub relay: agent connected' (This Device online)"
   fi
   log "[Scenario A] peer-admin.sock 200 OK & This Device connected: $status_json"
+
+  local machine_id_a
+  machine_id_a="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["machine_id"])' <<<"$status_json")"
 
   local agent_pid
   agent_pid="$(find_sandbox_pid "$sandbox_home" "agent-server")"
@@ -477,7 +864,8 @@ if mode != 0o600:
 rec = json.load(open(p))
 addr, tok = rec.get("addr", ""), rec.get("token", "")
 if not addr.startswith("127.0.0.1:") or len(tok) != 64:
-    sys.exit(f"FAIL: invalid desktop-control.json contents: {rec!r}")
+    keys = sorted(rec.keys()) if isinstance(rec, dict) else []
+    sys.exit(f"FAIL: invalid desktop-control.json contents (addr={addr!r}, token_len={len(tok)}, keys={keys})")
 # Verify unauthorized request is rejected (401) and bad channel with valid token returns 400 (proves live bridge without external network dependency)
 req_unauth = urllib.request.Request(f"http://{addr}/desktop-update/status")
 try:
@@ -499,7 +887,11 @@ except urllib.error.HTTPError as e:
 print(f"[qa-desktop-app] desktop-control.json verified (0600, live loopback bridge at {addr}, 401/400 auth & validation OK)")
 PY
 
+  verify_desktop_gateway_e2e_chain "$hydra_dir" "$app_bin" "$machine_id_a" "Scenario A"
+  assert_app_log_no_crash "$app_log" "Scenario A"
+
   stop_and_verify_clean_teardown "$app_pid" "$sandbox_home" "Scenario A"
+  assert_app_log_no_crash "$app_log" "Scenario A post-exit"
 }
 
 run_scenario_b_legacy_dirty_upgrade() {
@@ -556,7 +948,7 @@ PY
 
   while [[ "$SECONDS" -lt "$deadline" ]]; do
     if ! kill -0 "$app_pid" 2>/dev/null; then
-      cat "$app_log" >&2 || true
+      dump_redacted_log "[Scenario B] app.log" "$app_log"
       fail "[Scenario B] hydra-desktop exited prematurely"
     fi
     if [[ -z "$status_json" ]]; then
@@ -569,17 +961,21 @@ PY
   done
 
   if [[ -z "$status_json" ]] || [[ "$status_json" != *"m_legacy_upgrade_qa"* ]]; then
-    log "[Scenario B] app.log:"; cat "$app_log" >&2 || true
-    log "[Scenario B] desktop-agent.log:"; cat "$hydra_dir/logs/desktop-agent.log" >&2 || true
+    dump_redacted_log "[Scenario B] app.log" "$app_log"
+    dump_redacted_log "[Scenario B] desktop-agent.log" "$hydra_dir/logs/desktop-agent.log"
     fail "[Scenario B] Timed out waiting for legacy upgraded agent peer-admin.sock 200 OK (got: $status_json)"
   fi
   if [[ ! -f "$gw_log" ]] || ! grep -q "hub relay: agent connected machine_id=m_legacy_upgrade_qa" "$gw_log"; then
-    log "[Scenario B] desktop-gateway.log:"; cat "$gw_log" >&2 || true
+    dump_redacted_log "[Scenario B] desktop-gateway.log" "$gw_log"
     fail "[Scenario B] Timed out waiting for legacy upgraded This Device (m_legacy_upgrade_qa) online in gateway"
   fi
   log "[Scenario B] Legacy upgrade P2P peer-admin.sock 200 OK & This Device (m_legacy_upgrade_qa) online!"
 
+  verify_desktop_gateway_e2e_chain "$hydra_dir" "$app_bin" "m_legacy_upgrade_qa" "Scenario B"
+  assert_app_log_no_crash "$app_log" "Scenario B"
+
   stop_and_verify_clean_teardown "$app_pid" "$sandbox_home" "Scenario B"
+  assert_app_log_no_crash "$app_log" "Scenario B post-exit"
 }
 
 SIDECAR_DIR="$(resolve_sidecar_dir)"

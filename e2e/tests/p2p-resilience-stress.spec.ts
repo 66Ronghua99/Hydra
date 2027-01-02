@@ -4,6 +4,7 @@ import { ensureQABinariesDir, startDesktopLocalHub } from "../src/desktop-hub.js
 import {
   createAgySession,
   isBenignWebKitResizeObserverError,
+  isBenignWebKitViewportConsoleError,
   sendChatTurn,
   setMachineMode,
   waitForTurnIdle,
@@ -24,6 +25,7 @@ interface ErrorCollectors {
 
 function attachStrictErrorGuards(
   page: Page,
+  projectName: string,
   opts?: { allowConsole?: RegExp[]; allowHttp?: RegExp[] },
 ): ErrorCollectors {
   const pageErrors: string[] = [];
@@ -42,6 +44,7 @@ function attachStrictErrorGuards(
     if (msg.type() !== "error") return;
     const text = msg.text();
     const url = msg.location()?.url ?? "";
+    if (isBenignWebKitViewportConsoleError(projectName, text)) return;
     if (/status of 502/.test(text) && /\/api\/system\/updates(\?|$)/.test(url)) return;
     if (allowConsole.some((re) => re.test(text) || re.test(`${text} (${url})`))) return;
     consoleErrors.push(url ? `${text} (${url})` : text);
@@ -126,7 +129,7 @@ test.describe("P2P Chaos Resilience, Multi-Node Concurrency Stress & Security Bo
 
   test("Scenario A: mid-session remote node crash & in-place restart auto-reconnects without re-pairing, preserves history, and completes signed follow-up turn with zero duplicates", async ({
     browser,
-  }) => {
+  }, testInfo) => {
     test.setTimeout(120_000);
     let nodeA: StandalonePeerNodeHandle | undefined;
     let nodeB: StandalonePeerNodeHandle | undefined;
@@ -134,7 +137,7 @@ test.describe("P2P Chaos Resilience, Multi-Node Concurrency Stress & Security Bo
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
 
-    const errors = attachStrictErrorGuards(page, {
+    const errors = attachStrictErrorGuards(page, testInfo.project.name, {
       // Transient 503/504/WS drops may surface while Remote-Node-B is intentionally hard-killed.
       allowConsole: [/status of 50[234]|WebSocket|offline|disconnect/i],
       allowHttp: [/^50[234]\s+/],
@@ -215,7 +218,7 @@ test.describe("P2P Chaos Resilience, Multi-Node Concurrency Stress & Security Bo
 
   test("Scenario B: dual-node concurrent streaming with rapid workbench tab, header machine, and Settings switcher stress maintains 100% strict isolation and zero lost replies", async ({
     browser,
-  }) => {
+  }, testInfo) => {
     test.setTimeout(120_000);
     let nodeA: StandalonePeerNodeHandle | undefined;
     let nodeB: StandalonePeerNodeHandle | undefined;
@@ -223,7 +226,7 @@ test.describe("P2P Chaos Resilience, Multi-Node Concurrency Stress & Security Bo
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
 
-    const errors = attachStrictErrorGuards(page);
+    const errors = attachStrictErrorGuards(page, testInfo.project.name);
 
     try {
       nodeA = await startStandalonePeerNode(binDir, {
@@ -375,7 +378,7 @@ test.describe("P2P Chaos Resilience, Multi-Node Concurrency Stress & Security Bo
 
   test("Scenario C: rejects inactive, wrong, and superseded 6-digit pairing codes and enforces Read-Only write interception while preserving read-only history viewing", async ({
     browser,
-  }) => {
+  }, testInfo) => {
     test.setTimeout(120_000);
     let nodeA: StandalonePeerNodeHandle | undefined;
     let nodeB: StandalonePeerNodeHandle | undefined;
@@ -383,7 +386,7 @@ test.describe("P2P Chaos Resilience, Multi-Node Concurrency Stress & Security Bo
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
 
-    const errors = attachStrictErrorGuards(page, {
+    const errors = attachStrictErrorGuards(page, testInfo.project.name, {
       allowConsole: [
         /status of 400.*\/api\/peers\/pair/i,
         /status of 403|ERR_MACHINE_READONLY|read[- ]?only/i,

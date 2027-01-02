@@ -115,9 +115,9 @@ jobs:
           retention-days: 14
 
   android-emulator-live-tls:
-    name: Android Emulator Live TLS 1.3 ↔ Go agent-server
+    name: Android Emulator Live TLS 1.3, Go Engine & APK Smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -138,7 +138,7 @@ jobs:
           java-version: "17"
           cache: gradle
 
-      - name: Build real Go agent-server, x86_64 mobile engine .so & prebuild native Android project
+      - name: Build Web UI, real Go agent-server, x86_64 mobile engine .so & prebuild native Android project
         env:
           HYDRA_NO_SERVICE_CTL: "1"
           CI: "1"
@@ -146,7 +146,8 @@ jobs:
           set -euo pipefail
           mkdir -p bin
           go build -o bin/agent-server ./cmd/agent-server
-          bash scripts/build-mobile-go-libs.sh --abis x86_64 --skip-web-sync
+          pnpm --dir web build
+          bash scripts/build-mobile-go-libs.sh --abis x86_64
           pnpm --dir apps/mobile run prebuild:android
           chmod +x apps/mobile/android/gradlew
 
@@ -159,7 +160,7 @@ jobs:
             sudo udevadm trigger --name-match=kvm
           fi
 
-      - name: Run live Android Emulator Conscrypt TLS 1.3 ↔ Go agent-server instrumented tests
+      - name: Run live Android Emulator Conscrypt TLS 1.3, Go engine & real APK MainActivity/WebView smoke
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34

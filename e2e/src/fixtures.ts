@@ -17,6 +17,24 @@ export function isBenignWebKitResizeObserverError(err: Error): boolean {
   );
 }
 
+/**
+ * Linux WebKitGTK (Playwright's Ubuntu WebKit build) emits a console.error when parsing the
+ * standard W3C `interactive-widget=resizes-content` directive in `web/index.html`, which is
+ * required for Android Chrome / Android WebView soft-keyboard viewport resizing.
+ * Strictly ignore ONLY that exact message on the `webkit` project.
+ */
+export function isBenignWebKitViewportConsoleError(
+  projectName: string,
+  text: string,
+): boolean {
+  return (
+    projectName === "webkit" &&
+    /^Viewport argument key "interactive-widget" not recognized and ignored\.$/.test(
+      text.trim(),
+    )
+  );
+}
+
 export interface ErrorGuard {
   allowConsoleError(pattern: RegExp): void;
   allowHttpError(pattern: RegExp): void;
@@ -67,6 +85,9 @@ export const test = base.extend<TestFixtures, WorkerFixtures>({
         if (msg.type() !== "error") return;
         const text = msg.text();
         const url = msg.location()?.url ?? "";
+        if (isBenignWebKitViewportConsoleError(testInfo.project.name, text)) {
+          return;
+        }
         // Unauthenticated initial boot probes /api/auth/me and /api/auth/refresh before rendering LoginView.
         if (
           /status of 401 \(Unauthorized\)/.test(text) &&
