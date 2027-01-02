@@ -7,6 +7,7 @@ import type {
   VaultKeyManager,
 } from "@hydra/protocol";
 import { NewSessionModal } from "./NewSessionModal.js";
+import { NewSessionPromptSection } from "./new-session/NewSessionPromptSection.js";
 
 const hookState = vi.hoisted(() => ({
   slots: [] as unknown[],
@@ -187,6 +188,15 @@ function findAllElements(
   }
   const el = node as React.ReactElement<Record<string, unknown>>;
   if (el.props && predicate(el)) acc.push(el);
+  if (el.type === NewSessionPromptSection) {
+    findAllElements(
+      NewSessionPromptSection(
+        el.props as unknown as React.ComponentProps<typeof NewSessionPromptSection>
+      ),
+      predicate,
+      acc
+    );
+  }
   if (el.props?.children) {
     findAllElements(el.props.children, predicate, acc);
   }

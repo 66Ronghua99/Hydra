@@ -1,60 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AtSign, FolderOpen, ImagePlus, Loader2, Slash, X } from "lucide-react";
+import { FolderOpen, X } from "lucide-react";
 import {
   ActionCreateSession,
-  ActionGetCLICatalog,
-  type CLICatalog,
-  type FileTreeEntry,
   type HydraClient,
   type MachineInfo,
   type PermissionMode,
   type SessionSummary,
-  type SlashCommand,
   type WriteSigner,
 } from "@hydra/protocol";
 import { groupProjectsForMachine, splitProjectsByActivity } from "../views/sorting.js";
 import { DirectoryPicker } from "./DirectoryPicker.js";
 import { isAbsolutePath } from "../utils/pathUtils.js";
 import { NewSessionAccountBar } from "./accounts/NewSessionAccountBar.js";
-import {
-  getAvailableEffortsForModel,
-  reconcileEffortOnModelChange,
-  resolveInitialRuntimeFromCatalog,
-} from "./coworkers/useCoworkerCliCatalog.js";
-import { ComposerAttachmentBar } from "./ComposerAttachmentBar.js";
-import { DirectImageFileInput } from "./DirectImageFileInput.js";
-import {
-  FileMentionPopover,
-  type FileMentionPopoverHandle,
-} from "./FileMentionPopover.js";
-import {
-  SlashCommandPopover,
-  type SlashCommandPopoverHandle,
-} from "./SlashCommandPopover.js";
-import {
-  detectActiveFileMention,
-  removeMentionToken,
-  type ActiveFileMention,
-} from "../utils/fileMention.js";
-import { useImeCompositionGuard } from "../utils/composerKeyboard.js";
-import {
-  applySlashCommand,
-  detectActiveSlashTrigger,
-  type ActiveSlashTrigger,
-} from "../utils/slashCommand.js";
-import {
-  MAX_PROMPT_FILES,
-  MAX_PROMPT_IMAGES,
-  MAX_TOTAL_IMAGE_BYTES,
-  fileDraftKey,
-  isSelectableImageFile,
-  processImageFile,
-  revokeImageDraft,
-  revokeImageDrafts,
-  toProtocolAttachments,
-  type ComposerFileDraft,
-  type ComposerImageDraft,
-} from "../utils/imageAttachment.js";
 import { useTranslation } from "../i18n/index.js";
 import {
   PERMISSION_MODE_ORDER,
@@ -62,6 +19,9 @@ import {
   permissionModeLabelKey,
 } from "../utils/permissionModes.js";
 import { BUILTIN_CLI_ORDER } from "../cli/registry.js";
+import { useNewSessionCatalog } from "./new-session/useNewSessionCatalog.js";
+import { useNewSessionComposer } from "./new-session/useNewSessionComposer.js";
+import { NewSessionPromptSection } from "./new-session/NewSessionPromptSection.js";
 
 const SUPPORTED_CLIS = BUILTIN_CLI_ORDER;
 
@@ -104,48 +64,9 @@ export function NewSessionModal({
   const [projectPath, setProjectPath] = useState(defaultProjectPath || "");
   const [pickerOpen, setPickerOpen] = useState(!defaultProjectPath);
   const [permMode, setPermMode] = useState<PermissionMode>("default");
-  const [model, setModel] = useState("");
-  const [effort, setEffort] = useState("");
-  const [catalog, setCatalog] = useState<CLICatalog | null>(null);
-  const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogRefreshNonce, setCatalogRefreshNonce] = useState(0);
-  const [prompt, setPrompt] = useState("");
-  const [attachedImages, setAttachedImages] = useState<ComposerImageDraft[]>([]);
-  const [attachedFiles, setAttachedFiles] = useState<ComposerFileDraft[]>([]);
-  const [processingImages, setProcessingImages] = useState(false);
-  const [activeMention, setActiveMention] = useState<ActiveFileMention | null>(null);
-  const [activeSlash, setActiveSlash] = useState<ActiveSlashTrigger | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
-
-  const attachedImagesRef = useRef<ComposerImageDraft[]>([]);
-  attachedImagesRef.current = attachedImages;
-  const attachedFilesRef = useRef<ComposerFileDraft[]>([]);
-  attachedFilesRef.current = attachedFiles;
-  const unmountedRef = useRef(false);
-  const processingImagesCountRef = useRef(0);
-  const promptRef = useRef<HTMLTextAreaElement | null>(null);
-  const imageInputRef = useRef<HTMLInputElement | null>(null);
-  const mentionPopoverRef = useRef<FileMentionPopoverHandle | null>(null);
-  const slashPopoverRef = useRef<SlashCommandPopoverHandle | null>(null);
-  const projectCatalogKeyRef = useRef("");
-  const promptIme = useImeCompositionGuard();
-
-  useEffect(() => {
-    unmountedRef.current = false;
-    return () => {
-      unmountedRef.current = true;
-      revokeImageDrafts(attachedImagesRef.current);
-    };
-  }, []);
-
-  useEffect(() => {
-    // Clear attached project files when machine or project folder changes.
-    attachedFilesRef.current = [];
-    setAttachedFiles([]);
-    setActiveMention(null);
-    setActiveSlash(null);
-  }, [machineId, projectPath]);
 
   const prevMachineIdRef = useRef(machineId);
   useEffect(() => {
@@ -156,82 +77,46 @@ export function NewSessionModal({
     }
   }, [machineId]);
 
-  useEffect(() => {
-    if (!machineId || !agent) {
-      setCatalog(null);
-      projectCatalogKeyRef.current = "";
-      return;
-    }
-    let cancelled = false;
-    const baseKey = `${machineId}:${agent}`;
-    projectCatalogKeyRef.current = "";
-    setCatalogLoading(true);
-    setModel("");
-    setEffort("");
-    void (async () => {
-      try {
-        const resp = await client.rpc<CLICatalog>(machineId, ActionGetCLICatalog, { agent });
-        if (cancelled) return;
-        if (!resp.error && resp.payload) {
-          const payload = resp.payload;
-          setCatalog((prev) => {
-            if (prev && projectCatalogKeyRef.current === baseKey && prev.commands) {
-              return { ...payload, commands: prev.commands };
-            }
-            return payload;
-          });
-          if (!payload.allow_full_access) {
-            setPermMode((prev) => (prev === "full-access" ? "default" : prev));
-          }
-          const initial = resolveInitialRuntimeFromCatalog(payload);
-          setModel(initial.model);
-          setEffort(initial.effort);
-        } else {
-          setCatalog(null);
-        }
-      } catch {
-        if (!cancelled) setCatalog(null);
-      } finally {
-        if (!cancelled) setCatalogLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [client, machineId, agent, catalogRefreshNonce]);
+  const handleDisallowFullAccess = useCallback(() => {
+    setPermMode((prev) => (prev === "full-access" ? "default" : prev));
+  }, []);
 
-  // Refresh project-scoped commands/skills (e.g. Codex repo skills) without resetting selected model/effort.
-  useEffect(() => {
-    const trimmedPath = projectPath.trim();
-    if (!machineId || !agent || !trimmedPath) {
-      return;
-    }
-    let cancelled = false;
-    const baseKey = `${machineId}:${agent}`;
-    const timer = setTimeout(() => {
-      void (async () => {
-        try {
-          const resp = await client.rpc<CLICatalog>(machineId, ActionGetCLICatalog, {
-            agent,
-            project_path: trimmedPath,
-          });
-          if (cancelled || resp.error || !resp.payload) return;
-          projectCatalogKeyRef.current = baseKey;
-          setCatalog((prev) =>
-            prev
-              ? { ...prev, commands: resp.payload?.commands ?? prev.commands }
-              : resp.payload ?? null
-          );
-        } catch {
-          // Ignore transient errors while user edits projectPath.
-        }
-      })();
-    }, 250);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [client, machineId, agent, projectPath, catalogRefreshNonce]);
+  const {
+    catalog,
+    catalogLoading,
+    model,
+    effort,
+    setEffort,
+    handleModelChange,
+    availableCommands,
+    availableEfforts,
+    allowFullAccess,
+    nativeSupported,
+    supportsImages,
+    supportsSlashCommands,
+    allowDollarSkill,
+  } = useNewSessionCatalog({
+    client,
+    machineId,
+    agent,
+    projectPath,
+    refreshNonce: catalogRefreshNonce,
+    onDisallowFullAccess: handleDisallowFullAccess,
+  });
+
+  const supportsFiles = nativeSupported && isAbsolutePath(projectPath);
+
+  const composer = useNewSessionComposer({
+    machineId,
+    projectPath,
+    nativeSupported,
+    supportsImages,
+    supportsFiles,
+    supportsSlashCommands,
+    allowDollarSkill,
+    t,
+    onError: setErr,
+  });
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
@@ -243,22 +128,6 @@ export function NewSessionModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [busy, onClose]);
 
-  const availableCommands = useMemo(() => {
-    const raw = catalog?.commands ?? [];
-    if (agent === "codex") {
-      // Cannot compact an empty brand-new thread.
-      return raw.filter((c) => c.name !== "compact");
-    }
-    return raw;
-  }, [agent, catalog]);
-  const supportsSlashCommands = availableCommands.length > 0;
-  const allowDollarSkill = agent === "codex";
-
-  const availableEfforts = useMemo(
-    () => getAvailableEffortsForModel(catalog, model),
-    [catalog, model]
-  );
-
   const recentPaths = useMemo(() => {
     if (!machineId) return [];
     const groups = groupProjectsForMachine(sessions, machineId, 1);
@@ -266,137 +135,11 @@ export function NewSessionModal({
     return [...active, ...inactive].map((g) => g.projectPath).filter(Boolean);
   }, [sessions, machineId]);
 
-  const allowFullAccess = catalog ? catalog.allow_full_access : false;
-  const nativeSupported = catalog ? catalog.native_supported : true;
-  const supportsImages =
-    nativeSupported && (catalog?.prompt_capabilities ? catalog.prompt_capabilities.image : true);
-  const supportsFiles = nativeSupported && isAbsolutePath(projectPath);
-  const imageAttachDisabled =
-    !supportsImages || busy || processingImages || attachedImages.length >= MAX_PROMPT_IMAGES;
-
-  useEffect(() => {
-    if (!supportsImages && attachedImagesRef.current.length > 0) {
-      revokeImageDrafts(attachedImagesRef.current);
-      attachedImagesRef.current = [];
-      setAttachedImages([]);
-    }
-    if (!nativeSupported && attachedFilesRef.current.length > 0) {
-      attachedFilesRef.current = [];
-      setAttachedFiles([]);
-      setActiveMention(null);
-    }
-  }, [supportsImages, nativeSupported]);
-
-  const attachedFilePathSet = useMemo(
-    () => new Set(attachedFiles.filter((f) => !f.startLine).map((f) => f.path)),
-    [attachedFiles]
-  );
-
-  const addImageFiles = useCallback(
-    async (rawFiles: FileList | File[]) => {
-      const list = Array.from(rawFiles);
-      if (list.length === 0) return;
-      if (!supportsImages) {
-        setErr(t("newSession.errNoImageSupport"));
-        return;
-      }
-      processingImagesCountRef.current += 1;
-      setProcessingImages(true);
-      setErr("");
-      const processed: ComposerImageDraft[] = [];
-      try {
-        for (const file of list) {
-          if (unmountedRef.current) {
-            revokeImageDrafts(processed);
-            return;
-          }
-          const draft = await processImageFile(file);
-          if (unmountedRef.current) {
-            revokeImageDraft(draft);
-            revokeImageDrafts(processed);
-            return;
-          }
-          processed.push(draft);
-        }
-
-        const current = attachedImagesRef.current;
-        let count = current.length;
-        let total = current.reduce((s, img) => s + img.sizeBytes, 0);
-        const accepted: ComposerImageDraft[] = [];
-        let limitErr = "";
-        for (const draft of processed) {
-          if (count >= MAX_PROMPT_IMAGES) {
-            revokeImageDraft(draft);
-            if (!limitErr) {
-              limitErr = t("newSession.errMaxImages", { max: MAX_PROMPT_IMAGES });
-            }
-            continue;
-          }
-          if (total + draft.sizeBytes > MAX_TOTAL_IMAGE_BYTES) {
-            revokeImageDraft(draft);
-            if (!limitErr) limitErr = t("newSession.errTotalImageBytes");
-            continue;
-          }
-          accepted.push(draft);
-          count += 1;
-          total += draft.sizeBytes;
-        }
-        if (limitErr) setErr(limitErr);
-        if (accepted.length > 0) {
-          const next = [...current, ...accepted];
-          attachedImagesRef.current = next;
-          setAttachedImages(next);
-        }
-      } catch (e2) {
-        revokeImageDrafts(processed);
-        if (!unmountedRef.current) {
-          setErr(e2 instanceof Error ? e2.message : t("newSession.errAttachImage"));
-        }
-      } finally {
-        if (!unmountedRef.current) {
-          processingImagesCountRef.current = Math.max(0, processingImagesCountRef.current - 1);
-          setProcessingImages(processingImagesCountRef.current > 0);
-        }
-      }
-    },
-    [supportsImages, t]
-  );
-
-  const handleSelectMention = useCallback(
-    (entry: FileTreeEntry) => {
-      const key = fileDraftKey(entry.path);
-      const current = attachedFilesRef.current;
-      if (!current.some((f) => f.id === key) && current.length < MAX_PROMPT_FILES) {
-        const nextFiles = [...current, { id: key, path: entry.path }];
-        attachedFilesRef.current = nextFiles;
-        setAttachedFiles(nextFiles);
-      }
-      if (activeMention) {
-        const next = removeMentionToken(prompt, activeMention);
-        setPrompt(next.text);
-        setActiveMention(null);
-        requestAnimationFrame(() => {
-          const el = promptRef.current;
-          if (el) {
-            el.focus();
-            el.setSelectionRange(next.caret, next.caret);
-          }
-        });
-      } else {
-        setActiveMention(null);
-      }
-    },
-    [activeMention, prompt]
-  );
-
-  const hasPromptOrAttachments =
-    prompt.trim().length > 0 || attachedImages.length > 0 || attachedFiles.length > 0;
-
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmedPath = projectPath.trim();
-    const trimmedPrompt = prompt.trim();
-    const attachments = toProtocolAttachments(attachedImages, attachedFiles);
+    const trimmedPrompt = composer.prompt.trim();
+    const attachments = composer.getProtocolAttachments();
     if (!machineId || !trimmedPath || (!trimmedPrompt && attachments.length === 0)) return;
     if (!isAbsolutePath(trimmedPath)) {
       setErr(t("newSession.errAbsolutePath"));
@@ -431,7 +174,7 @@ export function NewSessionModal({
       if (resp.error) {
         setErr(`${resp.error.code}: ${resp.error.message}`);
       } else {
-        revokeImageDrafts(attachedImagesRef.current);
+        composer.revokeAttachedImages();
         onCreated(resp.payload);
       }
     } catch (e2) {
@@ -561,13 +304,7 @@ export function NewSessionModal({
                 <select
                   value={model}
                   disabled={catalogLoading || !catalog || catalog.models.length === 0}
-                  onChange={(e) => {
-                    const nextModel = e.target.value;
-                    setModel(nextModel);
-                    setEffort((prevEffort) =>
-                      reconcileEffortOnModelChange(catalog, nextModel, prevEffort)
-                    );
-                  }}
+                  onChange={(e) => handleModelChange(e.target.value)}
                   className="w-full rounded-lg bg-input border border-line px-3 py-2 text-xs text-fg disabled:opacity-55 focus:border-line-strong focus:outline-none"
                 >
                   <option value="">{t("newSession.cliDefault")}</option>
@@ -653,257 +390,19 @@ export function NewSessionModal({
               )}
             </div>
 
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-fg-muted">
-                  {t("newSession.initialPrompt")}
-                </span>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    disabled={!supportsSlashCommands || busy}
-                    onClick={() => {
-                      const el = promptRef.current;
-                      const trimmedStart = prompt.replace(/^\s+/, "");
-                      let nextVal = prompt;
-                      let nextCaret = 1;
-                      if (trimmedStart.startsWith("/")) {
-                        const leadLen = prompt.length - trimmedStart.length;
-                        const spaceIdx = trimmedStart.search(/\s/);
-                        nextCaret = leadLen + (spaceIdx < 0 ? trimmedStart.length : spaceIdx);
-                      } else {
-                        nextVal = `/${prompt}`;
-                        nextCaret = 1;
-                      }
-                      setPrompt(nextVal);
-                      setActiveMention(null);
-                      setActiveSlash(detectActiveSlashTrigger(nextVal, nextCaret, allowDollarSkill));
-                      requestAnimationFrame(() => {
-                        el?.focus();
-                        el?.setSelectionRange(nextCaret, nextCaret);
-                      });
-                    }}
-                    title={
-                      supportsSlashCommands
-                        ? allowDollarSkill
-                          ? t("newSession.cmdTitleDollar")
-                          : t("newSession.cmdTitle")
-                        : t("newSession.cmdNone")
-                    }
-                    className="inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle hover:bg-hover px-2 py-0.5 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
-                  >
-                    <Slash className="h-3 w-3" />
-                    <span>{t("newSession.cmdLabel")}</span>
-                  </button>
-                  <DirectImageFileInput
-                    disabled={imageAttachDisabled}
-                    ariaLabel={t("newSession.imageLabel")}
-                    title={t("newSession.attachImageTitle", {
-                      count: attachedImages.length,
-                      max: MAX_PROMPT_IMAGES,
-                    })}
-                    containerTestId="new-session-attach-image-btn"
-                    inputTestId="new-session-image-input"
-                    inputRef={imageInputRef}
-                    onFilesSelected={(files) => {
-                      void addImageFiles(files);
-                    }}
-                    className={`inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle px-2 py-0.5 text-[11px] text-fg-secondary transition ${
-                      imageAttachDisabled
-                        ? "opacity-40 cursor-not-allowed"
-                        : "hover:bg-hover hover:text-fg"
-                    }`}
-                  >
-                    {({ pickerPending }) => (
-                      <>
-                        <span className="pointer-events-none inline-flex items-center">
-                          {pickerPending || processingImages ? (
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                          ) : (
-                            <ImagePlus className="h-3 w-3" />
-                          )}
-                        </span>
-                        <span className="pointer-events-none">{t("newSession.imageLabel")}</span>
-                      </>
-                    )}
-                  </DirectImageFileInput>
-                  <button
-                    type="button"
-                    disabled={!supportsFiles || busy || attachedFiles.length >= MAX_PROMPT_FILES}
-                    onClick={() => {
-                      const el = promptRef.current;
-                      const caret = el?.selectionStart ?? prompt.length;
-                      const before = prompt.slice(0, caret);
-                      const after = prompt.slice(caret);
-                      const insert = before.length > 0 && !/\s$/.test(before) ? " @" : "@";
-                      const nextVal = before + insert + after;
-                      const nextCaret = before.length + insert.length;
-                      setPrompt(nextVal);
-                      setActiveSlash(null);
-                      setActiveMention(detectActiveFileMention(nextVal, nextCaret));
-                      requestAnimationFrame(() => {
-                        el?.focus();
-                        el?.setSelectionRange(nextCaret, nextCaret);
-                      });
-                    }}
-                    title={
-                      supportsFiles
-                        ? t("newSession.attachFileTitle", {
-                            count: attachedFiles.length,
-                            max: MAX_PROMPT_FILES,
-                          })
-                        : t("newSession.selectFolderFirstTitle")
-                    }
-                    className="inline-flex items-center gap-1 rounded-md border border-line bg-surface-subtle hover:bg-hover px-2 py-0.5 text-[11px] text-fg-secondary hover:text-fg disabled:opacity-40 transition"
-                  >
-                    <AtSign className="h-3 w-3" />
-                    <span>{t("newSession.fileLabel")}</span>
-                  </button>
-                </div>
-              </div>
-
-              <ComposerAttachmentBar
-                images={attachedImages}
-                files={attachedFiles}
-                disabled={busy}
-                onRemoveImage={(id) => {
-                  const current = attachedImagesRef.current;
-                  const target = current.find((img) => img.id === id);
-                  if (target) revokeImageDraft(target);
-                  const next = current.filter((img) => img.id !== id);
-                  attachedImagesRef.current = next;
-                  setAttachedImages(next);
-                }}
-                onRemoveFile={(id) => {
-                  const next = attachedFilesRef.current.filter((f) => f.id !== id);
-                  attachedFilesRef.current = next;
-                  setAttachedFiles(next);
-                }}
-              />
-
-              <div className="relative">
-                {activeSlash && supportsSlashCommands && (
-                  <SlashCommandPopover
-                    ref={slashPopoverRef}
-                    commands={availableCommands}
-                    trigger={activeSlash.trigger}
-                    query={activeSlash.query}
-                    onSelect={(cmd: SlashCommand) => {
-                      const next = applySlashCommand(prompt, activeSlash, cmd);
-                      setPrompt(next.text);
-                      setActiveSlash(null);
-                      setActiveMention(null);
-                      requestAnimationFrame(() => {
-                        const el = promptRef.current;
-                        el?.focus();
-                        el?.setSelectionRange(next.caret, next.caret);
-                      });
-                    }}
-                    onClose={() => setActiveSlash(null)}
-                  />
-                )}
-                {!activeSlash && activeMention && supportsFiles && (
-                  <FileMentionPopover
-                    ref={mentionPopoverRef}
-                    client={client}
-                    machineId={machineId}
-                    projectPath={projectPath.trim()}
-                    query={activeMention.query}
-                    attachedPaths={attachedFilePathSet}
-                    onSelect={handleSelectMention}
-                    onClose={() => setActiveMention(null)}
-                  />
-                )}
-                <textarea
-                  ref={promptRef}
-                  rows={3}
-                  value={prompt}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    const caret = e.target.selectionStart ?? 0;
-                    setPrompt(val);
-                    const slash = supportsSlashCommands
-                      ? detectActiveSlashTrigger(val, caret, allowDollarSkill)
-                      : null;
-                    if (slash) {
-                      setActiveSlash(slash);
-                      setActiveMention(null);
-                    } else {
-                      setActiveSlash(null);
-                      setActiveMention(
-                        supportsFiles ? detectActiveFileMention(val, caret) : null
-                      );
-                    }
-                  }}
-                  onClick={(e) => {
-                    const val = e.currentTarget.value;
-                    const caret = e.currentTarget.selectionStart ?? 0;
-                    const slash = supportsSlashCommands
-                      ? detectActiveSlashTrigger(val, caret, allowDollarSkill)
-                      : null;
-                    if (slash) {
-                      setActiveSlash(slash);
-                      setActiveMention(null);
-                    } else {
-                      setActiveSlash(null);
-                      setActiveMention(
-                        supportsFiles ? detectActiveFileMention(val, caret) : null
-                      );
-                    }
-                  }}
-                  onKeyUp={(e) => {
-                    if (
-                      e.key === "ArrowLeft" ||
-                      e.key === "ArrowRight" ||
-                      e.key === "Home" ||
-                      e.key === "End"
-                    ) {
-                      const val = e.currentTarget.value;
-                      const caret = e.currentTarget.selectionStart ?? 0;
-                      const slash = supportsSlashCommands
-                        ? detectActiveSlashTrigger(val, caret, allowDollarSkill)
-                        : null;
-                      if (slash) {
-                        setActiveSlash(slash);
-                        setActiveMention(null);
-                      } else {
-                        setActiveSlash(null);
-                        setActiveMention(
-                          supportsFiles ? detectActiveFileMention(val, caret) : null
-                        );
-                      }
-                    }
-                  }}
-                  onPaste={(e) => {
-                    const items = Array.from(e.clipboardData?.files ?? []).filter((f) =>
-                      isSelectableImageFile(f)
-                    );
-                    if (items.length > 0) {
-                      e.preventDefault();
-                      void addImageFiles(items);
-                    }
-                  }}
-                  onCompositionStart={promptIme.onCompositionStart}
-                  onCompositionEnd={promptIme.onCompositionEnd}
-                  onBlur={promptIme.onBlur}
-                  onKeyDown={(e) => {
-                    if (promptIme.isComposingKeyDown(e)) return;
-                    if (activeSlash && slashPopoverRef.current?.handleKeyDown(e)) {
-                      return;
-                    }
-                    if (activeMention && mentionPopoverRef.current?.handleKeyDown(e)) {
-                      return;
-                    }
-                  }}
-                  placeholder={
-                    supportsSlashCommands
-                      ? t("newSession.promptPlaceholderSlash")
-                      : t("newSession.promptPlaceholderFiles")
-                  }
-                  className="w-full rounded-lg bg-input border border-line px-3 py-2 text-sm text-fg placeholder:text-fg-faint focus:border-line-strong focus:outline-none"
-                />
-              </div>
-            </div>
+            <NewSessionPromptSection
+              client={client}
+              machineId={machineId}
+              projectPath={projectPath}
+              busy={busy}
+              t={t}
+              supportsSlashCommands={supportsSlashCommands}
+              allowDollarSkill={allowDollarSkill}
+              availableCommands={availableCommands}
+              supportsImages={supportsImages}
+              supportsFiles={supportsFiles}
+              composer={composer}
+            />
 
             <div className="flex justify-end gap-2 pt-1">
               <button
@@ -916,7 +415,12 @@ export function NewSessionModal({
               </button>
               <button
                 type="submit"
-                disabled={busy || processingImages || !projectPath.trim() || !hasPromptOrAttachments}
+                disabled={
+                  busy ||
+                  composer.processingImages ||
+                  !projectPath.trim() ||
+                  !composer.hasPromptOrAttachments
+                }
                 className="rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-4 py-2 text-xs font-semibold text-accent-fg transition"
               >
                 {busy ? t("common.creating") : t("newSession.createSession")}
