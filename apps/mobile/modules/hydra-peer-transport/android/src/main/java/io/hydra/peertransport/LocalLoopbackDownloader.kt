@@ -15,24 +15,45 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.net.URI
+import java.nio.file.Files
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Authenticated loopback-only file downloader for WebView `downloadUrl(url, filename)`.
+ * Authenticated loopback-only file downloader for WebView `downloadUrl(url, filename)`
+ * and bounded in-memory `saveFileBase64(base64, filename, mimeType)` bridge.
  *
  * Security invariants:
- * - Strictly allows ONLY `http://127.0.0.1:<allowedPort>/...` without userinfo (anti-SSRF).
+ * - `downloadAndShare` strictly allows ONLY `http://127.0.0.1:<allowedPort>/...` without userinfo (anti-SSRF).
  * - Disables HTTP redirects (`followRedirects(false)`) so a redirect can never escape loopback.
  * - Attaches WebView's loopback `hydra_desktop_session` cookie via `CookieManager`.
- * - Enforces filename sanitization and a bounded 100 MiB size cap.
+ * - Enforces filename sanitization and bounded size caps (100 MiB streaming / 10 MiB base64).
  * - Saves into `cacheDir/downloads/` (and `MediaStore.Downloads` on API 29+) and launches
  *   an Android viewer/share sheet via `FileProvider`.
  */
 object LocalLoopbackDownloader {
   private const val MAX_DOWNLOAD_BYTES = 100L * 1024L * 1024L // 100 MiB
+  const val MAX_BASE64_DECODED_BYTES = 10 * 1024 * 1024 // 10 MiB
+  const val MAX_BASE64_ENCODED_LEN = ((MAX_BASE64_DECODED_BYTES + 2) / 3) * 4
+  const val MAX_BASE64_FILENAME_LEN = 128
+  const val DEFAULT_BASE64_FILENAME = "hydra-download"
+  const val DEFAULT_MIME_TYPE = "application/octet-stream"
+
   private const val MAX_CACHED_DOWNLOADS = 20
   private const val MAX_FILENAME_LEN = 120
+
+  private val fileSeq = AtomicInteger(0)
+  private val UNSAFE_FILENAME_CHARS_RE = Regex("[\\x00-\\x1F\\x7F\"*:<>?|/\\\\]")
+  private val WINDOWS_RESERVED_STEM_RE = Regex("^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$", RegexOption.IGNORE_CASE)
+  private val SAFE_MIME_TYPE_RE = Regex("^[a-z0-9][a-z0-9!#\$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#\$&^_.+-]{0,63}$")
+
+  internal data class SavedDownloadFile(
+    val file: File,
+    val displayName: String,
+    val mimeType: String,
+    val byteCount: Int
+  )
 
   private val httpClient = OkHttpClient.Builder()
     .connectTimeout(10, TimeUnit.SECONDS)
@@ -81,28 +102,251 @@ object LocalLoopbackDownloader {
   fun sanitizeFilename(suggested: String?, urlPath: String?): String {
     val candidate = suggested?.trim()?.takeIf { it.isNotEmpty() }
       ?: urlPath?.substringAfterLast('/')?.trim()?.takeIf { it.isNotEmpty() }
-      ?: "hydra-download.bin"
+    return sanitizeFilenameWithFallback(candidate, "hydra-download.bin", MAX_FILENAME_LEN)
+  }
 
-    val base = candidate
+  /**
+   * Sanitizes an untrusted filename for in-memory base64 downloads:
+   * strips directory prefixes (`/`, `\`), collapses any `..`, removes NUL/control/unsafe
+   * filesystem characters, neutralizes Windows reserved device stems, enforces <= 128 Unicode
+   * code points while preserving extension, and falls back to `hydra-download`.
+   */
+  fun sanitizeBase64Filename(raw: String?): String {
+    return sanitizeFilenameWithFallback(raw, DEFAULT_BASE64_FILENAME, MAX_BASE64_FILENAME_LEN)
+  }
+
+  private fun sanitizeFilenameWithFallback(
+    raw: String?,
+    defaultFallback: String,
+    maxCodePoints: Int
+  ): String {
+    if (raw == null) return defaultFallback
+    val leaf = raw
+      .trim()
       .substringAfterLast('/')
       .substringAfterLast('\\')
-      .replace(Regex("[\\x00-\\x1F\\x7F\"*:<>?|]"), "_")
+    var cleaned = leaf
+      .replace(UNSAFE_FILENAME_CHARS_RE, "_")
       .trim()
-      .trimStart('.')
-
-    if (base.isEmpty() || base == "." || base == "..") {
-      return "hydra-download.bin"
+    while (cleaned.contains("..")) {
+      cleaned = cleaned.replace("..", ".")
     }
-    return if (base.length > MAX_FILENAME_LEN) {
-      val ext = base.substringAfterLast('.', "")
-      if (ext.isNotEmpty() && ext.length <= 12) {
-        val stemLen = (MAX_FILENAME_LEN - ext.length - 1).coerceAtLeast(1)
-        "${base.take(stemLen)}.$ext"
-      } else {
-        base.take(MAX_FILENAME_LEN)
+    cleaned = cleaned.trimStart('.').trimEnd('.', ' ')
+    if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
+      return defaultFallback
+    }
+    val firstStem = cleaned.substringBefore('.')
+    if (WINDOWS_RESERVED_STEM_RE.matches(firstStem)) {
+      cleaned = "hydra-$cleaned"
+    }
+    return truncateFilenameCodePoints(cleaned, maxCodePoints, defaultFallback)
+  }
+
+  private fun truncateFilenameCodePoints(
+    name: String,
+    maxCodePoints: Int,
+    defaultFallback: String
+  ): String {
+    val total = name.codePointCount(0, name.length)
+    if (total <= maxCodePoints) return name
+    val dotIdx = name.lastIndexOf('.')
+    if (dotIdx > 0 && dotIdx < name.length - 1) {
+      val ext = name.substring(dotIdx + 1)
+      val extCodePoints = ext.codePointCount(0, ext.length)
+      if (extCodePoints in 1..12 && extCodePoints + 2 <= maxCodePoints) {
+        val stemBudget = maxCodePoints - extCodePoints - 1
+        val stemEnd = name.offsetByCodePoints(0, stemBudget)
+        val stem = name.substring(0, stemEnd).trimEnd('.', ' ')
+        if (stem.isNotEmpty()) {
+          return "$stem.$ext"
+        }
       }
-    } else {
-      base
+    }
+    val cutIdx = name.offsetByCodePoints(0, maxCodePoints)
+    return name.substring(0, cutIdx).trimEnd('.', ' ').ifEmpty { defaultFallback }
+  }
+
+  /**
+   * Validates and normalizes an optional MIME type (stripping parameters like `; charset=utf-8`),
+   * falling back to extension lookup or `application/octet-stream`.
+   */
+  fun sanitizeMimeType(rawMimeType: String?, filename: String): String {
+    if (!rawMimeType.isNullOrBlank()) {
+      val candidate = rawMimeType
+        .substringBefore(';')
+        .trim()
+        .lowercase(Locale.ROOT)
+      return if (SAFE_MIME_TYPE_RE.matches(candidate)) {
+        candidate
+      } else {
+        DEFAULT_MIME_TYPE
+      }
+    }
+    val ext = filename.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    if (ext.isNotEmpty()) {
+      try {
+        MimeTypeMap.getSingleton()?.getMimeTypeFromExtension(ext)?.lowercase(Locale.ROOT)?.let {
+          if (SAFE_MIME_TYPE_RE.matches(it)) return it
+        }
+      } catch (_: Exception) {
+        // Ignore stubbed or unavailable MimeTypeMap in unit tests.
+      }
+    }
+    return DEFAULT_MIME_TYPE
+  }
+
+  /**
+   * Strict RFC 4648 base64 decoder with OOM-preventing pre-decode length check and exact
+   * decoded byte cap (default 10 MiB). Works identically across Android API 24+ and JVM tests.
+   */
+  fun decodeStrictBase64Bounded(
+    rawBase64: String,
+    maxDecodedBytes: Int = MAX_BASE64_DECODED_BYTES
+  ): ByteArray {
+    if (rawBase64.isEmpty()) {
+      throw IllegalArgumentException("Base64 payload must not be empty")
+    }
+    val maxEncodedLen = ((maxDecodedBytes.toLong() + 2L) / 3L) * 4L
+    if (rawBase64.length.toLong() > maxEncodedLen) {
+      throw IllegalArgumentException("Base64 payload exceeds maximum allowed size")
+    }
+    val len = rawBase64.length
+    if (len % 4 != 0) {
+      throw IllegalArgumentException("Invalid base64 payload length")
+    }
+    val padding = when {
+      rawBase64.endsWith("==") -> 2
+      rawBase64.endsWith("=") -> 1
+      else -> 0
+    }
+    val decodedLen = (len / 4) * 3 - padding
+    if (decodedLen <= 0 || decodedLen > maxDecodedBytes) {
+      throw IllegalArgumentException("Decoded payload size out of bounds (1..$maxDecodedBytes bytes)")
+    }
+
+    val out = ByteArray(decodedLen)
+    var outIdx = 0
+    var i = 0
+    while (i < len) {
+      val isLastQuad = i + 4 == len
+      val c0 = decodeBase64Char(rawBase64[i])
+      val c1 = decodeBase64Char(rawBase64[i + 1])
+      if (c0 < 0 || c1 < 0) {
+        throw IllegalArgumentException("Invalid base64 character")
+      }
+      val ch2 = rawBase64[i + 2]
+      val ch3 = rawBase64[i + 3]
+      if (isLastQuad && padding == 2) {
+        if (ch2 != '=' || ch3 != '=') {
+          throw IllegalArgumentException("Invalid base64 padding")
+        }
+        if ((c1 and 0x0f) != 0) {
+          throw IllegalArgumentException("Non-canonical base64 padding")
+        }
+        out[outIdx++] = ((c0 shl 2) or (c1 ushr 4)).toByte()
+      } else if (isLastQuad && padding == 1) {
+        val c2 = decodeBase64Char(ch2)
+        if (c2 < 0 || ch3 != '=') {
+          throw IllegalArgumentException("Invalid base64 padding")
+        }
+        if ((c2 and 0x03) != 0) {
+          throw IllegalArgumentException("Non-canonical base64 padding")
+        }
+        out[outIdx++] = ((c0 shl 2) or (c1 ushr 4)).toByte()
+        out[outIdx++] = (((c1 and 0x0f) shl 4) or (c2 ushr 2)).toByte()
+      } else {
+        val c2 = decodeBase64Char(ch2)
+        val c3 = decodeBase64Char(ch3)
+        if (c2 < 0 || c3 < 0) {
+          throw IllegalArgumentException("Invalid base64 character")
+        }
+        out[outIdx++] = ((c0 shl 2) or (c1 ushr 4)).toByte()
+        out[outIdx++] = (((c1 and 0x0f) shl 4) or (c2 ushr 2)).toByte()
+        out[outIdx++] = (((c2 and 0x03) shl 6) or c3).toByte()
+      }
+      i += 4
+    }
+    return out
+  }
+
+  private fun decodeBase64Char(ch: Char): Int = when (ch) {
+    in 'A'..'Z' -> ch - 'A'
+    in 'a'..'z' -> ch - 'a' + 26
+    in '0'..'9' -> ch - '0' + 52
+    '+' -> 62
+    '/' -> 63
+    else -> -1
+  }
+
+  internal fun writeBase64ToDownloadsDir(
+    rawBase64: String,
+    rawFilename: String,
+    rawMimeType: String?,
+    downloadsDir: File
+  ): SavedDownloadFile {
+    val bytes = decodeStrictBase64Bounded(rawBase64, MAX_BASE64_DECODED_BYTES)
+    val safeName = sanitizeBase64Filename(rawFilename)
+    val safeMime = sanitizeMimeType(rawMimeType, safeName)
+
+    downloadsDir.mkdirs()
+    pruneCacheDir(downloadsDir)
+    val canonicalDir = downloadsDir.canonicalPath
+    val seq = fileSeq.incrementAndGet() and 0x7fffffff
+    val outFile = File(downloadsDir, "${System.currentTimeMillis()}-$seq-$safeName")
+    ensureDirectChildNotSymlink(outFile, canonicalDir)
+
+    try {
+      FileOutputStream(outFile).use { output ->
+        output.write(bytes)
+        output.flush()
+      }
+    } catch (e: Exception) {
+      outFile.delete()
+      throw e
+    }
+    return SavedDownloadFile(
+      file = outFile,
+      displayName = safeName,
+      mimeType = safeMime,
+      byteCount = bytes.size
+    )
+  }
+
+  /**
+   * Decodes a bounded (<= 10 MiB) base64 payload from the WebView bridge, saves it to
+   * Android Downloads (`MediaStore.Downloads` on API 29+, app-confined `cacheDir/downloads`
+   * + `FileProvider` fallback on API < 29), and never writes outside Downloads paths.
+   */
+  fun saveFileBase64(
+    context: Context,
+    rawBase64: String,
+    rawFilename: String,
+    rawMimeType: String?
+  ): Boolean {
+    val downloadsDir = File(context.cacheDir, "downloads")
+    val saved = writeBase64ToDownloadsDir(rawBase64, rawFilename, rawMimeType, downloadsDir)
+    val savedToDownloads = saveCopyToPublicDownloads(
+      context,
+      saved.file,
+      saved.displayName,
+      saved.mimeType
+    )
+    val sharedViaIntent = try {
+      launchFileIntent(context, saved.file, saved.displayName, saved.mimeType)
+      true
+    } catch (e: Exception) {
+      if (savedToDownloads) false else throw e
+    }
+    return savedToDownloads || sharedViaIntent
+  }
+
+  private fun ensureDirectChildNotSymlink(file: File, canonicalParent: String) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && Files.isSymbolicLink(file.toPath())) {
+      throw SecurityException("Refusing symlink in downloads directory: ${file.name}")
+    }
+    val expectedExact = File(canonicalParent, file.name).absolutePath
+    if (file.canonicalPath != expectedExact) {
+      throw SecurityException("Refusing path outside downloads directory: ${file.name}")
     }
   }
 
@@ -209,9 +453,9 @@ object LocalLoopbackDownloader {
     srcFile: File,
     displayName: String,
     mimeType: String
-  ) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-    try {
+  ): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+    return try {
       val values = ContentValues().apply {
         put(MediaStore.Downloads.DISPLAY_NAME, displayName)
         put(MediaStore.Downloads.MIME_TYPE, mimeType)
@@ -219,18 +463,24 @@ object LocalLoopbackDownloader {
         put(MediaStore.Downloads.IS_PENDING, 1)
       }
       val resolver = context.contentResolver
-      val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
+      val itemUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        ?: return false
       try {
-        resolver.openOutputStream(itemUri)?.use { out ->
+        val outStream = resolver.openOutputStream(itemUri)
+          ?: throw IOException("Unable to open MediaStore Downloads output stream")
+        outStream.use { out ->
           srcFile.inputStream().use { input -> input.copyTo(out, 32 * 1024) }
         }
         val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
         resolver.update(itemUri, done, null, null)
+        true
       } catch (_: Exception) {
         resolver.delete(itemUri, null, null)
+        false
       }
     } catch (_: Exception) {
       // Best-effort copy to public Downloads; FileProvider share sheet still succeeds.
+      false
     }
   }
 

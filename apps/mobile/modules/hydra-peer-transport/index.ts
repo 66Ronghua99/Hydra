@@ -32,6 +32,11 @@ export interface HydraMobileEngineNative {
   resumeEngine(): Promise<boolean>;
   stopEngine(): Promise<boolean>;
   downloadUrl(url: string, filename?: string): Promise<boolean>;
+  saveFileBase64(
+    base64: string,
+    filename: string,
+    mimeType?: string | null
+  ): Promise<boolean>;
   installApkUpdate(
     downloadUrl: string,
     expectedSha256: string,

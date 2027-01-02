@@ -17,6 +17,14 @@ export interface DownloadUrlBridgeMessage {
   filename?: string;
 }
 
+export interface SaveFileBase64BridgeMessage {
+  type: "save_file_base64";
+  id: string;
+  base64: string;
+  filename: string;
+  mimeType?: string;
+}
+
 export interface InstallApkUpdateBridgeMessage {
   type: "install_apk_update";
   id: string;
@@ -60,6 +68,7 @@ export type MobileWebBridgeMessage =
   | SyncThemeBridgeMessage
   | ScanQrBridgeMessage
   | DownloadUrlBridgeMessage
+  | SaveFileBase64BridgeMessage
   | InstallApkUpdateBridgeMessage
   | BackResultBridgeMessage
   | GetNotificationPermissionBridgeMessage
@@ -70,10 +79,22 @@ export type NavigationDecision = "allow" | "external" | "block";
 
 const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const WINDOWS_RESERVED_STEM_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+const ALLOWED_MAILTO_QUERY_KEYS = new Set(["subject", "body", "cc", "bcc"]);
+const SAFE_MIME_TYPE_RE =
+  /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/;
 const MAX_BRIDGE_ID_LEN = 64;
 const MAX_BRIDGE_URL_LEN = 4096;
 const MAX_BRIDGE_FILENAME_LEN = 255;
 const MAX_BRIDGE_VERSION_LEN = 64;
+const MAX_SMALL_BRIDGE_MSG_LEN = 16384;
+
+export const MAX_BASE64_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
+export const MAX_BASE64_STRING_LEN = Math.ceil(MAX_BASE64_FILE_BYTES / 3) * 4;
+export const MAX_BASE64_FILENAME_LEN = 128;
+export const DEFAULT_DOWNLOAD_FILENAME = "hydra-download";
+const MAX_SAVE_FILE_BASE64_MSG_LEN = MAX_BASE64_STRING_LEN + 4096;
 
 export const MAX_NOTIFICATION_TITLE_CHARS = 120;
 export const MAX_NOTIFICATION_BODY_CHARS = 180;
@@ -180,6 +201,79 @@ export function sanitizeThemeBackgroundColor(
   return isDark ? DEFAULT_DARK_BG : DEFAULT_LIGHT_BG;
 }
 
+export function sanitizeBase64Payload(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  if (
+    raw.length === 0 ||
+    raw.length > MAX_BASE64_STRING_LEN ||
+    raw.length % 4 !== 0
+  ) {
+    return null;
+  }
+  if (!STRICT_BASE64_RE.test(raw)) {
+    return null;
+  }
+  const padding = raw.endsWith("==") ? 2 : raw.endsWith("=") ? 1 : 0;
+  const decodedBytes = (raw.length / 4) * 3 - padding;
+  if (decodedBytes <= 0 || decodedBytes > MAX_BASE64_FILE_BYTES) {
+    return null;
+  }
+  return raw;
+}
+
+export function sanitizeDownloadFilename(raw: unknown): string {
+  if (typeof raw !== "string") return DEFAULT_DOWNLOAD_FILENAME;
+  const leaf = raw
+    .trim()
+    .split("/")
+    .pop()!
+    .split("\\")
+    .pop()!;
+  let cleaned = leaf
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001F\u007F"*:<>?|/\\]/g, "_")
+    .trim();
+  while (cleaned.includes("..")) {
+    cleaned = cleaned.replace(/\.\./g, ".");
+  }
+  cleaned = cleaned.replace(/^\.+/, "").replace(/[. ]+$/, "");
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    return DEFAULT_DOWNLOAD_FILENAME;
+  }
+  const firstStem = cleaned.split(".")[0] ?? "";
+  if (WINDOWS_RESERVED_STEM_RE.test(firstStem)) {
+    cleaned = `hydra-${cleaned}`;
+  }
+  const runes = Array.from(cleaned);
+  if (runes.length <= MAX_BASE64_FILENAME_LEN) {
+    return cleaned;
+  }
+  const dotIdx = cleaned.lastIndexOf(".");
+  if (dotIdx > 0 && dotIdx < cleaned.length - 1) {
+    const ext = cleaned.slice(dotIdx + 1);
+    const extRunes = Array.from(ext);
+    if (extRunes.length >= 1 && extRunes.length <= 12 && extRunes.length + 2 <= MAX_BASE64_FILENAME_LEN) {
+      const stemRunes = Array.from(cleaned.slice(0, dotIdx));
+      const stemBudget = MAX_BASE64_FILENAME_LEN - extRunes.length - 1;
+      const stem = stemRunes.slice(0, stemBudget).join("").replace(/[. ]+$/, "");
+      if (stem) {
+        return `${stem}.${ext}`;
+      }
+    }
+  }
+  const truncated = runes.slice(0, MAX_BASE64_FILENAME_LEN).join("").replace(/[. ]+$/, "");
+  return truncated || DEFAULT_DOWNLOAD_FILENAME;
+}
+
+export function sanitizeDownloadMimeType(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const candidate = raw.split(";")[0]!.trim().toLowerCase();
+  if (!candidate || !SAFE_MIME_TYPE_RE.test(candidate)) {
+    return undefined;
+  }
+  return candidate;
+}
+
 export function isSameEngineOrigin(
   rawUrl: string | undefined | null,
   engineBaseUrl: string
@@ -218,6 +312,11 @@ export function isAllowedWebViewNavigationUrl(
   rawUrl: string,
   engineBaseUrl: string
 ): NavigationDecision {
+  // Reject control characters (including CRLF) before trimming so header/intent injection is blocked.
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001F\u007F]/.test(rawUrl)) {
+    return "block";
+  }
   const trimmed = rawUrl.trim();
   if (!trimmed) return "block";
   if (trimmed === "about:blank") return "allow";
@@ -237,6 +336,43 @@ export function isAllowedWebViewNavigationUrl(
     return "external";
   }
 
+  if (
+    target.protocol === "mailto:" &&
+    !target.username &&
+    !target.password &&
+    trimmed.length <= 2048
+  ) {
+    if (target.hash) {
+      return "block";
+    }
+    const rest = trimmed.slice("mailto:".length).trim();
+    if (rest.length === 0 || rest.startsWith("//")) {
+      return "block";
+    }
+    let decodedPathname: string;
+    try {
+      decodedPathname = decodeURIComponent(target.pathname);
+    } catch {
+      return "block";
+    }
+    // eslint-disable-next-line no-control-regex
+    if (!decodedPathname.trim() || /[\u0000-\u001F\u007F]/.test(decodedPathname)) {
+      return "block";
+    }
+    for (const [rawKey, rawVal] of target.searchParams.entries()) {
+      const key = rawKey.toLowerCase();
+      if (!ALLOWED_MAILTO_QUERY_KEYS.has(key)) {
+        return "block";
+      }
+      // Block decoded CRLF / control chars (e.g. %0D%0A header injection in mailto params).
+      // eslint-disable-next-line no-control-regex
+      if (/[\u0000-\u001F\u007F]/.test(rawVal)) {
+        return "block";
+      }
+    }
+    return "external";
+  }
+
   return "block";
 }
 
@@ -252,7 +388,14 @@ function isValidBridgeId(raw: unknown): raw is string {
 export function parseWebBridgeMessage(
   rawData: string
 ): MobileWebBridgeMessage | null {
-  if (!rawData || rawData.length > 16384) return null;
+  if (!rawData || rawData.length > MAX_SAVE_FILE_BASE64_MSG_LEN) return null;
+  if (
+    rawData.length > MAX_SMALL_BRIDGE_MSG_LEN &&
+    !rawData.slice(0, 256).includes('"save_file_base64"') &&
+    !rawData.slice(-256).includes('"save_file_base64"')
+  ) {
+    return null;
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawData);
@@ -263,6 +406,9 @@ export function parseWebBridgeMessage(
     return null;
   }
   const rec = parsed as Record<string, unknown>;
+  if (rec.type !== "save_file_base64" && rawData.length > MAX_SMALL_BRIDGE_MSG_LEN) {
+    return null;
+  }
   switch (rec.type) {
     case "sync_theme": {
       const isDark = rec.isDark !== false;
@@ -297,6 +443,24 @@ export function parseWebBridgeMessage(
         id: rec.id,
         url: rec.url,
         filename,
+      };
+    }
+    case "save_file_base64": {
+      if (!isValidBridgeId(rec.id)) return null;
+      if (typeof rec.filename !== "string" || rec.filename.length > 1024) {
+        return null;
+      }
+      if (rec.mimeType !== undefined && (typeof rec.mimeType !== "string" || rec.mimeType.length > 256)) {
+        return null;
+      }
+      const base64 = sanitizeBase64Payload(rec.base64);
+      if (!base64) return null;
+      return {
+        type: "save_file_base64",
+        id: rec.id,
+        base64,
+        filename: sanitizeDownloadFilename(rec.filename),
+        mimeType: sanitizeDownloadMimeType(rec.mimeType),
       };
     }
     case "install_apk_update": {
@@ -566,6 +730,32 @@ export function buildMobileBridgeInitScript(): string {
         url: resolved,
         filename: typeof filename === "string" ? filename : ""
       });
+    },
+    saveFileBase64: function (base64, filename, mimeType) {
+      if (typeof base64 !== "string" || typeof filename !== "string") {
+        return Promise.resolve(false);
+      }
+      if (
+        !base64 ||
+        base64.length > ${MAX_BASE64_STRING_LEN} ||
+        base64.length % 4 !== 0 ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)
+      ) {
+        return Promise.resolve(false);
+      }
+      var pad = base64.slice(-2) === "==" ? 2 : base64.slice(-1) === "=" ? 1 : 0;
+      var decodedBytes = (base64.length / 4) * 3 - pad;
+      if (decodedBytes <= 0 || decodedBytes > ${MAX_BASE64_FILE_BYTES}) {
+        return Promise.resolve(false);
+      }
+      var req = {
+        base64: base64,
+        filename: filename.slice(0, 512)
+      };
+      if (typeof mimeType === "string" && mimeType.trim()) {
+        req.mimeType = mimeType.trim().slice(0, 128);
+      }
+      return callNative("save_file_base64", req);
     },
     installApkUpdate: function (downloadUrl, expectedSha256, versionLabel) {
       if (typeof downloadUrl !== "string" || typeof expectedSha256 !== "string") {

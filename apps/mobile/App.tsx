@@ -265,6 +265,28 @@ function HydraMobileShell() {
             });
           return;
         }
+        case "save_file_base64": {
+          const nativeEngine = getHydraMobileEngine();
+          if (!nativeEngine || typeof nativeEngine.saveFileBase64 !== "function") {
+            webViewRef.current?.injectJavaScript(
+              buildResolveBridgeCallScript(msg.id, true, false)
+            );
+            return;
+          }
+          void nativeEngine
+            .saveFileBase64(msg.base64, msg.filename, msg.mimeType ?? null)
+            .then((ok) => {
+              webViewRef.current?.injectJavaScript(
+                buildResolveBridgeCallScript(msg.id, true, Boolean(ok))
+              );
+            })
+            .catch(() => {
+              webViewRef.current?.injectJavaScript(
+                buildResolveBridgeCallScript(msg.id, true, false)
+              );
+            });
+          return;
+        }
         case "install_apk_update": {
           const nativeEngine = getHydraMobileEngine();
           if (!nativeEngine) {
