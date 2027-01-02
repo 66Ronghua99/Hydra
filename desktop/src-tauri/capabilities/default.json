@@ -6,9 +6,6 @@
   "permissions": [
     "core:default",
     "allow-local-workbench",
-    "allow-native-notifications",
-    "notification:allow-is-permission-granted",
-    "notification:allow-request-permission",
-    "notification:allow-notify"
+    "allow-native-notifications"
   ]
 }

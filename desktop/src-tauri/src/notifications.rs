@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use tauri::ipc::CapabilityBuilder;
@@ -207,31 +208,54 @@ fn ensure_allowed_notification_window(
 }
 
 /// Builds a strict port-pinned runtime capability granting ONLY the 4 validated notification
-/// bridge commands (plus the plugin's read-only permission probe used by its webview shim)
-/// to the active loopback Desktop Gateway origin on window `"main"`.
+/// bridge commands (`allow-native-notifications`) to the active loopback Desktop Gateway origin
+/// on window `"main"` (zero raw `plugin:notification|*` permissions, zero `core:default`).
 pub(crate) fn build_gateway_notification_capability(port: u16) -> Result<CapabilityBuilder, String> {
     if port < 1024 {
-        return Err(format!("Refusing to grant gateway capability on privileged port {port}"));
+        return Err(format!(
+            "Refusing to grant gateway capability on privileged port {port}"
+        ));
     }
     Ok(
         CapabilityBuilder::new(format!("hydra-gateway-notifications-{port}"))
             .local(false)
             .remote(format!("http://127.0.0.1:{port}"))
             .window("main")
-            .permission("allow-native-notifications")
-            .permission("notification:allow-is-permission-granted"),
+            .permission("allow-native-notifications"),
     )
+}
+
+fn granted_gateway_notification_ports() -> &'static Mutex<HashSet<u16>> {
+    static PORTS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+    PORTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn should_register_gateway_port(registry: &Mutex<HashSet<u16>>, port: u16) -> bool {
+    let guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+    !guard.contains(&port)
+}
+
+fn mark_gateway_port_registered(registry: &Mutex<HashSet<u16>>, port: u16) {
+    let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(port);
 }
 
 /// Dynamically attaches the minimal port-pinned notification capability for the active local
 /// Desktop Gateway before navigating the `"main"` window to `http://127.0.0.1:<port>`.
+/// Idempotent per port so retries on the same port do not append duplicate ACL entries.
 pub(crate) fn grant_gateway_notification_capability(
     app: &AppHandle,
     port: u16,
 ) -> Result<(), String> {
     let capability = build_gateway_notification_capability(port)?;
+    let registry = granted_gateway_notification_ports();
+    if !should_register_gateway_port(registry, port) {
+        return Ok(());
+    }
     app.add_capability(capability)
-        .map_err(|e| format!("Failed to register gateway notification capability: {e}"))
+        .map_err(|e| format!("Failed to register gateway notification capability: {e}"))?;
+    mark_gateway_port_registered(registry, port);
+    Ok(())
 }
 
 /// Registers a desktop notification click handler that restores/focuses the `"main"` window
@@ -323,12 +347,10 @@ pub fn focus_main_window(
     runtime: State<'_, Arc<DesktopRuntime>>,
 ) -> Result<(), String> {
     ensure_allowed_notification_window(&window, runtime.inner())?;
-    let Some(main_win) = app.get_webview_window("main") else {
+    if app.get_webview_window("main").is_none() {
         return Err("Main window is not available".to_string());
-    };
-    let _ = main_win.show();
-    let _ = main_win.unminimize();
-    let _ = main_win.set_focus();
+    }
+    show_main_window(&app);
     Ok(())
 }
 
@@ -466,10 +488,59 @@ mod tests {
     }
 
     #[test]
-    fn test_build_gateway_notification_capability_rejects_privileged_ports() {
+    fn test_build_gateway_notification_capability_enforces_minimal_acl_and_ports() {
+        use tauri::ipc::RuntimeCapability;
+        use tauri::utils::acl::capability::{CapabilityFile, PermissionEntry};
+
         assert!(build_gateway_notification_capability(0).is_err());
         assert!(build_gateway_notification_capability(80).is_err());
         assert!(build_gateway_notification_capability(1023).is_err());
-        assert!(build_gateway_notification_capability(18443).is_ok());
+
+        let cap_file = build_gateway_notification_capability(18443)
+            .expect("unprivileged port should succeed")
+            .build();
+        let CapabilityFile::Capability(cap) = cap_file else {
+            panic!("expected single Capability variant");
+        };
+
+        assert_eq!(cap.identifier, "hydra-gateway-notifications-18443");
+        assert!(!cap.local, "gateway capability must set local=false");
+        assert_eq!(cap.windows, vec!["main".to_string()]);
+        assert!(cap.webviews.is_empty());
+        let remote = cap.remote.expect("remote URLs must be set");
+        assert_eq!(remote.urls, vec!["http://127.0.0.1:18443".to_string()]);
+        assert_eq!(cap.permissions.len(), 1);
+        match &cap.permissions[0] {
+            PermissionEntry::PermissionRef(id) => {
+                assert_eq!(id.get(), "allow-native-notifications");
+            }
+            other => panic!("unexpected permission entry: {other:?}"),
+        }
+
+        // Verify capabilities/default.json never exposes raw plugin:notification|* IPC or remote URLs.
+        let default_cap: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json"))
+                .expect("valid default.json");
+        assert!(default_cap.get("remote").is_none());
+        let perms = default_cap["permissions"]
+            .as_array()
+            .expect("permissions array");
+        assert_eq!(
+            perms,
+            &vec![
+                serde_json::json!("core:default"),
+                serde_json::json!("allow-local-workbench"),
+                serde_json::json!("allow-native-notifications"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_gateway_port_deduplication_is_idempotent() {
+        let registry = Mutex::new(HashSet::new());
+        assert!(should_register_gateway_port(&registry, 18443));
+        mark_gateway_port_registered(&registry, 18443);
+        assert!(!should_register_gateway_port(&registry, 18443));
+        assert!(should_register_gateway_port(&registry, 18444));
     }
 }
