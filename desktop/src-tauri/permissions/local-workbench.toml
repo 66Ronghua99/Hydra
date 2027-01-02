@@ -1,0 +1,20 @@
+[[permission]]
+identifier = "allow-local-workbench"
+description = "Allows Hydra's bundled local-origin desktop workbench and system tools commands."
+commands.allow = [
+  "bootstrap_desktop_workbench",
+  "retry_desktop_workbench",
+  "get_desktop_runtime_state",
+  "open_tools_window",
+  "open_logs_folder",
+  "get_redacted_diagnostics",
+  "get_companion_preferences",
+  "save_companion_preferences",
+  "check_companion_update",
+  "apply_companion_update",
+  "check_coding_cli_updates",
+  "install_or_update_coding_cli",
+  "cancel_coding_cli_install",
+  "inspect_local_uninstall_targets",
+  "run_local_uninstall",
+]
