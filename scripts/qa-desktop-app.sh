@@ -822,7 +822,7 @@ PROF
 
   while [[ "$SECONDS" -lt "$deadline" ]]; do
     if ! kill -0 "$app_pid" 2>/dev/null; then
-      cat "$app_log" >&2 || true
+      dump_redacted_log "[Scenario A] app.log" "$app_log"
       fail "[Scenario A] hydra-desktop exited prematurely"
     fi
     if [[ -z "$status_json" ]]; then
@@ -864,7 +864,8 @@ if mode != 0o600:
 rec = json.load(open(p))
 addr, tok = rec.get("addr", ""), rec.get("token", "")
 if not addr.startswith("127.0.0.1:") or len(tok) != 64:
-    sys.exit(f"FAIL: invalid desktop-control.json contents: {rec!r}")
+    keys = sorted(rec.keys()) if isinstance(rec, dict) else []
+    sys.exit(f"FAIL: invalid desktop-control.json contents (addr={addr!r}, token_len={len(tok)}, keys={keys})")
 # Verify unauthorized request is rejected (401) and bad channel with valid token returns 400 (proves live bridge without external network dependency)
 req_unauth = urllib.request.Request(f"http://{addr}/desktop-update/status")
 try:
@@ -947,7 +948,7 @@ PY
 
   while [[ "$SECONDS" -lt "$deadline" ]]; do
     if ! kill -0 "$app_pid" 2>/dev/null; then
-      cat "$app_log" >&2 || true
+      dump_redacted_log "[Scenario B] app.log" "$app_log"
       fail "[Scenario B] hydra-desktop exited prematurely"
     fi
     if [[ -z "$status_json" ]]; then

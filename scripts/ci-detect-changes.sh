@@ -49,6 +49,8 @@ PACKAGING_CHECK_PATHS=(
   scripts/package-desktop.sh
   scripts/package-desktop.ps1
   scripts/test-package-desktop.sh
+  scripts/qa-desktop-app.sh
+  scripts/run-android-emulator-live-tls.sh
   scripts/macos-sign-and-notarize.sh
   scripts/overlay-signed-core-darwin.sh
   scripts/ci-detect-changes.sh
@@ -68,6 +70,7 @@ UNIX_DESKTOP_PATHS=(
   scripts/lib/
   scripts/package-desktop.sh
   scripts/test-package-desktop.sh
+  scripts/qa-desktop-app.sh
   scripts/ci-detect-changes.sh
   .github/workflows/ci.yml
   .github/actions/
@@ -103,6 +106,7 @@ DESKTOP_PACKAGE_PATHS=(
   scripts/lib/
   scripts/package-desktop.sh
   scripts/package-desktop.ps1
+  scripts/qa-desktop-app.sh
   desktop/src-tauri/tauri.conf.json
   desktop/src-tauri/tauri.unix.conf.json
   desktop/src-tauri/tauri.windows.conf.json

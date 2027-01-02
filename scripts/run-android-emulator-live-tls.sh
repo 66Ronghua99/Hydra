@@ -118,25 +118,36 @@ if [ "${SKIP_APK_SMOKE}" != "1" ]; then
   UI_XML_REMOTE="/sdcard/hydra-emu-ui.xml"
   UI_XML_LOCAL="${TMP_AGENT_DIR}/hydra-emu-ui.xml"
 
+  redact_log_tail() {
+    local max_lines="${1:-80}"
+    tail -n "${max_lines}" | python3 -c '
+import re, sys
+text = sys.stdin.read()
+text = re.sub(r"(?i)(token|authorization|bearer|cookie|password|secret)([=:\s]+)[^\s\"'\''&;]+", r"\1\2<REDACTED>", text)
+text = re.sub(r"\b[a-f0-9]{48,}\b", "<REDACTED_HEX>", text)
+sys.stdout.write(text)
+'
+  }
+
   check_app_crash_logs() {
     local phase="$1"
     local crash_log runtime_err boot_err
     crash_log="$(adb logcat -d -b crash 2>/dev/null || true)"
     if printf '%s\n' "${crash_log}" | grep -E -q "${APP_PKG}|libhydra_mobile_hub|FATAL EXCEPTION"; then
       echo "ERROR [${phase}]: Android crash buffer reported fatal crash:" >&2
-      printf '%s\n' "${crash_log}" | tail -n 80 >&2
+      printf '%s\n' "${crash_log}" | redact_log_tail 80 >&2
       return 1
     fi
     runtime_err="$(adb logcat -d AndroidRuntime:E '*:S' 2>/dev/null || true)"
     if printf '%s\n' "${runtime_err}" | grep -q "${APP_PKG}"; then
       echo "ERROR [${phase}]: AndroidRuntime:E reported fatal exception for ${APP_PKG}:" >&2
-      printf '%s\n' "${runtime_err}" | tail -n 80 >&2
+      printf '%s\n' "${runtime_err}" | redact_log_tail 80 >&2
       return 1
     fi
     boot_err="$(adb logcat -d 2>/dev/null | grep -F "Failed to start Hydra engine" || true)"
     if [ -n "${boot_err}" ]; then
       echo "ERROR [${phase}]: logcat reported 'Failed to start Hydra engine':" >&2
-      printf '%s\n' "${boot_err}" | tail -n 20 >&2
+      printf '%s\n' "${boot_err}" | redact_log_tail 20 >&2
       return 1
     fi
     return 0
@@ -204,8 +215,8 @@ if [ "${SKIP_APK_SMOKE}" != "1" ]; then
       echo "--- Last UI hierarchy dump ---" >&2
       cat "${UI_XML_LOCAL}" >&2
     fi
-    adb logcat -d -b crash 2>/dev/null | tail -n 60 >&2 || true
-    adb logcat -d AndroidRuntime:E ReactNativeJS:E '*:S' 2>/dev/null | tail -n 60 >&2 || true
+    adb logcat -d -b crash 2>/dev/null | redact_log_tail 60 >&2 || true
+    adb logcat -d AndroidRuntime:E ReactNativeJS:E '*:S' 2>/dev/null | redact_log_tail 60 >&2 || true
     exit 1
   fi
 
@@ -214,7 +225,7 @@ if [ "${SKIP_APK_SMOKE}" != "1" ]; then
   APP_PID_SUSTAINED="$(adb shell pidof "${APP_PKG}" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
   if [ -z "${APP_PID_SUSTAINED}" ]; then
     echo "ERROR: ${APP_PKG} exited unexpectedly after initial WebView boot" >&2
-    adb logcat -d -b crash 2>/dev/null | tail -n 60 >&2 || true
+    adb logcat -d -b crash 2>/dev/null | redact_log_tail 60 >&2 || true
     exit 1
   fi
   check_app_crash_logs "initial-boot"

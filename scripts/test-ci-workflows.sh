@@ -206,6 +206,8 @@ echo "{}" > "${REPO}/desktop/src-tauri/tauri.conf.json"
 echo "{}" > "${REPO}/desktop/src-tauri/tauri.unix.conf.json"
 echo "{}" > "${REPO}/desktop/src-tauri/tauri.windows.conf.json"
 echo "#!/bin/sh" > "${REPO}/scripts/package-desktop.sh"
+echo "#!/bin/sh" > "${REPO}/scripts/qa-desktop-app.sh"
+echo "#!/bin/sh" > "${REPO}/scripts/run-android-emulator-live-tls.sh"
 echo "#!/bin/sh" > "${REPO}/scripts/lib/service-common.sh"
 echo "name: CI" > "${REPO}/.github/workflows/ci.yml"
 echo "name: Dev Build" > "${REPO}/.github/workflows/dev-build.yml"
@@ -276,6 +278,8 @@ WINCONF_SHA="$(make_branch_commit pr-winconf desktop/src-tauri/tauri.windows.con
 CIYML_SHA="$(make_branch_commit pr-ciyml .github/workflows/ci.yml "# ci change")"
 ACTION_SHA="$(make_branch_commit pr-action .github/actions/verify-go-ts/action.yml "# action change")"
 LIB_SHA="$(make_branch_commit pr-lib scripts/lib/service-common.sh "# common lib change")"
+QA_DESK_SHA="$(make_branch_commit pr-qadesk scripts/qa-desktop-app.sh "# qa desktop change")"
+EMU_SHA="$(make_branch_commit pr-emu scripts/run-android-emulator-live-tls.sh "# android emu change")"
 
 OUT="${TMP_ROOT}/ci.out"
 
@@ -336,6 +340,14 @@ run_ci_detect "${OUT}" pull_request dev "${LIB_SHA}"
 assert_kv "ci_scripts_lib_change_triggers_packaging_and_desktop" "${OUT}" \
   run_go=true run_e2e=true run_packaging_check=true \
   desktop_darwin=true desktop_linux=true desktop_windows_rust=true desktop_windows=true desktop_package=true
+
+run_ci_detect "${OUT}" pull_request dev "${QA_DESK_SHA}"
+assert_kv "ci_qa_desktop_script_triggers_unix_desktop_and_packaging" "${OUT}" \
+  run_packaging_check=true desktop_darwin=true desktop_linux=true desktop_package=true
+
+run_ci_detect "${OUT}" pull_request dev "${EMU_SHA}"
+assert_kv "ci_android_emu_script_triggers_packaging_check" "${OUT}" \
+  run_packaging_check=true
 
 run_ci_detect "${OUT}" push main "${DOCS_SHA}"
 assert_kv "ci_push_main_runs_full_matrix" "${OUT}" \
