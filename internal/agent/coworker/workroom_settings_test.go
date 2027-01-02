@@ -1420,3 +1420,100 @@ func TestScheduleDelivery_SingleMemberRemovedPreservesActiveRoomLeadAndPendingQu
 	env.rt.EmitTurnFinished(runtime.SessionKey{AgentType: "codex", SessionID: calls[0].SessionID}, nil)
 	waitForSettingsMemberStatus(t, env.store, roomID, "dev-2", MemberStatusIdle)
 }
+
+func TestAbortMember_DuringColdStartCreateSessionDoesNotReDispatchAbortedMessage(t *testing.T) {
+	ctx := context.Background()
+	env := newStaffingTestEnv(t)
+
+	if _, err := env.mgr.CreateCoworker(ctx, protocol.CreateCoworkerRequest{
+		ID:          "dev",
+		Name:        "Dev",
+		Runtime:     protocol.CoworkerRuntimeSpec{CLI: "codex", Model: "gpt-5"},
+		Permissions: protocol.CoworkerPermissionsSpec{CLIPermission: PermissionWorkspaceWrite},
+		SoulMD:      "# Dev",
+		AutoTrust:   true,
+	}); err != nil {
+		t.Fatalf("CreateCoworker: %v", err)
+	}
+
+	created, err := env.mgr.CreateWorkroom(ctx, protocol.CreateWorkroomRequest{
+		Title: "Cold Start Abort Room",
+		Workspaces: []protocol.WorkroomWorkspaceMount{
+			{ID: "ws-main", Path: env.wsDir, Access: WorkspaceAccessRW, IsPrimary: true},
+		},
+		Members: []protocol.WorkroomMemberInviteSpec{{CoworkerID: "dev"}},
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkroom: %v", err)
+	}
+	roomID := created.Workroom.ID
+
+	// Block CreateSession to deterministically trigger AbortMember BEFORE finishBatchWatermarkAdvance.
+	enteredCreate := make(chan runtime.SessionKey, 1)
+	releaseCreate := make(chan struct{})
+	env.rt.mu.Lock()
+	env.rt.onCreateSession = func(key runtime.SessionKey) {
+		select {
+		case enteredCreate <- key:
+		default:
+		}
+		<-releaseCreate
+	}
+	env.rt.mu.Unlock()
+	defer func() {
+		env.rt.mu.Lock()
+		env.rt.onCreateSession = nil
+		env.rt.mu.Unlock()
+	}()
+
+	if _, err := env.mgr.PostWorkroomMessage(ctx, protocol.PostWorkroomMessageRequest{
+		RoomID:     roomID,
+		Recipients: []string{"dev"},
+		BodyMD:     "Aborted cold start task 1",
+	}); err != nil {
+		t.Fatalf("PostWorkroomMessage: %v", err)
+	}
+
+	var key1 runtime.SessionKey
+	select {
+	case key1 = <-enteredCreate:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for CreateSession to enter")
+	}
+
+	// Owner explicitly aborts during cold-start CreateSession: must stay idle and NOT re-dispatch msg #1.
+	updated, err := env.mgr.AbortMember(ctx, roomID, "dev")
+	if err != nil {
+		t.Fatalf("AbortMember: %v", err)
+	}
+	if updated.Status != MemberStatusIdle {
+		t.Fatalf("expected dev idle immediately after AbortMember, got %q", updated.Status)
+	}
+
+	// Unblock CreateSession and emit cancel error; staleAfterCreate must close key1 and dev must stay idle.
+	close(releaseCreate)
+	env.rt.EmitTurnFinished(key1, errors.New("turn cancelled"))
+
+	waitUntil(t, 2*time.Second, "aborted cold-start session closed", func() bool {
+		env.rt.mu.Lock()
+		defer env.rt.mu.Unlock()
+		for _, c := range env.rt.closed {
+			if c == key1 {
+				return true
+			}
+		}
+		return false
+	})
+	time.Sleep(50 * time.Millisecond)
+
+	mem, err := env.store.GetWorkroomMember(roomID, "dev")
+	if err != nil {
+		t.Fatalf("GetWorkroomMember: %v", err)
+	}
+	if mem.Status != MemberStatusIdle || mem.ConsecutiveFailures != 0 {
+		t.Fatalf("expected dev to remain idle with 0 failures after cold-start abort, got status=%s fails=%d", mem.Status, mem.ConsecutiveFailures)
+	}
+	if env.rt.CallCount() != 1 {
+		t.Fatalf("expected aborted message #1 NOT to be re-dispatched, got runtime CallCount=%d (want 1)", env.rt.CallCount())
+	}
+}
