@@ -355,13 +355,17 @@ func (m *Manager) reserveSpawnQuota(roomID, leadID string) (func(), error) {
 			pruned = append(pruned, ts)
 		}
 	}
-	m.roomSpawnTimes[roomID] = pruned
+	if len(pruned) == 0 {
+		delete(m.roomSpawnTimes, roomID)
+	} else {
+		m.roomSpawnTimes[roomID] = pruned
+	}
 	if len(pruned) >= maxHour {
 		return nil, fmt.Errorf("%w: room hourly spawn quota exceeded (max %d per hour)", ErrRateLimited, maxHour)
 	}
 
 	st.spawnsInTurn++
-	m.roomSpawnTimes[roomID] = append(m.roomSpawnTimes[roomID], now)
+	m.roomSpawnTimes[roomID] = append(pruned, now)
 	recordedTurnGen := st.turnGen
 	refunded := false
 
@@ -378,9 +382,14 @@ func (m *Manager) reserveSpawnQuota(roomID, leadID string) (func(), error) {
 		times := m.roomSpawnTimes[roomID]
 		for i := len(times) - 1; i >= 0; i-- {
 			if times[i].Equal(now) {
-				m.roomSpawnTimes[roomID] = append(times[:i], times[i+1:]...)
+				times = append(times[:i], times[i+1:]...)
 				break
 			}
+		}
+		if len(times) == 0 {
+			delete(m.roomSpawnTimes, roomID)
+		} else {
+			m.roomSpawnTimes[roomID] = times
 		}
 	}, nil
 }

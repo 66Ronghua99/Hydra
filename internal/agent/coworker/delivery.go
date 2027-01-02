@@ -64,14 +64,28 @@ func (m *Manager) scheduleDeliveryWithOptions(roomID, coworkerID string, coworke
 		LastActiveAt: &now,
 	})
 	if uerr != nil {
+		notFound := errors.Is(uerr, ErrNotFound)
 		m.mu.Lock()
 		if cur, ok := m.members[mk]; ok && cur.turnGen == turnGen {
-			cur.inFlight = false
-			cur.turnDispatched = false
-			cur.claimedMsgIDs = nil
+			if notFound {
+				if cur.sessionKey.AgentType != "" && cur.sessionKey.SessionID != "" {
+					delete(m.sessionIndex, cur.sessionKey)
+				}
+				delete(m.members, mk)
+			} else {
+				cur.inFlight = false
+				cur.turnDispatched = false
+				cur.claimedMsgIDs = nil
+			}
+		}
+		if notFound {
+			delete(m.activeRoomLead, roomID)
+			delete(m.pendingDeliveries, roomID)
 		}
 		m.mu.Unlock()
-		m.drainPendingRoomDeliveries(roomID)
+		if !notFound {
+			m.drainPendingRoomDeliveries(roomID)
+		}
 		return
 	}
 	m.emitMemberStatus(roomID, updatedMember)

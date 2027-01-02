@@ -680,7 +680,7 @@ func TestDeleteWorkroomRPC_ConcurrentWithPostMessageSpawnAndUpdate_NoRaceOrDeadl
 		t.Fatalf("CreateCoworker: %v", err)
 	}
 
-	const iterations = 6
+	const iterations = 20
 	for iter := 0; iter < iterations; iter++ {
 		allow := true
 		created, err := env.mgr.CreateWorkroom(ctx, protocol.CreateWorkroomRequest{
@@ -767,6 +767,34 @@ func TestDeleteWorkroomRPC_ConcurrentWithPostMessageSpawnAndUpdate_NoRaceOrDeadl
 		if _, err := os.Stat(filepath.Join(env.tmp, "workrooms", "_tokens", roomID+"__lead.tok")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("iter %d expected no orphan token file, stat err=%v", iter, err)
 		}
+
+		// [C1] Verify zero dead references leaked in in-memory maps after concurrent delete + spawn/post.
+		env.mgr.mu.Lock()
+		for mk := range env.mgr.members {
+			if mk.roomID == roomID {
+				env.mgr.mu.Unlock()
+				t.Fatalf("iter %d leaked m.members entry for deleted room %s: %+v", iter, roomID, mk)
+			}
+		}
+		if times, exists := env.mgr.roomSpawnTimes[roomID]; exists {
+			env.mgr.mu.Unlock()
+			t.Fatalf("iter %d leaked m.roomSpawnTimes entry for deleted room %s (len=%d)", iter, roomID, len(times))
+		}
+		for key, mk := range env.mgr.sessionIndex {
+			if mk.roomID == roomID {
+				env.mgr.mu.Unlock()
+				t.Fatalf("iter %d leaked m.sessionIndex entry for deleted room %s: %+v", iter, roomID, key)
+			}
+		}
+		if _, exists := env.mgr.activeRoomLead[roomID]; exists {
+			env.mgr.mu.Unlock()
+			t.Fatalf("iter %d leaked m.activeRoomLead entry for deleted room %s", iter, roomID)
+		}
+		if _, exists := env.mgr.pendingDeliveries[roomID]; exists {
+			env.mgr.mu.Unlock()
+			t.Fatalf("iter %d leaked m.pendingDeliveries entry for deleted room %s", iter, roomID)
+		}
+		env.mgr.mu.Unlock()
 	}
 }
 
