@@ -1,8 +1,13 @@
 package io.hydra.peertransport
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.nio.file.Files
+import java.util.Base64
 
 class LocalLoopbackDownloaderTest {
   @Test
@@ -72,5 +77,126 @@ class LocalLoopbackDownloaderTest {
     assertEquals("same-origin", req.header("Sec-Fetch-Site"))
     assertEquals("1", req.header("X-Hydra-Fetch"))
     assertEquals("hydra_desktop_session=abc123", req.header("Cookie"))
+  }
+
+  @Test
+  fun saveFileBase64WritesValidPayloadAndSanitizesFilenameAndMime() {
+    val tempDir = Files.createTempDirectory("hydra-b64-save-test-").toFile()
+    try {
+      val content = "# Hydra Session Transcript\nHello 世界 🚀\n".toByteArray(Charsets.UTF_8)
+      val encoded = Base64.getEncoder().encodeToString(content)
+
+      val saved = LocalLoopbackDownloader.writeBase64ToDownloadsDir(
+        rawBase64 = encoded,
+        rawFilename = "../../nested/dir\\session..export\u0000\n.md",
+        rawMimeType = "text/markdown; charset=utf-8",
+        downloadsDir = tempDir
+      )
+      assertTrue(saved.file.isFile)
+      assertEquals(tempDir.canonicalPath, saved.file.parentFile?.canonicalPath)
+      assertEquals("session.export__.md", saved.displayName)
+      assertFalse(saved.displayName.contains(".."))
+      assertFalse(saved.displayName.contains("/"))
+      assertFalse(saved.displayName.contains("\\"))
+      assertEquals("text/markdown", saved.mimeType)
+      assertEquals(content.size, saved.byteCount)
+      assertArrayEquals(content, saved.file.readBytes())
+
+      // Empty/traversal-only filenames fall back to hydra-download; hostile MIME falls back to octet-stream.
+      val fallback = LocalLoopbackDownloader.writeBase64ToDownloadsDir(
+        rawBase64 = Base64.getEncoder().encodeToString("ok".toByteArray(Charsets.UTF_8)),
+        rawFilename = "../..///...",
+        rawMimeType = "text/html\r\nX-Inject: 1",
+        downloadsDir = tempDir
+      )
+      assertEquals("hydra-download", fallback.displayName)
+      assertEquals("application/octet-stream", fallback.mimeType)
+      assertArrayEquals("ok".toByteArray(Charsets.UTF_8), fallback.file.readBytes())
+    } finally {
+      tempDir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun sanitizeBase64FilenameEnforcesLengthTraversalAndControlGuards() {
+    assertEquals("coworker.json", LocalLoopbackDownloader.sanitizeBase64Filename("../../coworker.json"))
+    assertEquals("notes.md", LocalLoopbackDownloader.sanitizeBase64Filename("C:\\Users\\evil\\notes.md"))
+    assertEquals("hydra-download", LocalLoopbackDownloader.sanitizeBase64Filename(""))
+    assertEquals("hydra-download", LocalLoopbackDownloader.sanitizeBase64Filename("   "))
+    assertEquals("hydra-download", LocalLoopbackDownloader.sanitizeBase64Filename(".."))
+    assertEquals("hydra-download", LocalLoopbackDownloader.sanitizeBase64Filename("...."))
+    assertEquals("hydra-download", LocalLoopbackDownloader.sanitizeBase64Filename(null))
+    assertEquals("hidden", LocalLoopbackDownloader.sanitizeBase64Filename(".hidden"))
+    assertEquals("a.b.json", LocalLoopbackDownloader.sanitizeBase64Filename("a...b.json"))
+
+    val longName = "🚀".repeat(150) + ".json"
+    val truncated = LocalLoopbackDownloader.sanitizeBase64Filename(longName)
+    assertTrue(truncated.codePointCount(0, truncated.length) <= LocalLoopbackDownloader.MAX_BASE64_FILENAME_LEN)
+    assertTrue(truncated.endsWith(".json"))
+    for (i in truncated.indices) {
+      val ch = truncated[i]
+      if (Character.isHighSurrogate(ch)) {
+        assertTrue(i + 1 < truncated.length && Character.isLowSurrogate(truncated[i + 1]))
+      } else if (Character.isLowSurrogate(ch)) {
+        assertTrue(i > 0 && Character.isHighSurrogate(truncated[i - 1]))
+      }
+    }
+  }
+
+  @Test
+  fun decodeStrictBase64BoundedMatchesStandardBase64AndRejectsInvalidOrOversizedPayloads() {
+    // Round-trip verification across lengths 1..64 covering 0, 1, and 2 padding bytes.
+    for (size in 1..64) {
+      val raw = ByteArray(size) { ((it * 37 + 13) and 0xff).toByte() }
+      val b64 = Base64.getEncoder().encodeToString(raw)
+      assertArrayEquals(raw, LocalLoopbackDownloader.decodeStrictBase64Bounded(b64))
+    }
+
+    // Exact 10 MiB boundary succeeds; 10 MiB + 1 byte is rejected (same encoded length, different padding!).
+    val exact10MiB = ByteArray(LocalLoopbackDownloader.MAX_BASE64_DECODED_BYTES) { 0x5a.toByte() }
+    val exact10MiBB64 = Base64.getEncoder().encodeToString(exact10MiB)
+    assertEquals(LocalLoopbackDownloader.MAX_BASE64_ENCODED_LEN, exact10MiBB64.length)
+    val decoded10MiB = LocalLoopbackDownloader.decodeStrictBase64Bounded(exact10MiBB64)
+    assertEquals(LocalLoopbackDownloader.MAX_BASE64_DECODED_BYTES, decoded10MiB.size)
+
+    val over10MiB = ByteArray(LocalLoopbackDownloader.MAX_BASE64_DECODED_BYTES + 1) { 0x5a.toByte() }
+    val over10MiBB64 = Base64.getEncoder().encodeToString(over10MiB)
+    try {
+      LocalLoopbackDownloader.decodeStrictBase64Bounded(over10MiBB64)
+      fail("Expected rejection for 10 MiB + 1 byte payload")
+    } catch (_: IllegalArgumentException) {
+      // Expected rejection.
+    }
+
+    // Huge string exceeding MAX_BASE64_ENCODED_LEN is rejected immediately before allocation.
+    val huge = "A".repeat(LocalLoopbackDownloader.MAX_BASE64_ENCODED_LEN + 4)
+    try {
+      LocalLoopbackDownloader.decodeStrictBase64Bounded(huge)
+      fail("Expected pre-decode length rejection for oversized base64 string")
+    } catch (_: IllegalArgumentException) {
+      // Expected rejection.
+    }
+
+    // Empty, malformed, whitespace, bad padding, and non-canonical trailing bits are all rejected.
+    val invalidInputs = listOf(
+      "",
+      "====",
+      "ABC",
+      "A===",
+      "AA=A",
+      "QU JD",
+      "QU\nJD",
+      "QU-_",
+      "QR==", // non-zero unused low 4 bits in 'R' (17 = 0b010001)
+      "QUJ="  // non-zero unused low 2 bits in 'J' (9 = 0b001001)
+    )
+    for (bad in invalidInputs) {
+      try {
+        LocalLoopbackDownloader.decodeStrictBase64Bounded(bad)
+        fail("Expected rejection for invalid base64: $bad")
+      } catch (_: IllegalArgumentException) {
+        // Expected rejection.
+      }
+    }
   }
 }

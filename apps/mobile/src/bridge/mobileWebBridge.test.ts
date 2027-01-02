@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_DARK_BG,
+  DEFAULT_DOWNLOAD_FILENAME,
   DEFAULT_LIGHT_BG,
+  MAX_BASE64_FILE_BYTES,
+  MAX_BASE64_FILENAME_LEN,
+  MAX_BASE64_STRING_LEN,
   MAX_NOTIFICATION_BODY_CHARS,
   MAX_NOTIFICATION_TARGET_BYTES,
   MAX_NOTIFICATION_TITLE_CHARS,
@@ -14,6 +18,9 @@ import {
   isSameEngineOrigin,
   normalizeNativeNotificationPermission,
   parseWebBridgeMessage,
+  sanitizeBase64Payload,
+  sanitizeDownloadFilename,
+  sanitizeDownloadMimeType,
   sanitizeNotificationTargetJson,
   sanitizeNotificationText,
   sanitizeThemeBackgroundColor,
@@ -29,12 +36,22 @@ describe("mobileWebBridge", () => {
     ).toBe("allow");
     expect(isAllowedWebViewNavigationUrl("about:blank", base)).toBe("allow");
 
-    // External HTTPS links open in system browser.
+    // External HTTPS and mailto: links open via system handler.
     expect(isAllowedWebViewNavigationUrl("https://github.com/66Ronghua99/Hydra", base)).toBe(
       "external"
     );
+    expect(isAllowedWebViewNavigationUrl("mailto:support@hydra.dev", base)).toBe("external");
+    expect(
+      isAllowedWebViewNavigationUrl("mailto:support@hydra.dev?subject=Bug%20Report", base)
+    ).toBe("external");
 
-    // Different loopback port, non-loopback HTTP, file://, javascript:, credentials -> blocked.
+    // Malformed mailto:, control characters, different loopback port, non-loopback HTTP,
+    // file://, javascript:, data:, blob:, credentials -> blocked.
+    expect(isAllowedWebViewNavigationUrl("mailto:", base)).toBe("block");
+    expect(isAllowedWebViewNavigationUrl("mailto://evil.example", base)).toBe("block");
+    expect(
+      isAllowedWebViewNavigationUrl("mailto:user@example.com\r\nBcc:evil@example.com", base)
+    ).toBe("block");
     expect(isAllowedWebViewNavigationUrl("http://127.0.0.1:9999/", base)).toBe("block");
     expect(isAllowedWebViewNavigationUrl("http://evil.example/", base)).toBe("block");
     expect(isAllowedWebViewNavigationUrl("http://user:pass@127.0.0.1:45123/", base)).toBe(
@@ -43,6 +60,7 @@ describe("mobileWebBridge", () => {
     expect(isAllowedWebViewNavigationUrl("javascript:alert(1)", base)).toBe("block");
     expect(isAllowedWebViewNavigationUrl("file:///etc/passwd", base)).toBe("block");
     expect(isAllowedWebViewNavigationUrl("data:text/html,<h1>x</h1>", base)).toBe("block");
+    expect(isAllowedWebViewNavigationUrl("blob:http://127.0.0.1:45123/uuid", base)).toBe("block");
 
     // Strict origin check for WebView postMessage sender verification (blocks about:blank and port-prefix spoofs).
     expect(isSameEngineOrigin(`${base}/`, base)).toBe(true);
@@ -431,5 +449,119 @@ describe("mobileWebBridge", () => {
     // 6. Malformed or > 2 KiB targetJson emits a safe no-op script.
     expect(buildDispatchNotificationScript("alert(1)")).toBe("true;");
     expect(buildDispatchNotificationScript(`{"x":"${"a".repeat(3000)}"}`)).toBe("true;");
+  });
+
+  it("validates save_file_base64 bridge protocol, 10 MiB boundary, filename traversal, and runtime saveFileBase64", async () => {
+    const sampleB64 = Buffer.from("# Hydra transcript\n", "utf8").toString("base64");
+
+    // Helper checks: filename traversal, NUL/control chars, 128-char cap, fallback.
+    expect(sanitizeDownloadFilename("../../etc/passwd")).toBe("passwd");
+    expect(sanitizeDownloadFilename("C:\\evil\\dir\\pack..export\u0000\n.json")).toBe(
+      "pack.export__.json"
+    );
+    expect(sanitizeDownloadFilename("..")).toBe(DEFAULT_DOWNLOAD_FILENAME);
+    expect(sanitizeDownloadFilename("///")).toBe(DEFAULT_DOWNLOAD_FILENAME);
+    expect(sanitizeDownloadFilename("   ")).toBe(DEFAULT_DOWNLOAD_FILENAME);
+    const truncated = sanitizeDownloadFilename(`${"a".repeat(160)}.md`);
+    expect(Array.from(truncated).length).toBeLessThanOrEqual(MAX_BASE64_FILENAME_LEN);
+    expect(truncated.endsWith(".md")).toBe(true);
+
+    // Helper checks: MIME sanitization.
+    expect(sanitizeDownloadMimeType("text/markdown; charset=utf-8")).toBe("text/markdown");
+    expect(sanitizeDownloadMimeType("APPLICATION/JSON")).toBe("application/json");
+    expect(sanitizeDownloadMimeType("text/plain\r\nX-Evil: 1")).toBeUndefined();
+    expect(sanitizeDownloadMimeType("*/*")).toBeUndefined();
+
+    // Helper checks: exact 10 MiB boundary passes; 10 MiB + 1 byte is rejected.
+    const exact10MiB = `${"A".repeat(MAX_BASE64_STRING_LEN - 2)}==`;
+    const over10MiBByOneByte = `${"A".repeat(MAX_BASE64_STRING_LEN - 1)}=`;
+    expect(sanitizeBase64Payload(exact10MiB)).toBe(exact10MiB);
+    expect(sanitizeBase64Payload(over10MiBByOneByte)).toBeNull();
+    expect(sanitizeBase64Payload("A".repeat(MAX_BASE64_STRING_LEN + 4))).toBeNull();
+    expect(sanitizeBase64Payload("")).toBeNull();
+    expect(sanitizeBase64Payload("====")).toBeNull();
+    expect(sanitizeBase64Payload("not-base64!")).toBeNull();
+    expect(MAX_BASE64_FILE_BYTES).toBe(10 * 1024 * 1024);
+
+    // parseWebBridgeMessage accepts valid save_file_base64 and sanitizes fields.
+    expect(
+      parseWebBridgeMessage(
+        JSON.stringify({
+          type: "save_file_base64",
+          id: "req_b64_1",
+          base64: sampleB64,
+          filename: "../../coworker-pack.json",
+          mimeType: "application/json; charset=utf-8",
+        })
+      )
+    ).toEqual({
+      type: "save_file_base64",
+      id: "req_b64_1",
+      base64: sampleB64,
+      filename: "coworker-pack.json",
+      mimeType: "application/json",
+    });
+
+    // Reject empty/invalid base64 or oversized non-file messages (> 16 KiB).
+    expect(
+      parseWebBridgeMessage(
+        JSON.stringify({ type: "save_file_base64", id: "req_b64_bad", base64: "", filename: "a.txt" })
+      )
+    ).toBeNull();
+    expect(
+      parseWebBridgeMessage(
+        JSON.stringify({
+          type: "save_file_base64",
+          id: "req_b64_over",
+          base64: over10MiBByOneByte,
+          filename: "big.bin",
+        })
+      )
+    ).toBeNull();
+    expect(
+      parseWebBridgeMessage(
+        JSON.stringify({ type: "scan_qr", id: "req_big", pad: "x".repeat(20000) })
+      )
+    ).toBeNull();
+
+    // Runtime bridge execution via injected init script.
+    const initScript = buildMobileBridgeInitScript();
+    const posted: string[] = [];
+    const mockWindow: Record<string, unknown> = {
+      location: { origin: "http://127.0.0.1:45123" },
+      ReactNativeWebView: { postMessage: (data: string) => posted.push(data) },
+    };
+    new Function("window", initScript)(mockWindow);
+
+    const bridge = mockWindow.__HYDRA_MOBILE_BRIDGE__ as {
+      downloadUrl: (url: string, filename?: string) => boolean | Promise<boolean>;
+      saveFileBase64: (base64: string, filename: string, mimeType?: string) => Promise<boolean>;
+    };
+
+    // downloadUrl MUST continue rejecting blob: and data: URLs synchronously.
+    expect(bridge.downloadUrl("blob:http://127.0.0.1:45123/xyz", "a.json")).toBe(false);
+    expect(bridge.downloadUrl("data:application/json,{}", "a.json")).toBe(false);
+    expect(posted).toHaveLength(0);
+
+    // Invalid base64 / >10 MiB / bad args resolve false cleanly without posting.
+    expect(await bridge.saveFileBase64("", "a.json")).toBe(false);
+    expect(await bridge.saveFileBase64("not base64!", "a.json")).toBe(false);
+    expect(await bridge.saveFileBase64(over10MiBByOneByte, "huge.bin")).toBe(false);
+    expect(posted).toHaveLength(0);
+
+    // Valid saveFileBase64 posts save_file_base64 and resolves boolean from native.
+    const savePromise = bridge.saveFileBase64(sampleB64, "session-export.md", "text/markdown");
+    expect(posted).toHaveLength(1);
+    const parsedSave = parseWebBridgeMessage(posted[0]!);
+    expect(parsedSave).toMatchObject({
+      type: "save_file_base64",
+      base64: sampleB64,
+      filename: "session-export.md",
+      mimeType: "text/markdown",
+    });
+    if (parsedSave?.type === "save_file_base64") {
+      new Function("window", buildResolveBridgeCallScript(parsedSave.id, true, true))(mockWindow);
+    }
+    expect(await savePromise).toBe(true);
   });
 });

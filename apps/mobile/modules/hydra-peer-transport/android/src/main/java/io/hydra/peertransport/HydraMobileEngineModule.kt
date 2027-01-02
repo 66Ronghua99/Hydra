@@ -166,6 +166,12 @@ class HydraMobileEngineModule : Module() {
       LocalLoopbackDownloader.downloadAndShare(ctx, port, url, filename)
     }
 
+    AsyncFunction("saveFileBase64") { base64: String, filename: String, mimeType: String? ->
+      val ctx = appContext.reactContext
+        ?: throw IllegalStateException("Android application context is unavailable")
+      LocalLoopbackDownloader.saveFileBase64(ctx, base64, filename, mimeType)
+    }
+
     AsyncFunction("installApkUpdate") { downloadUrl: String, expectedSha256: String, versionLabel: String? ->
       val ctx = appContext.reactContext
         ?: throw IllegalStateException("Android application context is unavailable")
