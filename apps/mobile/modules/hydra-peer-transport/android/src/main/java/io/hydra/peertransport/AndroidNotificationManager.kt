@@ -15,6 +15,11 @@ import androidx.core.content.ContextCompat
 import expo.modules.interfaces.permissions.Permissions
 import expo.modules.interfaces.permissions.PermissionsResponseListener
 import expo.modules.interfaces.permissions.PermissionsStatus
+import org.json.JSONException
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -29,13 +34,16 @@ import java.util.concurrent.atomic.AtomicInteger
  * - Sanitizes and Unicode code-point-safely truncates `title` (<= 120) and `body` (<= 180).
  * - Uses immutable `PendingIntent` (`FLAG_IMMUTABLE | FLAG_UPDATE_CURRENT`) targeting
  *   `MainActivity` (`FLAG_ACTIVITY_SINGLE_TOP | FLAG_ACTIVITY_CLEAR_TOP`) with a single
- *   bounded string extra `hydra_notification_target` (<= 2 KiB UTF-8 JSON object).
+ *   bounded string extra `hydra_notification_target` (<= 2 KiB UTF-8 JSON object) paired
+ *   with an app-private 32-byte random `hydra_notification_token` verified in constant time
+ *   so external apps cannot forge navigation intents into exported `MainActivity`.
  */
 object AndroidNotificationManager {
   const val CHANNEL_ID = "hydra_alerts"
   const val CHANNEL_NAME = "Hydra Alerts"
   const val CHANNEL_DESCRIPTION = "High-priority alerts for Hydra coworking, sessions, and tasks."
   const val EXTRA_NOTIFICATION_TARGET = "hydra_notification_target"
+  const val EXTRA_NOTIFICATION_TOKEN = "hydra_notification_token"
 
   const val MAX_TITLE_CHARS = 120
   const val MAX_BODY_CHARS = 180
@@ -49,7 +57,15 @@ object AndroidNotificationManager {
 
   private const val PREFS_NAME = "hydra.notifications.prefs"
   private const val PREF_ASKED_POST_NOTIFICATIONS = "asked_post_notifications"
+  private const val PREF_INTENT_AUTH_TOKEN = "notification_intent_token"
+  private const val INTENT_TOKEN_BYTES = 32
   private const val API_TIRAMISU = 33
+
+  private val tokenLock = Any()
+  @Volatile
+  private var cachedIntentToken: String? = null
+  private val secureRandom = SecureRandom()
+  private val tokenHexRe = Regex("^[0-9a-f]{64}$")
 
   private val nextNotificationId = AtomicInteger(1000)
   private val lineBreakWhitespaceRe = Regex("[\\r\\n\\t]+")
@@ -118,7 +134,8 @@ object AndroidNotificationManager {
 
   /**
    * Validates the bounded `hydra_notification_target` extra payload:
-   * must be a compact JSON object (`{...}`), free of control characters, and <= 2 KiB UTF-8.
+   * must be a compact JSON object (`{...}`), free of control characters, valid JSON
+   * syntax on Android runtime, and <= 2 KiB UTF-8.
    */
   fun sanitizeTargetJson(raw: String?): String? {
     if (raw == null) return null
@@ -127,7 +144,38 @@ object AndroidNotificationManager {
     if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null
     if (trimmed.any { it.code < 0x20 || it.code == 0x7f }) return null
     if (trimmed.toByteArray(Charsets.UTF_8).size > MAX_TARGET_BYTES) return null
+    try {
+      JSONObject(trimmed)
+    } catch (_: JSONException) {
+      return null
+    }
     return trimmed
+  }
+
+  /**
+   * Constant-time verification of the installation-scoped 32-byte (64 lowercase hex)
+   * notification intent token. Rejects missing, malformed, or mismatched tokens fail-closed.
+   */
+  internal fun verifyIntentToken(providedToken: String?, expectedToken: String?): Boolean {
+    if (providedToken.isNullOrEmpty() || expectedToken.isNullOrEmpty()) return false
+    if (!tokenHexRe.matches(providedToken) || !tokenHexRe.matches(expectedToken)) {
+      return false
+    }
+    return MessageDigest.isEqual(
+      providedToken.toByteArray(Charsets.US_ASCII),
+      expectedToken.toByteArray(Charsets.US_ASCII)
+    )
+  }
+
+  internal fun verifyAndSanitizeNotificationTarget(
+    rawTarget: String?,
+    providedToken: String?,
+    expectedToken: String?
+  ): String? {
+    if (!verifyIntentToken(providedToken, expectedToken)) {
+      return null
+    }
+    return sanitizeTargetJson(rawTarget)
   }
 
   fun preparePayload(
@@ -398,33 +446,110 @@ object AndroidNotificationManager {
     }
   }
 
-  fun extractNotificationTarget(intent: Intent?): String? {
+  fun extractNotificationTarget(context: Context?, intent: Intent?): String? {
     if (intent == null) return null
-    val raw = try {
+    val rawTarget = try {
       intent.getStringExtra(EXTRA_NOTIFICATION_TARGET)
     } catch (_: Exception) {
       null
     }
-    if (raw != null) {
+    val providedToken = try {
+      intent.getStringExtra(EXTRA_NOTIFICATION_TOKEN)
+    } catch (_: Exception) {
+      null
+    }
+    if (rawTarget != null) {
       try {
         intent.removeExtra(EXTRA_NOTIFICATION_TARGET)
       } catch (_: Exception) {
         // Ignore immutable or restricted intents.
       }
     }
-    return sanitizeTargetJson(raw)
+    if (providedToken != null) {
+      try {
+        intent.removeExtra(EXTRA_NOTIFICATION_TOKEN)
+      } catch (_: Exception) {
+        // Ignore immutable or restricted intents.
+      }
+    }
+    if (rawTarget == null || context == null) {
+      return null
+    }
+    val expectedToken = readExistingIntentToken(context)
+    return verifyAndSanitizeNotificationTarget(
+      rawTarget = rawTarget,
+      providedToken = providedToken,
+      expectedToken = expectedToken
+    )
   }
 
   internal fun buildLaunchIntent(context: Context, safeTargetJson: String?): Intent? {
     val intent = context.packageManager?.getLaunchIntentForPackage(context.packageName)
       ?: return null
     intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-    if (safeTargetJson != null) {
+    val token = if (safeTargetJson != null) getOrCreateIntentToken(context) else null
+    if (safeTargetJson != null && token != null) {
       intent.putExtra(EXTRA_NOTIFICATION_TARGET, safeTargetJson)
+      intent.putExtra(EXTRA_NOTIFICATION_TOKEN, token)
     } else {
       intent.removeExtra(EXTRA_NOTIFICATION_TARGET)
+      intent.removeExtra(EXTRA_NOTIFICATION_TOKEN)
     }
     return intent
+  }
+
+  private fun readExistingIntentToken(context: Context): String? {
+    cachedIntentToken?.let { if (tokenHexRe.matches(it)) return it }
+    return synchronized(tokenLock) {
+      cachedIntentToken?.let { if (tokenHexRe.matches(it)) return@synchronized it }
+      val stored = try {
+        context.applicationContext
+          .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+          .getString(PREF_INTENT_AUTH_TOKEN, null)
+      } catch (_: Exception) {
+        null
+      }
+      if (stored != null && tokenHexRe.matches(stored)) {
+        cachedIntentToken = stored
+        stored
+      } else {
+        null
+      }
+    }
+  }
+
+  private fun getOrCreateIntentToken(context: Context): String? {
+    readExistingIntentToken(context)?.let { return it }
+    return synchronized(tokenLock) {
+      cachedIntentToken?.let { if (tokenHexRe.matches(it)) return@synchronized it }
+      try {
+        val prefs = context.applicationContext
+          .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existing = prefs.getString(PREF_INTENT_AUTH_TOKEN, null)
+        if (existing != null && tokenHexRe.matches(existing)) {
+          cachedIntentToken = existing
+          return@synchronized existing
+        }
+        val bytes = ByteArray(INTENT_TOKEN_BYTES)
+        secureRandom.nextBytes(bytes)
+        val generated = bytesToLowerHex(bytes)
+        if (!prefs.edit().putString(PREF_INTENT_AUTH_TOKEN, generated).commit()) {
+          return@synchronized null
+        }
+        cachedIntentToken = generated
+        generated
+      } catch (_: Exception) {
+        null
+      }
+    }
+  }
+
+  private fun bytesToLowerHex(bytes: ByteArray): String {
+    val sb = StringBuilder(bytes.size * 2)
+    for (b in bytes) {
+      sb.append(String.format(Locale.ROOT, "%02x", b))
+    }
+    return sb.toString()
   }
 
   private fun hasRuntimeNotificationPermission(context: Context): Boolean {

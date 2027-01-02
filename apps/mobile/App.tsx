@@ -46,6 +46,7 @@ function HydraMobileShell() {
   const webViewRef = useRef<WebView | null>(null);
   const webViewLoadedRef = useRef(false);
   const flushingNotificationRef = useRef(false);
+  const pendingNotificationReflushRef = useRef(false);
   const canGoBackRef = useRef(false);
   const appStateRef = useRef<AppStateStatus>(AppState.currentState);
   const pendingQrIdRef = useRef<string | null>(null);
@@ -69,7 +70,10 @@ function HydraMobileShell() {
 
   const flushPendingNotificationTarget = useCallback(async () => {
     if (!webViewLoadedRef.current || !webViewRef.current) return;
-    if (flushingNotificationRef.current) return;
+    if (flushingNotificationRef.current) {
+      pendingNotificationReflushRef.current = true;
+      return;
+    }
     const nativeEngine = getHydraMobileEngine();
     if (!nativeEngine || typeof nativeEngine.consumePendingNotificationTarget !== "function") {
       return;
@@ -86,6 +90,10 @@ function HydraMobileShell() {
       // Best-effort deep-link delivery; never crash shell on malformed intent extra.
     } finally {
       flushingNotificationRef.current = false;
+      if (pendingNotificationReflushRef.current) {
+        pendingNotificationReflushRef.current = false;
+        void flushPendingNotificationTarget();
+      }
     }
   }, []);
 

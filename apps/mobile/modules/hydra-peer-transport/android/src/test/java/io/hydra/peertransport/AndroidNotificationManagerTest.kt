@@ -204,4 +204,69 @@ class AndroidNotificationManagerTest {
     assertTrue(untagged1 >= 1000)
     assertNotEquals(untagged1, untagged2)
   }
+
+  @Test
+  fun verifyAndSanitizeNotificationTargetRequiresMatchingInstallToken() {
+    val expectedToken = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    val forgedToken = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    val target = """{"kind":"coworkers","machineId":"m1","roomId":"rm-77"}"""
+
+    // 1. Matching 64-hex token passes and returns sanitized target JSON.
+    assertTrue(AndroidNotificationManager.verifyIntentToken(expectedToken, expectedToken))
+    assertEquals(
+      target,
+      AndroidNotificationManager.verifyAndSanitizeNotificationTarget(
+        rawTarget = "  $target  ",
+        providedToken = expectedToken,
+        expectedToken = expectedToken
+      )
+    )
+
+    // 2. Missing token (external app intent without secret) fails closed.
+    assertFalse(AndroidNotificationManager.verifyIntentToken(null, expectedToken))
+    assertFalse(AndroidNotificationManager.verifyIntentToken("", expectedToken))
+    assertNull(
+      AndroidNotificationManager.verifyAndSanitizeNotificationTarget(
+        rawTarget = target,
+        providedToken = null,
+        expectedToken = expectedToken
+      )
+    )
+    assertNull(
+      AndroidNotificationManager.verifyAndSanitizeNotificationTarget(
+        rawTarget = target,
+        providedToken = "",
+        expectedToken = expectedToken
+      )
+    )
+
+    // 3. Forged / mismatched / malformed token or uninitialized install token fails closed.
+    assertFalse(AndroidNotificationManager.verifyIntentToken(forgedToken, expectedToken))
+    assertFalse(AndroidNotificationManager.verifyIntentToken("not-hex", expectedToken))
+    assertFalse(AndroidNotificationManager.verifyIntentToken(expectedToken.uppercase(), expectedToken))
+    assertFalse(AndroidNotificationManager.verifyIntentToken(expectedToken, null))
+    assertNull(
+      AndroidNotificationManager.verifyAndSanitizeNotificationTarget(
+        rawTarget = target,
+        providedToken = forgedToken,
+        expectedToken = expectedToken
+      )
+    )
+    assertNull(
+      AndroidNotificationManager.verifyAndSanitizeNotificationTarget(
+        rawTarget = target,
+        providedToken = expectedToken,
+        expectedToken = null
+      )
+    )
+
+    // 4. Matching token still rejects invalid/oversized target payloads.
+    assertNull(
+      AndroidNotificationManager.verifyAndSanitizeNotificationTarget(
+        rawTarget = "javascript:alert(1)",
+        providedToken = expectedToken,
+        expectedToken = expectedToken
+      )
+    )
+  }
 }

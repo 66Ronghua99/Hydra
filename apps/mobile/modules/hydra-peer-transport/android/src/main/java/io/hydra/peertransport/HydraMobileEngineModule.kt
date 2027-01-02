@@ -27,7 +27,8 @@ class HydraMobileEngineModule : Module() {
   )
 
   private fun captureNotificationIntent(intent: Intent?, emit: Boolean) {
-    val targetJson = AndroidNotificationManager.extractNotificationTarget(intent) ?: return
+    val ctx = appContext.reactContext ?: appContext.currentActivity?.applicationContext
+    val targetJson = AndroidNotificationManager.extractNotificationTarget(ctx, intent) ?: return
     pendingNotificationTarget.set(targetJson)
     if (emit) {
       try {
@@ -199,7 +200,9 @@ class HydraMobileEngineModule : Module() {
     }
 
     AsyncFunction("consumePendingNotificationTarget") {
+      val ctx = appContext.reactContext ?: appContext.currentActivity?.applicationContext
       val fromActivity = AndroidNotificationManager.extractNotificationTarget(
+        ctx,
         appContext.currentActivity?.intent
       )
       if (fromActivity != null) {
