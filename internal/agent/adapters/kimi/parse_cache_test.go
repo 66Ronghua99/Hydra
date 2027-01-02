@@ -9,76 +9,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/66Ronghua99/Hydra/internal/protocol"
+	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
 )
-
-func TestMergeTailMessagesPreservesPreviousSlicesAndConsolidates(t *testing.T) {
-	base := []protocol.ContentMessage{
-		{Seq: 1, Role: "user", Markdown: "u1"},
-		{Seq: 2, Role: "assistant", Markdown: "a1-part1"},
-	}
-	baseSnap := append([]protocol.ContentMessage(nil), base...)
-
-	// 1. Empty delta returns prevBase and prevTail unchanged.
-	gotBase, gotTail := mergeTailMessages(base, nil, nil, true)
-	if len(gotBase) != 2 || len(gotTail) != 0 || gotBase[1].Markdown != "a1-part1" {
-		t.Fatalf("empty delta mismatch: base=%+v tail=%+v", gotBase, gotTail)
-	}
-
-	// 2. Seeded replacement from baseMsgs must not mutate original base slice.
-	delta := []protocol.ContentMessage{
-		{Seq: 2, Role: "assistant", Markdown: "a1-part1\n\na1-part2"},
-	}
-	gotBase, gotTail = mergeTailMessages(base, nil, delta, true)
-	if len(gotBase) != 1 || len(gotTail) != 1 {
-		t.Fatalf("expected base=1 tail=1 after seeded base replacement, got base=%d tail=%d", len(gotBase), len(gotTail))
-	}
-	if base[1].Markdown != baseSnap[1].Markdown {
-		t.Fatalf("prevBase was mutated: got %q want %q", base[1].Markdown, baseSnap[1].Markdown)
-	}
-	if gotTail[0].Markdown != "a1-part1\n\na1-part2" {
-		t.Fatalf("unexpected coalesced tail message: %+v", gotTail[0])
-	}
-
-	// 3. Seeded replacement from tailMsgs must not mutate prior tail slice.
-	prevTail := append([]protocol.ContentMessage(nil), gotTail...)
-	prevTailSnap := append([]protocol.ContentMessage(nil), prevTail...)
-	delta2 := []protocol.ContentMessage{
-		{Seq: 2, Role: "assistant", Markdown: "a1-part1\n\na1-part2\n\na1-part3"},
-		{Seq: 3, Role: "assistant", Markdown: "a2"},
-	}
-	gotBase2, gotTail2 := mergeTailMessages(gotBase, prevTail, delta2, true)
-	if len(gotBase2) != 1 || len(gotTail2) != 2 {
-		t.Fatalf("expected base=1 tail=2, got base=%d tail=%d", len(gotBase2), len(gotTail2))
-	}
-	if prevTail[0].Markdown != prevTailSnap[0].Markdown {
-		t.Fatalf("prevTail was mutated: got %q want %q", prevTail[0].Markdown, prevTailSnap[0].Markdown)
-	}
-	if gotTail2[0].Markdown != "a1-part1\n\na1-part2\n\na1-part3" || gotTail2[1].Markdown != "a2" {
-		t.Fatalf("unexpected tail2: %+v", gotTail2)
-	}
-
-	// 4. Exceeding kimiMaxTailMsgsBeforeConsolidate consolidates into baseMsgs with nil tailMsgs.
-	bulkDelta := make([]protocol.ContentMessage, kimiMaxTailMsgsBeforeConsolidate)
-	for i := range bulkDelta {
-		bulkDelta[i] = protocol.ContentMessage{
-			Seq:      int64(4 + i),
-			Role:     "assistant",
-			Markdown: fmt.Sprintf("msg-%d", i),
-		}
-	}
-	consBase, consTail := mergeTailMessages(gotBase2, gotTail2, bulkDelta, false)
-	if consTail != nil {
-		t.Fatalf("expected nil tailMsgs after consolidation, got len=%d", len(consTail))
-	}
-	wantTotal := len(gotBase2) + len(gotTail2) + len(bulkDelta)
-	if len(consBase) != wantTotal {
-		t.Fatalf("expected %d consolidated messages, got %d", wantTotal, len(consBase))
-	}
-	if consBase[0].Markdown != "u1" || consBase[1].Markdown != "a1-part1\n\na1-part2\n\na1-part3" || consBase[len(consBase)-1].Markdown != fmt.Sprintf("msg-%d", kimiMaxTailMsgsBeforeConsolidate-1) {
-		t.Fatalf("consolidated order mismatch: first=%+v second=%+v last=%+v", consBase[0], consBase[1], consBase[len(consBase)-1])
-	}
-}
 
 func TestKimiIncrementalTailStepUUIDCoalescingAndConsolidation(t *testing.T) {
 	base := t.TempDir()
@@ -159,9 +91,9 @@ func TestKimiIncrementalTailStepUUIDCoalescingAndConsolidation(t *testing.T) {
 		t.Fatalf("unexpected step-2 message: %+v", rec3.Messages[2])
 	}
 
-	// Append > kimiMaxTailMsgsBeforeConsolidate messages to trigger tail consolidation into baseMsgs.
+	// Append > adapters.DefaultMaxTailMsgsBeforeConsolidate messages to trigger tail consolidation into baseMsgs.
 	var sb strings.Builder
-	for i := 0; i < kimiMaxTailMsgsBeforeConsolidate+5; i++ {
+	for i := 0; i < adapters.DefaultMaxTailMsgsBeforeConsolidate+5; i++ {
 		fmt.Fprintf(&sb, `{"type":"context.append_message","time":%d,"message":{"role":"assistant","content":[{"type":"text","text":"bulk-%d"}]}}`+"\n", 1700000100+i, i)
 	}
 	f, err := os.OpenFile(wirePath, os.O_APPEND|os.O_WRONLY, 0o644)
@@ -178,7 +110,7 @@ func TestKimiIncrementalTailStepUUIDCoalescingAndConsolidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseSessionFile 4: %v", err)
 	}
-	wantLen := 3 + kimiMaxTailMsgsBeforeConsolidate + 5
+	wantLen := 3 + adapters.DefaultMaxTailMsgsBeforeConsolidate + 5
 	if len(rec4.Messages) != wantLen {
 		t.Fatalf("expected %d messages after consolidation, got %d", wantLen, len(rec4.Messages))
 	}

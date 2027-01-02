@@ -11,85 +11,7 @@ import (
 	"time"
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
-	"github.com/66Ronghua99/Hydra/internal/protocol"
 )
-
-func TestMergeTailMessagesPreservesPreviousSlicesAndConsolidates(t *testing.T) {
-	base := make([]protocol.ContentMessage, 2, 8)
-	base[0] = protocol.ContentMessage{Seq: 1, Role: "user", Markdown: "u1"}
-	base[1] = protocol.ContentMessage{Seq: 2, Role: "assistant", Markdown: "a1"}
-	baseSnap := append([]protocol.ContentMessage(nil), base...)
-
-	// 1. Empty delta returns prevBase and prevTail unchanged.
-	gotBase, gotTail := mergeTailMessages(base, nil, nil)
-	if len(gotBase) != 2 || len(gotTail) != 0 || gotBase[1].Markdown != "a1" {
-		t.Fatalf("empty delta mismatch: base=%+v tail=%+v", gotBase, gotTail)
-	}
-
-	// 2. Appending delta allocates a fresh tail slice without mutating prevBase or prevTail.
-	delta1 := []protocol.ContentMessage{
-		{Seq: 3, Role: "user", Markdown: "u2"},
-	}
-	gotBase, gotTail = mergeTailMessages(base, nil, delta1)
-	if len(gotBase) != 2 || len(gotTail) != 1 || gotTail[0].Markdown != "u2" {
-		t.Fatalf("delta1 mismatch: base=%+v tail=%+v", gotBase, gotTail)
-	}
-
-	prevTail := make([]protocol.ContentMessage, len(gotTail), 8)
-	copy(prevTail, gotTail)
-	prevTailSnap := append([]protocol.ContentMessage(nil), prevTail...)
-	delta2 := []protocol.ContentMessage{
-		{Seq: 4, Role: "assistant", Markdown: "a2"},
-	}
-	gotBase2, gotTail2 := mergeTailMessages(gotBase, prevTail, delta2)
-	if len(gotBase2) != 2 || len(gotTail2) != 2 {
-		t.Fatalf("delta2 mismatch: base=%d tail=%d", len(gotBase2), len(gotTail2))
-	}
-	if prevTail[0].Markdown != prevTailSnap[0].Markdown {
-		t.Fatalf("prevTail mutated: got %q want %q", prevTail[0].Markdown, prevTailSnap[0].Markdown)
-	}
-	// Mutating returned tail must not affect prevTail.
-	gotTail2[0].Markdown = "mutated"
-	if prevTail[0].Markdown != prevTailSnap[0].Markdown {
-		t.Fatalf("prevTail shares backing array with returned tail")
-	}
-	gotTail2[0].Markdown = "u2"
-
-	// 3. Exactly codexMaxTailMsgsBeforeConsolidate stays in tailMsgs.
-	exactFill := make([]protocol.ContentMessage, codexMaxTailMsgsBeforeConsolidate-len(gotTail2))
-	for i := range exactFill {
-		exactFill[i] = protocol.ContentMessage{
-			Seq:      int64(5 + i),
-			Role:     "assistant",
-			Markdown: fmt.Sprintf("exact-%d", i),
-		}
-	}
-	exactBase, exactTail := mergeTailMessages(gotBase2, gotTail2, exactFill)
-	if len(exactBase) != 2 || len(exactTail) != codexMaxTailMsgsBeforeConsolidate {
-		t.Fatalf("exact threshold mismatch: base=%d tail=%d", len(exactBase), len(exactTail))
-	}
-
-	// 4. Exceeding codexMaxTailMsgsBeforeConsolidate consolidates into baseMsgs with nil tailMsgs.
-	oneMore := []protocol.ContentMessage{
-		{Seq: int64(5 + len(exactFill)), Role: "assistant", Markdown: "trigger-consolidate"},
-	}
-	consBase, consTail := mergeTailMessages(exactBase, exactTail, oneMore)
-	if consTail != nil {
-		t.Fatalf("expected nil tailMsgs after consolidation, got len=%d", len(consTail))
-	}
-	wantTotal := len(exactBase) + len(exactTail) + len(oneMore)
-	if len(consBase) != wantTotal {
-		t.Fatalf("expected %d consolidated messages, got %d", wantTotal, len(consBase))
-	}
-	if consBase[0].Markdown != "u1" || consBase[2].Markdown != "u2" || consBase[len(consBase)-1].Markdown != "trigger-consolidate" {
-		t.Fatalf("consolidated order mismatch: first=%+v third=%+v last=%+v", consBase[0], consBase[2], consBase[len(consBase)-1])
-	}
-	for i := range baseSnap {
-		if base[i] != baseSnap[i] {
-			t.Fatalf("prevBase[%d] was mutated: got %+v want %+v", i, base[i], baseSnap[i])
-		}
-	}
-}
 
 func TestParseCodexLineStateTransitionsAndErrorClearing(t *testing.T) {
 	rec := &adapters.SessionRecord{AgentType: "codex", Status: "idle", UpdatedAt: 1700000000}
@@ -209,9 +131,9 @@ func TestCodexIncrementalTailRequestUserInputErrorClearingAndConsolidation(t *te
 		t.Fatalf("unexpected tail reply messages: %+v", rec2.Messages)
 	}
 
-	// Append > codexMaxTailMsgsBeforeConsolidate messages to trigger consolidation into baseMsgs.
-	bulk := make([]string, 0, codexMaxTailMsgsBeforeConsolidate+4)
-	for i := 0; i < codexMaxTailMsgsBeforeConsolidate+4; i++ {
+	// Append > adapters.DefaultMaxTailMsgsBeforeConsolidate messages to trigger consolidation into baseMsgs.
+	bulk := make([]string, 0, adapters.DefaultMaxTailMsgsBeforeConsolidate+4)
+	for i := 0; i < adapters.DefaultMaxTailMsgsBeforeConsolidate+4; i++ {
 		bulk = append(bulk, fmt.Sprintf(
 			`{"type":"response_item","timestamp":"2026-03-01T10:00:10Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"bulk-%d"}]}}`,
 			i,
@@ -223,7 +145,7 @@ func TestCodexIncrementalTailRequestUserInputErrorClearingAndConsolidation(t *te
 	if err != nil {
 		t.Fatalf("ParseSessionFile 3: %v", err)
 	}
-	wantLen := 1 + codexMaxTailMsgsBeforeConsolidate + 4
+	wantLen := 1 + adapters.DefaultMaxTailMsgsBeforeConsolidate + 4
 	if len(rec3.Messages) != wantLen {
 		t.Fatalf("expected %d messages after consolidation, got %d", wantLen, len(rec3.Messages))
 	}

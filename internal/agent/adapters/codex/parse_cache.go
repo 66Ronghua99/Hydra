@@ -1,9 +1,6 @@
 package codex
 
 import (
-	"bufio"
-	"bytes"
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,11 +8,6 @@ import (
 
 	"github.com/66Ronghua99/Hydra/internal/agent/adapters"
 	"github.com/66Ronghua99/Hydra/internal/protocol"
-)
-
-const (
-	readBufSize                       = 64 * 1024
-	codexMaxTailMsgsBeforeConsolidate = 256
 )
 
 type cachedSession struct {
@@ -36,17 +28,6 @@ type cachedSession struct {
 	modTime               time.Time
 }
 
-func (c *cachedSession) materializeMessages() []protocol.ContentMessage {
-	total := len(c.baseMsgs) + len(c.tailMsgs)
-	if total == 0 {
-		return nil
-	}
-	out := make([]protocol.ContentMessage, total)
-	copy(out, c.baseMsgs)
-	copy(out[len(c.baseMsgs):], c.tailMsgs)
-	return out
-}
-
 func (a *Adapter) ParseSessionFile(filePath string) (*adapters.SessionRecord, error) {
 	return a.parseSessionFileWithStat(filePath, nil, true)
 }
@@ -60,7 +41,7 @@ func (a *Adapter) cloneCodexRec(filePath string, entry *cachedSession, includeMe
 	cp := entry.meta
 	cp.FilePath = filePath
 	if includeMessages {
-		cp.Messages = entry.materializeMessages()
+		cp.Messages = adapters.MaterializeTailMessages(entry.baseMsgs, entry.tailMsgs)
 	} else {
 		cp.Messages = nil
 	}
@@ -68,71 +49,18 @@ func (a *Adapter) cloneCodexRec(filePath string, entry *cachedSession, includeMe
 	return &cp
 }
 
-// mergeTailMessages combines newly parsed tail messages with previously cached base/tail
-// slices without mutating prevBase or prevTail.
-func mergeTailMessages(
-	prevBase []protocol.ContentMessage,
-	prevTail []protocol.ContentMessage,
-	deltaMsgs []protocol.ContentMessage,
-) (baseMsgs, tailMsgs []protocol.ContentMessage) {
-	if len(deltaMsgs) == 0 {
-		return prevBase, prevTail
-	}
-	if len(prevTail)+len(deltaMsgs) > codexMaxTailMsgsBeforeConsolidate {
-		combined := make([]protocol.ContentMessage, len(prevBase)+len(prevTail)+len(deltaMsgs))
-		copy(combined, prevBase)
-		copy(combined[len(prevBase):], prevTail)
-		copy(combined[len(prevBase)+len(prevTail):], deltaMsgs)
-		return combined, nil
-	}
-	tailMsgs = make([]protocol.ContentMessage, len(prevTail)+len(deltaMsgs))
-	copy(tailMsgs, prevTail)
-	copy(tailMsgs[len(prevTail):], deltaMsgs)
-	return prevBase, tailMsgs
-}
-
 func (a *Adapter) parseSessionFileWithStat(filePath string, preStat os.FileInfo, includeMessages bool) (*adapters.SessionRecord, error) {
-	cleanPath := filepath.Clean(filePath)
-	statInfo := preStat
-	if statInfo == nil {
-		var statErr error
-		statInfo, statErr = adapters.ValidateSessionFilePath(filePath, a.WatchRoots())
-		if statErr != nil {
-			a.cache.Delete(cleanPath)
-			return nil, statErr
-		}
-	} else if !statInfo.Mode().IsRegular() {
-		a.cache.Delete(cleanPath)
-		return nil, os.ErrPermission
-	}
-	var prev *cachedSession
-	if key, ok := adapters.NewFileStatKey(cleanPath, statInfo); ok {
-		if entry, hit := a.cache.Get(cleanPath); hit {
-			if entry.key == key {
-				return a.cloneCodexRec(filePath, entry, includeMessages), nil
-			}
-			prev = entry
-		}
-	}
-
-	f, err := os.Open(filePath)
+	f, info, prev, hit, err := adapters.OpenValidatedSessionFile(filePath, preStat, a.WatchRoots(), &a.cache, func(e *cachedSession) adapters.FileStatKey {
+		return e.key
+	})
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
-			a.cache.Delete(cleanPath)
-		}
 		return nil, err
 	}
-	defer f.Close()
-
-	info, statErr := f.Stat()
-	if statErr != nil || !info.Mode().IsRegular() {
-		a.cache.Delete(cleanPath)
-		if statErr != nil {
-			return nil, statErr
-		}
-		return nil, os.ErrPermission
+	if hit {
+		return a.cloneCodexRec(filePath, prev, includeMessages), nil
 	}
-	return a.parseOpenSessionFile(f, filePath, cleanPath, info, prev, includeMessages)
+	defer f.Close()
+	return a.parseOpenSessionFile(f, filePath, filepath.Clean(filePath), info, prev, includeMessages)
 }
 
 func (a *Adapter) parseOpenSessionFile(
@@ -154,26 +82,15 @@ func (a *Adapter) parseOpenSessionFile(
 		rec           *adapters.SessionRecord
 		state         *codexParseState
 		startOffset   int64
-		readerBufSize = readBufSize
+		readerBufSize = adapters.DefaultTailReadBufSize
 	)
 
-	canTail := prev != nil &&
-		hasKey &&
-		prev.tailOffset > 0 &&
-		prev.key.Inode != 0 &&
-		prev.key.Inode == key.Inode &&
-		key.Size > prev.tailOffset
+	canTail := prev != nil && adapters.CanTailFile(prev.key, prev.tailOffset, key, hasKey)
 	if canTail {
 		if _, serr := f.Seek(prev.tailOffset, io.SeekStart); serr == nil {
 			a.tailParseCount.Add(1)
 			startOffset = prev.tailOffset
-			delta := key.Size - prev.tailOffset
-			if delta+256 < int64(readerBufSize) {
-				readerBufSize = int(delta) + 256
-				if readerBufSize < 4096 {
-					readerBufSize = 4096
-				}
-			}
+			readerBufSize = adapters.TailReaderBufSize(key.Size, prev.tailOffset, adapters.DefaultTailReadBufSize)
 			cp := prev.meta
 			cp.FilePath = filePath
 			cp.Messages = nil
@@ -200,32 +117,11 @@ func (a *Adapter) parseOpenSessionFile(
 		state = newCodexParseState()
 	}
 
-	reader := bufio.NewReaderSize(f, readerBufSize)
-	var consumedBytes int64
-	endedCleanNL := true
-	for {
-		rawLine, consumed, endedNL, oversized, readErr := adapters.ReadLineCappedCount(reader, adapters.MaxJSONLLineBytes)
-		consumedBytes += consumed
-		if consumed > 0 && !endedNL {
-			endedCleanNL = false
-		}
-		if !oversized && len(rawLine) > 0 {
-			line := bytes.TrimSpace(rawLine)
-			if len(line) > 0 {
-				parseCodexLine(line, rec, state)
-			}
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			return nil, readErr
-		}
-	}
-
-	var nextTailOffset int64
-	if endedCleanNL {
-		nextTailOffset = startOffset + consumedBytes
+	nextTailOffset, readErr := adapters.ScanJSONLLines(f, readerBufSize, startOffset, func(line []byte) {
+		parseCodexLine(line, rec, state)
+	})
+	if readErr != nil {
+		return nil, readErr
 	}
 	deltaMsgs := rec.Messages
 	meta := *rec
@@ -233,7 +129,7 @@ func (a *Adapter) parseOpenSessionFile(
 
 	var baseMsgs, tailMsgs []protocol.ContentMessage
 	if canTail {
-		baseMsgs, tailMsgs = mergeTailMessages(prev.baseMsgs, prev.tailMsgs, deltaMsgs)
+		baseMsgs, tailMsgs = adapters.MergeTailMessages(prev.baseMsgs, prev.tailMsgs, deltaMsgs, false, adapters.DefaultMaxTailMsgsBeforeConsolidate)
 	} else {
 		baseMsgs = deltaMsgs
 	}
@@ -257,12 +153,8 @@ func (a *Adapter) parseOpenSessionFile(
 		entry.hasModTime = true
 		entry.modTime = info.ModTime()
 	}
-	if hasKey {
-		if postInfo, postErr := f.Stat(); postErr == nil &&
-			postInfo.Size() == info.Size() &&
-			postInfo.ModTime().UnixNano() == info.ModTime().UnixNano() {
-			a.cache.Set(cleanPath, entry)
-		}
+	if hasKey && adapters.FileStatUnchanged(f, info) {
+		a.cache.Set(cleanPath, entry)
 	}
 	return a.cloneCodexRec(filePath, entry, includeMessages), nil
 }
