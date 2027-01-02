@@ -518,3 +518,5 @@ export function useDesktopWorkbenchTabs({
     handleRightTreePathDeleted,
   };
 }
+
+export type DesktopWorkbenchTabsResult = ReturnType<typeof useDesktopWorkbenchTabs>;
