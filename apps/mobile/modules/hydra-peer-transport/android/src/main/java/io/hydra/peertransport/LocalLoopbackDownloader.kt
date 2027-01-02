@@ -102,38 +102,25 @@ object LocalLoopbackDownloader {
   fun sanitizeFilename(suggested: String?, urlPath: String?): String {
     val candidate = suggested?.trim()?.takeIf { it.isNotEmpty() }
       ?: urlPath?.substringAfterLast('/')?.trim()?.takeIf { it.isNotEmpty() }
-      ?: "hydra-download.bin"
-
-    val base = candidate
-      .substringAfterLast('/')
-      .substringAfterLast('\\')
-      .replace(Regex("[\\x00-\\x1F\\x7F\"*:<>?|]"), "_")
-      .trim()
-      .trimStart('.')
-
-    if (base.isEmpty() || base == "." || base == "..") {
-      return "hydra-download.bin"
-    }
-    return if (base.length > MAX_FILENAME_LEN) {
-      val ext = base.substringAfterLast('.', "")
-      if (ext.isNotEmpty() && ext.length <= 12) {
-        val stemLen = (MAX_FILENAME_LEN - ext.length - 1).coerceAtLeast(1)
-        "${base.take(stemLen)}.$ext"
-      } else {
-        base.take(MAX_FILENAME_LEN)
-      }
-    } else {
-      base
-    }
+    return sanitizeFilenameWithFallback(candidate, "hydra-download.bin", MAX_FILENAME_LEN)
   }
 
   /**
    * Sanitizes an untrusted filename for in-memory base64 downloads:
    * strips directory prefixes (`/`, `\`), collapses any `..`, removes NUL/control/unsafe
-   * filesystem characters, enforces <= 128 Unicode code points, and falls back to `hydra-download`.
+   * filesystem characters, neutralizes Windows reserved device stems, enforces <= 128 Unicode
+   * code points while preserving extension, and falls back to `hydra-download`.
    */
   fun sanitizeBase64Filename(raw: String?): String {
-    if (raw == null) return DEFAULT_BASE64_FILENAME
+    return sanitizeFilenameWithFallback(raw, DEFAULT_BASE64_FILENAME, MAX_BASE64_FILENAME_LEN)
+  }
+
+  private fun sanitizeFilenameWithFallback(
+    raw: String?,
+    defaultFallback: String,
+    maxCodePoints: Int
+  ): String {
+    if (raw == null) return defaultFallback
     val leaf = raw
       .trim()
       .substringAfterLast('/')
@@ -146,16 +133,20 @@ object LocalLoopbackDownloader {
     }
     cleaned = cleaned.trimStart('.').trimEnd('.', ' ')
     if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
-      return DEFAULT_BASE64_FILENAME
+      return defaultFallback
     }
     val firstStem = cleaned.substringBefore('.')
     if (WINDOWS_RESERVED_STEM_RE.matches(firstStem)) {
       cleaned = "hydra-$cleaned"
     }
-    return truncateFilenameCodePoints(cleaned, MAX_BASE64_FILENAME_LEN)
+    return truncateFilenameCodePoints(cleaned, maxCodePoints, defaultFallback)
   }
 
-  private fun truncateFilenameCodePoints(name: String, maxCodePoints: Int): String {
+  private fun truncateFilenameCodePoints(
+    name: String,
+    maxCodePoints: Int,
+    defaultFallback: String
+  ): String {
     val total = name.codePointCount(0, name.length)
     if (total <= maxCodePoints) return name
     val dotIdx = name.lastIndexOf('.')
@@ -172,7 +163,7 @@ object LocalLoopbackDownloader {
       }
     }
     val cutIdx = name.offsetByCodePoints(0, maxCodePoints)
-    return name.substring(0, cutIdx).trimEnd('.', ' ').ifEmpty { DEFAULT_BASE64_FILENAME }
+    return name.substring(0, cutIdx).trimEnd('.', ' ').ifEmpty { defaultFallback }
   }
 
   /**

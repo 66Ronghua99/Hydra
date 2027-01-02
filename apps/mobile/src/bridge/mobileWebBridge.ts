@@ -342,8 +342,21 @@ export function isAllowedWebViewNavigationUrl(
     !target.password &&
     trimmed.length <= 2048
   ) {
+    if (target.hash) {
+      return "block";
+    }
     const rest = trimmed.slice("mailto:".length).trim();
     if (rest.length === 0 || rest.startsWith("//")) {
+      return "block";
+    }
+    let decodedPathname: string;
+    try {
+      decodedPathname = decodeURIComponent(target.pathname);
+    } catch {
+      return "block";
+    }
+    // eslint-disable-next-line no-control-regex
+    if (!decodedPathname.trim() || /[\u0000-\u001F\u007F]/.test(decodedPathname)) {
       return "block";
     }
     for (const [rawKey, rawVal] of target.searchParams.entries()) {

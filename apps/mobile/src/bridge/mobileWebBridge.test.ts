@@ -63,6 +63,12 @@ describe("mobileWebBridge", () => {
       isAllowedWebViewNavigationUrl("mailto:support@hydra.dev?subject=hi%0D%0ABcc:evil@x.com", base)
     ).toBe("block");
     expect(
+      isAllowedWebViewNavigationUrl("mailto:user@example.com%0D%0ABcc:evil@x.com", base)
+    ).toBe("block");
+    expect(isAllowedWebViewNavigationUrl("mailto:user@example.com%ZZ", base)).toBe("block");
+    expect(isAllowedWebViewNavigationUrl("mailto:user@example.com#%0D%0A", base)).toBe("block");
+    expect(isAllowedWebViewNavigationUrl("mailto:%20%20?subject=Hi", base)).toBe("block");
+    expect(
       isAllowedWebViewNavigationUrl(`mailto:support@hydra.dev?body=${"a".repeat(2050)}`, base)
     ).toBe("block");
     expect(
