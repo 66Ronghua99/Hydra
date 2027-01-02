@@ -978,6 +978,58 @@ export const ZH_CN_SETTINGS = {
   "notifications.deliveryFallbackNote":
     "浏览器或 PWA 打开期间（含切至后台或最小化）将实时弹出系统原生通知；完全关闭浏览器后，将由已配置的离线推送渠道（ntfy / Bark / Webhook）自动兜底。",
   "notifications.footerNote": "通知开关仅保存在当前浏览器本地，绝不落盘任何消息正文或会话数据。",
+  "notifications.recheckPermissionBtn": "重新检查权限",
+  "notifications.checkingPermission": "正在检查...",
+  "notifications.desktop.headerTitle": "系统桌面通知",
+  "notifications.desktop.statusDenied": "已被系统关闭",
+  "notifications.desktop.permissionCardTitle": "系统通知权限",
+  "notifications.desktop.permissionCardDesc":
+    "Hydra 不会在启动时自动弹窗打扰，仅在你点击下方按钮时向操作系统申请通知权限。",
+  "notifications.desktop.enablePermissionBtn": "开启系统通知",
+  "notifications.desktop.deniedTitle": "Hydra 的系统桌面通知已被关闭",
+  "notifications.desktop.deniedGuide":
+    "请前往系统设置 → 通知 → Hydra 允许通知，然后点击下方“重新检查权限”即可生效。",
+  "notifications.desktop.unsupportedTitle": "当前桌面端暂不可用系统通知",
+  "notifications.desktop.unsupportedBridge":
+    "当前桌面端版本未提供原生系统通知桥，请更新至最新版 Hydra 桌面端。",
+  "notifications.desktop.testTitle": "Hydra 系统通知测试",
+  "notifications.desktop.testBody": "当前设备的系统桌面通知已就绪。",
+  "notifications.desktop.testErrNotGranted": "请先允许系统通知权限后再发送测试通知。",
+  "notifications.desktop.testErrUnsupported": "当前桌面端原生通知桥不可用。",
+  "notifications.desktop.testErrGeneric": "未知系统通知异常",
+  "notifications.desktop.masterSwitchTitle": "启用系统桌面通知",
+  "notifications.desktop.masterSwitchDesc": "在系统已授权的前提下，由 Hydra 桌面端弹出原生系统通知。",
+  "notifications.desktop.unfocusedSwitchTitle": "仅在窗口后台或失焦时提醒",
+  "notifications.desktop.unfocusedSwitchDesc":
+    "当你正在前台聚焦浏览 Hydra 桌面端时静默抑制弹窗，避免重复打扰。",
+  "notifications.desktop.deliveryFallbackNote":
+    "Hydra 桌面端运行期间（含最小化或托盘常驻）将实时弹出系统原生通知；完全退出应用后，将由已配置的离线推送渠道（ntfy / Bark / Webhook）自动兜底。",
+  "notifications.desktop.footerNote": "通知开关仅保存在当前设备本地，绝不落盘任何消息正文或会话数据。",
+  "notifications.mobile.headerTitle": "应用系统通知",
+  "notifications.mobile.statusDenied": "已被系统关闭",
+  "notifications.mobile.permissionCardTitle": "应用通知权限",
+  "notifications.mobile.permissionCardDesc":
+    "Hydra 不会在启动时自动弹窗打扰，仅在你点击下方按钮时向系统申请应用通知权限。",
+  "notifications.mobile.enablePermissionBtn": "开启应用通知",
+  "notifications.mobile.deniedTitle": "Hydra 的应用系统通知已被关闭",
+  "notifications.mobile.deniedGuide":
+    "请前往系统设置 → 应用 → Hydra → 通知开启权限，然后点击下方“重新检查权限”即可生效。",
+  "notifications.mobile.unsupportedTitle": "当前客户端暂不可用应用通知",
+  "notifications.mobile.unsupportedBridge":
+    "当前 Android 客户端版本未提供原生通知桥，请更新至最新版 Hydra 客户端。",
+  "notifications.mobile.testTitle": "Hydra 应用通知测试",
+  "notifications.mobile.testBody": "当前设备的应用系统通知已就绪。",
+  "notifications.mobile.testErrNotGranted": "请先允许应用通知权限后再发送测试通知。",
+  "notifications.mobile.testErrUnsupported": "当前 Android 原生通知桥不可用。",
+  "notifications.mobile.testErrGeneric": "未知应用通知异常",
+  "notifications.mobile.masterSwitchTitle": "启用应用系统通知",
+  "notifications.mobile.masterSwitchDesc": "在系统已授权的前提下，由 Hydra 客户端弹出原生系统通知。",
+  "notifications.mobile.unfocusedSwitchTitle": "仅在应用退至后台时提醒",
+  "notifications.mobile.unfocusedSwitchDesc":
+    "当你正在前台浏览 Hydra 时静默抑制弹窗，避免重复打扰。",
+  "notifications.mobile.deliveryFallbackNote":
+    "Hydra 在线期间将实时弹出应用系统通知；应用关闭或离线后，将由已配置的离线推送渠道（ntfy / Bark / Webhook）自动兜底。",
+  "notifications.mobile.footerNote": "通知开关仅保存在当前设备本地，绝不落盘任何消息正文或会话数据。",
 
   // Appearance Typography, Density & Reduced Motion
   "appearance.display.heading": "字号、密度与动效",

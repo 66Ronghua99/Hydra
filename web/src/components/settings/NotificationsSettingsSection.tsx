@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bell,
@@ -6,26 +6,157 @@ import {
   CheckCircle2,
   Info,
   MessageSquare,
+  RefreshCw,
   Send,
   ShieldAlert,
   Users,
   Workflow,
 } from "lucide-react";
-import { useTranslation } from "../../i18n/index.js";
+import { useTranslation, type MessageKey, type TranslateFn } from "../../i18n/index.js";
 import {
   BROWSER_NOTIFICATION_ICON,
+  dispatchRuntimeNotification,
   focusBrowserWindow,
   getBrowserNotificationSupport,
+  getNotificationRuntimeShell,
   loadBrowserNotificationPreferences,
+  queryNotificationSupport,
   requestBrowserNotificationPermission,
   safeCloseBrowserNotification,
   saveBrowserNotificationPreferences,
-  spawnBrowserNotification,
   subscribeBrowserNotificationPreferences,
   type BrowserNotificationCategory,
   type BrowserNotificationPreferences,
   type BrowserNotificationSupport,
+  type NotificationRuntimeShell,
 } from "../../utils/browserNotifications.js";
+
+interface NotificationShellCopy {
+  headerTitle: string;
+  statusDenied: string;
+  permissionCardTitle: string;
+  permissionCardDesc: string;
+  enablePermissionBtn: string;
+  deniedTitle: string;
+  deniedGuide: string;
+  unsupportedTitle: string;
+  unsupportedReasonDesc: (reason?: BrowserNotificationSupport["reason"]) => string;
+  testTitle: string;
+  testBody: string;
+  testErrNotGranted: string;
+  testErrUnsupported: string;
+  testErrGeneric: string;
+  masterSwitchTitle: string;
+  masterSwitchDesc: string;
+  unfocusedSwitchTitle: string;
+  unfocusedSwitchDesc: string;
+  deliveryFallbackNote: string;
+  footerNote: string;
+}
+
+const SHELL_COPY_KEYS: Record<
+  NotificationRuntimeShell,
+  Record<Exclude<keyof NotificationShellCopy, "unsupportedReasonDesc">, MessageKey>
+> = {
+  browser: {
+    headerTitle: "notifications.headerTitle",
+    statusDenied: "notifications.status.denied",
+    permissionCardTitle: "notifications.permissionCardTitle",
+    permissionCardDesc: "notifications.permissionCardDesc",
+    enablePermissionBtn: "notifications.enablePermissionBtn",
+    deniedTitle: "notifications.deniedTitle",
+    deniedGuide: "notifications.deniedGuide",
+    unsupportedTitle: "notifications.unsupportedTitle",
+    testTitle: "notifications.testTitle",
+    testBody: "notifications.testBody",
+    testErrNotGranted: "notifications.testErrNotGranted",
+    testErrUnsupported: "notifications.testErrUnsupported",
+    testErrGeneric: "notifications.testErrGeneric",
+    masterSwitchTitle: "notifications.masterSwitchTitle",
+    masterSwitchDesc: "notifications.masterSwitchDesc",
+    unfocusedSwitchTitle: "notifications.unfocusedSwitchTitle",
+    unfocusedSwitchDesc: "notifications.unfocusedSwitchDesc",
+    deliveryFallbackNote: "notifications.deliveryFallbackNote",
+    footerNote: "notifications.footerNote",
+  },
+  desktop: {
+    headerTitle: "notifications.desktop.headerTitle",
+    statusDenied: "notifications.desktop.statusDenied",
+    permissionCardTitle: "notifications.desktop.permissionCardTitle",
+    permissionCardDesc: "notifications.desktop.permissionCardDesc",
+    enablePermissionBtn: "notifications.desktop.enablePermissionBtn",
+    deniedTitle: "notifications.desktop.deniedTitle",
+    deniedGuide: "notifications.desktop.deniedGuide",
+    unsupportedTitle: "notifications.desktop.unsupportedTitle",
+    testTitle: "notifications.desktop.testTitle",
+    testBody: "notifications.desktop.testBody",
+    testErrNotGranted: "notifications.desktop.testErrNotGranted",
+    testErrUnsupported: "notifications.desktop.testErrUnsupported",
+    testErrGeneric: "notifications.desktop.testErrGeneric",
+    masterSwitchTitle: "notifications.desktop.masterSwitchTitle",
+    masterSwitchDesc: "notifications.desktop.masterSwitchDesc",
+    unfocusedSwitchTitle: "notifications.desktop.unfocusedSwitchTitle",
+    unfocusedSwitchDesc: "notifications.desktop.unfocusedSwitchDesc",
+    deliveryFallbackNote: "notifications.desktop.deliveryFallbackNote",
+    footerNote: "notifications.desktop.footerNote",
+  },
+  mobile_android: {
+    headerTitle: "notifications.mobile.headerTitle",
+    statusDenied: "notifications.mobile.statusDenied",
+    permissionCardTitle: "notifications.mobile.permissionCardTitle",
+    permissionCardDesc: "notifications.mobile.permissionCardDesc",
+    enablePermissionBtn: "notifications.mobile.enablePermissionBtn",
+    deniedTitle: "notifications.mobile.deniedTitle",
+    deniedGuide: "notifications.mobile.deniedGuide",
+    unsupportedTitle: "notifications.mobile.unsupportedTitle",
+    testTitle: "notifications.mobile.testTitle",
+    testBody: "notifications.mobile.testBody",
+    testErrNotGranted: "notifications.mobile.testErrNotGranted",
+    testErrUnsupported: "notifications.mobile.testErrUnsupported",
+    testErrGeneric: "notifications.mobile.testErrGeneric",
+    masterSwitchTitle: "notifications.mobile.masterSwitchTitle",
+    masterSwitchDesc: "notifications.mobile.masterSwitchDesc",
+    unfocusedSwitchTitle: "notifications.mobile.unfocusedSwitchTitle",
+    unfocusedSwitchDesc: "notifications.mobile.unfocusedSwitchDesc",
+    deliveryFallbackNote: "notifications.mobile.deliveryFallbackNote",
+    footerNote: "notifications.mobile.footerNote",
+  },
+};
+
+function resolveNotificationShellCopy(
+  shell: NotificationRuntimeShell,
+  t: TranslateFn
+): NotificationShellCopy {
+  const keys = SHELL_COPY_KEYS[shell];
+  return {
+    headerTitle: t(keys.headerTitle),
+    statusDenied: t(keys.statusDenied),
+    permissionCardTitle: t(keys.permissionCardTitle),
+    permissionCardDesc: t(keys.permissionCardDesc),
+    enablePermissionBtn: t(keys.enablePermissionBtn),
+    deniedTitle: t(keys.deniedTitle),
+    deniedGuide: t(keys.deniedGuide),
+    unsupportedTitle: t(keys.unsupportedTitle),
+    unsupportedReasonDesc: (reason) => {
+      if (shell === "desktop") return t("notifications.desktop.unsupportedBridge");
+      if (shell === "mobile_android") return t("notifications.mobile.unsupportedBridge");
+      return reason === "insecure_context"
+        ? t("notifications.unsupportedInsecure")
+        : t("notifications.unsupportedNoApi");
+    },
+    testTitle: t(keys.testTitle),
+    testBody: t(keys.testBody),
+    testErrNotGranted: t(keys.testErrNotGranted),
+    testErrUnsupported: t(keys.testErrUnsupported),
+    testErrGeneric: t(keys.testErrGeneric),
+    masterSwitchTitle: t(keys.masterSwitchTitle),
+    masterSwitchDesc: t(keys.masterSwitchDesc),
+    unfocusedSwitchTitle: t(keys.unfocusedSwitchTitle),
+    unfocusedSwitchDesc: t(keys.unfocusedSwitchDesc),
+    deliveryFallbackNote: t(keys.deliveryFallbackNote),
+    footerNote: t(keys.footerNote),
+  };
+}
 
 export interface NotificationsSettingsSectionProps {
   compactMobileHeader?: boolean;
@@ -106,15 +237,39 @@ export function NotificationsSettingsSection({
     () => initialPreferences ?? loadBrowserNotificationPreferences()
   );
   const [requesting, setRequesting] = useState(false);
+  const [rechecking, setRechecking] = useState(false);
+  const [sendingTest, setSendingTest] = useState(false);
   const [testFeedback, setTestFeedback] = useState<{
     kind: "success" | "error";
     message: string;
   } | null>(null);
+  const mountedRef = useRef(true);
+  const syncSeqRef = useRef(0);
+
+  const shell: NotificationRuntimeShell = support.shell ?? getNotificationRuntimeShell();
+  const copy = resolveNotificationShellCopy(shell, t);
+
+  const refreshSupportAsync = useCallback(async () => {
+    const seq = ++syncSeqRef.current;
+    const latest = await queryNotificationSupport();
+    if (!mountedRef.current || seq !== syncSeqRef.current) return latest;
+    setSupport(latest);
+    return latest;
+  }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     const syncSupport = () => {
-      setSupport(getBrowserNotificationSupport());
+      void refreshSupportAsync();
     };
+    const handleVisibility = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        syncSupport();
+      }
+    };
+    if (!initialSupport) {
+      syncSupport();
+    }
     const unsubPrefs = subscribeBrowserNotificationPreferences((next) => {
       setPrefs(next);
     });
@@ -122,18 +277,19 @@ export function NotificationsSettingsSection({
       window.addEventListener("focus", syncSupport);
     }
     if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", syncSupport);
+      document.addEventListener("visibilitychange", handleVisibility);
     }
     return () => {
+      mountedRef.current = false;
       unsubPrefs();
       if (typeof window !== "undefined") {
         window.removeEventListener("focus", syncSupport);
       }
       if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", syncSupport);
+        document.removeEventListener("visibilitychange", handleVisibility);
       }
     };
-  }, []);
+  }, [initialSupport, refreshSupportAsync]);
 
   const updatePrefs = useCallback(
     (updater: (prev: BrowserNotificationPreferences) => BrowserNotificationPreferences) => {
@@ -147,57 +303,87 @@ export function NotificationsSettingsSection({
     setTestFeedback(null);
     try {
       const nextPermission = await requestBrowserNotificationPermission();
-      const latest = getBrowserNotificationSupport();
+      const latest = await queryNotificationSupport();
+      if (!mountedRef.current) return;
       setSupport({
         ...latest,
         permission: nextPermission === "unsupported" ? latest.permission : nextPermission,
       });
     } finally {
-      setRequesting(false);
+      if (mountedRef.current) {
+        setRequesting(false);
+      }
     }
   }, []);
 
-  const handleSendTest = useCallback(() => {
-    const current = getBrowserNotificationSupport();
-    setSupport(current);
-    if (current.permission !== "granted") {
+  const handleRecheckPermission = useCallback(async () => {
+    setRechecking(true);
+    setTestFeedback(null);
+    try {
+      await refreshSupportAsync();
+    } finally {
+      if (mountedRef.current) {
+        setRechecking(false);
+      }
+    }
+  }, [refreshSupportAsync]);
+
+  const handleSendTest = useCallback(async () => {
+    setSendingTest(true);
+    try {
+      const current = await refreshSupportAsync();
+      const activeCopy = resolveNotificationShellCopy(
+        current.shell ?? getNotificationRuntimeShell(),
+        t
+      );
+      if (current.permission !== "granted") {
+        if (mountedRef.current) {
+          setTestFeedback({
+            kind: "error",
+            message: activeCopy.testErrNotGranted,
+          });
+        }
+        return;
+      }
+      if (!current.supported) {
+        if (mountedRef.current) {
+          setTestFeedback({
+            kind: "error",
+            message: activeCopy.testErrUnsupported,
+          });
+        }
+        return;
+      }
+      const dispatched = await dispatchRuntimeNotification({
+        title: activeCopy.testTitle,
+        body: activeCopy.testBody,
+        icon: BROWSER_NOTIFICATION_ICON,
+        tag: "hydra-test-notification",
+        onClick: (notif) => {
+          focusBrowserWindow();
+          safeCloseBrowserNotification(notif);
+        },
+      });
+      if (!mountedRef.current) return;
+      if (dispatched.ok) {
+        setTestFeedback({
+          kind: "success",
+          message: t("notifications.testSentSuccess"),
+        });
+        return;
+      }
+      const err = dispatched.error;
+      const reason = err instanceof Error && err.message ? err.message : activeCopy.testErrGeneric;
       setTestFeedback({
         kind: "error",
-        message: t("notifications.testErrNotGranted"),
+        message: t("notifications.testErrWithReason", { reason }),
       });
-      return;
+    } finally {
+      if (mountedRef.current) {
+        setSendingTest(false);
+      }
     }
-    if (!current.supported) {
-      setTestFeedback({
-        kind: "error",
-        message: t("notifications.testErrUnsupported"),
-      });
-      return;
-    }
-    const spawned = spawnBrowserNotification({
-      title: t("notifications.testTitle"),
-      body: t("notifications.testBody"),
-      icon: BROWSER_NOTIFICATION_ICON,
-      tag: "hydra-test-notification",
-      onClick: (notif) => {
-        focusBrowserWindow();
-        safeCloseBrowserNotification(notif);
-      },
-    });
-    if (spawned.ok) {
-      setTestFeedback({
-        kind: "success",
-        message: t("notifications.testSentSuccess"),
-      });
-      return;
-    }
-    const err = spawned.error;
-    const reason = err instanceof Error && err.message ? err.message : t("notifications.testErrGeneric");
-    setTestFeedback({
-      kind: "error",
-      message: t("notifications.testErrWithReason", { reason }),
-    });
-  }, [t]);
+  }, [refreshSupportAsync, t]);
 
   const handleToggleCategory = useCallback(
     (category: BrowserNotificationCategory) => {
@@ -222,7 +408,7 @@ export function NotificationsSettingsSection({
     }
     if (support.permission === "denied") {
       return {
-        label: t("notifications.status.denied"),
+        label: copy.statusDenied,
         className: "border-danger-line bg-danger-subtle text-danger",
         icon: <ShieldAlert className="h-3 w-3 shrink-0" />,
       };
@@ -271,14 +457,18 @@ export function NotificationsSettingsSection({
   ];
 
   return (
-    <div data-testid="notifications-settings-section" className="flex-1 min-h-0 flex flex-col">
+    <div
+      data-testid="notifications-settings-section"
+      data-shell={shell}
+      className="flex-1 min-h-0 flex flex-col"
+    >
       {!compactMobileHeader && (
         <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-line-subtle px-5 py-3 bg-surface-subtle">
           <div className="flex items-center gap-2.5 min-w-0">
             <Bell className="h-3.5 w-3.5 text-accent-text shrink-0" />
             <div className="min-w-0">
               <h3 className="text-xs font-semibold tracking-tight text-fg truncate">
-                {t("notifications.headerTitle")}
+                {copy.headerTitle}
               </h3>
               <p className="text-[11px] text-fg-muted truncate">
                 {t("notifications.headerDesc")}
@@ -302,10 +492,10 @@ export function NotificationsSettingsSection({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
               <div className="text-xs font-semibold text-fg">
-                {t("notifications.permissionCardTitle")}
+                {copy.permissionCardTitle}
               </div>
               <p className="text-[11px] text-fg-muted mt-0.5 leading-snug">
-                {t("notifications.permissionCardDesc")}
+                {copy.permissionCardDesc}
               </p>
             </div>
 
@@ -333,7 +523,7 @@ export function NotificationsSettingsSection({
                 <span>
                   {requesting
                     ? t("notifications.requestingPermission")
-                    : t("notifications.enablePermissionBtn")}
+                    : copy.enablePermissionBtn}
                 </span>
               </button>
             </div>
@@ -342,10 +532,30 @@ export function NotificationsSettingsSection({
           {support.permission === "denied" && (
             <div
               data-testid="notifications-denied-guide"
-              className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2.5 text-[11px] text-danger leading-relaxed"
+              className="rounded-lg border border-danger-line bg-danger-subtle px-3 py-2.5 text-[11px] text-danger leading-relaxed space-y-2"
             >
-              <div className="font-semibold">{t("notifications.deniedTitle")}</div>
-              <p className="mt-0.5">{t("notifications.deniedGuide")}</p>
+              <div>
+                <div className="font-semibold">{copy.deniedTitle}</div>
+                <p className="mt-0.5">{copy.deniedGuide}</p>
+              </div>
+              {shell !== "browser" && (
+                <div>
+                  <button
+                    type="button"
+                    data-testid="notifications-recheck-permission-btn"
+                    disabled={rechecking}
+                    onClick={() => void handleRecheckPermission()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-danger-line bg-surface px-2.5 py-1 text-[11px] font-medium text-fg hover:bg-hover disabled:opacity-60 transition cursor-pointer"
+                  >
+                    <RefreshCw className={`h-3 w-3 shrink-0 ${rechecking ? "animate-spin" : ""}`} />
+                    <span>
+                      {rechecking
+                        ? t("notifications.checkingPermission")
+                        : t("notifications.recheckPermissionBtn")}
+                    </span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -354,12 +564,8 @@ export function NotificationsSettingsSection({
               data-testid="notifications-unsupported-guide"
               className="rounded-lg border border-line bg-elevated px-3 py-2.5 text-[11px] text-fg-muted leading-relaxed"
             >
-              <div className="font-semibold text-fg">{t("notifications.unsupportedTitle")}</div>
-              <p className="mt-0.5">
-                {support.reason === "insecure_context"
-                  ? t("notifications.unsupportedInsecure")
-                  : t("notifications.unsupportedNoApi")}
-              </p>
+              <div className="font-semibold text-fg">{copy.unsupportedTitle}</div>
+              <p className="mt-0.5">{copy.unsupportedReasonDesc(support.reason)}</p>
             </div>
           )}
 
@@ -368,8 +574,9 @@ export function NotificationsSettingsSection({
               <button
                 type="button"
                 data-testid="notifications-send-test-btn"
-                onClick={handleSendTest}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-fg hover:bg-hover transition cursor-pointer"
+                disabled={sendingTest}
+                onClick={() => void handleSendTest()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-fg hover:bg-hover disabled:opacity-60 transition cursor-pointer"
               >
                 <Send className="h-3.5 w-3.5 shrink-0 text-accent-text" />
                 <span>{t("notifications.sendTestBtn")}</span>
@@ -398,8 +605,8 @@ export function NotificationsSettingsSection({
 
           <ToggleRow
             testId="notifications-toggle-enabled"
-            title={t("notifications.masterSwitchTitle")}
-            description={t("notifications.masterSwitchDesc")}
+            title={copy.masterSwitchTitle}
+            description={copy.masterSwitchDesc}
             checked={prefs.enabled}
             disabled={controlsDisabled}
             onToggle={() =>
@@ -412,8 +619,8 @@ export function NotificationsSettingsSection({
 
           <ToggleRow
             testId="notifications-toggle-unfocused"
-            title={t("notifications.unfocusedSwitchTitle")}
-            description={t("notifications.unfocusedSwitchDesc")}
+            title={copy.unfocusedSwitchTitle}
+            description={copy.unfocusedSwitchDesc}
             checked={prefs.onlyWhenUnfocused}
             disabled={categoryDisabled}
             onToggle={() =>
@@ -458,13 +665,13 @@ export function NotificationsSettingsSection({
           className="flex items-start gap-2.5 rounded-xl border border-line-subtle bg-elevated px-3.5 py-3 text-[11px] text-fg-muted leading-relaxed"
         >
           <Info className="h-3.5 w-3.5 text-accent-text shrink-0 mt-0.5" />
-          <p className="min-w-0">{t("notifications.deliveryFallbackNote")}</p>
+          <p className="min-w-0">{copy.deliveryFallbackNote}</p>
         </div>
       </div>
 
       {/* Section Footer */}
       <div className="shrink-0 flex items-center justify-between gap-2 border-t border-line-subtle bg-surface-subtle px-4 sm:px-5 py-3">
-        <span className="text-[11px] text-fg-muted">{t("notifications.footerNote")}</span>
+        <span className="text-[11px] text-fg-muted">{copy.footerNote}</span>
       </div>
     </div>
   );

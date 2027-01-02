@@ -1017,6 +1017,65 @@ export const EN_SETTINGS = {
     "Real-time desktop notifications work while Hydra is open in a browser or PWA window (including backgrounded or minimized tabs). After closing the browser completely, your configured offline push channels (ntfy, Bark, or Webhook) handle delivery.",
   "notifications.footerNote":
     "Notification toggles are saved locally in this browser; zero message content is stored.",
+  "notifications.recheckPermissionBtn": "Re-check Permission",
+  "notifications.checkingPermission": "Checking...",
+  "notifications.desktop.headerTitle": "System Desktop Notifications",
+  "notifications.desktop.statusDenied": "Blocked by System",
+  "notifications.desktop.permissionCardTitle": "System Notification Permission",
+  "notifications.desktop.permissionCardDesc":
+    "Hydra only requests OS notification permission when you click Enable below.",
+  "notifications.desktop.enablePermissionBtn": "Enable System Notifications",
+  "notifications.desktop.deniedTitle": "System notifications are disabled for Hydra",
+  "notifications.desktop.deniedGuide":
+    "Go to System Settings → Notifications → Hydra to allow notifications, then click Re-check Permission below.",
+  "notifications.desktop.unsupportedTitle": "System desktop notifications are unavailable",
+  "notifications.desktop.unsupportedBridge":
+    "This desktop build does not expose the native notification bridge. Please update Hydra Desktop to the latest version.",
+  "notifications.desktop.testTitle": "Hydra System Notifications",
+  "notifications.desktop.testBody": "System desktop notifications are active on this device.",
+  "notifications.desktop.testErrNotGranted":
+    "Allow system notification permission before sending a test.",
+  "notifications.desktop.testErrUnsupported": "Native desktop notification bridge is unavailable.",
+  "notifications.desktop.testErrGeneric": "Unknown system notification error",
+  "notifications.desktop.masterSwitchTitle": "Enable system desktop notifications",
+  "notifications.desktop.masterSwitchDesc":
+    "Show native OS notifications from Hydra Desktop when permission is granted.",
+  "notifications.desktop.unfocusedSwitchTitle":
+    "Only notify when window is in background or unfocused",
+  "notifications.desktop.unfocusedSwitchDesc":
+    "Suppress system popups while you are actively viewing Hydra Desktop.",
+  "notifications.desktop.deliveryFallbackNote":
+    "Real-time system notifications work while Hydra Desktop is running (including minimized or tray mode). After quitting the app completely, your configured offline push channels (ntfy, Bark, or Webhook) handle delivery.",
+  "notifications.desktop.footerNote":
+    "Notification toggles are saved locally on this device; zero message content is stored.",
+  "notifications.mobile.headerTitle": "App System Notifications",
+  "notifications.mobile.statusDenied": "Blocked by System",
+  "notifications.mobile.permissionCardTitle": "App Notification Permission",
+  "notifications.mobile.permissionCardDesc":
+    "Hydra only requests system notification permission when you click Enable below.",
+  "notifications.mobile.enablePermissionBtn": "Enable App Notifications",
+  "notifications.mobile.deniedTitle": "App notifications are disabled for Hydra",
+  "notifications.mobile.deniedGuide":
+    "Go to System Settings → Apps → Hydra → Notifications to allow notifications, then click Re-check Permission below.",
+  "notifications.mobile.unsupportedTitle": "App system notifications are unavailable",
+  "notifications.mobile.unsupportedBridge":
+    "This Android app build does not expose the native notification bridge. Please update Hydra Mobile to the latest version.",
+  "notifications.mobile.testTitle": "Hydra App Notifications",
+  "notifications.mobile.testBody": "App system notifications are active on this device.",
+  "notifications.mobile.testErrNotGranted":
+    "Allow app notification permission before sending a test.",
+  "notifications.mobile.testErrUnsupported": "Native Android notification bridge is unavailable.",
+  "notifications.mobile.testErrGeneric": "Unknown app notification error",
+  "notifications.mobile.masterSwitchTitle": "Enable app system notifications",
+  "notifications.mobile.masterSwitchDesc":
+    "Show native Android system notifications from Hydra when permission is granted.",
+  "notifications.mobile.unfocusedSwitchTitle": "Only notify when app is in background",
+  "notifications.mobile.unfocusedSwitchDesc":
+    "Suppress system popups while you are actively viewing Hydra.",
+  "notifications.mobile.deliveryFallbackNote":
+    "Real-time system notifications work while Hydra is connected. When the app is closed or offline, your configured push channels (ntfy, Bark, or Webhook) handle delivery.",
+  "notifications.mobile.footerNote":
+    "Notification toggles are saved locally on this device; zero message content is stored.",
 
   // Appearance Typography, Density & Reduced Motion
   "appearance.display.heading": "Typography, Density & Motion",
