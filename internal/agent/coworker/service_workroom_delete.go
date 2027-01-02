@@ -127,7 +127,7 @@ func (m *Manager) deleteWorkroomInternal(ctx context.Context, roomID string, rem
 	}
 	if m.rt != nil {
 		for key := range orphanedKeys {
-			_, _ = m.rt.CancelTurn(ctx, key.AgentType, key.SessionID), struct{}{}
+			_ = m.rt.CancelTurn(ctx, key.AgentType, key.SessionID)
 			m.rt.CloseSession(ctx, key.AgentType, key.SessionID)
 		}
 	}
