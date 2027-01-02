@@ -128,6 +128,17 @@ class LocalLoopbackDownloaderTest {
     assertEquals("hydra-download", LocalLoopbackDownloader.sanitizeBase64Filename(null))
     assertEquals("hidden", LocalLoopbackDownloader.sanitizeBase64Filename(".hidden"))
     assertEquals("a.b.json", LocalLoopbackDownloader.sanitizeBase64Filename("a...b.json"))
+    assertEquals("trailing", LocalLoopbackDownloader.sanitizeBase64Filename("trailing. . "))
+    // Windows reserved device stems (case-insensitive before first dot) are neutralized safely.
+    assertEquals("hydra-CON.txt", LocalLoopbackDownloader.sanitizeBase64Filename("CON.txt"))
+    assertEquals("hydra-nul.json", LocalLoopbackDownloader.sanitizeBase64Filename("nul.json"))
+    assertEquals("hydra-LPT9", LocalLoopbackDownloader.sanitizeBase64Filename("LPT9"))
+    assertEquals("hydra-com1.tar.gz", LocalLoopbackDownloader.sanitizeBase64Filename("com1.tar.gz"))
+
+    // Explicit invalid MIME fails closed directly to application/octet-stream.
+    assertEquals("application/octet-stream", LocalLoopbackDownloader.sanitizeMimeType("*/*", "notes.md"))
+    assertEquals("application/octet-stream", LocalLoopbackDownloader.sanitizeMimeType("text/plain\r\nX: 1", "notes.md"))
+    assertEquals("application/json", LocalLoopbackDownloader.sanitizeMimeType("APPLICATION/JSON; charset=utf-8", "x.bin"))
 
     val longName = "🚀".repeat(150) + ".json"
     val truncated = LocalLoopbackDownloader.sanitizeBase64Filename(longName)
@@ -177,9 +188,12 @@ class LocalLoopbackDownloaderTest {
       // Expected rejection.
     }
 
-    // Empty, malformed, whitespace, bad padding, and non-canonical trailing bits are all rejected.
+    // Empty, data: prefix, whitespace, malformed, bad padding, and non-canonical trailing bits are all rejected.
     val invalidInputs = listOf(
       "",
+      "data:text/plain;base64,QUJD",
+      " QUJD",
+      "QUJD ",
       "====",
       "ABC",
       "A===",

@@ -45,6 +45,7 @@ object LocalLoopbackDownloader {
 
   private val fileSeq = AtomicInteger(0)
   private val UNSAFE_FILENAME_CHARS_RE = Regex("[\\x00-\\x1F\\x7F\"*:<>?|/\\\\]")
+  private val WINDOWS_RESERVED_STEM_RE = Regex("^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$", RegexOption.IGNORE_CASE)
   private val SAFE_MIME_TYPE_RE = Regex("^[a-z0-9][a-z0-9!#\$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#\$&^_.+-]{0,63}$")
 
   internal data class SavedDownloadFile(
@@ -147,6 +148,10 @@ object LocalLoopbackDownloader {
     if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
       return DEFAULT_BASE64_FILENAME
     }
+    val firstStem = cleaned.substringBefore('.')
+    if (WINDOWS_RESERVED_STEM_RE.matches(firstStem)) {
+      cleaned = "hydra-$cleaned"
+    }
     return truncateFilenameCodePoints(cleaned, MAX_BASE64_FILENAME_LEN)
   }
 
@@ -175,12 +180,16 @@ object LocalLoopbackDownloader {
    * falling back to extension lookup or `application/octet-stream`.
    */
   fun sanitizeMimeType(rawMimeType: String?, filename: String): String {
-    val candidate = rawMimeType
-      ?.substringBefore(';')
-      ?.trim()
-      ?.lowercase(Locale.ROOT)
-    if (!candidate.isNullOrEmpty() && SAFE_MIME_TYPE_RE.matches(candidate)) {
-      return candidate
+    if (!rawMimeType.isNullOrBlank()) {
+      val candidate = rawMimeType
+        .substringBefore(';')
+        .trim()
+        .lowercase(Locale.ROOT)
+      return if (SAFE_MIME_TYPE_RE.matches(candidate)) {
+        candidate
+      } else {
+        DEFAULT_MIME_TYPE
+      }
     }
     val ext = filename.substringAfterLast('.', "").lowercase(Locale.ROOT)
     if (ext.isNotEmpty()) {

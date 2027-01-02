@@ -80,6 +80,8 @@ export type NavigationDecision = "allow" | "external" | "block";
 const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
 const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 const STRICT_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const WINDOWS_RESERVED_STEM_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+const ALLOWED_MAILTO_QUERY_KEYS = new Set(["subject", "body", "cc", "bcc"]);
 const SAFE_MIME_TYPE_RE =
   /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/;
 const MAX_BRIDGE_ID_LEN = 64;
@@ -201,23 +203,22 @@ export function sanitizeThemeBackgroundColor(
 
 export function sanitizeBase64Payload(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
   if (
-    trimmed.length === 0 ||
-    trimmed.length > MAX_BASE64_STRING_LEN ||
-    trimmed.length % 4 !== 0
+    raw.length === 0 ||
+    raw.length > MAX_BASE64_STRING_LEN ||
+    raw.length % 4 !== 0
   ) {
     return null;
   }
-  if (!STRICT_BASE64_RE.test(trimmed)) {
+  if (!STRICT_BASE64_RE.test(raw)) {
     return null;
   }
-  const padding = trimmed.endsWith("==") ? 2 : trimmed.endsWith("=") ? 1 : 0;
-  const decodedBytes = (trimmed.length / 4) * 3 - padding;
+  const padding = raw.endsWith("==") ? 2 : raw.endsWith("=") ? 1 : 0;
+  const decodedBytes = (raw.length / 4) * 3 - padding;
   if (decodedBytes <= 0 || decodedBytes > MAX_BASE64_FILE_BYTES) {
     return null;
   }
-  return trimmed;
+  return raw;
 }
 
 export function sanitizeDownloadFilename(raw: unknown): string {
@@ -238,6 +239,10 @@ export function sanitizeDownloadFilename(raw: unknown): string {
   cleaned = cleaned.replace(/^\.+/, "").replace(/[. ]+$/, "");
   if (!cleaned || cleaned === "." || cleaned === "..") {
     return DEFAULT_DOWNLOAD_FILENAME;
+  }
+  const firstStem = cleaned.split(".")[0] ?? "";
+  if (WINDOWS_RESERVED_STEM_RE.test(firstStem)) {
+    cleaned = `hydra-${cleaned}`;
   }
   const runes = Array.from(cleaned);
   if (runes.length <= MAX_BASE64_FILENAME_LEN) {
@@ -307,17 +312,17 @@ export function isAllowedWebViewNavigationUrl(
   rawUrl: string,
   engineBaseUrl: string
 ): NavigationDecision {
+  // Reject control characters (including CRLF) before trimming so header/intent injection is blocked.
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001F\u007F]/.test(rawUrl)) {
+    return "block";
+  }
   const trimmed = rawUrl.trim();
   if (!trimmed) return "block";
   if (trimmed === "about:blank") return "allow";
 
   if (isSameEngineOrigin(trimmed, engineBaseUrl)) {
     return "allow";
-  }
-
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001F\u007F]/.test(trimmed)) {
-    return "block";
   }
 
   let target: URL;
@@ -331,11 +336,28 @@ export function isAllowedWebViewNavigationUrl(
     return "external";
   }
 
-  if (target.protocol === "mailto:" && !target.username && !target.password) {
+  if (
+    target.protocol === "mailto:" &&
+    !target.username &&
+    !target.password &&
+    trimmed.length <= 2048
+  ) {
     const rest = trimmed.slice("mailto:".length).trim();
-    if (rest.length > 0 && rest.length <= 2048 && !rest.startsWith("//")) {
-      return "external";
+    if (rest.length === 0 || rest.startsWith("//")) {
+      return "block";
     }
+    for (const [rawKey, rawVal] of target.searchParams.entries()) {
+      const key = rawKey.toLowerCase();
+      if (!ALLOWED_MAILTO_QUERY_KEYS.has(key)) {
+        return "block";
+      }
+      // Block decoded CRLF / control chars (e.g. %0D%0A header injection in mailto params).
+      // eslint-disable-next-line no-control-regex
+      if (/[\u0000-\u001F\u007F]/.test(rawVal)) {
+        return "block";
+      }
+    }
+    return "external";
   }
 
   return "block";
@@ -700,22 +722,21 @@ export function buildMobileBridgeInitScript(): string {
       if (typeof base64 !== "string" || typeof filename !== "string") {
         return Promise.resolve(false);
       }
-      var cleanBase64 = base64.trim();
       if (
-        !cleanBase64 ||
-        cleanBase64.length > ${MAX_BASE64_STRING_LEN} ||
-        cleanBase64.length % 4 !== 0 ||
-        !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanBase64)
+        !base64 ||
+        base64.length > ${MAX_BASE64_STRING_LEN} ||
+        base64.length % 4 !== 0 ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)
       ) {
         return Promise.resolve(false);
       }
-      var pad = cleanBase64.slice(-2) === "==" ? 2 : cleanBase64.slice(-1) === "=" ? 1 : 0;
-      var decodedBytes = (cleanBase64.length / 4) * 3 - pad;
+      var pad = base64.slice(-2) === "==" ? 2 : base64.slice(-1) === "=" ? 1 : 0;
+      var decodedBytes = (base64.length / 4) * 3 - pad;
       if (decodedBytes <= 0 || decodedBytes > ${MAX_BASE64_FILE_BYTES}) {
         return Promise.resolve(false);
       }
       var req = {
-        base64: cleanBase64,
+        base64: base64,
         filename: filename.slice(0, 512)
       };
       if (typeof mimeType === "string" && mimeType.trim()) {
