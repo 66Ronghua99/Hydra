@@ -357,9 +357,31 @@ func (m *Manager) deliverTurn(room protocol.WorkroomSummary, member protocol.Wor
 			m.handleDeliveryErrorForGen(room, member, errors.New(rpcErr.Message), turnGen)
 			return
 		}
+		// [C1]/[C4] Post-CreateSession stale guard: if the workroom was deleted or the
+		// member's runtime was reset/aborted while CreateSession was in flight, immediately
+		// destroy the newly created process so no zombie or stale-privilege session survives.
+		m.mu.Lock()
+		stPost, okPost := m.members[mk]
+		staleAfterCreate := !okPost || stPost.turnGen != turnGen || !stPost.inFlight || stPost.aborting
+		m.mu.Unlock()
+		if staleAfterCreate {
+			m.rt.CloseSession(context.Background(), cli, sessionID)
+			return
+		}
 		if _, err := m.store.RecordMemberSession(room.ID, member.CoworkerID, cli, sessionID, handoffSummary); err != nil {
 			m.rt.CloseSession(context.Background(), cli, sessionID)
-			m.handleDeliveryErrorForGen(room, member, fmt.Errorf("record member session: %w", err), turnGen)
+			if !errors.Is(err, ErrNotFound) {
+				m.handleDeliveryErrorForGen(room, member, fmt.Errorf("record member session: %w", err), turnGen)
+			}
+			return
+		}
+		m.mu.Lock()
+		stAfterRec, okAfterRec := m.members[mk]
+		staleAfterRecord := !okAfterRec || stAfterRec.turnGen != turnGen || !stAfterRec.inFlight || stAfterRec.aborting
+		m.mu.Unlock()
+		if staleAfterRecord {
+			m.rt.CloseSession(context.Background(), cli, sessionID)
+			_ = m.store.ArchiveActiveMemberSession(room.ID, member.CoworkerID, "Session discarded after concurrent room/policy change.")
 			return
 		}
 		m.recordKnownSession(cli, sessionID)

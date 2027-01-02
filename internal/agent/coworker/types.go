@@ -65,6 +65,7 @@ const (
 	MaxGroupsPerMachine        = 64
 	MaxMembersPerGroup         = 12
 	MaxMembersPerWorkroom      = 16
+	MaxWorkspacesPerWorkroom   = 16
 	MaxGroupNameRunes          = 64
 	MaxGroupDescriptionBytes   = 512
 	MaxGroupCharterBytes            = 4 * 1024

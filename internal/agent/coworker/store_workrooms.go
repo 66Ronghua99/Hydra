@@ -285,12 +285,20 @@ func (s *Store) ListWorkrooms(statusFilter string, includeArchived bool) ([]prot
 
 // UpdateWorkroom applies non-nil patch fields to a Workroom and returns the updated summary.
 func (s *Store) UpdateWorkroom(roomID string, patch WorkroomPatch) (protocol.WorkroomSummary, error) {
+	return s.UpdateWorkroomAtomic(roomID, patch, nil)
+}
+
+// UpdateWorkroomAtomic atomically updates mutable fields on a Workroom row together
+// with optional per-member workspace_access overrides inside a single SQLite transaction.
+// Merged turn bounds (preserving 0=unlimited while rejecting effMax > 0 && effSoft > effMax)
+// and stall thresholds are validated against the current row inside the transaction.
+func (s *Store) UpdateWorkroomAtomic(roomID string, patch WorkroomPatch, memberAccessUpdates map[string]map[string]string) (protocol.WorkroomSummary, error) {
 	if err := ValidateRoomID(roomID); err != nil {
 		return protocol.WorkroomSummary{}, err
 	}
 
-	setClauses := make([]string, 0, 12)
-	args := make([]any, 0, 13)
+	setClauses := make([]string, 0, 14)
+	args := make([]any, 0, 15)
 
 	if patch.Title != nil {
 		t := strings.TrimSpace(*patch.Title)
@@ -347,19 +355,11 @@ func (s *Store) UpdateWorkroom(roomID string, patch WorkroomPatch) (protocol.Wor
 		setClauses = append(setClauses, "workspaces_json = ?")
 		args = append(args, string(b))
 	}
-	if patch.MaxAutonomousTurns != nil {
-		if *patch.MaxAutonomousTurns < 0 {
-			return protocol.WorkroomSummary{}, fmt.Errorf("%w: max_autonomous_turns must be >= 0", ErrInvalidInput)
-		}
-		setClauses = append(setClauses, "max_autonomous_turns = ?")
-		args = append(args, *patch.MaxAutonomousTurns)
+	if patch.MaxAutonomousTurns != nil && *patch.MaxAutonomousTurns < 0 {
+		return protocol.WorkroomSummary{}, fmt.Errorf("%w: max_autonomous_turns must be >= 0", ErrInvalidInput)
 	}
-	if patch.SoftEscalateTurns != nil {
-		if *patch.SoftEscalateTurns < 0 {
-			return protocol.WorkroomSummary{}, fmt.Errorf("%w: soft_escalate_turns must be >= 0", ErrInvalidInput)
-		}
-		setClauses = append(setClauses, "soft_escalate_turns = ?")
-		args = append(args, *patch.SoftEscalateTurns)
+	if patch.SoftEscalateTurns != nil && *patch.SoftEscalateTurns < 0 {
+		return protocol.WorkroomSummary{}, fmt.Errorf("%w: soft_escalate_turns must be >= 0", ErrInvalidInput)
 	}
 	if patch.AllowLeadStaffing != nil {
 		v := 0
@@ -409,71 +409,98 @@ func (s *Store) UpdateWorkroom(roomID string, patch WorkroomPatch) (protocol.Wor
 	}
 
 	updatingStall := patch.TurnStallWarnSec != nil || patch.TurnStallHardSec != nil
-	if len(setClauses) == 0 && !updatingStall {
+	updatingTurns := patch.MaxAutonomousTurns != nil || patch.SoftEscalateTurns != nil
+	if len(setClauses) == 0 && !updatingStall && !updatingTurns && len(memberAccessUpdates) == 0 {
 		return s.GetWorkroom(roomID)
 	}
 
-	if updatingStall {
-		tx, err := s.db.Begin()
-		if err != nil {
+	encodedMemberAccess := make(map[string]string, len(memberAccessUpdates))
+	for coworkerID, accessMap := range memberAccessUpdates {
+		if err := ValidateCoworkerID(coworkerID); err != nil {
 			return protocol.WorkroomSummary{}, err
 		}
-		defer func() { _ = tx.Rollback() }()
+		for mountID, access := range accessMap {
+			if err := ValidateMountID(mountID); err != nil {
+				return protocol.WorkroomSummary{}, err
+			}
+			if err := ValidateWorkspaceAccess(access); err != nil {
+				return protocol.WorkroomSummary{}, err
+			}
+		}
+		b, err := json.Marshal(accessMap)
+		if err != nil {
+			return protocol.WorkroomSummary{}, fmt.Errorf("marshal workspace_access for %q: %w", coworkerID, err)
+		}
+		encodedMemberAccess[coworkerID] = string(b)
+	}
 
-		var curWarn, curHard int
+	tx, err := s.db.Begin()
+	if err != nil {
+		return protocol.WorkroomSummary{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if updatingStall || updatingTurns {
+		var curWarn, curHard, curMaxTurns, curSoftTurns int
 		err = tx.QueryRow(
-			`SELECT turn_stall_warn_sec, turn_stall_hard_sec FROM workrooms WHERE id = ?`,
+			`SELECT turn_stall_warn_sec, turn_stall_hard_sec, max_autonomous_turns, soft_escalate_turns FROM workrooms WHERE id = ?`,
 			roomID,
-		).Scan(&curWarn, &curHard)
+		).Scan(&curWarn, &curHard, &curMaxTurns, &curSoftTurns)
 		if errors.Is(err, sql.ErrNoRows) {
 			return protocol.WorkroomSummary{}, fmt.Errorf("%w: workroom %q", ErrNotFound, roomID)
 		}
 		if err != nil {
-			return protocol.WorkroomSummary{}, fmt.Errorf("read current stall config: %w", err)
+			return protocol.WorkroomSummary{}, fmt.Errorf("read current workroom limits: %w", err)
 		}
-		effWarn := curWarn
-		effHard := curHard
-		if patch.TurnStallWarnSec != nil {
-			effWarn = *patch.TurnStallWarnSec
+		if updatingStall {
+			effWarn := curWarn
+			effHard := curHard
+			if patch.TurnStallWarnSec != nil {
+				effWarn = *patch.TurnStallWarnSec
+			}
+			if patch.TurnStallHardSec != nil {
+				effHard = *patch.TurnStallHardSec
+			}
+			if err := ValidateTurnStallConfig(effWarn, effHard); err != nil {
+				return protocol.WorkroomSummary{}, err
+			}
+			if patch.TurnStallWarnSec != nil {
+				setClauses = append(setClauses, "turn_stall_warn_sec = ?")
+				args = append(args, effWarn)
+			}
+			if patch.TurnStallHardSec != nil {
+				setClauses = append(setClauses, "turn_stall_hard_sec = ?")
+				args = append(args, effHard)
+			}
 		}
-		if patch.TurnStallHardSec != nil {
-			effHard = *patch.TurnStallHardSec
+		if updatingTurns {
+			effMax := curMaxTurns
+			effSoft := curSoftTurns
+			if patch.MaxAutonomousTurns != nil {
+				effMax = *patch.MaxAutonomousTurns
+			}
+			if patch.SoftEscalateTurns != nil {
+				effSoft = *patch.SoftEscalateTurns
+			}
+			// 0 preserves unlimited / disabled sentinel; only reject soft > max when max > 0.
+			if effMax > 0 && effSoft > effMax {
+				return protocol.WorkroomSummary{}, fmt.Errorf("%w: soft_escalate_turns (%d) must be <= max_autonomous_turns (%d)", ErrInvalidInput, effSoft, effMax)
+			}
+			if patch.MaxAutonomousTurns != nil {
+				setClauses = append(setClauses, "max_autonomous_turns = ?")
+				args = append(args, effMax)
+			}
+			if patch.SoftEscalateTurns != nil {
+				setClauses = append(setClauses, "soft_escalate_turns = ?")
+				args = append(args, effSoft)
+			}
 		}
-		if err := ValidateTurnStallConfig(effWarn, effHard); err != nil {
-			return protocol.WorkroomSummary{}, err
-		}
-		if patch.TurnStallWarnSec != nil {
-			setClauses = append(setClauses, "turn_stall_warn_sec = ?")
-			args = append(args, effWarn)
-		}
-		if patch.TurnStallHardSec != nil {
-			setClauses = append(setClauses, "turn_stall_hard_sec = ?")
-			args = append(args, effHard)
-		}
-		setClauses = append(setClauses, "updated_at = ?")
-		args = append(args, time.Now().Unix(), roomID)
-
-		res, err := tx.Exec(
-			`UPDATE workrooms SET `+strings.Join(setClauses, ", ")+` WHERE id = ?`,
-			args...,
-		)
-		if err != nil {
-			return protocol.WorkroomSummary{}, fmt.Errorf("update workroom: %w", err)
-		}
-		n, _ := res.RowsAffected()
-		if n == 0 {
-			return protocol.WorkroomSummary{}, fmt.Errorf("%w: workroom %q", ErrNotFound, roomID)
-		}
-		if err := tx.Commit(); err != nil {
-			return protocol.WorkroomSummary{}, fmt.Errorf("commit update workroom: %w", err)
-		}
-		return s.GetWorkroom(roomID)
 	}
 
 	setClauses = append(setClauses, "updated_at = ?")
 	args = append(args, time.Now().Unix(), roomID)
 
-	res, err := s.db.Exec(
+	res, err := tx.Exec(
 		`UPDATE workrooms SET `+strings.Join(setClauses, ", ")+` WHERE id = ?`,
 		args...,
 	)
@@ -483,6 +510,19 @@ func (s *Store) UpdateWorkroom(roomID string, patch WorkroomPatch) (protocol.Wor
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		return protocol.WorkroomSummary{}, fmt.Errorf("%w: workroom %q", ErrNotFound, roomID)
+	}
+
+	for coworkerID, encoded := range encodedMemberAccess {
+		if _, err := tx.Exec(
+			`UPDATE workroom_members SET workspace_access_json = ? WHERE room_id = ? AND coworker_id = ?`,
+			encoded, roomID, coworkerID,
+		); err != nil {
+			return protocol.WorkroomSummary{}, fmt.Errorf("update member workspace_access %q: %w", coworkerID, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return protocol.WorkroomSummary{}, fmt.Errorf("commit update workroom: %w", err)
 	}
 	return s.GetWorkroom(roomID)
 }
