@@ -12,6 +12,26 @@ import {
   type WireFrame,
   type WorkroomNeedsAttentionEvent,
 } from "@hydra/protocol";
+import {
+  focusNativeDesktopWindow,
+  getCachedNativeNotificationSupport,
+  getNotificationRuntimeShell,
+  normalizeNativeNotificationPermission,
+  parseNotificationTarget,
+  queryNativeNotificationSupport,
+  registerMobileNotificationNavigateHandler,
+  requestNativeNotificationPermission,
+  sendNativeNotification,
+  type NotificationRuntimeShell,
+  type NotificationTargetPayload,
+} from "./nativeNotifications.js";
+
+export {
+  getNotificationRuntimeShell,
+  parseNotificationTarget,
+  registerMobileNotificationNavigateHandler,
+  type NotificationRuntimeShell,
+};
 
 export const BROWSER_NOTIFICATIONS_STORAGE_KEY = "hydra.browserNotifications.v1";
 export const BROWSER_NOTIFICATIONS_PREFS_EVENT = "hydra:browser-notifications-prefs-changed";
@@ -28,9 +48,13 @@ export type BrowserNotificationCategory = "coworkers" | "sessions" | "tasks";
 
 export type BrowserNotificationPermission = "default" | "granted" | "denied" | "unsupported";
 
-export type BrowserNotificationUnsupportedReason = "no_api" | "insecure_context";
+export type BrowserNotificationUnsupportedReason =
+  | "no_api"
+  | "insecure_context"
+  | "bridge_unavailable";
 
 export interface BrowserNotificationSupport {
+  shell?: NotificationRuntimeShell;
   supported: boolean;
   secureContext: boolean;
   permission: BrowserNotificationPermission;
@@ -43,10 +67,7 @@ export interface BrowserNotificationPreferences {
   categories: Record<BrowserNotificationCategory, boolean>;
 }
 
-export type BrowserNotificationTarget =
-  | { kind: "coworkers"; machineId: string; roomId?: string }
-  | { kind: "session"; machineId: string; agentType: string; sessionId: string }
-  | { kind: "tasks"; machineId: string };
+export type BrowserNotificationTarget = NotificationTargetPayload;
 
 export interface BrowserNotificationDescriptor {
   dedupeKey: string;
@@ -166,67 +187,49 @@ export function subscribeBrowserNotificationPreferences(
   };
 }
 
-function normalizePermissionValue(value: unknown): BrowserNotificationPermission {
-  if (value === "granted" || value === "denied" || value === "default") {
-    return value;
-  }
-  return "unsupported";
+function browserUnsupported(
+  secureContext: boolean,
+  reason: "no_api" | "insecure_context"
+): BrowserNotificationSupport {
+  return { shell: "browser", supported: false, secureContext, permission: "unsupported", reason };
 }
 
 export function getBrowserNotificationSupport(): BrowserNotificationSupport {
   if (typeof window === "undefined") {
-    return {
-      supported: false,
-      secureContext: false,
-      permission: "unsupported",
-      reason: "no_api",
-    };
+    return browserUnsupported(false, "no_api");
   }
-  const secureContext = window.isSecureContext !== false;
-  if (!secureContext) {
-    return {
-      supported: false,
-      secureContext: false,
-      permission: "unsupported",
-      reason: "insecure_context",
-    };
+  const nativeSupport = getCachedNativeNotificationSupport();
+  if (nativeSupport) {
+    return nativeSupport;
+  }
+  if (window.isSecureContext === false) {
+    return browserUnsupported(false, "insecure_context");
   }
   const NotificationCtor = (window as unknown as { Notification?: typeof Notification })
     .Notification;
   if (typeof NotificationCtor !== "function") {
-    return {
-      supported: false,
-      secureContext: true,
-      permission: "unsupported",
-      reason: "no_api",
-    };
+    return browserUnsupported(true, "no_api");
   }
   try {
-    const perm = normalizePermissionValue(NotificationCtor.permission);
+    const perm = normalizeNativeNotificationPermission(NotificationCtor.permission);
     if (perm === "unsupported") {
-      return {
-        supported: false,
-        secureContext: true,
-        permission: "unsupported",
-        reason: "no_api",
-      };
+      return browserUnsupported(true, "no_api");
     }
-    return {
-      supported: true,
-      secureContext: true,
-      permission: perm,
-    };
+    return { shell: "browser", supported: true, secureContext: true, permission: perm };
   } catch {
-    return {
-      supported: false,
-      secureContext: true,
-      permission: "unsupported",
-      reason: "no_api",
-    };
+    return browserUnsupported(true, "no_api");
   }
 }
 
+export async function queryNotificationSupport(): Promise<BrowserNotificationSupport> {
+  return (await queryNativeNotificationSupport()) ?? getBrowserNotificationSupport();
+}
+
 export async function requestBrowserNotificationPermission(): Promise<BrowserNotificationPermission> {
+  const nativePerm = await requestNativeNotificationPermission();
+  if (nativePerm !== null) {
+    return nativePerm;
+  }
   const support = getBrowserNotificationSupport();
   if (!support.supported) {
     return "unsupported";
@@ -249,7 +252,7 @@ export async function requestBrowserNotificationPermission(): Promise<BrowserNot
         reject(err);
       }
     });
-    return normalizePermissionValue(result);
+    return normalizeNativeNotificationPermission(result);
   } catch {
     return getBrowserNotificationSupport().permission;
   }
@@ -351,11 +354,33 @@ export type SpawnBrowserNotificationResult =
 
 export function focusBrowserWindow(): void {
   if (typeof window === "undefined") return;
+  if (getNotificationRuntimeShell() === "desktop") {
+    void focusNativeDesktopWindow();
+  }
   try {
     window.focus();
   } catch {
     // Ignore focus restrictions
   }
+}
+
+export type DispatchRuntimeNotificationResult =
+  | { ok: true; notification?: Notification }
+  | { ok: false; error?: unknown };
+
+export async function dispatchRuntimeNotification(
+  opts: SpawnBrowserNotificationOptions & { target?: BrowserNotificationTarget }
+): Promise<DispatchRuntimeNotificationResult> {
+  const shell = getNotificationRuntimeShell();
+  if (!opts.createNotification && (shell === "desktop" || shell === "mobile_android")) {
+    return sendNativeNotification({
+      title: opts.title,
+      body: opts.body,
+      tag: opts.tag,
+      target: opts.target,
+    });
+  }
+  return spawnBrowserNotification(opts);
 }
 
 export function safeCloseBrowserNotification(notification: Notification): void {
@@ -733,12 +758,10 @@ export function computeTotalAttentionBadgeCount(params: {
   coworkersNeedsBossByMachine: Readonly<Record<string, number>>;
   sessions: ReadonlyArray<Pick<SessionSummary, "status">>;
 }): number {
-  let waitingSessions = 0;
-  for (const session of params.sessions) {
-    if (session.status === "waiting_input") {
-      waitingSessions += 1;
-    }
-  }
+  const waitingSessions = params.sessions.reduce(
+    (acc, session) => acc + (session.status === "waiting_input" ? 1 : 0),
+    0
+  );
   return (
     sumPositiveCounts(params.tasksNeedsYouByMachine) +
     sumPositiveCounts(params.coworkersNeedsBossByMachine) +
@@ -759,18 +782,12 @@ interface AppBadgeNavigator {
 
 export function syncAppBadge(count: number, nav?: AppBadgeNavigator | null): void {
   const target =
-    nav !== undefined
-      ? nav
-      : typeof navigator !== "undefined"
-        ? (navigator as unknown as AppBadgeNavigator)
-        : null;
+    nav !== undefined ? nav : typeof navigator !== "undefined" ? (navigator as unknown as AppBadgeNavigator) : null;
   if (!target) return;
   const safeCount = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
   try {
     if (safeCount > 0) {
-      if (typeof target.setAppBadge === "function") {
-        void Promise.resolve(target.setAppBadge(safeCount)).catch(() => {});
-      }
+      if (typeof target.setAppBadge === "function") void Promise.resolve(target.setAppBadge(safeCount)).catch(() => {});
     } else if (typeof target.clearAppBadge === "function") {
       void Promise.resolve(target.clearAppBadge()).catch(() => {});
     } else if (typeof target.setAppBadge === "function") {

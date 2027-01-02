@@ -8,12 +8,16 @@ import {
   DEFAULT_BROWSER_NOTIFICATION_BASE_TITLE,
   computeTotalAttentionBadgeCount,
   createBrowserNotificationDeduplicator,
+  dispatchRuntimeNotification,
   extractBrowserNotification,
   focusBrowserWindow,
   formatDocumentTitleWithBadge,
   getBrowserNotificationSupport,
+  getNotificationRuntimeShell,
   isDocumentUnfocused,
   loadBrowserNotificationPreferences,
+  queryNotificationSupport,
+  registerMobileNotificationNavigateHandler,
   safeCloseBrowserNotification,
   shouldDispatchBrowserNotification,
   spawnBrowserNotification,
@@ -28,7 +32,10 @@ import type { MainSection, ReturnTarget } from "../views/workspaceState.js";
 export interface BrowserNotificationRuntimeDeps {
   client: Pick<HydraClient, "subscribeEvent">;
   getMachineName: (machineId: string) => string | undefined;
-  onNavigateTarget: (target: BrowserNotificationTarget, descriptor: BrowserNotificationDescriptor) => void;
+  onNavigateTarget: (
+    target: BrowserNotificationTarget,
+    descriptor: BrowserNotificationDescriptor
+  ) => boolean | void;
   isActive?: () => boolean;
   baseTitle?: string;
   isUnfocused?: () => boolean;
@@ -50,6 +57,40 @@ export function startBrowserNotificationSubscription(deps: BrowserNotificationRu
 
   const isRuntimeActive = (): boolean => !disposed && (deps.isActive ? deps.isActive() : true);
 
+  const refreshNativePermission = () => {
+    if (disposed || getNotificationRuntimeShell() === "browser") return;
+    void queryNotificationSupport().catch(() => {});
+  };
+  const handleVisibilityRefresh = () => {
+    if (typeof document === "undefined" || document.visibilityState === "visible") {
+      refreshNativePermission();
+    }
+  };
+  refreshNativePermission();
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("focus", refreshNativePermission);
+  }
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", handleVisibilityRefresh);
+  }
+
+  const unsubMobileNavigate = registerMobileNotificationNavigateHandler((target) => {
+    if (!isRuntimeActive()) {
+      return false;
+    }
+    focusWindow();
+    const category = target.kind === "session" ? "sessions" : target.kind;
+    const result = deps.onNavigateTarget(target, {
+      dedupeKey: "",
+      tag: "",
+      category,
+      title: "",
+      body: "",
+      target,
+    });
+    return result !== false;
+  });
+
   const unsubEvent = deps.client.subscribeEvent((frame: WireFrame) => {
     if (!isRuntimeActive()) return;
 
@@ -58,12 +99,38 @@ export function startBrowserNotificationSubscription(deps: BrowserNotificationRu
     });
     if (!descriptor) return;
 
+    const unfocused = checkUnfocused();
+    const shell = getNotificationRuntimeShell();
+
+    if (!deps.createNotification && (shell === "desktop" || shell === "mobile_android")) {
+      void (async () => {
+        const support = await queryNotificationSupport();
+        if (!isRuntimeActive()) return;
+        const shouldShow = shouldDispatchBrowserNotification({
+          permission: support.permission,
+          prefs,
+          category: descriptor.category,
+          unfocused,
+        });
+        if (!shouldShow) return;
+        if (!dedupe.claim(descriptor.dedupeKey)) return;
+        await dispatchRuntimeNotification({
+          title: descriptor.title,
+          body: descriptor.body,
+          icon: BROWSER_NOTIFICATION_ICON,
+          tag: descriptor.tag,
+          target: descriptor.target,
+        });
+      })();
+      return;
+    }
+
     const support = getBrowserNotificationSupport();
     const shouldShow = shouldDispatchBrowserNotification({
       permission: support.permission,
       prefs,
       category: descriptor.category,
-      unfocused: checkUnfocused(),
+      unfocused,
     });
     if (!shouldShow) return;
 
@@ -99,6 +166,13 @@ export function startBrowserNotificationSubscription(deps: BrowserNotificationRu
     disposed = true;
     unsubEvent();
     unsubPrefs();
+    unsubMobileNavigate();
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+      window.removeEventListener("focus", refreshNativePermission);
+    }
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
+      document.removeEventListener("visibilitychange", handleVisibilityRefresh);
+    }
     dedupe.close();
     for (const notif of activeNotifications) {
       try {
@@ -293,7 +367,7 @@ export function useBrowserNotifications(options: UseBrowserNotificationsOptions)
         const cur = optionsRef.current;
         const fleet = useFleetStore.getState();
         const uiModal = useUiModalStore.getState();
-        navigateBrowserNotificationTarget(target, descriptor, {
+        return navigateBrowserNotificationTarget(target, descriptor, {
           authenticated: cur.authenticated,
           isDesktop: cur.isDesktopRef.current,
           hasMachine: (machineId) => fleet.machines.some((m) => m.machine_id === machineId),

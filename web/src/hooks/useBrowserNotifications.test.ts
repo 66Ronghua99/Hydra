@@ -423,3 +423,178 @@ describe("navigateBrowserNotificationTarget & pendingWorkroomTarget lifecycle", 
     expect(useUiModalStore.getState().pendingWorkroomTarget).toBeNull();
   });
 });
+
+describe("startBrowserNotificationSubscription native desktop & android shells", () => {
+  it("dispatches unfocused events via Tauri invoke with target_json and suppresses routine/foreground events", async () => {
+    const { mockWindow } = setupRuntimeEnv("default");
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === "get_native_notification_permission") return "granted";
+      if (cmd === "send_native_notification") return null;
+      if (cmd === "focus_main_window") return null;
+      return null;
+    });
+    Object.assign(mockWindow, {
+      __TAURI_INTERNALS__: { invoke },
+    });
+
+    const wsHolder: { listener: ((frame: WireFrame) => void) | null } = { listener: null };
+    const client = {
+      subscribeEvent: vi.fn((cb: (frame: WireFrame) => void) => {
+        wsHolder.listener = cb;
+        return () => {
+          wsHolder.listener = null;
+        };
+      }),
+    };
+    let unfocused = true;
+
+    const cleanup = startBrowserNotificationSubscription({
+      client,
+      getMachineName: () => "Mac Studio",
+      onNavigateTarget: vi.fn(),
+      isUnfocused: () => unfocused,
+    });
+
+    // Routine message stays silent
+    wsHolder.listener?.({
+      type: "event",
+      machine_id: "m1",
+      action: EventWorkroomMessage,
+      payload: { machine_id: "m1", room_id: "rm-1", notify: true },
+    });
+
+    // High-SNR task ask dispatches via send_native_notification
+    wsHolder.listener?.({
+      type: "event",
+      machine_id: "m1",
+      action: EventTaskAskOpened,
+      payload: {
+        machine_id: "m1",
+        task_title: "Native Desktop Check",
+        ask: { id: "ask-dt-1", prompt: "Approve deployment?" },
+        notify: true,
+      },
+    });
+    await vi.waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("send_native_notification", {
+        payload: expect.objectContaining({
+          title: "[Mac Studio · Tasks] Needs You",
+          body: "Approve deployment?",
+          target_json: JSON.stringify({ kind: "tasks", machineId: "m1" }),
+        }),
+      });
+    });
+
+    // Foreground event is suppressed
+    const sentCountBefore = invoke.mock.calls.filter(
+      (c) => c[0] === "send_native_notification"
+    ).length;
+    unfocused = false;
+    wsHolder.listener?.({
+      type: "event",
+      machine_id: "m1",
+      action: EventTaskAskOpened,
+      payload: {
+        machine_id: "m1",
+        task_title: "Foreground Suppressed",
+        ask: { id: "ask-dt-2", prompt: "Should stay silent" },
+        notify: true,
+      },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    const sentCountAfter = invoke.mock.calls.filter(
+      (c) => c[0] === "send_native_notification"
+    ).length;
+    expect(sentCountAfter).toBe(sentCountBefore);
+
+    cleanup();
+  });
+
+  it("dispatches via Android mobile bridge and routes validated __HYDRA_MOBILE_BRIDGE_NAVIGATE_NOTIFICATION__ taps", async () => {
+    const { mockWindow } = setupRuntimeEnv("default");
+    const getNotificationPermission = vi.fn(async () => "granted");
+    const sendNotification = vi.fn(async () => true);
+    Object.assign(mockWindow, {
+      __HYDRA_MOBILE_BRIDGE__: {
+        isNativeMobile: true,
+        getNotificationPermission,
+        requestNotificationPermission: vi.fn(async () => "granted"),
+        sendNotification,
+      },
+    });
+
+    const wsHolder: { listener: ((frame: WireFrame) => void) | null } = { listener: null };
+    const client = {
+      subscribeEvent: vi.fn((cb: (frame: WireFrame) => void) => {
+        wsHolder.listener = cb;
+        return () => {
+          wsHolder.listener = null;
+        };
+      }),
+    };
+    const onNavigateTarget = vi.fn(() => true);
+    const focusWindow = vi.fn();
+
+    const cleanup = startBrowserNotificationSubscription({
+      client,
+      getMachineName: () => "Home Server",
+      onNavigateTarget,
+      isUnfocused: () => true,
+      focusWindow,
+    });
+
+    wsHolder.listener?.({
+      type: "event",
+      machine_id: "m-android",
+      action: EventWorkroomNeedsAttention,
+      payload: {
+        machine_id: "m-android",
+        room_id: "rm-mob",
+        title: "Need Approval",
+        body: "Tap to open room",
+        notify: true,
+      },
+    });
+    await vi.waitFor(() => {
+      expect(sendNotification).toHaveBeenCalledWith(
+        expect.objectContaining({
+          title: "[Home Server] Need Approval",
+          body: "Tap to open room",
+          target: { kind: "coworkers", machineId: "m-android", roomId: "rm-mob" },
+        })
+      );
+    });
+
+    const navHook = (
+      mockWindow as unknown as {
+        __HYDRA_MOBILE_BRIDGE_NAVIGATE_NOTIFICATION__?: (raw: unknown) => boolean;
+      }
+    ).__HYDRA_MOBILE_BRIDGE_NAVIGATE_NOTIFICATION__;
+    expect(navHook).toBeTypeOf("function");
+
+    // Hostile payload is blocked
+    expect(navHook?.('{"kind":"exec","machineId":"m-android"}')).toBe(false);
+    expect(onNavigateTarget).not.toHaveBeenCalled();
+
+    // Valid target routes cleanly
+    expect(
+      navHook?.(JSON.stringify({ kind: "coworkers", machineId: "m-android", roomId: "rm-mob" }))
+    ).toBe(true);
+    expect(focusWindow).toHaveBeenCalledTimes(1);
+    expect(onNavigateTarget).toHaveBeenCalledWith(
+      { kind: "coworkers", machineId: "m-android", roomId: "rm-mob" },
+      expect.objectContaining({ category: "coworkers" })
+    );
+
+    // Cleanup unregisters Android navigation hook
+    cleanup();
+    expect(
+      (
+        mockWindow as unknown as {
+          __HYDRA_MOBILE_BRIDGE_NAVIGATE_NOTIFICATION__?: unknown;
+        }
+      ).__HYDRA_MOBILE_BRIDGE_NAVIGATE_NOTIFICATION__
+    ).toBeUndefined();
+  });
+});

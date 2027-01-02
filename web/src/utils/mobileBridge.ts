@@ -25,17 +25,27 @@ declare module "../theme/storage.js" {
       expectedSha256: string,
       versionLabel?: string
     ) => Promise<NativeApkInstallResult>;
+    getNotificationPermission?: () => Promise<string>;
+    requestNotificationPermission?: () => Promise<string>;
+    sendNotification?: (payload: {
+      title: string;
+      body: string;
+      tag?: string;
+      target?: unknown;
+    }) => Promise<boolean>;
   }
 }
 
 export interface NativeBackWindow {
   __HYDRA_MOBILE_BRIDGE__?: HydraMobileBridge;
   __HYDRA_MOBILE_BRIDGE_BACK__?: () => boolean;
+  __HYDRA_MOBILE_BRIDGE_NAVIGATE_NOTIFICATION__?: (targetJson: unknown) => boolean;
 }
 
 declare global {
   interface Window {
     __HYDRA_MOBILE_BRIDGE_BACK__?: () => boolean;
+    __HYDRA_MOBILE_BRIDGE_NAVIGATE_NOTIFICATION__?: (targetJson: unknown) => boolean;
   }
 }
 

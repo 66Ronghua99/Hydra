@@ -110,4 +110,140 @@ describe("NotificationsSettingsSection", () => {
     expect(htmlCompact).toContain('data-testid="notifications-permission-badge"');
     expect(htmlCompact).toContain("Web Notifications API");
   });
+
+  it("renders desktop shell copy without browser/address-bar wording across default, denied, granted, and unsupported (EN & ZH-CN)", () => {
+    const desktopDeniedZh = renderToStaticMarkup(
+      <I18nProvider initialLocale="zh-CN">
+        <NotificationsSettingsSection
+          initialSupport={{
+            shell: "desktop",
+            supported: true,
+            secureContext: true,
+            permission: "denied",
+          }}
+          initialPreferences={DEFAULT_BROWSER_NOTIFICATION_PREFERENCES}
+        />
+      </I18nProvider>
+    );
+    expect(desktopDeniedZh).toContain('data-shell="desktop"');
+    expect(desktopDeniedZh).toContain("系统桌面通知");
+    expect(desktopDeniedZh).toContain("前往系统设置 → 通知 → Hydra 允许通知");
+    expect(desktopDeniedZh).toContain('data-testid="notifications-recheck-permission-btn"');
+    expect(desktopDeniedZh).toContain("重新检查权限");
+    expect(desktopDeniedZh).not.toContain("地址栏");
+    expect(desktopDeniedZh).not.toContain("浏览器");
+
+    const desktopDeniedEn = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <NotificationsSettingsSection
+          initialSupport={{
+            shell: "desktop",
+            supported: true,
+            secureContext: true,
+            permission: "denied",
+          }}
+          initialPreferences={DEFAULT_BROWSER_NOTIFICATION_PREFERENCES}
+        />
+      </I18nProvider>
+    );
+    expect(desktopDeniedEn).toContain("System Desktop Notifications");
+    expect(desktopDeniedEn).toContain("System Settings → Notifications → Hydra");
+    expect(desktopDeniedEn).toContain('data-testid="notifications-recheck-permission-btn"');
+    expect(desktopDeniedEn.toLowerCase()).not.toContain("address bar");
+    expect(desktopDeniedEn.toLowerCase()).not.toContain("browser");
+
+    const desktopDefaultZh = renderToStaticMarkup(
+      <I18nProvider initialLocale="zh-CN">
+        <NotificationsSettingsSection
+          initialSupport={{
+            shell: "desktop",
+            supported: true,
+            secureContext: true,
+            permission: "default",
+          }}
+          initialPreferences={DEFAULT_BROWSER_NOTIFICATION_PREFERENCES}
+        />
+      </I18nProvider>
+    );
+    expect(desktopDefaultZh).toContain("开启系统通知");
+    expect(desktopDefaultZh).not.toContain("地址栏");
+    expect(desktopDefaultZh).not.toContain("浏览器");
+
+    const desktopUnsupportedEn = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <NotificationsSettingsSection
+          initialSupport={{
+            shell: "desktop",
+            supported: false,
+            secureContext: true,
+            permission: "unsupported",
+            reason: "bridge_unavailable",
+          }}
+          initialPreferences={DEFAULT_BROWSER_NOTIFICATION_PREFERENCES}
+        />
+      </I18nProvider>
+    );
+    expect(desktopUnsupportedEn).toContain("native notification bridge");
+    expect(desktopUnsupportedEn.toLowerCase()).not.toContain("address bar");
+    expect(desktopUnsupportedEn.toLowerCase()).not.toContain("browser");
+  });
+
+  it("renders mobile_android shell copy without browser/address-bar wording across default, denied, and unsupported (EN & ZH-CN)", () => {
+    const mobileDeniedZh = renderToStaticMarkup(
+      <I18nProvider initialLocale="zh-CN">
+        <NotificationsSettingsSection
+          initialSupport={{
+            shell: "mobile_android",
+            supported: true,
+            secureContext: true,
+            permission: "denied",
+          }}
+          initialPreferences={DEFAULT_BROWSER_NOTIFICATION_PREFERENCES}
+        />
+      </I18nProvider>
+    );
+    expect(mobileDeniedZh).toContain('data-shell="mobile_android"');
+    expect(mobileDeniedZh).toContain("应用系统通知");
+    expect(mobileDeniedZh).toContain("前往系统设置 → 应用 → Hydra → 通知开启权限");
+    expect(mobileDeniedZh).toContain('data-testid="notifications-recheck-permission-btn"');
+    expect(mobileDeniedZh).not.toContain("地址栏");
+    expect(mobileDeniedZh).not.toContain("浏览器");
+
+    const mobileDeniedEn = renderToStaticMarkup(
+      <I18nProvider initialLocale="en">
+        <NotificationsSettingsSection
+          initialSupport={{
+            shell: "mobile_android",
+            supported: true,
+            secureContext: true,
+            permission: "denied",
+          }}
+          initialPreferences={DEFAULT_BROWSER_NOTIFICATION_PREFERENCES}
+        />
+      </I18nProvider>
+    );
+    expect(mobileDeniedEn).toContain("App System Notifications");
+    expect(mobileDeniedEn).toContain("System Settings → Apps → Hydra → Notifications");
+    expect(mobileDeniedEn).toContain('data-testid="notifications-recheck-permission-btn"');
+    expect(mobileDeniedEn.toLowerCase()).not.toContain("address bar");
+    expect(mobileDeniedEn.toLowerCase()).not.toContain("browser");
+
+    const mobileUnsupportedZh = renderToStaticMarkup(
+      <I18nProvider initialLocale="zh-CN">
+        <NotificationsSettingsSection
+          initialSupport={{
+            shell: "mobile_android",
+            supported: false,
+            secureContext: true,
+            permission: "unsupported",
+            reason: "bridge_unavailable",
+          }}
+          initialPreferences={DEFAULT_BROWSER_NOTIFICATION_PREFERENCES}
+        />
+      </I18nProvider>
+    );
+    expect(mobileUnsupportedZh).toContain("Android 客户端");
+    expect(mobileUnsupportedZh).not.toContain("地址栏");
+    expect(mobileUnsupportedZh).not.toContain("浏览器");
+  });
 });

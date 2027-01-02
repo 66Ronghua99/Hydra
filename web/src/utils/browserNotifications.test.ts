@@ -187,6 +187,7 @@ describe("browserNotifications capability & permission detection", () => {
   it("reports unsupported on insecure context or missing Notification API", () => {
     installMockWindow({ isSecureContext: false, permission: "granted" });
     expect(getBrowserNotificationSupport()).toEqual({
+      shell: "browser",
       supported: false,
       secureContext: false,
       permission: "unsupported",
@@ -195,6 +196,7 @@ describe("browserNotifications capability & permission detection", () => {
 
     installMockWindow({ isSecureContext: true, noNotificationApi: true });
     expect(getBrowserNotificationSupport()).toEqual({
+      shell: "browser",
       supported: false,
       secureContext: true,
       permission: "unsupported",
@@ -205,6 +207,7 @@ describe("browserNotifications capability & permission detection", () => {
   it("reads permission and requests permission explicitly", async () => {
     installMockWindow({ permission: "default", requestResult: "granted" });
     expect(getBrowserNotificationSupport()).toEqual({
+      shell: "browser",
       supported: true,
       secureContext: true,
       permission: "default",
