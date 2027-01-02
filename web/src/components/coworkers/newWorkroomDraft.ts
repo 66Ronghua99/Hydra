@@ -98,6 +98,40 @@ export function appendWorkspaceMountDraft(
   ];
 }
 
+export function setPrimaryWorkspaceDraft<T extends WorkspaceMountDraft>(
+  prev: ReadonlyArray<T>,
+  id: string
+): T[] {
+  return prev.map((w) => ({ ...w, is_primary: w.id === id }));
+}
+
+export function toggleWorkspaceDraftAccess<T extends WorkspaceMountDraft>(
+  prev: ReadonlyArray<T>,
+  id: string
+): T[] {
+  return prev.map((w) => (w.id === id ? { ...w, access: w.access === "rw" ? "ro" : "rw" } : w));
+}
+
+export function toggleWorkspaceDraftWorktree<T extends WorkspaceMountDraft>(
+  prev: ReadonlyArray<T>,
+  id: string
+): T[] {
+  return prev.map((w) =>
+    w.id === id && w.isGitRepo ? { ...w, gitWorktreeEnabled: !w.gitWorktreeEnabled } : w
+  );
+}
+
+export function removeWorkspaceDraft<T extends WorkspaceMountDraft>(
+  prev: ReadonlyArray<T>,
+  id: string
+): T[] {
+  const next = prev.filter((w) => w.id !== id);
+  if (next.length > 0 && !next.some((w) => w.is_primary)) {
+    next[0] = { ...next[0]!, is_primary: true };
+  }
+  return next;
+}
+
 function parentDir(p: string): string {
   return pathParentDir(p) || "/";
 }

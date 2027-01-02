@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  FolderGit2,
   Network,
   RefreshCw,
   SlidersHorizontal,
@@ -177,6 +178,8 @@ export function RosterEventIcon({
       return <Star className={`${cls} text-accent-text fill-current`} />;
     case "org_updated":
       return <Network className={`${cls} text-accent-text`} />;
+    case "workspaces_updated":
+      return <FolderGit2 className={`${cls} text-info`} />;
     default:
       return <UserPlus className={`${cls} text-success`} />;
   }

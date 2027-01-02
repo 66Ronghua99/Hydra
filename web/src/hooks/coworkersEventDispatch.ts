@@ -2,6 +2,7 @@ import {
   EventCoworkerDraftJobUpdated,
   EventCoworkerGroupsUpdated,
   EventCoworkerRosterUpdated,
+  EventWorkroomDeleted,
   EventWorkroomMemberStatus,
   EventWorkroomMessage,
   EventWorkroomMessageDeleted,
@@ -16,6 +17,7 @@ import {
   type CoworkerScopeSummary,
   type CoworkerSummary,
   type WireFrame,
+  type WorkroomDeletedEvent,
   type WorkroomFeedFilter,
   type WorkroomMemberStatusEvent,
   type WorkroomMessage,
@@ -69,6 +71,7 @@ export interface CoworkersEventHandlers {
     nextEpochMsgId: number,
     nextEpochCount?: number
   ) => void;
+  onWorkroomDeleted?: (roomId: string, needsBossCount?: number) => void;
 }
 
 export function dispatchCoworkersEventFrame(
@@ -130,6 +133,25 @@ export function dispatchCoworkersEventFrame(
       const nextEpochCount = updatedRoom.feed_epoch_count ?? 0;
       if (nextEpochMsgId > 0 || nextEpochCount > 0) {
         handlers.onWorkroomEpochAdvanced?.(updatedRoom.id, nextEpochMsgId, nextEpochCount);
+      }
+    }
+    return true;
+  }
+
+  if (frame.action === EventWorkroomDeleted) {
+    const payload = frame.payload as WorkroomDeletedEvent | undefined;
+    if (!payload?.room_id) return false;
+    handlers.markWorkroomsInitialized(activeMachineId);
+    handlers.seenMessageIdsByRoom.delete(payload.room_id);
+    workroomCache.deleteWorkroom(activeMachineId, payload.room_id);
+    if (handlers.onWorkroomDeleted) {
+      handlers.onWorkroomDeleted(payload.room_id, payload.needs_boss_count);
+    } else {
+      handlers.setWorkrooms((prev) => prev.filter((r) => r.id !== payload.room_id));
+      if (handlers.getSelectedWorkroomId() === payload.room_id) {
+        handlers.setSelectedWorkroomDetail(null);
+        handlers.setMessages(() => []);
+        handlers.setWorkroomSchedules?.([]);
       }
     }
     return true;

@@ -8,6 +8,7 @@ import {
   PauseCircle,
   Play,
   RotateCcw,
+  Trash2,
   X,
 } from "lucide-react";
 import type { WorkroomSummary } from "@hydra/protocol";
@@ -18,7 +19,8 @@ export type WorkroomBannerActionKind =
   | "acknowledge"
   | "resume"
   | "archive"
-  | "unarchive";
+  | "unarchive"
+  | "delete";
 
 export interface RoomFeedBannersProps {
   workroom: WorkroomSummary;
@@ -305,7 +307,7 @@ function RoomFeedBannersInner({
           </div>
         ))}
 
-      {/* Archived Banner with Unarchive Action */}
+      {/* Archived Banner with Unarchive & Delete Permanently Actions */}
       {isArchived && (
         <div
           data-testid="workroom-archived-banner"
@@ -322,21 +324,34 @@ function RoomFeedBannersInner({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            data-testid="workroom-unarchive-btn"
-            disabled={bannerBusy !== null || writesDisabled}
-            onClick={() => onBannerAction("unarchive")}
-            title={t("feed.banner.unarchiveTitle")}
-            className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg disabled:opacity-50 transition shrink-0 self-start sm:self-auto"
-          >
-            {bannerBusy === "unarchive" ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <RotateCcw className="h-3 w-3" />
-            )}
-            <span>{t("workroom.action.unarchive")}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0 self-start sm:self-auto">
+            <button
+              type="button"
+              data-testid="workroom-unarchive-btn"
+              disabled={bannerBusy !== null || writesDisabled}
+              onClick={() => onBannerAction("unarchive")}
+              title={t("feed.banner.unarchiveTitle")}
+              className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface hover:bg-hover px-2.5 py-1.5 text-xs font-medium text-fg disabled:opacity-50 transition"
+            >
+              {bannerBusy === "unarchive" ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <RotateCcw className="h-3 w-3" />
+              )}
+              <span>{t("workroom.action.unarchive")}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="workroom-delete-btn"
+              disabled={bannerBusy !== null || writesDisabled}
+              onClick={() => onBannerAction("delete")}
+              title={t("workroom.action.deletePermanentlyTitle")}
+              className="inline-flex items-center gap-1 rounded-lg border border-danger-line bg-danger-subtle hover:opacity-90 px-2.5 py-1.5 text-xs font-semibold text-danger disabled:opacity-50 transition"
+            >
+              <Trash2 className="h-3 w-3" />
+              <span>{t("workroom.action.deletePermanently")}</span>
+            </button>
+          </div>
         </div>
       )}
 

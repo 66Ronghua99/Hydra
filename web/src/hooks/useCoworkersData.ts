@@ -65,6 +65,7 @@ export interface UseCoworkersDataOptions {
   ) => void;
   onDraftJobCompleted?: (coworker: CoworkerSummary) => void;
   onExternalWorkroomSelected?: () => void;
+  onWorkroomDeleted?: (roomId: string, wasSelected: boolean) => void;
   sharedWorkrooms?: WorkroomSummary[];
   sharedWorkroomsSyncGeneration?: number;
   fetchWorkroomsShared?: (machineId: string) => Promise<WorkroomSummary[] | null>;
@@ -87,6 +88,7 @@ export function useCoworkersData({
   onNeedsBossCountChange,
   onDraftJobCompleted,
   onExternalWorkroomSelected,
+  onWorkroomDeleted,
   sharedWorkrooms,
   sharedWorkroomsSyncGeneration,
   fetchWorkroomsShared,
@@ -130,6 +132,8 @@ export function useCoworkersData({
       : undefined;
 
   const [workrooms, setWorkrooms] = useState<WorkroomSummary[]>(seedWorkrooms ?? []);
+  const workroomsRef = useRef(workrooms);
+  workroomsRef.current = workrooms;
   const [coworkers, setCoworkers] = useState<CoworkerSummary[]>(initialCoworkers ?? []);
   const [groups, setGroups] = useState<CoworkerGroup[]>(initialGroups ?? []);
   const [groupsSupported, setGroupsSupported] = useState<boolean>(
@@ -185,6 +189,8 @@ export function useCoworkersData({
   onDraftJobCompletedRef.current = onDraftJobCompleted;
   const onExternalWorkroomSelectedRef = useRef(onExternalWorkroomSelected);
   onExternalWorkroomSelectedRef.current = onExternalWorkroomSelected;
+  const onWorkroomDeletedRef = useRef(onWorkroomDeleted);
+  onWorkroomDeletedRef.current = onWorkroomDeleted;
   const selectedWorkroomIdRef = useRef(selectedWorkroomId);
   selectedWorkroomIdRef.current = selectedWorkroomId;
   const feedFilterRef = useRef<WorkroomFeedFilter>(feedFilter);
@@ -785,6 +791,7 @@ export function useCoworkersData({
         setMessages,
         setWorkroomSchedules,
         onWorkroomEpochAdvanced: applyEpochAdvanceIfNewer,
+        onWorkroomDeleted: (roomId) => handleWorkroomDeletedRef.current(roomId),
       });
     });
   }, [client, activeMachineId, applyEpochAdvanceIfNewer]);
@@ -1118,6 +1125,59 @@ export function useCoworkersData({
     [activeMachineId, recordSeenMessages]
   );
 
+  const handleWorkroomDeleted = useCallback(
+    (roomId: string) => {
+      if (!roomId) return;
+      workroomsInitializedForMachineRef.current = activeMachineId;
+      seenMessageIdsByRoomRef.current.delete(roomId);
+      appliedEpochByRoomRef.current.delete(roomId);
+      appliedEpochCountByRoomRef.current.delete(roomId);
+      if (activeMachineId) {
+        workroomCache.deleteWorkroom(activeMachineId, roomId);
+        useUiModalStore.getState().clearPendingWorkroomTargetIfRoom(activeMachineId, roomId);
+      }
+      const remaining = workroomsRef.current.filter((r) => r.id !== roomId);
+      workroomsRef.current = remaining;
+      setWorkrooms((prev) => prev.filter((r) => r.id !== roomId));
+
+      const wasSelected = selectedWorkroomIdRef.current === roomId;
+      if (wasSelected) {
+        hydratedSlotKeyRef.current = null;
+        loadRoomSeqRef.current += 1;
+        loadMoreSeqRef.current += 1;
+        loadSchedulesSeqRef.current += 1;
+        setLoadingRoom(false);
+        setLoadingMoreMessages(false);
+        setRoomActionErr("");
+        const nextRoomId = pickDefaultWorkroomId(null, remaining);
+        if (nextRoomId) {
+          selectWorkroom(nextRoomId);
+        } else {
+          selectedWorkroomIdRef.current = null;
+          selectedWorkroomDetailRef.current = null;
+          messagesRef.current = [];
+          referencedMessagesRef.current = {};
+          historyExpandedRef.current = false;
+          hasMoreMessagesRef.current = false;
+          setSelectedWorkroomId(null);
+          setSelectedWorkroomDetail(null);
+          setMessages([]);
+          setReferencedMessagesById({});
+          setHistoryExpanded(false);
+          setHasMoreMessages(false);
+          setWorkroomSchedules([]);
+          if (activeMachineId) {
+            workroomCache.setLastSelectedWorkroom(activeMachineId, null);
+          }
+        }
+      }
+      onWorkroomDeletedRef.current?.(roomId, wasSelected);
+    },
+    [activeMachineId, selectWorkroom]
+  );
+  const handleWorkroomDeletedRef = useRef(handleWorkroomDeleted);
+  handleWorkroomDeletedRef.current = handleWorkroomDeleted;
+
   useEffect(() => {
     if (!activeMachineId) return;
     const applyPendingTarget = (
@@ -1176,6 +1236,7 @@ export function useCoworkersData({
     handleLoadMoreMessages,
     handleCollapseHistory,
     handleWorkroomUpdated,
+    handleWorkroomDeleted,
     handleMessagePosted,
     handleMessageUpdated,
     handleMessageDeleted,

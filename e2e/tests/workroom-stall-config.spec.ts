@@ -77,6 +77,7 @@ test.describe("Workroom configurable silent stall warning & hard reset limit", (
 
     // 2. Open Workroom Settings -> verify 5 / 30 echoed from backend SQLite.
     await page.getByTestId("workroom-settings-btn").click();
+    await page.getByTestId("workroom-settings-tab-guardrails").click();
     const settingsWarn = page.getByTestId("workroom-settings-stall-warn-min");
     const settingsHard = page.getByTestId("workroom-settings-stall-hard-min");
     await expect(settingsWarn).toHaveValue("5");
@@ -85,7 +86,7 @@ test.describe("Workroom configurable silent stall warning & hard reset limit", (
     // Invalid edit (hard = 61) shows error without closing settings.
     await settingsHard.fill("61");
     await page.getByRole("button", { name: "Save Settings" }).click();
-    await expect(page.getByRole("alert")).toContainText("1 and 60 minutes");
+    await expect(page.getByTestId("workroom-settings-error")).toContainText("1 and 60 minutes");
     await expect(settingsHard).toBeVisible();
 
     // Valid edit: warn = 0 (off), hard = 45 min -> Save -> reload -> verify persisted!
@@ -98,6 +99,7 @@ test.describe("Workroom configurable silent stall warning & hard reset limit", (
     await openCoworkersView(page);
     await page.getByText("Stall Config E2E Room").first().click();
     await page.getByTestId("workroom-settings-btn").click();
+    await page.getByTestId("workroom-settings-tab-guardrails").click();
     await expect(page.getByTestId("workroom-settings-stall-warn-min")).toHaveValue("0");
     await expect(page.getByTestId("workroom-settings-stall-hard-min")).toHaveValue("45");
 
@@ -109,6 +111,7 @@ test.describe("Workroom configurable silent stall warning & hard reset limit", (
     await openCoworkersView(page);
     await page.getByText("Stall Config E2E Room").first().click();
     await page.getByTestId("workroom-settings-btn").click();
+    await page.getByTestId("workroom-settings-tab-guardrails").click();
     await expect(page.getByText("静默软告警（分钟，0 为关闭）")).toBeVisible();
     await expect(page.getByText("静默硬重置上限（分钟，最高 60）")).toBeVisible();
     await expect(page.locator("body")).not.toContainText("workroom.settings.");

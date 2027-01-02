@@ -10,6 +10,7 @@ export interface ConfirmActionModalProps {
   open: boolean;
   title: string;
   description: string;
+  extraContent?: React.ReactNode;
   confirmLabel: string;
   cancelLabel?: string;
   tone?: ConfirmActionTone;
@@ -22,6 +23,7 @@ export function ConfirmActionModal({
   open,
   title,
   description,
+  extraContent,
   confirmLabel,
   cancelLabel,
   tone = "default",
@@ -69,6 +71,7 @@ export function ConfirmActionModal({
   };
 
   const handleBackdropClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.stopPropagation?.();
     if (e.target !== e.currentTarget || busy) return;
     onCancelRef.current();
   };
@@ -124,6 +127,8 @@ export function ConfirmActionModal({
             </p>
           </div>
         </div>
+
+        {extraContent}
 
         <div className="flex items-center justify-end gap-2 pt-1">
           <button

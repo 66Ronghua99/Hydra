@@ -18,38 +18,19 @@ import {
   ActionRefreshWorkroomAll,
   ActionResumeWorkroom,
   ActionUnarchiveWorkroom,
-  ActionUpdateWorkroom,
-  type HydraClient,
-  type UpdateWorkroomRequest,
-  type UpdateWorkroomResponse,
-  type WriteSigner,
   type WorkroomMember,
   type WorkroomSummary,
 } from "@hydra/protocol";
 import { Tooltip } from "../Tooltip.js";
 import { ConfirmActionModal } from "../ConfirmActionModal.js";
 import { getRightRailToggleIndicator } from "./coworkersRailLayout.js";
-import { dispatchSignedCoworkerAction } from "./coworkerUtils.js";
-import {
-  DEFAULT_STALL_HARD_MIN,
-  DEFAULT_STALL_WARN_MIN,
-  parseAndValidateStallMinutes,
-  secondsToStallMinutes,
-} from "./stallConfig.js";
-import {
-  parseAndValidateMaxConcurrentTurns,
-  resolveAllowLeadStaffing,
-  resolveEffectiveMaxConcurrentTurns,
-} from "./workroomStaffingConfig.js";
-import { WorkroomStaffingFields } from "./WorkroomStaffingBadges.js";
 import type { WorkroomCenterPerspective } from "../../lib/workroomState.js";
 import { buildWorkroomConfirmation } from "./workroomConfirmations.js";
+import type { WorkroomSettingsSection } from "./workroomSettingsHelpers.js";
 import { useTranslation } from "../../i18n/index.js";
 import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 
 export interface WorkroomStageHeaderProps {
-  client: HydraClient;
-  vault: WriteSigner;
   machineId: string;
   workroom: WorkroomSummary;
   perspective: WorkroomCenterPerspective;
@@ -62,20 +43,16 @@ export interface WorkroomStageHeaderProps {
   onOpenMobileRightRail: () => void;
   activeScheduleCount?: number;
   onOpenSchedules?: () => void;
+  onOpenSettings?: (section?: WorkroomSettingsSection) => void;
   isRightRailVisible?: boolean;
   onToggleRightRail?: () => void;
   onRunLifecycleAction: (key: string, action: string, payload: unknown) => Promise<boolean>;
-  onWorkroomUpdated: (updated: WorkroomSummary) => void;
   onRoomActionErr: (err: string) => void;
-  onRequestUnlock: () => void;
   hideBarOnMobile?: boolean;
   hideBarCompletely?: boolean;
-  initialSettingsOpen?: boolean;
 }
 
 export function WorkroomStageHeader({
-  client,
-  vault,
   machineId,
   workroom,
   perspective,
@@ -88,68 +65,23 @@ export function WorkroomStageHeader({
   onOpenMobileRightRail,
   activeScheduleCount = 0,
   onOpenSchedules,
+  onOpenSettings,
   isRightRailVisible = false,
   onToggleRightRail,
   onRunLifecycleAction,
-  onWorkroomUpdated,
   onRoomActionErr,
-  onRequestUnlock,
   hideBarOnMobile = false,
   hideBarCompletely = false,
-  initialSettingsOpen = false,
 }: WorkroomStageHeaderProps) {
   const { t } = useTranslation();
   const isTabVisible = useTabVisibility();
   const [pendingConfirm, setPendingConfirm] = useState<"refresh_all" | "pause" | "archive" | null>(
     null
   );
-  const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
-  const [settingsTitle, setSettingsTitle] = useState(workroom.title);
-  const [settingsGoal, setSettingsGoal] = useState(workroom.goal ?? "");
-  const [settingsMaxTurns, setSettingsMaxTurns] = useState(
-    String(workroom.max_autonomous_turns || 20)
-  );
-  const [settingsSoftTurns, setSettingsSoftTurns] = useState(
-    String(workroom.soft_escalate_turns || 10)
-  );
-  const [settingsStallWarnMin, setSettingsStallWarnMin] = useState(() =>
-    secondsToStallMinutes(workroom.turn_stall_warn_sec, DEFAULT_STALL_WARN_MIN)
-  );
-  const [settingsStallHardMin, setSettingsStallHardMin] = useState(() =>
-    secondsToStallMinutes(workroom.turn_stall_hard_sec, DEFAULT_STALL_HARD_MIN)
-  );
-  const [settingsAllowLeadStaffing, setSettingsAllowLeadStaffing] = useState(() =>
-    resolveAllowLeadStaffing(workroom.allow_lead_staffing)
-  );
-  const [settingsMaxConcurrentTurns, setSettingsMaxConcurrentTurns] = useState(() =>
-    String(resolveEffectiveMaxConcurrentTurns(workroom.max_concurrent_turns))
-  );
-  const [settingsAutoRotate, setSettingsAutoRotate] = useState(
-    Boolean(workroom.auto_rotate_on_idle)
-  );
-  const [savingSettings, setSavingSettings] = useState(false);
 
   useEffect(() => {
-    setSettingsOpen(false);
-    setSettingsStallWarnMin(
-      secondsToStallMinutes(workroom.turn_stall_warn_sec, DEFAULT_STALL_WARN_MIN)
-    );
-    setSettingsStallHardMin(
-      secondsToStallMinutes(workroom.turn_stall_hard_sec, DEFAULT_STALL_HARD_MIN)
-    );
-    setSettingsAllowLeadStaffing(resolveAllowLeadStaffing(workroom.allow_lead_staffing));
-    setSettingsMaxConcurrentTurns(
-      String(resolveEffectiveMaxConcurrentTurns(workroom.max_concurrent_turns))
-    );
-    setSettingsAutoRotate(Boolean(workroom.auto_rotate_on_idle));
     setPendingConfirm(null);
   }, [workroom.id, machineId]);
-
-  useEffect(() => {
-    if (hideBarOnMobile || hideBarCompletely) {
-      setSettingsOpen(false);
-    }
-  }, [hideBarOnMobile, hideBarCompletely]);
 
   useEffect(() => {
     if (!isTabVisible || workroom.status === "archived" || writesDisabled || hideBarCompletely) {
@@ -179,77 +111,6 @@ export function WorkroomStageHeader({
     ? t("workroom.collapseRightRail")
     : `${t("workroom.expandRightRail")} · ${rightRailSummaryText}`;
   const handleRightRailClick = onToggleRightRail ?? onOpenMobileRightRail;
-
-  const openRoomSettings = () => {
-    setSettingsTitle(workroom.title);
-    setSettingsGoal(workroom.goal ?? "");
-    setSettingsMaxTurns(String(workroom.max_autonomous_turns || 20));
-    setSettingsSoftTurns(String(workroom.soft_escalate_turns || 10));
-    setSettingsStallWarnMin(
-      secondsToStallMinutes(workroom.turn_stall_warn_sec, DEFAULT_STALL_WARN_MIN)
-    );
-    setSettingsStallHardMin(
-      secondsToStallMinutes(workroom.turn_stall_hard_sec, DEFAULT_STALL_HARD_MIN)
-    );
-    setSettingsAllowLeadStaffing(resolveAllowLeadStaffing(workroom.allow_lead_staffing));
-    setSettingsMaxConcurrentTurns(
-      String(resolveEffectiveMaxConcurrentTurns(workroom.max_concurrent_turns))
-    );
-    setSettingsAutoRotate(Boolean(workroom.auto_rotate_on_idle));
-    setSettingsOpen(true);
-  };
-
-  const handleSaveRoomSettings = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!machineId) return;
-    const stallValidation = parseAndValidateStallMinutes(
-      settingsStallWarnMin,
-      settingsStallHardMin
-    );
-    if (!stallValidation.ok) {
-      onRoomActionErr(t(stallValidation.errorKey));
-      return;
-    }
-    const maxConcurrentValidation = parseAndValidateMaxConcurrentTurns(
-      settingsMaxConcurrentTurns
-    );
-    if (!maxConcurrentValidation.ok) {
-      onRoomActionErr(t(maxConcurrentValidation.errorKey));
-      return;
-    }
-    setSavingSettings(true);
-    onRoomActionErr("");
-    const payload: UpdateWorkroomRequest = {
-      room_id: workroom.id,
-      title: settingsTitle.trim() || workroom.title,
-      goal: settingsGoal.trim(),
-      max_autonomous_turns: Math.max(1, parseInt(settingsMaxTurns, 10) || 20),
-      soft_escalate_turns: Math.max(1, parseInt(settingsSoftTurns, 10) || 10),
-      turn_stall_warn_sec: stallValidation.warnSec,
-      turn_stall_hard_sec: stallValidation.hardSec,
-      allow_lead_staffing: settingsAllowLeadStaffing,
-      max_concurrent_turns: maxConcurrentValidation.value,
-      auto_rotate_on_idle: settingsAutoRotate,
-    };
-    const res = await dispatchSignedCoworkerAction<UpdateWorkroomResponse>({
-      client,
-      vault,
-      machineId,
-      action: ActionUpdateWorkroom,
-      payload,
-      onRequestUnlock,
-    });
-    setSavingSettings(false);
-    if (res.locked) return;
-    if (!res.ok) {
-      onRoomActionErr(res.error ?? t("workroom.settings.errUpdate"));
-      return;
-    }
-    if (res.payload?.workroom) {
-      onWorkroomUpdated(res.payload.workroom);
-    }
-    setSettingsOpen(false);
-  };
 
   return (
     <>
@@ -406,8 +267,8 @@ export function WorkroomStageHeader({
           <button
             type="button"
             data-testid="workroom-settings-btn"
-            disabled={writesDisabled}
-            onClick={openRoomSettings}
+            disabled={writesDisabled || !onOpenSettings}
+            onClick={() => onOpenSettings?.("general")}
             title={t("workroom.settings.aria")}
             aria-label={t("workroom.settings.aria")}
             className="h-7 w-7 justify-center px-0 inline-flex items-center rounded-lg border border-line bg-surface hover:bg-hover disabled:opacity-40 text-fg-muted hover:text-fg transition"
@@ -512,148 +373,6 @@ export function WorkroomStageHeader({
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
-      )}
-
-      {/* Inline Workroom Settings Drawer/Bar */}
-      {settingsOpen && (
-        <form
-          noValidate
-          onSubmit={(e) => void handleSaveRoomSettings(e)}
-          className="shrink-0 border-b border-line bg-surface-subtle px-3 py-2.5 space-y-2"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-fg">{t("workroom.settings.title")}</span>
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(false)}
-              className="text-fg-muted hover:text-fg"
-              aria-label={t("workroom.settings.closeAria")}
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            <label className="space-y-1">
-              <span className="text-[11px] text-fg-muted">{t("workroom.settings.fieldTitle")}</span>
-              <input
-                type="text"
-                value={settingsTitle}
-                onChange={(e) => setSettingsTitle(e.target.value)}
-                className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-line-strong"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-[11px] text-fg-muted">{t("workroom.settings.fieldGoal")}</span>
-              <input
-                type="text"
-                value={settingsGoal}
-                onChange={(e) => setSettingsGoal(e.target.value)}
-                className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-line-strong"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-[11px] text-fg-muted">
-                {t("workroom.settings.fieldSoftTurns")}
-              </span>
-              <input
-                type="number"
-                min={1}
-                value={settingsSoftTurns}
-                onChange={(e) => setSettingsSoftTurns(e.target.value)}
-                className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-line-strong"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-[11px] text-fg-muted">
-                {t("workroom.settings.fieldMaxTurns")}
-              </span>
-              <input
-                type="number"
-                min={1}
-                value={settingsMaxTurns}
-                onChange={(e) => setSettingsMaxTurns(e.target.value)}
-                className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-line-strong"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-[11px] text-fg-muted">
-                {t("workroom.settings.fieldStallWarnMin")}
-              </span>
-              <input
-                type="number"
-                min={0}
-                max={59}
-                step={1}
-                data-testid="workroom-settings-stall-warn-min"
-                value={settingsStallWarnMin}
-                onChange={(e) => setSettingsStallWarnMin(e.target.value)}
-                className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-line-strong"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-[11px] text-fg-muted">
-                {t("workroom.settings.fieldStallHardMin")}
-              </span>
-              <input
-                type="number"
-                min={1}
-                max={60}
-                step={1}
-                data-testid="workroom-settings-stall-hard-min"
-                value={settingsStallHardMin}
-                onChange={(e) => setSettingsStallHardMin(e.target.value)}
-                className="w-full rounded-lg border border-line bg-input px-2.5 py-1.5 text-xs text-fg focus:outline-none focus:border-line-strong"
-              />
-            </label>
-          </div>
-          <p className="text-[10.5px] text-fg-muted leading-snug">
-            {t("workroom.settings.stallHint")}
-          </p>
-          <WorkroomStaffingFields
-            allowLeadStaffing={settingsAllowLeadStaffing}
-            onAllowLeadStaffingChange={setSettingsAllowLeadStaffing}
-            maxConcurrentTurns={settingsMaxConcurrentTurns}
-            onMaxConcurrentTurnsChange={setSettingsMaxConcurrentTurns}
-            allowTestId="workroom-settings-allow-lead-staffing"
-            maxConcurrentTestId="workroom-settings-max-concurrent-turns"
-            compact
-            t={t}
-          />
-          <label className="flex items-start gap-2 rounded-lg border border-line-subtle bg-canvas px-2.5 py-2 cursor-pointer">
-            <input
-              type="checkbox"
-              data-testid="workroom-settings-auto-rotate"
-              checked={settingsAutoRotate}
-              onChange={(e) => setSettingsAutoRotate(e.target.checked)}
-              className="mt-0.5 rounded border-line accent-accent shrink-0"
-            />
-            <span className="min-w-0 flex-1 flex flex-col gap-0.5">
-              <span className="text-xs font-medium text-fg">
-                {t("workroom.settings.autoRotateLabel")}
-              </span>
-              <span className="text-[10.5px] text-fg-muted leading-snug">
-                {t("workroom.settings.autoRotateHint")}
-              </span>
-            </span>
-          </label>
-          <div className="flex justify-end gap-1.5">
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(false)}
-              className="rounded-lg border border-line bg-surface px-2.5 py-1 text-xs text-fg-secondary hover:bg-hover"
-            >
-              {t("common.cancel")}
-            </button>
-            <button
-              type="submit"
-              disabled={savingSettings || writesDisabled}
-              className="inline-flex items-center gap-1 rounded-lg bg-accent hover:bg-accent-hover disabled:opacity-40 px-3 py-1 text-xs font-medium text-accent-fg"
-            >
-              {savingSettings && <Loader2 className="h-3 w-3 animate-spin" />}
-              <span>{t("workroom.settings.save")}</span>
-            </button>
-          </div>
-        </form>
       )}
 
       {pendingConfirm &&

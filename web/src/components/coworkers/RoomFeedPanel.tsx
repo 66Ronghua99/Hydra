@@ -56,6 +56,7 @@ export interface RoomFeedPanelProps {
   onMessageUpdated?: (resp: EditWorkroomMessageResponse) => void;
   onMessageDeleted?: (resp: WithdrawWorkroomMessageResponse) => void;
   onWorkroomUpdated?: (room: WorkroomSummary) => void;
+  onRequestDeleteWorkroom?: () => void;
   onOpenGroupSync?: (groupId: string, groupName: string) => void;
   onOpenFileLink?: (link: ParsedFileLink, preferredWorkspaceId?: string) => void;
   onRequestUnlock: () => void;
@@ -82,6 +83,7 @@ function RoomFeedPanelInner({
   onMessageUpdated,
   onMessageDeleted,
   onWorkroomUpdated,
+  onRequestDeleteWorkroom,
   onOpenGroupSync,
   onOpenFileLink,
   onRequestUnlock,
@@ -366,9 +368,13 @@ function RoomFeedPanelInner({
         setConfirmArchiveOpen(true);
         return;
       }
+      if (kind === "delete") {
+        onRequestDeleteWorkroom?.();
+        return;
+      }
       void handleBannerAction(kind);
     },
-    [handleBannerAction]
+    [handleBannerAction, onRequestDeleteWorkroom]
   );
 
   const archiveConfirmSpec = confirmArchiveOpen

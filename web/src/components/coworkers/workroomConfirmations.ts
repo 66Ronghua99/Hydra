@@ -16,6 +16,7 @@ export type WorkroomConfirmAction =
   | { kind: "remove_member"; memberName: string; memberId: string; workroomTitle: string }
   | { kind: "pause"; workroomTitle: string }
   | { kind: "archive"; workroomTitle: string }
+  | { kind: "delete_workroom"; workroomTitle: string }
   | { kind: "rollback_room_memory"; revisionId: number }
   | { kind: "rollback_coworker_memory"; revisionId: number; coworkerId: string }
   | { kind: "delete_schedule"; scheduleName: string }
@@ -90,6 +91,13 @@ export function buildWorkroomConfirmation(
         title: t("workroom.confirm.archive.title", { title: action.workroomTitle }),
         description: t("workroom.confirm.archive.desc"),
         confirmLabel: t("workroom.confirm.archive.confirm"),
+        tone: "danger",
+      };
+    case "delete_workroom":
+      return {
+        title: t("workroom.confirm.deleteWorkroom.title", { title: action.workroomTitle }),
+        description: t("workroom.confirm.deleteWorkroom.desc"),
+        confirmLabel: t("workroom.confirm.deleteWorkroom.confirm"),
         tone: "danger",
       };
     case "rollback_room_memory":

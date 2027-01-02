@@ -200,15 +200,23 @@ function CoworkersViewInner({
   const prevActiveMachineIdRef = useRef<string>(activeMachineId);
   const externalRoomSelectMachineRef = useRef<string | null>(null);
   const closeLeftDrawerRef = useRef<() => void>(() => {});
+  const closeActiveRoomModalsRef = useRef<() => void>(() => {});
   const [profileReloadTrigger, setProfileReloadTrigger] = useState(0);
   const [transferModal, setTransferModal] = useState<CoworkerTransferModalState | null>(null);
   const [completedDraftToast, setCompletedDraftToast] = useState<CoworkerSummary | null>(null);
+  const [roomActionNotice, setRoomActionNotice] = useState("");
 
   useEffect(() => {
     if (!completedDraftToast) return;
     const timer = window.setTimeout(() => setCompletedDraftToast(null), 10000);
     return () => window.clearTimeout(timer);
   }, [completedDraftToast]);
+
+  useEffect(() => {
+    if (!roomActionNotice) return;
+    const timer = window.setTimeout(() => setRoomActionNotice(""), 8000);
+    return () => window.clearTimeout(timer);
+  }, [roomActionNotice]);
 
   const {
     workrooms,
@@ -251,6 +259,7 @@ function CoworkersViewInner({
     handleLoadMoreMessages,
     handleCollapseHistory,
     handleWorkroomUpdated,
+    handleWorkroomDeleted,
     handleMessagePosted,
     handleMessageUpdated,
     handleMessageDeleted,
@@ -276,6 +285,13 @@ function CoworkersViewInner({
       if (isMobile) {
         setMobileInRoom(true);
       }
+    },
+    onWorkroomDeleted: (_deletedRoomId, wasSelected) => {
+      if (!wasSelected) return;
+      setPerspective("feed");
+      setInspectedMemberId(null);
+      setRoomActionNotice("");
+      closeActiveRoomModalsRef.current();
     },
     sharedWorkrooms,
     sharedWorkroomsSyncGeneration,
@@ -395,6 +411,7 @@ function CoworkersViewInner({
     onRequestUnlock,
     setGroups,
     closeLeftDrawer,
+    closeRightDrawer,
     expandRightRail,
     updateWorkroomSchedule,
     triggerWorkroomSchedule,
@@ -402,6 +419,32 @@ function CoworkersViewInner({
     loadTemplatesOnDemand,
     t,
   });
+
+  closeActiveRoomModalsRef.current = () => {
+    closeRightDrawer();
+    modalState.handleCloseSettings();
+    modalState.handleCloseDeleteWorkroom();
+    modalState.setShowOrgModal(false);
+    modalState.setScheduleModal(null);
+    modalState.setGroupSyncModal(null);
+    setInlineFileModal(null);
+    setInlineDiffModal(null);
+    setFileLinkCandidates(null);
+  };
+
+  useEffect(() => {
+    setRoomActionNotice("");
+  }, [activeMachineId, selectedWorkroomId]);
+
+  const handleWorkroomUpdatedWithNotice = useCallback(
+    (room: WorkroomSummary, notice?: string) => {
+      handleWorkroomUpdated(room);
+      if (notice) {
+        setRoomActionNotice(notice);
+      }
+    },
+    [handleWorkroomUpdated]
+  );
 
   const inspectedMember = useMemo(() => {
     if (!selectedWorkroom) return null;
@@ -683,6 +726,9 @@ function CoworkersViewInner({
           inspectedMemberId,
           roomActionBusy,
           roomActionErr,
+          roomActionNotice,
+          settingsModal: modalState.settingsModal,
+          deleteWorkroomModalOpen: modalState.deleteWorkroomModalOpen,
           hasMeasuredContainer,
           railLayout,
           mobileLeftOpen,
@@ -712,12 +758,18 @@ function CoworkersViewInner({
           onSelectMemberId: setInspectedMemberId,
           onInspectMember: handleInspectMember,
           onOpenSchedules: modalState.handleOpenSchedules,
+          onOpenSettings: modalState.handleOpenSettings,
+          onCloseSettings: modalState.handleCloseSettings,
+          onRequestDeleteWorkroom: modalState.handleOpenDeleteWorkroom,
+          onCloseDeleteWorkroom: modalState.handleCloseDeleteWorkroom,
           onRunLifecycleAction: runRoomLifecycleAction,
-          onWorkroomUpdated: handleWorkroomUpdated,
+          onWorkroomUpdated: handleWorkroomUpdatedWithNotice,
+          onWorkroomDeleted: handleWorkroomDeleted,
           onMessagePosted: handleMessagePosted,
           onMessageUpdated: handleMessageUpdated,
           onMessageDeleted: handleMessageDeleted,
           onRoomActionErr: setRoomActionErr,
+          onDismissRoomActionNotice: () => setRoomActionNotice(""),
           onReloadWorkroom: () => {
             if (selectedWorkroomId) {
               void loadWorkroomDetail(selectedWorkroomId, { silent: true, incremental: true });

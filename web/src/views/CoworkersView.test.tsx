@@ -251,9 +251,12 @@ describe("CoworkersView 3-pane assembly & states", () => {
     expect(html).toContain('data-testid="workroom-group-needs-boss"');
     expect(html).toContain('data-testid="workroom-group-active"');
     expect(html).toContain('data-testid="workroom-group-archived"');
+    expect(html).toContain('data-testid="workroom-group-archived-toggle"');
+    expect(html).toContain('aria-expanded="false"');
     expect(html).toContain("Release Blocker Triage");
     expect(html).toContain("UI Polish Sprint");
-    expect(html).toContain("Q3 Retrospective");
+    // Archived room stays collapsed by default when a non-archived room is selected.
+    expect(html).not.toContain("Q3 Retrospective");
     expect(html).toContain("Need your sign-off before rolling out v0.9.");
     // Mobile responsive drawer buttons exist & top/stage bars stay single-row
     expect(html).toContain('data-testid="mobile-workrooms-drawer-btn"');

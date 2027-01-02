@@ -15,7 +15,7 @@ import {
   secondsToStallMinutes,
 } from "./stallConfig.js";
 import { NewWorkroomModal } from "./NewWorkroomModal.js";
-import { WorkroomStageHeader } from "./WorkroomStageHeader.js";
+import { WorkroomSettingsModal } from "./WorkroomSettingsModal.js";
 
 const hookState = vi.hoisted(() => ({
   slots: [] as unknown[],
@@ -39,12 +39,20 @@ vi.mock("react", async (importOriginal) => {
   }) as unknown as typeof actual.useState;
   const useMemo = ((fn: () => unknown) => fn()) as unknown as typeof actual.useMemo;
   const useEffect = (() => {}) as unknown as typeof actual.useEffect;
+  const useRef = ((init: unknown) => {
+    const idx = hookState.cursor++;
+    if (idx >= hookState.slots.length) {
+      hookState.slots.push({ current: init });
+    }
+    return hookState.slots[idx];
+  }) as unknown as typeof actual.useRef;
   return {
     ...actual,
-    default: { ...actual, useState, useMemo, useEffect },
+    default: { ...actual, useState, useMemo, useEffect, useRef },
     useState,
     useMemo,
     useEffect,
+    useRef,
   };
 });
 
@@ -174,7 +182,7 @@ describe("stallConfig pure validation & formatting", () => {
   });
 });
 
-describe("NewWorkroomModal & WorkroomStageHeader stall inputs", () => {
+describe("NewWorkroomModal & WorkroomSettingsModal stall inputs", () => {
   it("NewWorkroomModal defaults to 10/60, blocks invalid values (61 or warn>=hard), and emits exact seconds on valid submit", async () => {
     const rpc = vi.fn().mockResolvedValue({
       type: "rpc_response",
@@ -274,7 +282,7 @@ describe("NewWorkroomModal & WorkroomStageHeader stall inputs", () => {
     expect(signedPayload.turn_stall_hard_sec).toBe(1800);
   });
 
-  it("WorkroomStageHeader echoes stored minutes, blocks invalid inputs, and sends signed update_workroom seconds", async () => {
+  it("WorkroomSettingsModal echoes stored minutes, blocks invalid inputs, and sends signed update_workroom seconds", async () => {
     resetHooks();
     const rpc = vi.fn().mockResolvedValue({
       type: "rpc_response",
@@ -292,34 +300,27 @@ describe("NewWorkroomModal & WorkroomStageHeader stall inputs", () => {
       payload,
       owner_sig: "sig",
     }));
-    const onRoomActionErr = vi.fn();
     const onWorkroomUpdated = vi.fn();
 
     const room = makeWorkroom({ turn_stall_warn_sec: 300, turn_stall_hard_sec: 1800 });
-    const renderHeader = () => {
+    const renderModal = () => {
       hookState.cursor = 0;
-      return WorkroomStageHeader({
+      return WorkroomSettingsModal({
+        open: true,
+        initialSection: "guardrails",
         client: { rpc } as unknown as HydraClient,
         vault: { isUnlocked: () => true, signWriteEnvelope } as unknown as VaultKeyManager,
         machineId: "m1",
         workroom: room,
-        perspective: "feed",
-        inspectedMember: null,
         writesDisabled: false,
-        roomActionBusy: null,
-        roomActionErr: "",
-        onSelectFeed: vi.fn(),
-        onSelectMemberView: vi.fn(),
-        onOpenMobileRightRail: vi.fn(),
-        onRunLifecycleAction: vi.fn().mockResolvedValue(true),
+        onClose: vi.fn(),
         onWorkroomUpdated,
-        onRoomActionErr,
+        onWorkroomDeleted: vi.fn(),
         onRequestUnlock: vi.fn(),
-        initialSettingsOpen: true,
       });
     };
 
-    let tree = renderHeader();
+    let tree = renderModal();
     const warnInput = findElement(
       tree,
       (el) => el.props["data-testid"] === "workroom-settings-stall-warn-min"
@@ -331,20 +332,21 @@ describe("NewWorkroomModal & WorkroomStageHeader stall inputs", () => {
     expect(warnInput?.props.value).toBe("5");
     expect(hardInput?.props.value).toBe("30");
 
-    // Enter invalid decimal 10.5 -> blocked, onRoomActionErr called, 0 signed RPCs.
+    // Enter invalid decimal 10.5 -> blocked, inline error displayed, 0 signed RPCs.
     (warnInput?.props.onChange as (e: { target: { value: string } }) => void)({
       target: { value: "10.5" },
     });
-    tree = renderHeader();
+    tree = renderModal();
     const form1 = findElement(tree, (el) => el.type === "form");
     await (form1?.props.onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({
       preventDefault: vi.fn(),
     });
     expect(signWriteEnvelope).not.toHaveBeenCalled();
-    expect(onRoomActionErr).toHaveBeenCalledWith(expect.stringContaining("Silent warning"));
+    tree = renderModal();
+    expect(extractText(tree)).toContain("Silent warning");
 
     // Valid edit: warn = 0, hard = 45 -> sends turn_stall_warn_sec: 0, turn_stall_hard_sec: 2700.
-    tree = renderHeader();
+    tree = renderModal();
     const warnEl = findElement(
       tree,
       (el) => el.props["data-testid"] === "workroom-settings-stall-warn-min"
@@ -355,7 +357,7 @@ describe("NewWorkroomModal & WorkroomStageHeader stall inputs", () => {
     );
     (warnEl?.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: "0" } });
     (hardEl?.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: "45" } });
-    tree = renderHeader();
+    tree = renderModal();
     const form2 = findElement(tree, (el) => el.type === "form");
     await (form2?.props.onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({
       preventDefault: vi.fn(),

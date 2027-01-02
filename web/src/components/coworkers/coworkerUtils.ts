@@ -1,5 +1,6 @@
 import {
   EventCoworkerRosterUpdated,
+  EventWorkroomDeleted,
   EventWorkroomMemberStatus,
   EventWorkroomMessage,
   EventWorkroomUpdated,
@@ -294,16 +295,17 @@ export function shouldRefreshCoworkersOnEvent(action?: string): boolean {
   return (
     action === EventCoworkerRosterUpdated ||
     action === EventWorkroomUpdated ||
+    action === EventWorkroomDeleted ||
     action === EventWorkroomMessage ||
     action === EventWorkroomMemberStatus
   );
 }
 
-export type WorkroomSectionKey = "needs_boss" | "active" | "paused_archived";
+export type WorkroomSectionKey = "needs_boss" | "active" | "paused" | "archived";
 
 export function classifyWorkroomSection(room: WorkroomSummary): WorkroomSectionKey {
   if (room.status === "archived") {
-    return "paused_archived";
+    return "archived";
   }
   if (room.needs_owner_attention) {
     return "needs_boss";
@@ -311,7 +313,7 @@ export function classifyWorkroomSection(room: WorkroomSummary): WorkroomSectionK
   if (room.status === "active") {
     return "active";
   }
-  return "paused_archived";
+  return "paused";
 }
 
 function compareWorkroomsDesc(a: WorkroomSummary, b: WorkroomSummary): number {
@@ -323,7 +325,8 @@ function compareWorkroomsDesc(a: WorkroomSummary, b: WorkroomSummary): number {
 export interface GroupedWorkrooms {
   needsBoss: WorkroomSummary[];
   active: WorkroomSummary[];
-  pausedArchived: WorkroomSummary[];
+  paused: WorkroomSummary[];
+  archived: WorkroomSummary[];
 }
 
 export function groupWorkroomsByAttention(
@@ -331,7 +334,8 @@ export function groupWorkroomsByAttention(
 ): GroupedWorkrooms {
   const needsBoss: WorkroomSummary[] = [];
   const active: WorkroomSummary[] = [];
-  const pausedArchived: WorkroomSummary[] = [];
+  const paused: WorkroomSummary[] = [];
+  const archived: WorkroomSummary[] = [];
 
   for (const room of rooms) {
     const bucket = classifyWorkroomSection(room);
@@ -339,23 +343,26 @@ export function groupWorkroomsByAttention(
       needsBoss.push(room);
     } else if (bucket === "active") {
       active.push(room);
+    } else if (bucket === "paused") {
+      paused.push(room);
     } else {
-      pausedArchived.push(room);
+      archived.push(room);
     }
   }
 
   needsBoss.sort(compareWorkroomsDesc);
   active.sort(compareWorkroomsDesc);
-  pausedArchived.sort(compareWorkroomsDesc);
+  paused.sort(compareWorkroomsDesc);
+  archived.sort(compareWorkroomsDesc);
 
-  return { needsBoss, active, pausedArchived };
+  return { needsBoss, active, paused, archived };
 }
 
 export function sortWorkroomsForDashboard(
   rooms: ReadonlyArray<WorkroomSummary>
 ): WorkroomSummary[] {
   const grouped = groupWorkroomsByAttention(rooms);
-  return [...grouped.needsBoss, ...grouped.active, ...grouped.pausedArchived];
+  return [...grouped.needsBoss, ...grouped.active, ...grouped.paused, ...grouped.archived];
 }
 
 export function coworkerTrustBadgeClass(status: CoworkerTrustStatus): string {

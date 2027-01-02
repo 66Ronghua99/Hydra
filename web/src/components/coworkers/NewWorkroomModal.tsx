@@ -33,7 +33,11 @@ import {
   normalizeWorkspacePath,
   probePathIsGitRepo,
   reconcileLeadSelection,
+  removeWorkspaceDraft,
+  setPrimaryWorkspaceDraft,
   shouldShowSingleCwdHint,
+  toggleWorkspaceDraftAccess,
+  toggleWorkspaceDraftWorktree,
   type BoundProjectScopeHint,
   type SelectedMemberDraft,
   type WorkspaceMountDraft,
@@ -334,31 +338,19 @@ export function NewWorkroomModal({
   };
 
   const setPrimaryWorkspace = (id: string) => {
-    setWorkspaces((prev) => prev.map((w) => ({ ...w, is_primary: w.id === id })));
+    setWorkspaces((prev) => setPrimaryWorkspaceDraft(prev, id));
   };
 
   const toggleWorkspaceAccess = (id: string) => {
-    setWorkspaces((prev) =>
-      prev.map((w) => (w.id === id ? { ...w, access: w.access === "rw" ? "ro" : "rw" } : w))
-    );
+    setWorkspaces((prev) => toggleWorkspaceDraftAccess(prev, id));
   };
 
   const toggleWorkspaceWorktree = (id: string) => {
-    setWorkspaces((prev) =>
-      prev.map((w) =>
-        w.id === id && w.isGitRepo ? { ...w, gitWorktreeEnabled: !w.gitWorktreeEnabled } : w
-      )
-    );
+    setWorkspaces((prev) => toggleWorkspaceDraftWorktree(prev, id));
   };
 
   const removeWorkspace = (id: string) => {
-    setWorkspaces((prev) => {
-      const next = prev.filter((w) => w.id !== id);
-      if (next.length > 0 && !next.some((w) => w.is_primary)) {
-        next[0] = { ...next[0]!, is_primary: true };
-      }
-      return next;
-    });
+    setWorkspaces((prev) => removeWorkspaceDraft(prev, id));
   };
 
   const handleCreate = async () => {
