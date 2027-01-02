@@ -132,7 +132,7 @@ jobs:
         if: needs.changes.outputs.run_packaging_check == 'true'
         run: |
           set -euo pipefail
-          bash -n scripts/lib/*.sh scripts/arch-check.sh scripts/package-desktop.sh scripts/test-package-desktop.sh scripts/build-release.sh scripts/ci-detect-changes.sh scripts/dev-build-detect-changes.sh scripts/test-ci-workflows.sh scripts/macos-sign-and-notarize.sh scripts/overlay-signed-core-darwin.sh
+          bash -n scripts/lib/*.sh scripts/arch-check.sh scripts/package-desktop.sh scripts/test-package-desktop.sh scripts/build-release.sh scripts/ci-detect-changes.sh scripts/dev-build-detect-changes.sh scripts/test-ci-workflows.sh scripts/macos-sign-and-notarize.sh scripts/overlay-signed-core-darwin.sh scripts/qa-desktop-app.sh scripts/run-android-emulator-live-tls.sh
           python3 - <<'PYEOF'
           import json
 
@@ -198,6 +198,44 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  e2e-webkit:
+    name: WebKit / WKWebView-Aligned E2E (Playwright)
+    needs: [changes]
+    if: needs.changes.outputs.run_e2e == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go & Node workspace
+        uses: ./.github/actions/setup-workspace
+
+      - name: Build web frontend
+        run: pnpm --dir web build
+
+      - name: Install Playwright WebKit
+        run: pnpm --dir e2e exec playwright install --with-deps webkit
+
+      - name: Run WebKit / WKWebView-aligned E2E suite
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+          HYDRA_QA_SKIP_BUILD: "1"
+          HYDRA_E2E_WEBKIT: "1"
+          PLAYWRIGHT_REAL_WEBKIT: "1"
+        run: pnpm --dir e2e exec playwright test --project=webkit
+
+      - name: Upload WebKit QA artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-e2e-webkit-artifacts
+          path: artifacts/qa/
+          retention-days: 7
+          if-no-files-found: ignore
+
   desktop-darwin:
     name: Desktop App (macos-latest)
     needs: [changes]
@@ -256,6 +294,17 @@ jobs:
           ./scripts/package-desktop.sh --binaries-from dist/sidecars --out dist/desktop
           ls -lh dist/desktop
           cat dist/desktop/checksums-darwin-arm64.sha256
+
+      - name: Run real compiled Desktop App QA (darwin-arm64)
+        if: needs.changes.outputs.desktop_package == 'true'
+        timeout-minutes: 10
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: |
+          set -euo pipefail
+          bash scripts/qa-desktop-app.sh \
+            --app-path desktop/src-tauri/target/release/bundle/macos/Hydra.app \
+            --bin-dir dist/sidecars
 
   desktop-linux:
     name: Desktop App (ubuntu-24.04)
@@ -316,6 +365,21 @@ jobs:
           ./scripts/package-desktop.sh --binaries-from dist/sidecars --out dist/desktop
           ls -lh dist/desktop
           cat dist/desktop/checksums-linux-amd64.sha256
+
+      - name: Run real compiled Desktop App QA under Xvfb (linux-amd64)
+        if: needs.changes.outputs.desktop_package == 'true'
+        timeout-minutes: 10
+        env:
+          HYDRA_NO_SERVICE_CTL: "1"
+        run: |
+          set -euo pipefail
+          if ! command -v xvfb-run >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y xvfb
+          fi
+          xvfb-run -a bash scripts/qa-desktop-app.sh \
+            --app-path desktop/src-tauri/target/release/hydra-desktop \
+            --bin-dir dist/sidecars
 
   desktop-windows:
     name: Desktop Self-Contained (windows-amd64)

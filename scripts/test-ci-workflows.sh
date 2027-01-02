@@ -28,10 +28,11 @@ fail() {
 # 1. Static YAML & workflow structural invariants
 # ---------------------------------------------------------------------------
 if command -v ruby >/dev/null 2>&1; then
-  ruby -ryaml - "${ROOT_DIR}/.github/workflows/ci.yml" "${ROOT_DIR}/.github/workflows/dev-build.yml" <<'RBEOF'
-ci_path, dev_path = ARGV
+  ruby -ryaml - "${ROOT_DIR}/.github/workflows/ci.yml" "${ROOT_DIR}/.github/workflows/dev-build.yml" "${ROOT_DIR}/.github/workflows/mobile-android.yml" <<'RBEOF'
+ci_path, dev_path, mobile_path = ARGV
 ci = YAML.safe_load(File.read(ci_path), aliases: true)
 dev = YAML.safe_load(File.read(dev_path), aliases: true)
+mobile = YAML.safe_load(File.read(mobile_path), aliases: true)
 
 # Ruby YAML 1.1 loads bare `on:` as boolean `true`.
 ci_on = ci["on"] || ci[true]
@@ -40,6 +41,33 @@ dev_on = dev["on"] || dev[true]
 raise "ci.yml missing pull_request trigger" unless ci_on.key?("pull_request")
 ci_push_branches = ci_on.dig("push", "branches") || []
 raise "ci.yml must only push-trigger on [main], got #{ci_push_branches.inspect}" unless ci_push_branches == ["main"]
+
+# Real-shell CI gates: e2e-webkit + desktop-darwin/desktop-linux qa-desktop-app.sh + mobile-android real APK smoke.
+webkit_job = ci.dig("jobs", "e2e-webkit")
+raise "ci.yml missing e2e-webkit job" unless webkit_job.is_a?(Hash)
+raise "e2e-webkit must gate on run_e2e == 'true'" unless webkit_job["if"].to_s.include?("needs.changes.outputs.run_e2e == 'true'")
+webkit_steps = webkit_job["steps"] || []
+webkit_run = webkit_steps.find { |s| s["run"].to_s.include?("--project=webkit") }
+raise "e2e-webkit missing playwright --project=webkit step" unless webkit_run
+raise "e2e-webkit must set HYDRA_E2E_WEBKIT=1 and PLAYWRIGHT_REAL_WEBKIT=1" unless webkit_run.dig("env", "HYDRA_E2E_WEBKIT").to_s == "1" && webkit_run.dig("env", "PLAYWRIGHT_REAL_WEBKIT").to_s == "1"
+
+darwin_qa = (ci.dig("jobs", "desktop-darwin", "steps") || []).find { |s| s["run"].to_s.include?("scripts/qa-desktop-app.sh") }
+raise "desktop-darwin missing scripts/qa-desktop-app.sh step" unless darwin_qa
+raise "desktop-darwin QA step must set HYDRA_NO_SERVICE_CTL=1" unless darwin_qa.dig("env", "HYDRA_NO_SERVICE_CTL").to_s == "1"
+raise "desktop-darwin QA step must pass Hydra.app and dist/sidecars" unless darwin_qa["run"].to_s.include?("Hydra.app") && darwin_qa["run"].to_s.include?("dist/sidecars")
+
+linux_qa = (ci.dig("jobs", "desktop-linux", "steps") || []).find { |s| s["run"].to_s.include?("scripts/qa-desktop-app.sh") }
+raise "desktop-linux missing scripts/qa-desktop-app.sh step" unless linux_qa
+raise "desktop-linux QA step must set HYDRA_NO_SERVICE_CTL=1" unless linux_qa.dig("env", "HYDRA_NO_SERVICE_CTL").to_s == "1"
+raise "desktop-linux QA step must invoke xvfb-run -a with hydra-desktop and dist/sidecars" unless linux_qa["run"].to_s.include?("xvfb-run -a") && linux_qa["run"].to_s.include?("hydra-desktop") && linux_qa["run"].to_s.include?("dist/sidecars")
+
+emu_steps = mobile.dig("jobs", "android-emulator-live-tls", "steps") || []
+emu_build = emu_steps.find { |s| s["run"].to_s.include?("build-mobile-go-libs.sh") }
+raise "mobile-android.yml android-emulator-live-tls missing build-mobile-go-libs.sh step" unless emu_build
+raise "android-emulator-live-tls must build Web UI before syncing assets/hydra-web" unless emu_build["run"].to_s.include?("pnpm --dir web build")
+raise "android-emulator-live-tls must NOT pass --skip-web-sync" if emu_build["run"].to_s.include?("--skip-web-sync")
+emu_runner = emu_steps.find { |s| s.dig("with", "script").to_s.include?("scripts/run-android-emulator-live-tls.sh") }
+raise "android-emulator-live-tls missing scripts/run-android-emulator-live-tls.sh runner step" unless emu_runner
 
 raise "dev-build.yml must NOT trigger on push" if dev_on.key?("push")
 sched = dev_on["schedule"]
@@ -71,17 +99,45 @@ end
 puts "YAML_STRUCT_OK"
 RBEOF
 else
-  python3 - "${ROOT_DIR}/.github/workflows/ci.yml" "${ROOT_DIR}/.github/workflows/dev-build.yml" <<'PYEOF'
+  python3 - "${ROOT_DIR}/.github/workflows/ci.yml" "${ROOT_DIR}/.github/workflows/dev-build.yml" "${ROOT_DIR}/.github/workflows/mobile-android.yml" <<'PYEOF'
 import sys, yaml
 
 ci = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))
 dev = yaml.safe_load(open(sys.argv[2], encoding="utf-8"))
+mobile = yaml.safe_load(open(sys.argv[3], encoding="utf-8"))
 
 ci_on = ci.get("on") or ci.get(True) or {}
 dev_on = dev.get("on") or dev.get(True) or {}
 
 assert "pull_request" in ci_on, "ci.yml missing pull_request trigger"
 assert ci_on.get("push", {}).get("branches") == ["main"], f"unexpected ci push branches: {ci_on.get('push')}"
+
+webkit_job = ci.get("jobs", {}).get("e2e-webkit")
+assert isinstance(webkit_job, dict), "ci.yml missing e2e-webkit job"
+assert "needs.changes.outputs.run_e2e == 'true'" in str(webkit_job.get("if", ""))
+webkit_run = next((s for s in (webkit_job.get("steps") or []) if "--project=webkit" in str(s.get("run", ""))), None)
+assert webkit_run is not None, "e2e-webkit missing playwright --project=webkit step"
+assert str((webkit_run.get("env") or {}).get("HYDRA_E2E_WEBKIT", "")) == "1"
+assert str((webkit_run.get("env") or {}).get("PLAYWRIGHT_REAL_WEBKIT", "")) == "1"
+
+darwin_qa = next((s for s in (ci.get("jobs", {}).get("desktop-darwin", {}).get("steps") or []) if "scripts/qa-desktop-app.sh" in str(s.get("run", ""))), None)
+assert darwin_qa is not None, "desktop-darwin missing scripts/qa-desktop-app.sh step"
+assert str((darwin_qa.get("env") or {}).get("HYDRA_NO_SERVICE_CTL", "")) == "1"
+assert "Hydra.app" in str(darwin_qa.get("run", "")) and "dist/sidecars" in str(darwin_qa.get("run", ""))
+
+linux_qa = next((s for s in (ci.get("jobs", {}).get("desktop-linux", {}).get("steps") or []) if "scripts/qa-desktop-app.sh" in str(s.get("run", ""))), None)
+assert linux_qa is not None, "desktop-linux missing scripts/qa-desktop-app.sh step"
+assert str((linux_qa.get("env") or {}).get("HYDRA_NO_SERVICE_CTL", "")) == "1"
+assert "xvfb-run -a" in str(linux_qa.get("run", "")) and "hydra-desktop" in str(linux_qa.get("run", "")) and "dist/sidecars" in str(linux_qa.get("run", ""))
+
+emu_steps = mobile.get("jobs", {}).get("android-emulator-live-tls", {}).get("steps") or []
+emu_build = next((s for s in emu_steps if "build-mobile-go-libs.sh" in str(s.get("run", ""))), None)
+assert emu_build is not None, "android-emulator-live-tls missing build-mobile-go-libs.sh step"
+assert "pnpm --dir web build" in str(emu_build.get("run", ""))
+assert "--skip-web-sync" not in str(emu_build.get("run", ""))
+emu_runner = next((s for s in emu_steps if "scripts/run-android-emulator-live-tls.sh" in str((s.get("with") or {}).get("script", ""))), None)
+assert emu_runner is not None, "android-emulator-live-tls missing run-android-emulator-live-tls.sh runner step"
+
 assert "push" not in dev_on, "dev-build.yml must NOT trigger on push"
 sched = dev_on.get("schedule") or []
 assert isinstance(sched, list) and any(
@@ -643,8 +699,8 @@ pass "release_two_phase_upload_order"
 # ---------------------------------------------------------------------------
 SIGN_SCRIPT="${SCRIPT_DIR}/macos-sign-and-notarize.sh"
 OVERLAY_SCRIPT="${SCRIPT_DIR}/overlay-signed-core-darwin.sh"
-bash -n "${SIGN_SCRIPT}" "${OVERLAY_SCRIPT}" "${ROOT_DIR}/scripts/run-android-emulator-live-tls.sh"
-pass "macos_signing_scripts_bash_syntax"
+bash -n "${SIGN_SCRIPT}" "${OVERLAY_SCRIPT}" "${ROOT_DIR}/scripts/qa-desktop-app.sh" "${ROOT_DIR}/scripts/run-android-emulator-live-tls.sh"
+pass "macos_signing_and_realshell_qa_scripts_bash_syntax"
 
 SIGN_TMP="${TMP_ROOT}/sign-tmp"
 mkdir -p "${SIGN_TMP}"
