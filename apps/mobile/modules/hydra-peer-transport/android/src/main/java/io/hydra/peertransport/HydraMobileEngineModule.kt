@@ -1,25 +1,43 @@
 package io.hydra.peertransport
 
+import android.content.Intent
+import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Expo native module hosting the in-process pure-Go Hydra mobile-local gateway
  * (`libhydra_mobile_hub.so`), Android NSD/mDNS LAN discovery forwarding, shared
- * `assets/hydra-web/` extraction, and loopback-authenticated native downloads.
+ * `assets/hydra-web/` extraction, loopback-authenticated native downloads, and
+ * native Android status-bar notifications with deep-link click routing.
  */
 class HydraMobileEngineModule : Module() {
   private val activePort = AtomicInteger(0)
   private val serviceNameToMachineId = ConcurrentHashMap<String, String>()
+  private val pendingNotificationTarget = AtomicReference<String?>(null)
 
   private val mdnsManager = MdnsDiscoveryManager(
     contextProvider = { appContext.reactContext },
     emitEvent = { eventName, body -> handleMdnsEvent(eventName, body) }
   )
+
+  private fun captureNotificationIntent(intent: Intent?, emit: Boolean) {
+    val ctx = appContext.reactContext ?: appContext.currentActivity?.applicationContext
+    val targetJson = AndroidNotificationManager.extractNotificationTarget(ctx, intent) ?: return
+    pendingNotificationTarget.set(targetJson)
+    if (emit) {
+      try {
+        sendEvent("onNotificationClicked", mapOf("targetJson" to targetJson))
+      } catch (_: Exception) {
+        // JS listener may not be attached yet; target remains queued in pendingNotificationTarget.
+      }
+    }
+  }
 
   private fun handleMdnsEvent(eventName: String, body: Map<String, Any?>) {
     if (activePort.get() <= 0) return
@@ -57,6 +75,23 @@ class HydraMobileEngineModule : Module() {
 
   override fun definition() = ModuleDefinition {
     Name("HydraMobileEngine")
+
+    Events("onNotificationClicked")
+
+    OnCreate {
+      appContext.reactContext?.let { ctx ->
+        try {
+          AndroidNotificationManager.ensureNotificationChannel(ctx)
+        } catch (_: Exception) {
+          // Best-effort channel creation on module startup.
+        }
+      }
+      captureNotificationIntent(appContext.currentActivity?.intent, emit = false)
+    }
+
+    OnNewIntent { intent ->
+      captureNotificationIntent(intent, emit = true)
+    }
 
     AsyncFunction("startEngine") { seedHex: String, controllerName: String? ->
       val ctx = appContext.reactContext
@@ -137,9 +172,50 @@ class HydraMobileEngineModule : Module() {
       ApkUpdateInstaller.downloadVerifyAndInstall(ctx, downloadUrl, expectedSha256, versionLabel)
     }
 
+    AsyncFunction("getNotificationPermission") { promise: Promise ->
+      val ctx = appContext.reactContext
+      if (ctx == null) {
+        promise.resolve(AndroidNotificationManager.PERMISSION_UNSUPPORTED)
+        return@AsyncFunction
+      }
+      AndroidNotificationManager.getPermissionStatus(ctx, appContext.permissions) { status ->
+        promise.resolve(status)
+      }
+    }
+
+    AsyncFunction("requestNotificationPermission") { promise: Promise ->
+      val ctx = appContext.reactContext
+      if (ctx == null) {
+        promise.resolve(AndroidNotificationManager.PERMISSION_UNSUPPORTED)
+        return@AsyncFunction
+      }
+      AndroidNotificationManager.requestPermission(ctx, appContext.permissions) { status ->
+        promise.resolve(status)
+      }
+    }
+
+    AsyncFunction("sendNotification") { title: String, body: String?, tag: String?, targetJson: String? ->
+      val ctx = appContext.reactContext ?: return@AsyncFunction false
+      AndroidNotificationManager.sendNotification(ctx, title, body, tag, targetJson)
+    }
+
+    AsyncFunction("consumePendingNotificationTarget") {
+      val ctx = appContext.reactContext ?: appContext.currentActivity?.applicationContext
+      val fromActivity = AndroidNotificationManager.extractNotificationTarget(
+        ctx,
+        appContext.currentActivity?.intent
+      )
+      if (fromActivity != null) {
+        pendingNotificationTarget.set(null)
+        return@AsyncFunction fromActivity
+      }
+      pendingNotificationTarget.getAndSet(null)
+    }
+
     OnDestroy {
       mdnsManager.destroy()
       serviceNameToMachineId.clear()
+      pendingNotificationTarget.set(null)
       if (activePort.getAndSet(0) > 0) {
         try {
           HydraMobileNative.nativeStop()

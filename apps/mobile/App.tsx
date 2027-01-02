@@ -26,11 +26,13 @@ import { loadOrCreateControllerSeed } from "./src/security/controllerIdentity";
 import {
   DEFAULT_DARK_BG,
   buildDispatchBackScript,
+  buildDispatchNotificationScript,
   buildEngineOriginWhitelist,
   buildMobileBridgeInitScript,
   buildResolveBridgeCallScript,
   isAllowedWebViewNavigationUrl,
   isSameEngineOrigin,
+  normalizeNativeNotificationPermission,
   parseWebBridgeMessage,
 } from "./src/bridge/mobileWebBridge";
 import { QrScannerModal } from "./src/components/QrScannerModal";
@@ -42,6 +44,9 @@ interface ShellTheme {
 
 function HydraMobileShell() {
   const webViewRef = useRef<WebView | null>(null);
+  const webViewLoadedRef = useRef(false);
+  const flushingNotificationRef = useRef(false);
+  const pendingNotificationReflushRef = useRef(false);
   const canGoBackRef = useRef(false);
   const appStateRef = useRef<AppStateStatus>(AppState.currentState);
   const pendingQrIdRef = useRef<string | null>(null);
@@ -63,6 +68,35 @@ function HydraMobileShell() {
 
   const injectedBridgeScript = useMemo(() => buildMobileBridgeInitScript(), []);
 
+  const flushPendingNotificationTarget = useCallback(async () => {
+    if (!webViewLoadedRef.current || !webViewRef.current) return;
+    if (flushingNotificationRef.current) {
+      pendingNotificationReflushRef.current = true;
+      return;
+    }
+    const nativeEngine = getHydraMobileEngine();
+    if (!nativeEngine || typeof nativeEngine.consumePendingNotificationTarget !== "function") {
+      return;
+    }
+    flushingNotificationRef.current = true;
+    try {
+      const targetJson = await nativeEngine.consumePendingNotificationTarget();
+      if (targetJson && webViewRef.current) {
+        webViewRef.current.injectJavaScript(
+          buildDispatchNotificationScript(targetJson)
+        );
+      }
+    } catch {
+      // Best-effort deep-link delivery; never crash shell on malformed intent extra.
+    } finally {
+      flushingNotificationRef.current = false;
+      if (pendingNotificationReflushRef.current) {
+        pendingNotificationReflushRef.current = false;
+        void flushPendingNotificationTarget();
+      }
+    }
+  }, []);
+
   useEffect(() => {
     void SystemUI.setBackgroundColorAsync(shellTheme.backgroundColor).catch(() => {});
   }, [shellTheme.backgroundColor]);
@@ -70,6 +104,7 @@ function HydraMobileShell() {
   // Boot the in-process Go mobile-local P2P engine with hardware Keystore Ed25519 seed.
   useEffect(() => {
     let cancelled = false;
+    webViewLoadedRef.current = false;
     setBootError(null);
     setEngineInfo(null);
 
@@ -114,10 +149,24 @@ function HydraMobileShell() {
         void nativeEngine.pauseEngine().catch(() => {});
       } else if (prev !== "active" && nextState === "active") {
         void nativeEngine.resumeEngine().catch(() => {});
+        void flushPendingNotificationTarget();
       }
     });
     return () => sub.remove();
-  }, [engineInfo]);
+  }, [engineInfo, flushPendingNotificationTarget]);
+
+  // Forward native status-bar notification taps to the WebView once loaded.
+  useEffect(() => {
+    if (!engineInfo) return;
+    const nativeEngine = getHydraMobileEngine();
+    if (!nativeEngine || typeof nativeEngine.addListener !== "function") {
+      return;
+    }
+    const sub = nativeEngine.addListener("onNotificationClicked", () => {
+      void flushPendingNotificationTarget();
+    });
+    return () => sub.remove();
+  }, [engineInfo, flushPendingNotificationTarget]);
 
   // Clear pending back-button timers on unmount.
   useEffect(() => {
@@ -259,6 +308,85 @@ function HydraMobileShell() {
           }
           return;
         }
+        case "get_notification_permission": {
+          const nativeEngine = getHydraMobileEngine();
+          if (!nativeEngine || typeof nativeEngine.getNotificationPermission !== "function") {
+            webViewRef.current?.injectJavaScript(
+              buildResolveBridgeCallScript(msg.id, true, "unsupported")
+            );
+            return;
+          }
+          void nativeEngine
+            .getNotificationPermission()
+            .then((status) => {
+              webViewRef.current?.injectJavaScript(
+                buildResolveBridgeCallScript(
+                  msg.id,
+                  true,
+                  normalizeNativeNotificationPermission(status)
+                )
+              );
+            })
+            .catch(() => {
+              webViewRef.current?.injectJavaScript(
+                buildResolveBridgeCallScript(msg.id, true, "unsupported")
+              );
+            });
+          return;
+        }
+        case "request_notification_permission": {
+          const nativeEngine = getHydraMobileEngine();
+          if (!nativeEngine || typeof nativeEngine.requestNotificationPermission !== "function") {
+            webViewRef.current?.injectJavaScript(
+              buildResolveBridgeCallScript(msg.id, true, "unsupported")
+            );
+            return;
+          }
+          void nativeEngine
+            .requestNotificationPermission()
+            .then((status) => {
+              webViewRef.current?.injectJavaScript(
+                buildResolveBridgeCallScript(
+                  msg.id,
+                  true,
+                  normalizeNativeNotificationPermission(status)
+                )
+              );
+            })
+            .catch(() => {
+              webViewRef.current?.injectJavaScript(
+                buildResolveBridgeCallScript(msg.id, true, "unsupported")
+              );
+            });
+          return;
+        }
+        case "send_notification": {
+          const nativeEngine = getHydraMobileEngine();
+          if (!nativeEngine || typeof nativeEngine.sendNotification !== "function") {
+            webViewRef.current?.injectJavaScript(
+              buildResolveBridgeCallScript(msg.id, true, false)
+            );
+            return;
+          }
+          void nativeEngine
+            .sendNotification(
+              msg.title,
+              msg.body,
+              msg.tag ?? null,
+              msg.targetJson ?? null
+            )
+            .then((sent) => {
+              webViewRef.current?.injectJavaScript(
+                buildResolveBridgeCallScript(msg.id, true, Boolean(sent))
+              );
+            })
+            .catch(() => {
+              webViewRef.current?.injectJavaScript(
+                buildResolveBridgeCallScript(msg.id, true, false)
+              );
+            });
+          return;
+        }
       }
     },
     [engineInfo]
@@ -344,6 +472,12 @@ function HydraMobileShell() {
           originWhitelist={buildEngineOriginWhitelist(engineInfo.baseUrl)}
           injectedJavaScriptBeforeContentLoaded={injectedBridgeScript}
           onMessage={handleWebViewMessage}
+          onLoadEnd={(event) => {
+            if (engineInfo && isSameEngineOrigin(event.nativeEvent.url, engineInfo.baseUrl)) {
+              webViewLoadedRef.current = true;
+              void flushPendingNotificationTarget();
+            }
+          }}
           onNavigationStateChange={(navState) => {
             canGoBackRef.current = Boolean(navState.canGoBack);
           }}

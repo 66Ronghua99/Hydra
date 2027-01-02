@@ -2,14 +2,22 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_DARK_BG,
   DEFAULT_LIGHT_BG,
+  MAX_NOTIFICATION_BODY_CHARS,
+  MAX_NOTIFICATION_TARGET_BYTES,
+  MAX_NOTIFICATION_TITLE_CHARS,
   buildDispatchBackScript,
+  buildDispatchNotificationScript,
   buildEngineOriginWhitelist,
   buildMobileBridgeInitScript,
   buildResolveBridgeCallScript,
   isAllowedWebViewNavigationUrl,
   isSameEngineOrigin,
+  normalizeNativeNotificationPermission,
   parseWebBridgeMessage,
+  sanitizeNotificationTargetJson,
+  sanitizeNotificationText,
   sanitizeThemeBackgroundColor,
+  utf8ByteLength,
 } from "./mobileWebBridge";
 
 describe("mobileWebBridge", () => {
@@ -228,5 +236,200 @@ describe("mobileWebBridge", () => {
 
     const backScript = buildDispatchBackScript("back_7");
     expect(backScript).toContain('"back_7"');
+  });
+
+  it("validates and sanitizes native notification bridge messages, permissions, and 2 KiB target bounds", () => {
+    expect(normalizeNativeNotificationPermission("granted")).toBe("granted");
+    expect(normalizeNativeNotificationPermission("denied")).toBe("denied");
+    expect(normalizeNativeNotificationPermission("default")).toBe("default");
+    expect(normalizeNativeNotificationPermission("undetermined")).toBe("unsupported");
+    expect(normalizeNativeNotificationPermission(null)).toBe("unsupported");
+
+    expect(
+      parseWebBridgeMessage(
+        JSON.stringify({ type: "get_notification_permission", id: "req_perm_1" })
+      )
+    ).toEqual({
+      type: "get_notification_permission",
+      id: "req_perm_1",
+    });
+
+    expect(
+      parseWebBridgeMessage(
+        JSON.stringify({ type: "request_notification_permission", id: "req_perm_2" })
+      )
+    ).toEqual({
+      type: "request_notification_permission",
+      id: "req_perm_2",
+    });
+
+    const targetObj = { kind: "coworkers", machineId: "m1", roomId: "rm-42" };
+    expect(
+      parseWebBridgeMessage(
+        JSON.stringify({
+          type: "send_notification",
+          id: "req_notif_1",
+          title: "  [mac] Need review\r\n\u0000 ",
+          body: "PR #123 ready\tfor approval",
+          tag: "hydra-coworkers-00112233",
+          targetJson: JSON.stringify(targetObj),
+        })
+      )
+    ).toEqual({
+      type: "send_notification",
+      id: "req_notif_1",
+      title: "[mac] Need review",
+      body: "PR #123 ready for approval",
+      tag: "hydra-coworkers-00112233",
+      targetJson: JSON.stringify(targetObj),
+    });
+
+    // Empty / control-only titles are rejected cleanly.
+    expect(
+      parseWebBridgeMessage(
+        JSON.stringify({ type: "send_notification", id: "req_n_empty", title: "   ", body: "x" })
+      )
+    ).toBeNull();
+    expect(
+      parseWebBridgeMessage(
+        JSON.stringify({
+          type: "send_notification",
+          id: "req_n_ctrl",
+          title: "\u0000\u0007\n",
+          body: "x",
+        })
+      )
+    ).toBeNull();
+
+    // Long title & body truncate safely on Unicode code points (including 4-byte emoji pairs).
+    const emojiTitle = "🚀".repeat(MAX_NOTIFICATION_TITLE_CHARS + 30);
+    const longBody = "通".repeat(MAX_NOTIFICATION_BODY_CHARS + 40);
+    const parsedLong = parseWebBridgeMessage(
+      JSON.stringify({
+        type: "send_notification",
+        id: "req_n_long",
+        title: emojiTitle,
+        body: longBody,
+      })
+    );
+    expect(parsedLong?.type).toBe("send_notification");
+    if (parsedLong?.type === "send_notification") {
+      expect(Array.from(parsedLong.title).length).toBeLessThanOrEqual(MAX_NOTIFICATION_TITLE_CHARS);
+      expect(parsedLong.title.endsWith("...")).toBe(true);
+      expect(Array.from(parsedLong.body).length).toBeLessThanOrEqual(MAX_NOTIFICATION_BODY_CHARS);
+      expect(parsedLong.body.endsWith("...")).toBe(true);
+    }
+    expect(sanitizeNotificationText("ABCDEF", 2)).toBe("AB");
+
+    // 2 KiB UTF-8 cap on notification targetJson (2048 passes, 2049 dropped).
+    const prefix = '{"p":"';
+    const suffix = '"}';
+    const exact2KiB =
+      prefix + "a".repeat(MAX_NOTIFICATION_TARGET_BYTES - prefix.length - suffix.length) + suffix;
+    expect(utf8ByteLength(exact2KiB)).toBe(MAX_NOTIFICATION_TARGET_BYTES);
+    expect(sanitizeNotificationTargetJson(exact2KiB)).toBe(exact2KiB);
+
+    const over2KiB =
+      prefix +
+      "a".repeat(MAX_NOTIFICATION_TARGET_BYTES - prefix.length - suffix.length + 1) +
+      suffix;
+    expect(utf8ByteLength(over2KiB)).toBe(MAX_NOTIFICATION_TARGET_BYTES + 1);
+    expect(sanitizeNotificationTargetJson(over2KiB)).toBeUndefined();
+    expect(sanitizeNotificationTargetJson(["not-object"])).toBeUndefined();
+    expect(sanitizeNotificationTargetJson("not json")).toBeUndefined();
+  });
+
+  it("exposes notification methods on window.__HYDRA_MOBILE_BRIDGE__ and safely dispatches click targets with cold-start buffering", async () => {
+    const initScript = buildMobileBridgeInitScript();
+    const posted: string[] = [];
+    const mockWindow: Record<string, unknown> = {
+      location: { origin: "http://127.0.0.1:45123" },
+      ReactNativeWebView: { postMessage: (data: string) => posted.push(data) },
+    };
+    new Function("window", initScript)(mockWindow);
+
+    const bridge = mockWindow.__HYDRA_MOBILE_BRIDGE__ as {
+      getNotificationPermission: () => Promise<string>;
+      requestNotificationPermission: () => Promise<string>;
+      sendNotification: (payload: {
+        title: string;
+        body: string;
+        tag?: string;
+        target?: unknown;
+      }) => Promise<boolean>;
+    };
+
+    // 1. Permission query & request resolve through __HYDRA_MOBILE_BRIDGE_RESOLVE__.
+    const permPromise = bridge.getNotificationPermission();
+    const permMsg = parseWebBridgeMessage(posted[0]!);
+    expect(permMsg?.type).toBe("get_notification_permission");
+    if (permMsg?.type === "get_notification_permission") {
+      new Function("window", buildResolveBridgeCallScript(permMsg.id, true, "default"))(mockWindow);
+    }
+    expect(await permPromise).toBe("default");
+
+    const reqPermPromise = bridge.requestNotificationPermission();
+    const reqPermMsg = parseWebBridgeMessage(posted[1]!);
+    expect(reqPermMsg?.type).toBe("request_notification_permission");
+    if (reqPermMsg?.type === "request_notification_permission") {
+      new Function("window", buildResolveBridgeCallScript(reqPermMsg.id, true, "granted"))(
+        mockWindow
+      );
+    }
+    expect(await reqPermPromise).toBe("granted");
+
+    // 2. Empty/control-only title returns false immediately without posting to native.
+    expect(await bridge.sendNotification({ title: "  \u0000 ", body: "ignored" })).toBe(false);
+    expect(posted).toHaveLength(2);
+
+    // 3. Valid sendNotification serializes target object and resolves boolean.
+    const target = { kind: "session", machineId: "m1", agentType: "agy", sessionId: "s-1" };
+    const sendPromise = bridge.sendNotification({
+      title: "Hydra Session",
+      body: "Approval needed",
+      tag: "hydra-sessions-1",
+      target,
+    });
+    expect(posted).toHaveLength(3);
+    const sendMsg = parseWebBridgeMessage(posted[2]!);
+    expect(sendMsg).toMatchObject({
+      type: "send_notification",
+      title: "Hydra Session",
+      body: "Approval needed",
+      tag: "hydra-sessions-1",
+      targetJson: JSON.stringify(target),
+    });
+    if (sendMsg?.type === "send_notification") {
+      new Function("window", buildResolveBridgeCallScript(sendMsg.id, true, true))(mockWindow);
+    }
+    expect(await sendPromise).toBe(true);
+
+    // 4. Cold-start click dispatch before Web registers __HYDRA_MOBILE_BRIDGE_NAVIGATE_NOTIFICATION__,
+    //    including hostile quotes/script-tag/line-separator payloads to prove zero JS injection.
+    const hostileTarget = JSON.stringify({
+      kind: "coworkers",
+      machineId: "m1",
+      roomId: `rm-1</script><script>window.__PWNED__=1</script>'"\\\u2028\u2029`,
+    });
+    const coldScript = buildDispatchNotificationScript(hostileTarget);
+    expect(coldScript).not.toContain("</script>");
+    new Function("window", coldScript)(mockWindow);
+    expect(mockWindow.__PWNED__).toBeUndefined();
+
+    const received: string[] = [];
+    mockWindow.__HYDRA_MOBILE_BRIDGE_NAVIGATE_NOTIFICATION__ = (json: string) => {
+      received.push(json);
+    };
+    await Promise.resolve();
+    expect(received).toEqual([hostileTarget]);
+
+    // 5. Warm click dispatches synchronously to the already-registered handler.
+    const warmTarget = JSON.stringify({ kind: "tasks", machineId: "m2" });
+    new Function("window", buildDispatchNotificationScript(warmTarget))(mockWindow);
+    expect(received).toEqual([hostileTarget, warmTarget]);
+
+    // 6. Malformed or > 2 KiB targetJson emits a safe no-op script.
+    expect(buildDispatchNotificationScript("alert(1)")).toBe("true;");
+    expect(buildDispatchNotificationScript(`{"x":"${"a".repeat(3000)}"}`)).toBe("true;");
   });
 });
