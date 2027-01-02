@@ -14,6 +14,7 @@ export const MOBILE_BACK_PRIORITY = {
   settings_index: 50,
   settings_detail: 60,
   sheet: 70,
+  confirm: 80,
 } as const;
 
 export type MobileBackPriority =

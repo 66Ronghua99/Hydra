@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { copyTextWithFallback } from "../utils/clipboard.js";
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -149,15 +150,10 @@ export function MachineCLIInstallCardSection({
 
   const handleCopyCommand = async () => {
     if (!activeGuidedCmd) return;
-    try {
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(activeGuidedCmd);
-      }
+    if (await copyTextWithFallback(activeGuidedCmd)) {
       setCopiedCmd(true);
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedCmd(false), 1800);
-    } catch {
-      // Clipboard unavailable in restricted context
     }
   };
 

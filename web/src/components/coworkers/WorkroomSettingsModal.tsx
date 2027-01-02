@@ -46,6 +46,7 @@ import {
 import { WorkroomDeleteConfirmModal } from "./WorkroomDeleteConfirmModal.js";
 import { useTabVisibility } from "../../workbench/tabVisibilityContext.js";
 import { useTranslation } from "../../i18n/index.js";
+import { MOBILE_BACK_PRIORITY, useMobileBackLayer } from "../mobile/MobileBackStackContext.js";
 
 export type { WorkroomSettingsSection } from "./workroomSettingsHelpers.js";
 
@@ -127,6 +128,17 @@ export function WorkroomSettingsModal({
     setConfirmDeleteOpen(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, workroom.id, machineId, initialSection]);
+
+  useMobileBackLayer({
+    id: "workroom-settings-modal",
+    active: open && isTabVisible,
+    priority: MOBILE_BACK_PRIORITY.sheet,
+    onBack: () => {
+      if (!saving && dangerBusy === null && !confirmArchiveOpen && !confirmDeleteOpen) {
+        onCloseRef.current();
+      }
+    },
+  });
 
   // Escape closes settings modal when no child confirmation dialog is open and not busy.
   useEffect(() => {

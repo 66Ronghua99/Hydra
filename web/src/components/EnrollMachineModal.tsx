@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Copy, ShieldAlert } from "lucide-react";
 import { useTranslation } from "../i18n/index.js";
 import { buildRootlessSharedEnrollGuide } from "../utils/tailscaleEnroll.js";
+import { copyTextWithFallback } from "../utils/clipboard.js";
+import { MOBILE_BACK_PRIORITY, useMobileBackLayer } from "./mobile/MobileBackStackContext.js";
 
 export type EnrollModalMode = "standard" | "rootless_shared";
 
@@ -72,25 +74,27 @@ export function EnrollMachineModal({
 
   const handleCopy = (key: CopyKey, text: string) => {
     if (!text) return;
-    const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
-    if (!clipboard?.writeText) return;
     const seq = ++copySeqRef.current;
-    void clipboard
-      .writeText(text)
-      .then(() => {
+    void copyTextWithFallback(text).then((ok) => {
+      if (!ok || !mountedRef.current || copySeqRef.current !== seq) return;
+      setCopiedKey(key);
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
         if (!mountedRef.current || copySeqRef.current !== seq) return;
-        setCopiedKey(key);
-        if (copyTimerRef.current !== null) {
-          clearTimeout(copyTimerRef.current);
-        }
-        copyTimerRef.current = setTimeout(() => {
-          copyTimerRef.current = null;
-          if (!mountedRef.current || copySeqRef.current !== seq) return;
-          setCopiedKey(null);
-        }, 1500);
-      })
-      .catch(() => {});
+        setCopiedKey(null);
+      }, 1500);
+    });
   };
+
+  useMobileBackLayer({
+    id: "enroll-machine-modal",
+    active: true,
+    priority: MOBILE_BACK_PRIORITY.sheet,
+    onBack: onClose,
+  });
 
   return (
     <div

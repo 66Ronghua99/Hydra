@@ -117,29 +117,54 @@ describe("desktopBootstrap utilities", () => {
     expect(isDesktopLocalAuth(null)).toBe(false);
   });
 
-  it("registerHydraServiceWorker skips SW registration inside Tauri runtime", () => {
+  it("registerHydraServiceWorker skips SW registration and unregisters stale SW inside Tauri and Android shells", async () => {
     const listeners: Array<() => void> = [];
     const registerMock = vi.fn(async () => ({}));
+    const unregisterTauri = vi.fn(async () => true);
+    const unregisterAndroid = vi.fn(async () => true);
+    const getRegistrationsMock = vi.fn(async () => [{ unregister: unregisterTauri }]);
     const addEventListener = vi.fn((event: string, cb: () => void) => {
       if (event === "load") listeners.push(cb);
     });
 
     vi.stubGlobal("navigator", {
-      serviceWorker: { register: registerMock },
+      serviceWorker: {
+        register: registerMock,
+        getRegistrations: getRegistrationsMock,
+      },
     });
 
-    // Tauri runtime: __TAURI_INTERNALS__ present -> must skip registration entirely.
+    // 1. Desktop Tauri runtime: __TAURI_INTERNALS__ present -> skip registration & unregister stale SW.
     vi.stubGlobal("window", {
       __TAURI_INTERNALS__: {},
       isSecureContext: true,
       addEventListener,
     });
     registerHydraServiceWorker();
+    await Promise.resolve();
+    await Promise.resolve();
     for (const cb of listeners) cb();
     expect(addEventListener).not.toHaveBeenCalled();
     expect(registerMock).not.toHaveBeenCalled();
+    expect(getRegistrationsMock).toHaveBeenCalledTimes(1);
+    expect(unregisterTauri).toHaveBeenCalledTimes(1);
 
-    // Standard browser secure context -> registers /sw.js normally on load.
+    // 2. Android WebView runtime: __HYDRA_MOBILE_BRIDGE__ present -> skip registration & unregister stale SW.
+    getRegistrationsMock.mockResolvedValueOnce([{ unregister: unregisterAndroid }]);
+    vi.stubGlobal("window", {
+      __HYDRA_MOBILE_BRIDGE__: { isNativeMobile: true },
+      isSecureContext: true,
+      addEventListener,
+    });
+    registerHydraServiceWorker();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(addEventListener).not.toHaveBeenCalled();
+    expect(registerMock).not.toHaveBeenCalled();
+    expect(getRegistrationsMock).toHaveBeenCalledTimes(2);
+    expect(unregisterAndroid).toHaveBeenCalledTimes(1);
+
+    // 3. Standard browser secure context -> registers /sw.js normally on load.
     listeners.length = 0;
     addEventListener.mockClear();
     vi.stubGlobal("window", {

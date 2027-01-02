@@ -921,6 +921,7 @@ export const ZH_CN_SETTINGS = {
   "settings.mobileBackToIndexAria": "返回设置列表",
   "settings.mobileSummary.appearance": "主题、排版密度与语言",
   "settings.mobileSummary.notifications": "桌面弹窗提醒、失焦策略与测试",
+  "settings.mobileSummary.notificationsNative": "系统提醒、后台策略与测试",
   "settings.mobileSummary.mobileTailscale": "PWA 安装、扫码直连与 Tailscale",
   "settings.mobileSummary.machineSkills": "目录白名单、CLI 引擎与平台技能",
   "settings.mobileSummary.accounts": "OAuth 账号、API Key 与 Claude 供应商",

@@ -13,6 +13,7 @@ import type { FileLinkCandidatesModalState } from "../FileLinkCandidatesModal.js
 import type { ConfigUpdatePatch } from "../ComposerControlStrip.js";
 import type { InteractionAnswerPayload } from "../InteractionCard.js";
 import type { ControlCommandExecutionContext } from "../../utils/controlSlashCommands.js";
+import { triggerBlobDownload } from "../../utils/mediaPreview.js";
 import {
   extractContextHintPaths,
   resolveProjectFileLink,
@@ -266,16 +267,9 @@ export function buildSessionControlCommandContext({
     toggleWatch,
     updateSessionConfig,
     downloadMarkdown: (filename, markdown) => {
-      if (typeof document !== "undefined" && typeof URL !== "undefined") {
+      if (typeof Blob !== "undefined") {
         const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
-        const url = URL.createObjectURL(blob);
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.download = filename;
-        document.body.appendChild(anchor);
-        anchor.click();
-        document.body.removeChild(anchor);
-        URL.revokeObjectURL(url);
+        void triggerBlobDownload(blob, filename, "text/markdown;charset=utf-8");
       }
     },
   };

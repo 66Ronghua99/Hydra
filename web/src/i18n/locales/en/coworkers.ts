@@ -641,7 +641,8 @@ export const EN_COWORKERS = {
   "transfer.errUnsupportedVersion": "Unsupported bundle schema_version (only version 1 is supported).",
   "transfer.errEmptyCoworkers": "Bundle contains no coworkers.",
   "transfer.errTooManyCoworkers": "Bundle exceeds the maximum of 50 coworkers per import.",
-  "transfer.errClipboardUnavailable": "Clipboard access is unavailable in this browser.",
+  "transfer.errClipboardUnavailable":
+    "Automatic clipboard read is unavailable here. Long-press or press Cmd/Ctrl+V to paste directly into the box below.",
   "transfer.errClipboardEmpty": "Clipboard is empty.",
   "transfer.errReadFile": "Failed to read selected file.",
   "transfer.errExecute": "Failed to execute coworker transfer.",

@@ -210,14 +210,20 @@ export function computeRenderedPageWindow(
 
 /**
  * Detects whether the current browser reliably supports opening a `blob:` PDF inline
- * in a new tab. Returns `false` on mobile/tablet user agents (where Android Chrome
- * turns `blob:` tabs into forced downloads) and whenever `navigator.pdfViewerEnabled`
- * is not explicitly `true`.
+ * in a new tab. Returns `false` inside Desktop Tauri / Android native WebView shells
+ * (where `blob:` new-tab popups are blocked), on mobile/tablet user agents (where
+ * Android Chrome turns `blob:` tabs into forced downloads), and whenever
+ * `navigator.pdfViewerEnabled` is not explicitly `true`.
  */
 export function supportsNativePdfViewer(
   nav: { pdfViewerEnabled?: boolean; userAgent?: string } | undefined =
-    typeof navigator !== "undefined" ? navigator : undefined
+    typeof navigator !== "undefined" ? navigator : undefined,
+  win: Record<string, unknown> | undefined =
+    typeof window !== "undefined" ? (window as unknown as Record<string, unknown>) : undefined
 ): boolean {
+  if (win && ("__TAURI_INTERNALS__" in win || "__HYDRA_MOBILE_BRIDGE__" in win)) {
+    return false;
+  }
   if (!nav) return false;
   const ua = nav.userAgent ?? "";
   if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) {

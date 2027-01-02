@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { AlertTriangle, Loader2 } from "lucide-react";
 import { useTranslation } from "../i18n/index.js";
 import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
+import { MOBILE_BACK_PRIORITY, useMobileBackLayer } from "./mobile/MobileBackStackContext.js";
 
 export type ConfirmActionTone = "default" | "warning" | "danger";
 
@@ -15,6 +16,7 @@ export interface ConfirmActionModalProps {
   cancelLabel?: string;
   tone?: ConfirmActionTone;
   busy?: boolean;
+  mobileBackLayerId?: string;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -28,6 +30,7 @@ export function ConfirmActionModal({
   cancelLabel,
   tone = "default",
   busy = false,
+  mobileBackLayerId,
   onConfirm,
   onCancel,
 }: ConfirmActionModalProps) {
@@ -61,6 +64,17 @@ export function ConfirmActionModal({
       window.removeEventListener("keydown", handleKeyDown, true);
     };
   }, [open, isTabVisible, busy]);
+
+  useMobileBackLayer({
+    id: mobileBackLayerId ?? `confirm-action-modal:${titleId}`,
+    active: open && isTabVisible,
+    priority: MOBILE_BACK_PRIORITY.confirm,
+    onBack: () => {
+      if (!busy) {
+        onCancelRef.current();
+      }
+    },
+  });
 
   if (!open || !isTabVisible) return null;
 

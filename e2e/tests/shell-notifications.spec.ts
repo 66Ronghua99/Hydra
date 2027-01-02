@@ -44,7 +44,14 @@ declare global {
         tag?: string;
         target?: unknown;
       }) => Promise<boolean>;
+      downloadUrl?: (url: string, filename: string) => Promise<boolean> | boolean;
+      saveFileBase64?: (
+        base64: string,
+        filename: string,
+        mimeType?: string
+      ) => Promise<boolean> | boolean;
     };
+    __HYDRA_MOBILE_BRIDGE_BACK__?: () => boolean;
     __HYDRA_MOBILE_BRIDGE_NAVIGATE_NOTIFICATION__?: (targetJson: unknown) => boolean;
   }
 }

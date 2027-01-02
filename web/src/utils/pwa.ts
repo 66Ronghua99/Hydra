@@ -28,13 +28,43 @@ export function isCacheableStaticAssetPath(pathname: string, search = ""): boole
 }
 
 /**
+ * Returns true when running inside a native Hydra shell (Desktop Tauri v2 or Android WebView)
+ * that serves local bundled assets and must never install a PWA Service Worker.
+ */
+export function isNativeWebViewShell(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    ("__TAURI_INTERNALS__" in window || "__HYDRA_MOBILE_BRIDGE__" in window)
+  );
+}
+
+/**
  * Registers the minimal static-shell PWA Service Worker in secure browser contexts.
+ * Inside Desktop Tauri or Android native shells, skips registration and proactively
+ * unregisters any stale Service Worker (e.g. legacy `hydra-shell-v1`).
  */
 export function registerHydraServiceWorker(): void {
   if (typeof window === "undefined" || typeof navigator === "undefined") {
     return;
   }
-  if ("__TAURI_INTERNALS__" in window) {
+  if (isNativeWebViewShell()) {
+    if (
+      "serviceWorker" in navigator &&
+      typeof navigator.serviceWorker?.getRegistrations === "function"
+    ) {
+      void navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) =>
+          Promise.all(
+            regs.map((reg) =>
+              Promise.resolve(reg.unregister()).catch(() => false)
+            )
+          )
+        )
+        .catch(() => {
+          // Ignore unregister errors in restricted WebViews.
+        });
+    }
     return;
   }
   if (!window.isSecureContext || !("serviceWorker" in navigator)) {

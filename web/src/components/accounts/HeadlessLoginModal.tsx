@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { copyTextWithFallback } from "../../utils/clipboard.js";
 import {
   AlertTriangle,
   Check,
@@ -185,21 +186,19 @@ export function HeadlessLoginModal({
   }, [activeFlowId, applyFlowUpdate, client, machineId]);
 
   const handleCopy = async (value: string, key: "code" | "url") => {
-    try {
-      await navigator.clipboard.writeText(value);
-      if (!mountedRef.current) return;
-      setCopiedKey(key);
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => {
-        if (mountedRef.current) {
-          setCopiedKey(null);
-        }
-      }, 1800);
-    } catch {
-      if (mountedRef.current) {
-        setErr(t("accounts.login.errCopy"));
-      }
+    const ok = await copyTextWithFallback(value);
+    if (!mountedRef.current) return;
+    if (!ok) {
+      setErr(t("accounts.login.errCopy"));
+      return;
     }
+    setCopiedKey(key);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) {
+        setCopiedKey(null);
+      }
+    }, 1800);
   };
 
   const handleStart = async () => {

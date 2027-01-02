@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, Copy, QrCode, ShieldCheck, Smartphone } from "lucide-react";
 import { useTranslation } from "../i18n/index.js";
+import { copyTextWithFallback } from "../utils/clipboard.js";
 import {
   encodeQRMatrix,
   inspectHubOriginSecurity,
@@ -46,24 +47,19 @@ export function MobileTailscaleSection({ hubOriginOverride }: MobileTailscaleSec
 
   const copyHubOrigin = () => {
     if (!security?.origin) return;
-    const clipboard = typeof navigator !== "undefined" ? navigator.clipboard : undefined;
-    if (!clipboard?.writeText) return;
-    void clipboard
-      .writeText(security.origin)
-      .then(() => {
-        if (!mountedRef.current) return;
-        setCopiedUrl(true);
-        if (copyTimerRef.current !== null) {
-          clearTimeout(copyTimerRef.current);
+    void copyTextWithFallback(security.origin).then((ok) => {
+      if (!ok || !mountedRef.current) return;
+      setCopiedUrl(true);
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) {
+          setCopiedUrl(false);
         }
-        copyTimerRef.current = setTimeout(() => {
-          copyTimerRef.current = null;
-          if (mountedRef.current) {
-            setCopiedUrl(false);
-          }
-        }, 1600);
-      })
-      .catch(() => {});
+      }, 1600);
+    });
   };
 
   return (

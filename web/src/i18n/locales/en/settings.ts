@@ -955,6 +955,7 @@ export const EN_SETTINGS = {
   "settings.mobileBackToIndexAria": "Back to settings",
   "settings.mobileSummary.appearance": "Theme, density & language",
   "settings.mobileSummary.notifications": "Desktop alerts, focus rules & test",
+  "settings.mobileSummary.notificationsNative": "System alerts, focus rules & test",
   "settings.mobileSummary.mobileTailscale": "PWA install, QR link & Tailscale",
   "settings.mobileSummary.machineSkills": "Paths, CLI engines & platform skills",
   "settings.mobileSummary.accounts": "OAuth accounts, API keys & Claude providers",

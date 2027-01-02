@@ -18,6 +18,7 @@ import {
   type WriteSigner,
   type WireFrame,
 } from "@hydra/protocol";
+import { copyTextWithFallback } from "../../utils/clipboard.js";
 import { DEFAULT_LOCALE, translate, type Locale, type MessageKey } from "../../i18n/index.js";
 
 const TASK_STATUS_KEYS: Record<string, MessageKey> = {
@@ -937,4 +938,11 @@ export function getDraftTaskSecurityHighlights(task: DraftTaskItemSpec): TaskSec
     out.push({ kind: "workspace_direct", severity: "danger" });
   }
   return out;
+}
+
+const BOT_INIT_PROMPT_TEXT =
+  "Use the hydra-bot-init skill to inspect this repository, ask me 2-3 preferences, and generate .hydra/task-types.yaml and .hydra/bots/*/bot.yaml + SOUL.md validated with `hydra bot validate`.";
+
+export function copyBotInitPrompt(): Promise<boolean> {
+  return copyTextWithFallback(BOT_INIT_PROMPT_TEXT);
 }

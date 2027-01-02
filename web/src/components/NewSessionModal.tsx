@@ -14,7 +14,13 @@ import {
 } from "@hydra/protocol";
 import { groupProjectsForMachine, splitProjectsByActivity } from "../views/sorting.js";
 import { DirectoryPicker } from "./DirectoryPicker.js";
-import { isAbsolutePath } from "../utils/pathUtils.js";
+import {
+  NEW_SESSION_PERMISSION_MODES,
+  NEW_SESSION_SUPPORTED_CLIS,
+  isValidNewSessionProjectPath,
+  permissionModeDescriptionKey,
+  permissionModeLabelKey,
+} from "./newSessionHelpers.js";
 import { NewSessionAccountBar } from "./accounts/NewSessionAccountBar.js";
 import {
   getAvailableEffortsForModel,
@@ -56,14 +62,10 @@ import {
   type ComposerImageDraft,
 } from "../utils/imageAttachment.js";
 import { useTranslation } from "../i18n/index.js";
-import {
-  PERMISSION_MODE_ORDER,
-  permissionModeDescriptionKey,
-  permissionModeLabelKey,
-} from "../utils/permissionModes.js";
-import { BUILTIN_CLI_ORDER } from "../cli/registry.js";
+import { MOBILE_BACK_PRIORITY, useMobileBackLayer } from "./mobile/MobileBackStackContext.js";
 
-const SUPPORTED_CLIS = BUILTIN_CLI_ORDER;
+const SUPPORTED_CLIS = NEW_SESSION_SUPPORTED_CLIS;
+const PERMISSION_MODE_ORDER = NEW_SESSION_PERMISSION_MODES;
 
 interface Props {
   client: HydraClient;
@@ -130,6 +132,17 @@ export function NewSessionModal({
   const slashPopoverRef = useRef<SlashCommandPopoverHandle | null>(null);
   const projectCatalogKeyRef = useRef("");
   const promptIme = useImeCompositionGuard();
+
+  useMobileBackLayer({
+    id: "new-session-modal",
+    active: true,
+    priority: MOBILE_BACK_PRIORITY.sheet,
+    onBack: () => {
+      if (!busy) {
+        onClose();
+      }
+    },
+  });
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -270,7 +283,7 @@ export function NewSessionModal({
   const nativeSupported = catalog ? catalog.native_supported : true;
   const supportsImages =
     nativeSupported && (catalog?.prompt_capabilities ? catalog.prompt_capabilities.image : true);
-  const supportsFiles = nativeSupported && isAbsolutePath(projectPath);
+  const supportsFiles = nativeSupported && isValidNewSessionProjectPath(projectPath);
   const imageAttachDisabled =
     !supportsImages || busy || processingImages || attachedImages.length >= MAX_PROMPT_IMAGES;
 
@@ -398,7 +411,7 @@ export function NewSessionModal({
     const trimmedPrompt = prompt.trim();
     const attachments = toProtocolAttachments(attachedImages, attachedFiles);
     if (!machineId || !trimmedPath || (!trimmedPrompt && attachments.length === 0)) return;
-    if (!isAbsolutePath(trimmedPath)) {
+    if (!isValidNewSessionProjectPath(trimmedPath)) {
       setErr(t("newSession.errAbsolutePath"));
       return;
     }

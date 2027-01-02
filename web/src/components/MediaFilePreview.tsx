@@ -321,13 +321,19 @@ export function MediaFilePreviewView({
  */
 export function openBlobUrlInNewTab(
   blobUrl: string,
-  win: (Pick<Window, "open"> & { location?: Pick<Location, "origin"> }) | undefined =
-    typeof window !== "undefined" ? window : undefined,
+  win: (Pick<Window, "open"> & {
+    location?: Pick<Location, "origin">;
+    __TAURI_INTERNALS__?: unknown;
+    __HYDRA_MOBILE_BRIDGE__?: unknown;
+  }) | undefined = typeof window !== "undefined" ? window : undefined,
   doc: Pick<Document, "createElement" | "body"> | undefined = typeof document !== "undefined"
     ? document
     : undefined
 ): boolean {
   if (!blobUrl || !blobUrl.startsWith("blob:")) return false;
+  if (win && ("__TAURI_INTERNALS__" in win || "__HYDRA_MOBILE_BRIDGE__" in win)) {
+    return false;
+  }
   const currentOrigin = win?.location?.origin;
   if (currentOrigin && currentOrigin !== "null") {
     if (!blobUrl.startsWith(`blob:${currentOrigin}/`)) {
@@ -410,8 +416,8 @@ export function MediaFilePreview({
   const decodeErr = usesExternalCache ? (cachedDecodeErr ?? "") : localDecodeErr;
 
   const handleDownload = () => {
-    if (!blobUrl) return;
-    triggerBlobDownload(blobUrl, filePath);
+    if (!blob && !blobUrl) return;
+    void triggerBlobDownload(blob ?? blobUrl!, filePath, file.mime_type);
   };
 
   const handleOpenNewTab = () => {
