@@ -1,0 +1,9 @@
+[[permission]]
+identifier = "allow-native-notifications"
+description = "Allows Hydra's validated native notification bridge commands and main window focus."
+commands.allow = [
+  "get_native_notification_permission",
+  "request_native_notification_permission",
+  "send_native_notification",
+  "focus_main_window",
+]

@@ -6,6 +6,7 @@ pub mod config;
 pub mod desktop_control;
 pub mod desktop_runtime;
 pub mod installer;
+pub mod notifications;
 pub mod process_manager;
 pub mod security;
 pub mod service_install;
@@ -263,6 +264,7 @@ async fn run_desktop_workbench_bootstrap(
     }
 
     let _ = refresh_tray_menu_for_app(&app);
+    notifications::grant_gateway_notification_capability(&app, launch.response.gateway_port)?;
     window
         .navigate(parsed_url)
         .map_err(|e| format!("Failed to navigate main window to local desktop gateway: {e}"))?;
@@ -684,6 +686,7 @@ pub fn run() {
         .manage(Arc::clone(&desktop_runtime))
         .manage(Arc::clone(&desktop_control))
         .manage(Arc::clone(&window_state))
+        .plugin(tauri_plugin_notification::init())
         .plugin(build_navigation_guard_plugin(Arc::clone(&desktop_runtime)));
     // Only enforce OS single-instance lock outside sandboxed QA/test runs (`[W-SBX-1]`).
     if !is_sandboxed_service_env() {
@@ -704,6 +707,7 @@ pub fn run() {
             if let Some(main_win) = app.get_webview_window("main") {
                 setup_window_state.restore_and_arm(&main_win);
             }
+            notifications::register_notification_action_handler(app.handle());
             build_tray(app)?;
             Ok(())
         })
@@ -759,6 +763,10 @@ pub fn run() {
             cancel_coding_cli_install,
             inspect_local_uninstall_targets,
             run_local_uninstall,
+            notifications::get_native_notification_permission,
+            notifications::request_native_notification_permission,
+            notifications::send_native_notification,
+            notifications::focus_main_window,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Hydra Desktop");
