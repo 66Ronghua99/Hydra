@@ -96,8 +96,9 @@ const (
 	RosterEventKindMemberRefreshed = "member_refreshed"
 	RosterEventKindGroupImported   = "group_imported"
 	RosterEventKindGroupSynced     = "group_synced"
-	RosterEventKindLeadChanged     = "lead_changed"
-	RosterEventKindOrgUpdated      = "org_updated"
+	RosterEventKindLeadChanged       = "lead_changed"
+	RosterEventKindOrgUpdated        = "org_updated"
+	RosterEventKindWorkspacesUpdated = "workspaces_updated"
 
 	MessageKindMessage        = "message"
 	MessageKindHandoff        = "handoff"

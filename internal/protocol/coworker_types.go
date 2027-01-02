@@ -406,23 +406,27 @@ type CreateWorkroomResponse struct {
 
 // UpdateWorkroomRequest updates mutable settings on an existing Workroom.
 type UpdateWorkroomRequest struct {
-	RoomID             string                    `json:"room_id"`
-	Title              *string                   `json:"title,omitempty"`
-	Goal               *string                   `json:"goal,omitempty"`
-	Workspaces         *[]WorkroomWorkspaceMount `json:"workspaces,omitempty"`
-	MaxAutonomousTurns *int                      `json:"max_autonomous_turns,omitempty"`
-	SoftEscalateTurns  *int                      `json:"soft_escalate_turns,omitempty"`
-	TurnStallWarnSec   *int                      `json:"turn_stall_warn_sec,omitempty"`
-	TurnStallHardSec   *int                      `json:"turn_stall_hard_sec,omitempty"`
-	AllowLeadStaffing  *bool                     `json:"allow_lead_staffing,omitempty"`
-	MaxConcurrentTurns *int                      `json:"max_concurrent_turns,omitempty"`
-	AutoRotateOnIdle   *bool                     `json:"auto_rotate_on_idle,omitempty"`
+	RoomID                 string                    `json:"room_id"`
+	Title                  *string                   `json:"title,omitempty"`
+	Goal                   *string                   `json:"goal,omitempty"`
+	Charter                *string                   `json:"charter,omitempty"`
+	Workspaces             *[]WorkroomWorkspaceMount `json:"workspaces,omitempty"`
+	RemoveRemovedWorktrees bool                      `json:"remove_removed_worktrees,omitempty"`
+	MaxAutonomousTurns     *int                      `json:"max_autonomous_turns,omitempty"`
+	SoftEscalateTurns      *int                      `json:"soft_escalate_turns,omitempty"`
+	TurnStallWarnSec       *int                      `json:"turn_stall_warn_sec,omitempty"`
+	TurnStallHardSec       *int                      `json:"turn_stall_hard_sec,omitempty"`
+	AllowLeadStaffing      *bool                     `json:"allow_lead_staffing,omitempty"`
+	MaxConcurrentTurns     *int                      `json:"max_concurrent_turns,omitempty"`
+	AutoRotateOnIdle       *bool                     `json:"auto_rotate_on_idle,omitempty"`
 }
 
 // UpdateWorkroomResponse returns the updated Workroom summary.
 type UpdateWorkroomResponse struct {
-	OK       bool            `json:"ok"`
-	Workroom WorkroomSummary `json:"workroom"`
+	OK               bool            `json:"ok"`
+	Workroom         WorkroomSummary `json:"workroom"`
+	ResetMembers     []string        `json:"reset_members,omitempty"`
+	RemovedWorktrees []string        `json:"removed_worktrees,omitempty"`
 }
 
 // PostWorkroomMessageRequest posts a message from the Owner into a Workroom.
@@ -499,6 +503,41 @@ type UnarchiveWorkroomRequest struct {
 type UnarchiveWorkroomResponse struct {
 	OK       bool            `json:"ok"`
 	Workroom WorkroomSummary `json:"workroom"`
+}
+
+// DeleteWorkroomRequest permanently deletes a Workroom and optionally cleans up its managed Git worktrees.
+type DeleteWorkroomRequest struct {
+	RoomID          string `json:"room_id"`
+	RemoveWorktrees bool   `json:"remove_worktrees,omitempty"`
+}
+
+// DeleteWorkroomResponse confirms permanent deletion of a Workroom.
+type DeleteWorkroomResponse struct {
+	OK               bool     `json:"ok"`
+	RoomID           string   `json:"room_id"`
+	RemovedWorktrees []string `json:"removed_worktrees,omitempty"`
+}
+
+// WorkroomDeletedEvent notifies clients when a Workroom has been permanently deleted.
+type WorkroomDeletedEvent struct {
+	MachineID      string `json:"machine_id"`
+	RoomID         string `json:"room_id"`
+	NeedsBossCount int    `json:"needs_boss_count"`
+}
+
+// UpdateWorkroomMemberAccessRequest updates an existing member's per-mount workspace access overrides.
+type UpdateWorkroomMemberAccessRequest struct {
+	RoomID          string            `json:"room_id"`
+	CoworkerID      string            `json:"coworker_id"`
+	WorkspaceAccess map[string]string `json:"workspace_access" tstype:"{ [key: string]: 'rw' | 'ro' }"`
+}
+
+// UpdateWorkroomMemberAccessResponse returns the updated member and Workroom summary.
+type UpdateWorkroomMemberAccessResponse struct {
+	OK           bool            `json:"ok"`
+	Member       WorkroomMember  `json:"member"`
+	Workroom     WorkroomSummary `json:"workroom"`
+	SessionReset bool            `json:"session_reset,omitempty"`
 }
 
 // InviteWorkroomMemberRequest adds a Coworker to an existing Workroom.

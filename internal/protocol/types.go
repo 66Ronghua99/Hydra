@@ -211,8 +211,10 @@ const (
 	ActionAcknowledgeWorkroom            = "acknowledge_workroom"
 	ActionArchiveWorkroom                = "archive_workroom"
 	ActionUnarchiveWorkroom              = "unarchive_workroom"
+	ActionDeleteWorkroom                 = "delete_workroom"
 	ActionInviteWorkroomMember           = "invite_workroom_member"
 	ActionRemoveWorkroomMember           = "remove_workroom_member"
+	ActionUpdateWorkroomMemberAccess     = "update_workroom_member_access"
 	ActionSetWorkroomLead                = "set_workroom_lead"
 	ActionRefreshWorkroomMember          = "refresh_workroom_member"
 	ActionRefreshWorkroomAll             = "refresh_workroom_all"
@@ -245,6 +247,7 @@ const (
 	EventCoworkerDraftJobUpdated     = "coworker.draft_job_updated"
 	EventCoworkerSetupSessionUpdated = "coworker.setup_session_updated"
 	EventWorkroomUpdated             = "workroom.updated"
+	EventWorkroomDeleted             = "workroom.deleted"
 	EventWorkroomMessage             = "workroom.message"
 	EventWorkroomMemberStatus        = "workroom.member_status"
 	EventWorkroomNeedsAttention      = "workroom.needs_attention"
@@ -806,8 +809,10 @@ func IsControlWriteAction(action string) bool {
 		ActionAcknowledgeWorkroom,
 		ActionArchiveWorkroom,
 		ActionUnarchiveWorkroom,
+		ActionDeleteWorkroom,
 		ActionInviteWorkroomMember,
 		ActionRemoveWorkroomMember,
+		ActionUpdateWorkroomMemberAccess,
 		ActionSetWorkroomLead,
 		ActionRefreshWorkroomMember,
 		ActionRefreshWorkroomAll,

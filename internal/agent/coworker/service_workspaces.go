@@ -68,6 +68,10 @@ func (m *Manager) prepareWorkroomMounts(ctx context.Context, roomID string, moun
 		if ws.GitWorktree != nil && ws.GitWorktree.Enabled {
 			prev, hasPrev := existingByID[ws.ID]
 			if hasPrev && prev.GitWorktree != nil && prev.GitWorktree.Enabled && strings.TrimSpace(prev.GitWorktree.WorktreePath) != "" {
+				if !samePathFold(prev.Path, ws.Path) {
+					cleanupCreated()
+					return nil, nil, fmt.Errorf("%w: cannot change repo path of active git worktree mount %q in place; remove and add a new mount id instead", ErrConflict, ws.ID)
+				}
 				ws.GitWorktree = &protocol.WorkroomGitWorktree{
 					Enabled:      true,
 					Branch:       prev.GitWorktree.Branch,

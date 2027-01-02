@@ -765,12 +765,20 @@
         "value": "unarchive_workroom"
       },
       {
+        "name": "ActionDeleteWorkroom",
+        "value": "delete_workroom"
+      },
+      {
         "name": "ActionInviteWorkroomMember",
         "value": "invite_workroom_member"
       },
       {
         "name": "ActionRemoveWorkroomMember",
         "value": "remove_workroom_member"
+      },
+      {
+        "name": "ActionUpdateWorkroomMemberAccess",
+        "value": "update_workroom_member_access"
       },
       {
         "name": "ActionSetWorkroomLead",
@@ -1171,6 +1179,10 @@
       {
         "name": "EventWorkroomUpdated",
         "value": "workroom.updated"
+      },
+      {
+        "name": "EventWorkroomDeleted",
+        "value": "workroom.deleted"
       },
       {
         "name": "EventWorkroomMessage",

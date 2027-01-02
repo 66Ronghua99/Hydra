@@ -605,6 +605,29 @@ func (s *stubCoworkerService) UnarchiveWorkroom(_ context.Context, req protocol.
 	}, nil
 }
 
+func (s *stubCoworkerService) DeleteWorkroomRPC(_ context.Context, req protocol.DeleteWorkroomRequest) (*protocol.DeleteWorkroomResponse, error) {
+	s.record("delete_workroom")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.DeleteWorkroomResponse{
+		OK:     true,
+		RoomID: req.RoomID,
+	}, nil
+}
+
+func (s *stubCoworkerService) UpdateWorkroomMemberAccess(_ context.Context, req protocol.UpdateWorkroomMemberAccessRequest) (*protocol.UpdateWorkroomMemberAccessResponse, error) {
+	s.record("update_workroom_member_access")
+	if s.errOverride != nil {
+		return nil, s.errOverride
+	}
+	return &protocol.UpdateWorkroomMemberAccessResponse{
+		OK:       true,
+		Member:   protocol.WorkroomMember{RoomID: req.RoomID, CoworkerID: req.CoworkerID, WorkspaceAccess: req.WorkspaceAccess},
+		Workroom: protocol.WorkroomSummary{ID: req.RoomID, Status: "active"},
+	}, nil
+}
+
 func (s *stubCoworkerService) InviteWorkroomMember(_ context.Context, req protocol.InviteWorkroomMemberRequest) (*protocol.InviteWorkroomMemberResponse, error) {
 	s.record("invite_workroom_member")
 	if s.errOverride != nil {
@@ -825,8 +848,10 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		{protocol.ActionAcknowledgeWorkroom, protocol.AcknowledgeWorkroomRequest{RoomID: "rm-1"}},
 		{protocol.ActionArchiveWorkroom, protocol.ArchiveWorkroomRequest{RoomID: "rm-1", RemoveWorktrees: false}},
 		{protocol.ActionUnarchiveWorkroom, protocol.UnarchiveWorkroomRequest{RoomID: "rm-1"}},
+		{protocol.ActionDeleteWorkroom, protocol.DeleteWorkroomRequest{RoomID: "rm-1", RemoveWorktrees: false}},
 		{protocol.ActionInviteWorkroomMember, protocol.InviteWorkroomMemberRequest{RoomID: "rm-1", CoworkerID: "dev"}},
 		{protocol.ActionRemoveWorkroomMember, protocol.RemoveWorkroomMemberRequest{RoomID: "rm-1", CoworkerID: "dev"}},
+		{protocol.ActionUpdateWorkroomMemberAccess, protocol.UpdateWorkroomMemberAccessRequest{RoomID: "rm-1", CoworkerID: "dev", WorkspaceAccess: map[string]string{"main": "ro"}}},
 		{protocol.ActionSetWorkroomLead, protocol.SetWorkroomLeadRequest{RoomID: "rm-1", LeadCoworkerID: "dev"}},
 		{protocol.ActionRefreshWorkroomMember, protocol.RefreshWorkroomMemberRequest{RoomID: "rm-1", CoworkerID: "dev", Mode: "graceful", Note: "milestone wrap"}},
 		{protocol.ActionRefreshWorkroomAll, protocol.RefreshWorkroomAllRequest{RoomID: "rm-1", Mode: "graceful", Note: "sprint rotation"}},
@@ -861,8 +886,8 @@ func TestCoworkerRPC_All4ReadAnd16SignedWrites(t *testing.T) {
 		{protocol.ActionUpdateWorkroomOrg, protocol.UpdateWorkroomOrgRequest{RoomID: "rm-1", Charter: &title, NotifyLeadDoubleCheck: true}},
 	}
 
-	if len(writeCases) != 42 {
-		t.Fatalf("expected 42 write actions, got %d", len(writeCases))
+	if len(writeCases) != 44 {
+		t.Fatalf("expected 44 write actions, got %d", len(writeCases))
 	}
 
 	for i, wc := range writeCases {

@@ -79,7 +79,8 @@ export type WorkroomRosterEventKind =
   | "group_imported"
   | "group_synced"
   | "lead_changed"
-  | "org_updated";
+  | "org_updated"
+  | "workspaces_updated";
 
 export type CoworkerDraftJobStatus =
   | "running"
