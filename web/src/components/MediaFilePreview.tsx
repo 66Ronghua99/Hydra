@@ -9,6 +9,7 @@ import {
   type MediaPreviewKind,
 } from "../utils/mediaPreview.js";
 import { fileBlobCache } from "../cache/fileBlobCache.js";
+import { isNativeWebViewShell, type NativeWebViewShellWindow } from "../utils/pwa.js";
 import { DEFAULT_LOCALE, translate, useTranslation, type Locale } from "../i18n/index.js";
 import type { PdfCanvasViewerProps } from "./pdf/PdfCanvasViewer.js";
 import { attachPinchZoomAndPan } from "./MediaFilePreviewGestures.js";
@@ -321,13 +322,17 @@ export function MediaFilePreviewView({
  */
 export function openBlobUrlInNewTab(
   blobUrl: string,
-  win: (Pick<Window, "open"> & { location?: Pick<Location, "origin"> }) | undefined =
-    typeof window !== "undefined" ? window : undefined,
+  win: (Pick<Window, "open"> & {
+    location?: Pick<Location, "origin">;
+  } & NativeWebViewShellWindow) | undefined = typeof window !== "undefined" ? window : undefined,
   doc: Pick<Document, "createElement" | "body"> | undefined = typeof document !== "undefined"
     ? document
     : undefined
 ): boolean {
   if (!blobUrl || !blobUrl.startsWith("blob:")) return false;
+  if (isNativeWebViewShell(win)) {
+    return false;
+  }
   const currentOrigin = win?.location?.origin;
   if (currentOrigin && currentOrigin !== "null") {
     if (!blobUrl.startsWith(`blob:${currentOrigin}/`)) {
@@ -362,11 +367,12 @@ export function MediaFilePreview({
   cachedDecodeErr,
   machineId,
 }: MediaFilePreviewProps) {
-  const { locale } = useTranslation();
+  const { locale, t } = useTranslation();
   const usesExternalCache = cachedBlobUrl !== undefined || cachedDecodeErr !== undefined;
   const [localBlobUrl, setLocalBlobUrl] = useState<string | null>(null);
   const [localBlob, setLocalBlob] = useState<Blob | null>(null);
   const [localDecodeErr, setLocalDecodeErr] = useState("");
+  const [downloadWarn, setDownloadWarn] = useState("");
   const [imgLoadErr, setImgLoadErr] = useState(false);
   const [zoomMode, setZoomMode] = useState<ImageZoomMode>("fit");
   const [zoomScale, setZoomScale] = useState(1);
@@ -374,6 +380,7 @@ export function MediaFilePreview({
 
   useEffect(() => {
     setImgLoadErr(false);
+    setDownloadWarn("");
     setNaturalSize(null);
     setZoomMode("fit");
     setZoomScale(1);
@@ -410,8 +417,11 @@ export function MediaFilePreview({
   const decodeErr = usesExternalCache ? (cachedDecodeErr ?? "") : localDecodeErr;
 
   const handleDownload = () => {
-    if (!blobUrl) return;
-    triggerBlobDownload(blobUrl, filePath);
+    if (!blob && !blobUrl) return;
+    setDownloadWarn("");
+    void triggerBlobDownload(blob ?? blobUrl!, filePath, file.mime_type, {
+      onTooLarge: () => setDownloadWarn(t("media.downloadTooLargeNative")),
+    });
   };
 
   const handleOpenNewTab = () => {
@@ -420,26 +430,37 @@ export function MediaFilePreview({
   };
 
   return (
-    <MediaFilePreviewView
-      file={file}
-      filePath={filePath}
-      kind={kind}
-      blob={blob}
-      blobUrl={blobUrl}
-      decodeErr={decodeErr}
-      imgLoadErr={imgLoadErr}
-      zoomMode={zoomMode}
-      zoomScale={zoomScale}
-      naturalSize={naturalSize}
-      onZoomChange={(mode) => {
-        setZoomMode(mode);
-        setZoomScale(1);
-      }}
-      onZoomScaleChange={setZoomScale}
-      onImageLoad={setNaturalSize}
-      onImageError={() => setImgLoadErr(true)}
-      onDownload={handleDownload}
-      onOpenNewTab={handleOpenNewTab}
-    />
+    <div className="flex flex-col h-full min-h-0">
+      {downloadWarn && (
+        <div
+          role="alert"
+          data-testid="media-download-warning"
+          className="shrink-0 border-b border-warning-line bg-warning-subtle px-3 py-1.5 text-[11px] text-warning"
+        >
+          {downloadWarn}
+        </div>
+      )}
+      <MediaFilePreviewView
+        file={file}
+        filePath={filePath}
+        kind={kind}
+        blob={blob}
+        blobUrl={blobUrl}
+        decodeErr={decodeErr}
+        imgLoadErr={imgLoadErr}
+        zoomMode={zoomMode}
+        zoomScale={zoomScale}
+        naturalSize={naturalSize}
+        onZoomChange={(mode) => {
+          setZoomMode(mode);
+          setZoomScale(1);
+        }}
+        onZoomScaleChange={setZoomScale}
+        onImageLoad={setNaturalSize}
+        onImageError={() => setImgLoadErr(true)}
+        onDownload={handleDownload}
+        onOpenNewTab={handleOpenNewTab}
+      />
+    </div>
   );
 }

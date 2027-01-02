@@ -45,6 +45,7 @@ import {
 import { renderNewWorkroomMembersSection } from "./NewWorkroomMembersSection.js";
 import { renderNewWorkroomWorkspacesSection } from "./NewWorkroomWorkspacesSection.js";
 import { useTranslation } from "../../i18n/index.js";
+import { MOBILE_BACK_PRIORITY, useMobileBackLayer } from "../mobile/MobileBackStackContext.js";
 
 export {
   allocateUniqueWorkspaceId,
@@ -144,6 +145,17 @@ export function NewWorkroomModal({
   const [probingPath, setProbingPath] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+
+  useMobileBackLayer({
+    id: "new-workroom-modal",
+    active: true,
+    priority: MOBILE_BACK_PRIORITY.sheet,
+    onBack: () => {
+      if (!submitting) {
+        onClose();
+      }
+    },
+  });
 
   const selectedCoworkerObjects = useMemo(
     () =>

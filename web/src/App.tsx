@@ -170,24 +170,10 @@ function AppContent({ isDesktop }: { isDesktop: boolean }) {
   );
 
   useMobileBackLayer({
-    id: "app:new-session-modal",
-    active: !isDesktop && Boolean(newSessionDefaults),
-    priority: MOBILE_BACK_PRIORITY.drawer,
-    onBack: closeNewSessionModal,
-  });
-
-  useMobileBackLayer({
     id: "app:vault-unlock-modal",
     active: !isDesktop && showUnlock && !isDesktopLocal,
     priority: MOBILE_BACK_PRIORITY.sheet,
     onBack: closeUnlockModal,
-  });
-
-  useMobileBackLayer({
-    id: "app:enroll-machine-modal",
-    active: !isDesktop && Boolean(enrollModal),
-    priority: MOBILE_BACK_PRIORITY.drawer,
-    onBack: closeEnrollModal,
   });
 
   if (!checkedAuth) {

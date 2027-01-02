@@ -6,6 +6,7 @@ import { useTranslation } from "../i18n/index.js";
 import { BoundedLRUCache } from "./lruCache.js";
 import { MarkdownStreamingContext } from "./markdownStreamingContext.js";
 import { useTabVisibility } from "../workbench/tabVisibilityContext.js";
+import { copyTextWithFallback } from "../utils/clipboard.js";
 
 const MERMAID_LANGUAGE_RE = /^language-mermaid(?:\s|$)/;
 const MIN_ZOOM = 0.25;
@@ -223,13 +224,10 @@ function MermaidBlockInner({ text, isStreaming }: Props) {
   );
 
   const copy = useCallback(async () => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyTextWithFallback(text)) {
       setCopied(true);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // ignore clipboard denial in insecure contexts
     }
   }, [text]);
 

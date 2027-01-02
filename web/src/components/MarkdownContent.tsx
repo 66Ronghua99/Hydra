@@ -2,6 +2,7 @@ import React, { useCallback, useMemo, useRef, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
+import { copyTextWithFallback } from "../utils/clipboard.js";
 import { FileCode2, FileText, Film, Image as ImageIcon } from "lucide-react";
 import {
   classifyFileRefKind,
@@ -95,12 +96,9 @@ const CodeBlock = React.memo(function CodeBlock({
   const [copied, setCopied] = useState(false);
 
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyTextWithFallback(text)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // ignore clipboard denial in insecure contexts
     }
   };
 

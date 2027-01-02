@@ -8,6 +8,7 @@ import type {
   WriteSigner,
 } from "@hydra/protocol";
 import { ConfirmActionModal } from "./ConfirmActionModal.js";
+import { copyTextWithFallback } from "../utils/clipboard.js";
 import {
   FileCodeMirrorSplitPane,
   FileConflictBanner,
@@ -185,12 +186,9 @@ export function FileViewerContent({
 
   const copyContent = async () => {
     if (!activeFile || isBinaryMedia || isUnsupportedBinary) return;
-    try {
-      await navigator.clipboard.writeText(displayedContent);
+    if (await copyTextWithFallback(displayedContent)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // ignore clipboard errors
     }
   };
 

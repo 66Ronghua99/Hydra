@@ -103,6 +103,7 @@ export function renderTransferScopeAndInputSection(opts: {
   topErrorText: string;
   singleOverwriteLockError: string;
   fileInputRef: React.RefObject<HTMLInputElement | null>;
+  pasteInputRef?: React.RefObject<HTMLTextAreaElement | null>;
   onScopeChange: (next: { scopeMode: CoworkerScopeMode; scopeRoot: string }) => void;
   onAutoTrustChange: (checked: boolean) => void;
   onPasteClipboard: () => void;
@@ -127,6 +128,7 @@ export function renderTransferScopeAndInputSection(opts: {
     topErrorText,
     singleOverwriteLockError,
     fileInputRef,
+    pasteInputRef,
     onScopeChange,
     onAutoTrustChange,
     onPasteClipboard,
@@ -211,6 +213,7 @@ export function renderTransferScopeAndInputSection(opts: {
           </div>
 
           <textarea
+            ref={pasteInputRef}
             rows={4}
             disabled={executing}
             value={rawText}

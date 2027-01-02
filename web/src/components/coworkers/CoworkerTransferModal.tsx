@@ -39,6 +39,7 @@ import {
 import { mergeCoworkerSummaries } from "../../hooks/coworkersDataFetchers.js";
 import { normalizeDirPath } from "../../utils/pathUtils.js";
 import { useTranslation } from "../../i18n/index.js";
+import { MOBILE_BACK_PRIORITY, useMobileBackLayer } from "../mobile/MobileBackStackContext.js";
 
 export {
   executeCoworkerTransfer,
@@ -119,6 +120,7 @@ export function CoworkerTransferModal({
   const [execError, setExecError] = useState("");
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pasteInputRef = useRef<HTMLTextAreaElement | null>(null);
   const diffFetchSeqRef = useRef(0);
 
   const effectiveTargetScopeRoot =
@@ -341,11 +343,20 @@ export function CoworkerTransferModal({
     return map[parseResult.topError] ?? t("transfer.errInvalidFormat");
   }, [parseResult, t]);
 
+  const focusPasteInput = () => {
+    try {
+      pasteInputRef.current?.focus();
+    } catch {
+      // Ignore focus failures in restricted WebViews.
+    }
+  };
+
   const handlePasteClipboard = async () => {
     setInputError("");
     try {
-      if (!navigator.clipboard?.readText) {
+      if (typeof navigator === "undefined" || !navigator.clipboard?.readText) {
         setInputError(t("transfer.errClipboardUnavailable"));
+        focusPasteInput();
         return;
       }
       const text = await navigator.clipboard.readText();
@@ -354,10 +365,22 @@ export function CoworkerTransferModal({
         return;
       }
       setRawText(text);
-    } catch (err) {
-      setInputError(err instanceof Error ? err.message : t("transfer.errClipboardUnavailable"));
+    } catch {
+      setInputError(t("transfer.errClipboardUnavailable"));
+      focusPasteInput();
     }
   };
+
+  useMobileBackLayer({
+    id: "coworker-transfer-modal",
+    active: true,
+    priority: MOBILE_BACK_PRIORITY.sheet,
+    onBack: () => {
+      if (!executing) {
+        onClose();
+      }
+    },
+  });
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setInputError("");
@@ -532,6 +555,7 @@ export function CoworkerTransferModal({
             topErrorText,
             singleOverwriteLockError,
             fileInputRef,
+            pasteInputRef,
             onScopeChange: (next) => {
               setScopeMode(next.scopeMode);
               setScopeRoot(next.scopeRoot);

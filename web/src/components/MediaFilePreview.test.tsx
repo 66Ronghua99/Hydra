@@ -682,15 +682,35 @@ describe("openBlobUrlInNewTab (iOS Safari / PWA Bug A fix)", () => {
     expect(openSpy).toHaveBeenCalledWith("blob:https://hydra.local/same-origin-pdf", "_blank");
   });
 
-  it("prefers window.__HYDRA_MOBILE_BRIDGE__.downloadUrl in triggerBlobDownload before DOM anchor fallback", async () => {
-    const { triggerBlobDownload } = await import("../utils/mediaPreview.js");
-    const bridgeDownload = vi.fn(() => true);
+  it("routes triggerBlobDownload across Android saveFileBase64, Desktop Tauri save_desktop_download, 10 MiB guard, and browser fallback", async () => {
+    const {
+      MAX_NATIVE_BLOB_DOWNLOAD_BYTES,
+      isStrictStandardBase64,
+      normalizeNativeDownloadMimeType,
+      triggerBlobDownload,
+    } = await import("../utils/mediaPreview.js");
+    const { supportsNativePdfViewer } = await import("./pdf/pdfViewerState.js");
     const origWin = (globalThis as Record<string, unknown>).window;
     const origDoc = (globalThis as Record<string, unknown>).document;
+    const origFetch = globalThis.fetch;
+    const origCreateObj = URL.createObjectURL;
+    const origRevokeObj = URL.revokeObjectURL;
+
+    // Truthful Android mobileWebBridge contract: downloadUrl rejects blob:/data: returning false,
+    // while saveFileBase64 persists decoded base64 bytes (<= 10 MiB) to MediaStore Downloads.
+    const androidDownloadUrl = vi.fn((url: string) => !/^(?:blob|data):/i.test(url));
+    const saveFileBase64 = vi.fn(async () => true);
     const createElementSpy = vi.fn();
 
     Object.defineProperty(globalThis, "window", {
-      value: { __HYDRA_MOBILE_BRIDGE__: { downloadUrl: bridgeDownload } },
+      value: {
+        location: { origin: "http://127.0.0.1:18443" },
+        __HYDRA_MOBILE_BRIDGE__: {
+          isNativeMobile: true,
+          downloadUrl: androidDownloadUrl,
+          saveFileBase64,
+        },
+      },
       configurable: true,
       writable: true,
     });
@@ -699,13 +719,107 @@ describe("openBlobUrlInNewTab (iOS Safari / PWA Bug A fix)", () => {
       configurable: true,
       writable: true,
     });
+
     try {
-      triggerBlobDownload("blob:https://hydra.local/report", "docs/quarterly.pdf");
-      expect(bridgeDownload).toHaveBeenCalledWith("blob:https://hydra.local/report", "quarterly.pdf");
+      // 1. Android shell hides dead "open blob in new tab" button and blocks openBlobUrlInNewTab
+      expect(
+        supportsNativePdfViewer(
+          { pdfViewerEnabled: true, userAgent: "Mozilla/5.0" },
+          globalThis.window as unknown as Record<string, unknown>
+        )
+      ).toBe(false);
+      expect(
+        openBlobUrlInNewTab(
+          "blob:http://127.0.0.1:18443/doc-1",
+          globalThis.window as unknown as Window
+        )
+      ).toBe(false);
+
+      // 2. Android shell: in-memory Blob routes directly to saveFileBase64 (not downloadUrl)
+      const pdfBlob = new Blob(["%PDF-1.4\nhello"], { type: "application/pdf" });
+      expect(await triggerBlobDownload(pdfBlob, "docs/quarterly.pdf", "application/pdf")).toBe(
+        true
+      );
+      expect(saveFileBase64).toHaveBeenCalledTimes(1);
+      expect(saveFileBase64).toHaveBeenCalledWith(
+        btoa("%PDF-1.4\nhello"),
+        "quarterly.pdf",
+        "application/pdf"
+      );
+      expect(androidDownloadUrl).not.toHaveBeenCalled();
       expect(createElementSpy).not.toHaveBeenCalled();
 
-      // Returning false falls back cleanly to browser <a download>
-      bridgeDownload.mockReturnValueOnce(false);
+      // 2b. Android shell fail-closed guards: 0-byte Blob never calls saveFileBase64, and
+      //     saveFileBase64 returning false/throwing returns false (never falls through to <a download>)
+      saveFileBase64.mockClear();
+      const emptyBlob = new Blob([], { type: "application/pdf" });
+      expect(await triggerBlobDownload(emptyBlob, "docs/empty.pdf", "application/pdf")).toBe(false);
+      expect(saveFileBase64).not.toHaveBeenCalled();
+      expect(createElementSpy).not.toHaveBeenCalled();
+
+      saveFileBase64.mockResolvedValueOnce(false);
+      expect(await triggerBlobDownload(pdfBlob, "docs/denied.pdf", "application/pdf")).toBe(false);
+      expect(createElementSpy).not.toHaveBeenCalled();
+
+      saveFileBase64.mockRejectedValueOnce(new Error("storage full"));
+      expect(await triggerBlobDownload(pdfBlob, "docs/error.pdf", "application/pdf")).toBe(false);
+      expect(createElementSpy).not.toHaveBeenCalled();
+
+      // 2c. Non-native theme-only bridge (without isNativeMobile) is not misclassified as native shell
+      expect(
+        supportsNativePdfViewer(
+          { pdfViewerEnabled: true, userAgent: "Mozilla/5.0" },
+          { __TAURI_INTERNALS__: undefined, __HYDRA_MOBILE_BRIDGE__: {} }
+        )
+      ).toBe(true);
+
+      // 3. Android shell: loopback HTTP URL still delegates to downloadUrl
+      expect(
+        await triggerBlobDownload("/api/machines/m1/files/stream?download=1", "clips/demo.mp4")
+      ).toBe(true);
+      expect(androidDownloadUrl).toHaveBeenCalledWith(
+        "/api/machines/m1/files/stream?download=1",
+        "demo.mp4"
+      );
+
+      // 4. Desktop Tauri v2 shell: hides new-tab blob button & invokes save_desktop_download
+      const tauriInvoke = vi.fn(async () => "bundle.json");
+      Object.defineProperty(globalThis, "window", {
+        value: {
+          location: { origin: "http://127.0.0.1:18443" },
+          __TAURI_INTERNALS__: { invoke: tauriInvoke },
+        },
+        configurable: true,
+        writable: true,
+      });
+      expect(
+        supportsNativePdfViewer(
+          { pdfViewerEnabled: true, userAgent: "Mozilla/5.0" },
+          globalThis.window as unknown as Record<string, unknown>
+        )
+      ).toBe(false);
+
+      expect(isStrictStandardBase64(btoa("%PDF-1.4\nhello"))).toBe(true);
+      expect(isStrictStandardBase64("data:application/pdf;base64,AAAA")).toBe(false);
+      expect(isStrictStandardBase64("AAAA\nBBBB")).toBe(false);
+      expect(normalizeNativeDownloadMimeType("application/json;charset=utf-8")).toBe(
+        "application/json"
+      );
+      expect(normalizeNativeDownloadMimeType("bad mime")).toBe("application/octet-stream");
+
+      const jsonBlob = new Blob(['{"ok":true}'], { type: "application/json;charset=utf-8" });
+      expect(
+        await triggerBlobDownload(jsonBlob, "export/bundle.json", "application/json;charset=utf-8")
+      ).toBe(true);
+      expect(tauriInvoke).toHaveBeenCalledWith("save_desktop_download", {
+        payload: {
+          filename: "bundle.json",
+          data_base64: btoa('{"ok":true}'),
+          mime_type: "application/json",
+        },
+      });
+
+      // 5. Desktop Tauri fallback when command is unavailable on older binary or Blob exceeds 10 MiB
       const clickSpy = vi.fn();
       const removeSpy = vi.fn();
       const anchor = {
@@ -724,10 +838,31 @@ describe("openBlobUrlInNewTab (iOS Safari / PWA Bug A fix)", () => {
         configurable: true,
         writable: true,
       });
-      triggerBlobDownload("blob:https://hydra.local/fallback", "docs/quarterly.pdf");
+      URL.createObjectURL = vi.fn(() => "blob:http://127.0.0.1:18443/fallback-1");
+      URL.revokeObjectURL = vi.fn();
+
+      tauriInvoke.mockRejectedValueOnce(new Error("command save_desktop_download not found"));
+      expect(await triggerBlobDownload(jsonBlob, "export/fallback.json")).toBe(true);
       expect(clickSpy).toHaveBeenCalledTimes(1);
-      expect(anchor.download).toBe("quarterly.pdf");
+      expect(anchor.download).toBe("fallback.json");
       expect(removeSpy).toHaveBeenCalledTimes(1);
+
+      // Oversized (> 10 MiB) blob aborts BEFORE arrayBuffer/base64 encoding and invokes onTooLarge
+      tauriInvoke.mockClear();
+      const onTooLarge = vi.fn();
+      const hugeArrayBufferSpy = vi.fn();
+      const hugeBlob = {
+        size: MAX_NATIVE_BLOB_DOWNLOAD_BYTES + 1,
+        type: "application/octet-stream",
+        arrayBuffer: hugeArrayBufferSpy,
+      } as unknown as Blob;
+      expect(await triggerBlobDownload(hugeBlob, "huge.bin", undefined, { onTooLarge })).toBe(
+        false
+      );
+      expect(hugeArrayBufferSpy).not.toHaveBeenCalled();
+      expect(tauriInvoke).not.toHaveBeenCalled();
+      expect(onTooLarge).toHaveBeenCalledWith(MAX_NATIVE_BLOB_DOWNLOAD_BYTES);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
     } finally {
       Object.defineProperty(globalThis, "window", {
         value: origWin,
@@ -739,6 +874,9 @@ describe("openBlobUrlInNewTab (iOS Safari / PWA Bug A fix)", () => {
         configurable: true,
         writable: true,
       });
+      globalThis.fetch = origFetch;
+      URL.createObjectURL = origCreateObj;
+      URL.revokeObjectURL = origRevokeObj;
     }
   });
 

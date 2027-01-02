@@ -5,6 +5,7 @@ import type { ContentMessage, LiveSegment, ParsedFileLink } from "@hydra/protoco
 import { MarkdownContent } from "../MarkdownContent.js";
 import { TurnJumpRail, type TurnJumpItem } from "../TurnJumpRail.js";
 import { formatRelativeTime } from "../../views/sorting.js";
+import { copyTextWithFallback } from "../../utils/clipboard.js";
 import type { OptimisticUserMessage } from "../../utils/optimisticMessages.js";
 import {
   isSegmentActivelyStreaming,
@@ -422,35 +423,7 @@ function SessionMessageListInner({
   const copyMessageText = useCallback(
     async (key: string, markdown: string) => {
       const capturedSessionKey = sessionKeyRef.current;
-      let ok = false;
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        try {
-          await navigator.clipboard.writeText(markdown);
-          ok = true;
-        } catch {
-          ok = false;
-        }
-      }
-      if (!ok && typeof document !== "undefined") {
-        const prevFocused = document.activeElement as HTMLElement | null;
-        const ta = document.createElement("textarea");
-        ta.value = markdown;
-        ta.setAttribute("readonly", "");
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        try {
-          ta.select();
-          ok = document.execCommand("copy");
-        } catch {
-          ok = false;
-        } finally {
-          if (ta.parentNode) {
-            ta.parentNode.removeChild(ta);
-          }
-          prevFocused?.focus?.();
-        }
-      }
+      const ok = await copyTextWithFallback(markdown);
       if (!ok || unmountedRef.current || sessionKeyRef.current !== capturedSessionKey) return;
       setCopiedKey(key);
       clearCopyTimer();
@@ -499,7 +472,7 @@ function SessionMessageListInner({
               <div className="flex items-center gap-1 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity">
                 <button
                   type="button"
-                  onClick={() => void copyMessageText(msgCopyKey, m.markdown)}
+                  onClick={() => copyMessageText(msgCopyKey, m.markdown)}
                   title={isCopied ? t("chat.messages.copied") : t("chat.messages.copyMessage")}
                   aria-label={
                     isCopied
@@ -580,7 +553,7 @@ function SessionMessageListInner({
           {rel && <span>{rel}</span>}
           <button
             type="button"
-            onClick={() => void copyMessageText(msgCopyKey, m.markdown)}
+            onClick={() => copyMessageText(msgCopyKey, m.markdown)}
             title={isCopied ? t("chat.messages.copied") : t("chat.messages.copyReply")}
             aria-label={
               isCopied ? t("chat.messages.copiedReply") : t("chat.messages.copyReply")

@@ -100,6 +100,8 @@ export const EN_SETTINGS = {
   "media.openPdfNewTabTitle": "Open PDF in a new browser tab",
   "media.openInNewTab": "Open in New Tab",
   "media.downloadTitle": "Download {{name}}",
+  "media.downloadTooLargeNative":
+    "File exceeds the 10 MB in-memory download limit in this app shell.",
   "media.download": "Download",
   "media.preparingPdf": "Preparing PDF preview...",
   "media.pdfZoomControlsAria": "PDF zoom controls",
@@ -955,6 +957,7 @@ export const EN_SETTINGS = {
   "settings.mobileBackToIndexAria": "Back to settings",
   "settings.mobileSummary.appearance": "Theme, density & language",
   "settings.mobileSummary.notifications": "Desktop alerts, focus rules & test",
+  "settings.mobileSummary.notificationsNative": "System alerts, focus rules & test",
   "settings.mobileSummary.mobileTailscale": "PWA install, QR link & Tailscale",
   "settings.mobileSummary.machineSkills": "Paths, CLI engines & platform skills",
   "settings.mobileSummary.accounts": "OAuth accounts, API keys & Claude providers",

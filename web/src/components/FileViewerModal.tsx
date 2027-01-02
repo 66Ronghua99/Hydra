@@ -287,15 +287,6 @@ export function FileViewerModal({
     onBack: requestClose,
   });
 
-  const handleBackDismissDiscard = useCallback(() => setPendingDiscard(null), []);
-
-  useMobileBackLayer({
-    id: `file-viewer-modal-discard:${machineId}:${projectPath}`,
-    active: isTabVisible && Boolean(pendingDiscard),
-    priority: MOBILE_BACK_PRIORITY.sheet + 10,
-    onBack: handleBackDismissDiscard,
-  });
-
   const isSymlink = isSymlinkFileContent(activeFile);
   const effectiveCanEditFile = writeGate.canEditFile && !isSymlink;
   const effectiveEditDisabledReasonTitle = isSymlink
@@ -880,6 +871,7 @@ export function FileViewerModal({
 
       <ConfirmActionModal
         open={Boolean(pendingDiscard)}
+        mobileBackLayerId={`file-viewer-modal-discard:${machineId}:${projectPath}`}
         title={t("files.editor.unsavedTitle")}
         description={t("files.editor.unsavedDesc", { path: selectedPath })}
         confirmLabel={t("files.editor.unsavedDiscard")}

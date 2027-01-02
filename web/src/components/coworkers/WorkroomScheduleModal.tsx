@@ -34,6 +34,7 @@ import {
 import { renderScheduleCadenceSection } from "./WorkroomScheduleCadenceSection.js";
 import { renderScheduleRecipientsSection } from "./WorkroomScheduleRecipientsSection.js";
 import { useTranslation } from "../../i18n/index.js";
+import { MOBILE_BACK_PRIORITY, useMobileBackLayer } from "../mobile/MobileBackStackContext.js";
 
 export { toggleScheduleRecipientSelection } from "./workroomScheduleHelpers.js";
 
@@ -133,6 +134,17 @@ export function WorkroomScheduleModal({
     setSubmitting(false);
     setSubmitErr("");
   }, [initKey]);
+
+  useMobileBackLayer({
+    id: "workroom-schedule-modal",
+    active: open,
+    priority: MOBILE_BACK_PRIORITY.sheet,
+    onBack: () => {
+      if (!submitting) {
+        onClose();
+      }
+    },
+  });
 
   useEffect(() => {
     if (!open || submitting || typeof window === "undefined") return;

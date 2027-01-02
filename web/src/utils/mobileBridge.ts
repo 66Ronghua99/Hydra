@@ -20,6 +20,11 @@ declare module "../theme/storage.js" {
     isNativeMobile?: boolean;
     scanQR?: () => Promise<string | null>;
     downloadUrl?: (url: string, filename: string) => Promise<boolean> | boolean;
+    saveFileBase64?: (
+      base64: string,
+      filename: string,
+      mimeType?: string
+    ) => Promise<boolean> | boolean;
     installApkUpdate?: (
       downloadUrl: string,
       expectedSha256: string,

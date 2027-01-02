@@ -47,6 +47,7 @@ import {
   renderRecruitTemplatesTab,
 } from "./RecruitCoworkerTabs.js";
 import { useTranslation } from "../../i18n/index.js";
+import { MOBILE_BACK_PRIORITY, useMobileBackLayer } from "../mobile/MobileBackStackContext.js";
 
 export {
   applyRecruitNameChange,
@@ -107,6 +108,17 @@ export function RecruitCoworkerModal({
   const [idTouched, setIdTouched] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+
+  useMobileBackLayer({
+    id: "recruit-coworker-modal",
+    active: true,
+    priority: MOBILE_BACK_PRIORITY.sheet,
+    onBack: () => {
+      if (!submitting && !drafting) {
+        onClose();
+      }
+    },
+  });
 
   const effectiveScopeRoot = scopeMode === "project" ? normalizeDirPath(scopeRoot) : "";
   const scopeValid = isScopeSelectionValid(scopeMode, scopeRoot);

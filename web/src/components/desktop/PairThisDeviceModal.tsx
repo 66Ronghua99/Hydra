@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { copyTextWithFallback } from "../../utils/clipboard.js";
 import {
   AlertCircle,
   Check,
@@ -222,22 +223,18 @@ export function PairThisDeviceModal({
   };
 
   const handleCopyAddress = async (addr: string) => {
-    try {
-      await navigator.clipboard.writeText(addr);
-      if (!mountedRef.current) return;
-      setCopiedAddr(addr);
-      if (copyTimerRef.current !== null) {
-        clearTimeout(copyTimerRef.current);
-      }
-      copyTimerRef.current = setTimeout(() => {
-        copyTimerRef.current = null;
-        if (mountedRef.current) {
-          setCopiedAddr((cur) => (cur === addr ? null : cur));
-        }
-      }, 1800);
-    } catch {
-      // Clipboard unavailable in restricted context.
+    if (!(await copyTextWithFallback(addr))) return;
+    if (!mountedRef.current) return;
+    setCopiedAddr(addr);
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
     }
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      if (mountedRef.current) {
+        setCopiedAddr((cur) => (cur === addr ? null : cur));
+      }
+    }, 1800);
   };
 
   const handleConfirmRevoke = async () => {

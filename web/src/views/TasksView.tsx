@@ -51,6 +51,7 @@ import {
 import { useTasksActions } from "../components/tasks/useTasksActions.js";
 import { useTasksData } from "../components/tasks/useTasksData.js";
 import {
+  copyBotInitPrompt,
   filterVisibleTaskScopes,
   getTaskStatusFilterOptions,
 } from "../components/tasks/tasksUtils.js";
@@ -295,19 +296,17 @@ export function TasksView({
   );
 
   const copyInitPrompt = () => {
-    const text =
-      "Use the hydra-bot-init skill to inspect this repository, ask me 2-3 preferences, and generate .hydra/task-types.yaml and .hydra/bots/*/bot.yaml + SOUL.md validated with `hydra bot validate`.";
-    if (typeof navigator !== "undefined" && navigator.clipboard) {
-      void navigator.clipboard.writeText(text);
-    }
-    setCopiedPrompt(true);
-    if (copiedPromptTimerRef.current !== null) {
-      clearTimeout(copiedPromptTimerRef.current);
-    }
-    copiedPromptTimerRef.current = setTimeout(() => {
-      copiedPromptTimerRef.current = null;
-      setCopiedPrompt(false);
-    }, 2000);
+    void copyBotInitPrompt().then((ok) => {
+      if (!ok) return;
+      setCopiedPrompt(true);
+      if (copiedPromptTimerRef.current !== null) {
+        clearTimeout(copiedPromptTimerRef.current);
+      }
+      copiedPromptTimerRef.current = setTimeout(() => {
+        copiedPromptTimerRef.current = null;
+        setCopiedPrompt(false);
+      }, 2000);
+    });
   };
 
   if (!activeMachine) {

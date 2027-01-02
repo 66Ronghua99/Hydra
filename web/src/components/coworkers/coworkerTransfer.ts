@@ -6,6 +6,8 @@ import type {
   UpdateCoworkerRequest,
 } from "@hydra/protocol";
 import { normalizeDirPath } from "../../utils/pathUtils.js";
+import { copyTextWithFallback } from "../../utils/clipboard.js";
+import { triggerBlobDownload } from "../../utils/mediaPreview.js";
 import {
   COWORKER_BUNDLE_FORMAT,
   COWORKER_BUNDLE_SCHEMA_VERSION,
@@ -390,23 +392,16 @@ export async function mapWithConcurrency<T, R>(
 export async function copyPortableBundleToClipboard(
   bundle: PortableCoworkerBundle
 ): Promise<void> {
-  if (!navigator.clipboard?.writeText) {
+  const ok = await copyTextWithFallback(serializePortableBundle(bundle));
+  if (!ok) {
     throw new Error("Clipboard API is unavailable in this browser context.");
   }
-  await navigator.clipboard.writeText(serializePortableBundle(bundle));
 }
 
 export function downloadPortableBundleFile(bundle: PortableCoworkerBundle): string {
   const filename = buildPortableBundleFilename(bundle.coworkers);
   const text = serializePortableBundle(bundle);
   const blob = new Blob([text], { type: "application/json;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  void triggerBlobDownload(blob, filename, "application/json;charset=utf-8");
   return filename;
 }

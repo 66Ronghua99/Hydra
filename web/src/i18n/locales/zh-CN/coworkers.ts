@@ -643,7 +643,8 @@ export const ZH_CN_COWORKERS: Record<keyof typeof EN_COWORKERS, string> = {
   "transfer.errUnsupportedVersion": "不支持的配置包 schema_version（仅支持版本 1）。",
   "transfer.errEmptyCoworkers": "配置包中不包含任何同事。",
   "transfer.errTooManyCoworkers": "单次导入最多支持 50 位同事。",
-  "transfer.errClipboardUnavailable": "当前浏览器不支持剪贴板读取。",
+  "transfer.errClipboardUnavailable":
+    "当前环境不支持自动读取剪贴板，请长按或按 Cmd/Ctrl+V 直接粘贴到下方输入框。",
   "transfer.errClipboardEmpty": "剪贴板为空。",
   "transfer.errReadFile": "读取所选文件失败。",
   "transfer.errExecute": "执行同事迁移失败。",

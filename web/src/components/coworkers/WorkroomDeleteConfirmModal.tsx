@@ -81,6 +81,7 @@ export function WorkroomDeleteConfirmModal({
   return (
     <ConfirmActionModal
       open={open}
+      mobileBackLayerId="workroom-delete-confirm-modal"
       title={spec.title}
       description={spec.description}
       confirmLabel={spec.confirmLabel}

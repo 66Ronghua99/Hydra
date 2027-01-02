@@ -33,6 +33,7 @@ import {
   validateOrgHierarchy,
 } from "./workroomOrgHelpers.js";
 import { useTranslation } from "../../i18n/index.js";
+import { MOBILE_BACK_PRIORITY, useMobileBackLayer } from "../mobile/MobileBackStackContext.js";
 
 interface MemberOrgDraftRow {
   coworker_id: string;
@@ -98,6 +99,17 @@ export function WorkroomOrgModal({
 
   const mountedRef = useRef(true);
   const lastInitKeyRef = useRef<string>(`${machineId}::${workroom.id}`);
+
+  useMobileBackLayer({
+    id: "workroom-org-modal",
+    active: true,
+    priority: MOBILE_BACK_PRIORITY.sheet,
+    onBack: () => {
+      if (!submitting) {
+        onClose();
+      }
+    },
+  });
 
   useEffect(() => {
     mountedRef.current = true;

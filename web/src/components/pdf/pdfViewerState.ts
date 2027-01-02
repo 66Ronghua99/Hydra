@@ -1,5 +1,6 @@
 import type { FileContentResponse } from "@hydra/protocol";
 import { decodeBase64ToBlob, PREVIEWABLE_PDF_MIME } from "../../utils/mediaPreview.js";
+import { isNativeWebViewShell, type NativeWebViewShellWindow } from "../../utils/pwa.js";
 
 export const PDF_ZOOM_MIN = 0.5;
 export const PDF_ZOOM_MAX = 2.5;
@@ -210,14 +211,22 @@ export function computeRenderedPageWindow(
 
 /**
  * Detects whether the current browser reliably supports opening a `blob:` PDF inline
- * in a new tab. Returns `false` on mobile/tablet user agents (where Android Chrome
- * turns `blob:` tabs into forced downloads) and whenever `navigator.pdfViewerEnabled`
- * is not explicitly `true`.
+ * in a new tab. Returns `false` inside Desktop Tauri / Android native WebView shells
+ * (where `blob:` new-tab popups are blocked), on mobile/tablet user agents (where
+ * Android Chrome turns `blob:` tabs into forced downloads), and whenever
+ * `navigator.pdfViewerEnabled` is not explicitly `true`.
  */
 export function supportsNativePdfViewer(
   nav: { pdfViewerEnabled?: boolean; userAgent?: string } | undefined =
-    typeof navigator !== "undefined" ? navigator : undefined
+    typeof navigator !== "undefined" ? navigator : undefined,
+  win: NativeWebViewShellWindow | undefined =
+    typeof window !== "undefined"
+      ? (window as unknown as NativeWebViewShellWindow)
+      : undefined
 ): boolean {
+  if (isNativeWebViewShell(win)) {
+    return false;
+  }
   if (!nav) return false;
   const ua = nav.userAgent ?? "";
   if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) {

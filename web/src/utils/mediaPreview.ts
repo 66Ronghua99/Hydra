@@ -1,4 +1,5 @@
 import type { FileContentResponse } from "@hydra/protocol";
+import { isNativeAndroidShell, isNativeDesktopShell } from "./pwa.js";
 
 export const PREVIEWABLE_IMAGE_MIMES: ReadonlySet<string> = new Set([
   "image/png",
@@ -282,15 +283,56 @@ export function buildRawFileDownloadUrl(
   return `/api/machines/${encodeURIComponent(machineId)}/files/raw?project_path=${encodeURIComponent(projectPath)}&path=${encodeURIComponent(filePath)}&download=1`;
 }
 
+export const MAX_NATIVE_BLOB_DOWNLOAD_BYTES = 10 * 1024 * 1024;
+/** Maximum encoded length for pure standard Base64 representing <= 10 MiB (ceil(10_485_760 / 3) * 4). */
+export const MAX_NATIVE_BLOB_BASE64_LENGTH = 13_981_016;
+
+const STRICT_STANDARD_BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+const MAX_NATIVE_MIME_LENGTH = 128;
+const SAFE_NATIVE_MIME_RE =
+  /^[a-z0-9][a-z0-9!#$&^_.+-]{0,62}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,62}$/;
+
+export function isStrictStandardBase64(value: string): boolean {
+  return (
+    typeof value === "string" &&
+    value.length <= MAX_NATIVE_BLOB_BASE64_LENGTH &&
+    value.length % 4 === 0 &&
+    STRICT_STANDARD_BASE64_RE.test(value)
+  );
+}
+
+/**
+ * Strips MIME parameters (e.g. `;charset=utf-8`) and validates against the strict
+ * native bridge allowlist regex (`type/subtype`, <= 128 bytes, no control chars),
+ * falling back to `application/octet-stream`.
+ */
+export function normalizeNativeDownloadMimeType(raw?: string): string {
+  const base = (raw ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  return base.length <= MAX_NATIVE_MIME_LENGTH && SAFE_NATIVE_MIME_RE.test(base)
+    ? base
+    : "application/octet-stream";
+}
+
 export interface HydraMobileBridge {
+  isNativeMobile?: boolean;
   downloadUrl?: (
     url: string,
     filename: string
   ) => void | boolean | Promise<void | boolean>;
+  saveFileBase64?: (
+    base64: string,
+    filename: string,
+    mimeType?: string
+  ) => boolean | Promise<boolean>;
 }
 
-type HydraMobileBridgeWindow = Window & {
+interface TauriDownloadInternals {
+  invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+}
+
+type NativeDownloadWindow = Window & {
   __HYDRA_MOBILE_BRIDGE__?: HydraMobileBridge;
+  __TAURI_INTERNALS__?: TauriDownloadInternals;
 };
 
 const MAX_DOWNLOAD_FILENAME_LENGTH = 180;
@@ -332,22 +374,187 @@ function clickSyntheticDownloadAnchor(href: string, filename: string): void {
   }
 }
 
-export function triggerBlobDownload(blobUrl: string, filePath: string): void {
+function encodeBytesToBase64(bytes: Uint8Array): string {
+  const CHUNK_SIZE = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += CHUNK_SIZE) {
+    const chunk = bytes.subarray(i, Math.min(i + CHUNK_SIZE, bytes.length));
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+async function blobToBase64(blob: Blob): Promise<string | null> {
+  if (blob.size > MAX_NATIVE_BLOB_DOWNLOAD_BYTES) {
+    return null;
+  }
+  try {
+    let encoded: string | null = null;
+    if (typeof blob.arrayBuffer === "function") {
+      const buf = await blob.arrayBuffer();
+      if (buf.byteLength > MAX_NATIVE_BLOB_DOWNLOAD_BYTES) {
+        return null;
+      }
+      encoded = encodeBytesToBase64(new Uint8Array(buf));
+    } else if (typeof FileReader !== "undefined") {
+      encoded = await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = typeof reader.result === "string" ? reader.result : "";
+          const commaIdx = result.indexOf(",");
+          resolve(commaIdx >= 0 ? result.slice(commaIdx + 1).replace(/\s+/g, "") : null);
+        };
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(blob);
+      });
+    }
+    if (encoded === null || !isStrictStandardBase64(encoded)) {
+      return null;
+    }
+    return encoded;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveBlobForNativeDownload(blobOrUrl: Blob | string): Promise<Blob | null> {
+  if (typeof blobOrUrl !== "string") {
+    return blobOrUrl;
+  }
+  if (!blobOrUrl.startsWith("blob:") || typeof fetch !== "function") {
+    return null;
+  }
+  const currentOrigin = typeof window !== "undefined" ? window.location?.origin : undefined;
+  if (currentOrigin && currentOrigin !== "null" && !blobOrUrl.startsWith(`blob:${currentOrigin}/`)) {
+    return null;
+  }
+  try {
+    const resp = await fetch(blobOrUrl);
+    if (!resp.ok) return null;
+    return await resp.blob();
+  } catch {
+    return null;
+  }
+}
+
+function triggerAnchorFromBlob(blob: Blob, filename: string): boolean {
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+    return false;
+  }
+  const blobUrl = URL.createObjectURL(blob);
+  try {
+    clickSyntheticDownloadAnchor(blobUrl, filename);
+    return true;
+  } finally {
+    if (typeof setTimeout === "function") {
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+    } else {
+      URL.revokeObjectURL(blobUrl);
+    }
+  }
+}
+
+export interface TriggerBlobDownloadOptions {
+  onTooLarge?: (maxBytes: number) => void;
+}
+
+/**
+ * Unified three-shell file download router:
+ * - Android native shell: streams loopback HTTP URLs via `downloadUrl` and saves
+ *   in-memory Blobs (`<= 10 MiB`) as pure standard Base64 via `saveFileBase64`.
+ * - Desktop Tauri v2 shell: saves in-memory Blobs (`<= 10 MiB`) as pure standard Base64 via
+ *   `invoke("save_desktop_download", { payload: { filename, data_base64, mime_type } })`
+ *   (falling back to `<a download>` on older shells); loopback `/api/...?download=1`
+ *   URLs use `<a download>` intercepted by Tauri's `.on_download`.
+ * - Standard browsers: uses `<a download>`.
+ */
+export async function triggerBlobDownload(
+  blobOrUrl: Blob | string,
+  filePath: string,
+  mimeType?: string,
+  opts?: TriggerBlobDownloadOptions
+): Promise<boolean> {
   const filename = sanitizeDownloadFilename(filePath);
-  if (typeof window !== "undefined") {
-    const bridge = (window as HydraMobileBridgeWindow).__HYDRA_MOBILE_BRIDGE__;
+  const win = typeof window !== "undefined" ? (window as NativeDownloadWindow) : undefined;
+  const isNativeAndroid = isNativeAndroidShell(win);
+  const isNativeDesktop = isNativeDesktopShell(win);
+  const bridge = win?.__HYDRA_MOBILE_BRIDGE__;
+  const tauri = win?.__TAURI_INTERNALS__;
+
+  // 1. Direct HTTP / relative loopback URL (e.g. /api/.../stream?download=1)
+  if (typeof blobOrUrl === "string" && !/^(?:blob|data):/i.test(blobOrUrl)) {
     if (typeof bridge?.downloadUrl === "function") {
       try {
-        const handled = bridge.downloadUrl(blobUrl, filename);
+        const handled = await bridge.downloadUrl(blobOrUrl, filename);
         if (handled !== false) {
-          return;
+          return true;
         }
       } catch {
         // Fall back cleanly to browser <a download> if the native bridge throws.
       }
     }
+    clickSyntheticDownloadAnchor(blobOrUrl, filename);
+    return true;
   }
-  clickSyntheticDownloadAnchor(blobUrl, filename);
+
+  // 2. Android native shell for in-memory Blob / blob: URL (fail-closed contract: 1..=10 MiB)
+  if (isNativeAndroid && typeof bridge?.saveFileBase64 === "function") {
+    const blob = await resolveBlobForNativeDownload(blobOrUrl);
+    if (!blob) {
+      return false;
+    }
+    if (blob.size > MAX_NATIVE_BLOB_DOWNLOAD_BYTES) {
+      opts?.onTooLarge?.(MAX_NATIVE_BLOB_DOWNLOAD_BYTES);
+      return false;
+    }
+    if (blob.size === 0) {
+      return false;
+    }
+    const base64 = await blobToBase64(blob);
+    if (!base64) {
+      return false;
+    }
+    const resolvedMime = normalizeNativeDownloadMimeType(mimeType || blob.type);
+    try {
+      return Boolean(await bridge.saveFileBase64(base64, filename, resolvedMime));
+    } catch {
+      return false;
+    }
+  }
+
+  // 3. Desktop Tauri v2 shell for in-memory Blob / blob: URL
+  if (isNativeDesktop && typeof tauri?.invoke === "function") {
+    const blob = await resolveBlobForNativeDownload(blobOrUrl);
+    if (blob && blob.size > MAX_NATIVE_BLOB_DOWNLOAD_BYTES) {
+      opts?.onTooLarge?.(MAX_NATIVE_BLOB_DOWNLOAD_BYTES);
+      return false;
+    }
+    if (blob && blob.size > 0) {
+      const base64 = await blobToBase64(blob);
+      if (base64) {
+        const resolvedMime = normalizeNativeDownloadMimeType(mimeType || blob.type);
+        try {
+          await tauri.invoke("save_desktop_download", {
+            payload: {
+              filename,
+              data_base64: base64,
+              mime_type: resolvedMime,
+            },
+          });
+          return true;
+        } catch {
+          // Older Desktop binary without save_desktop_download falls back to <a download>.
+        }
+      }
+    }
+  }
+
+  // 4. Browser (or older native shell fallback) <a download>
+  if (typeof blobOrUrl === "string") {
+    clickSyntheticDownloadAnchor(blobOrUrl, filename);
+    return true;
+  }
+  return triggerAnchorFromBlob(blobOrUrl, filename);
 }
 
 /**
@@ -357,9 +564,9 @@ export function triggerBlobDownload(blobUrl: string, filePath: string): void {
  * - Inside native mobile wrappers (Android WebView), delegates directly to
  *   `window.__HYDRA_MOBILE_BRIDGE__.downloadUrl(url, filename)` so the host can
  *   stream to Downloads / FileProvider without in-memory Blob limits.
- * - In standard browsers, fetches with `credentials: "same-origin"` and
- *   `X-Hydra-Fetch: 1` (required by Hub's `ValidateRawFileFetch` non-navigation
- *   guard), then saves the resulting Blob via a synthetic `<a download>`.
+ * - In Desktop Tauri / standard browsers, fetches with `credentials: "same-origin"`
+ *   and `X-Hydra-Fetch: 1` (required by Hub's `ValidateRawFileFetch` non-navigation
+ *   guard), then routes the resulting Blob through `triggerBlobDownload`.
  */
 export async function triggerRawFileDownload(
   machineId: string,
@@ -371,7 +578,7 @@ export async function triggerRawFileDownload(
   const url = buildRawFileDownloadUrl(machineId, projectPath, filePath);
 
   if (typeof window !== "undefined") {
-    const bridge = (window as HydraMobileBridgeWindow).__HYDRA_MOBILE_BRIDGE__;
+    const bridge = (window as NativeDownloadWindow).__HYDRA_MOBILE_BRIDGE__;
     if (typeof bridge?.downloadUrl === "function") {
       try {
         const handled = await bridge.downloadUrl(url, safeName);
@@ -398,15 +605,9 @@ export async function triggerRawFileDownload(
     return false;
   }
   const blob = await resp.blob();
-  const blobUrl = URL.createObjectURL(blob);
-  try {
-    clickSyntheticDownloadAnchor(blobUrl, safeName);
-  } finally {
-    if (typeof setTimeout === "function") {
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
-    } else {
-      URL.revokeObjectURL(blobUrl);
-    }
+  const win = typeof window !== "undefined" ? (window as NativeDownloadWindow) : undefined;
+  if (isNativeDesktopShell(win) && typeof win?.__TAURI_INTERNALS__?.invoke === "function") {
+    return triggerBlobDownload(blob, safeName, blob.type);
   }
-  return true;
+  return triggerAnchorFromBlob(blob, safeName);
 }

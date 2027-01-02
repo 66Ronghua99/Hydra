@@ -45,6 +45,7 @@ import {
 } from "./mobile/MobileBackStackContext.js";
 import { useIsCompactMobile } from "./mobile/useIsMobile.js";
 import { useTranslation } from "../i18n/index.js";
+import { getNotificationRuntimeShell } from "../utils/browserNotifications.js";
 
 import { useAuthVaultStore } from "../stores/authVaultStore.js";
 import { useFleetStore } from "../stores/fleetStore.js";
@@ -269,6 +270,7 @@ export function SettingsModal({
       )
     : false;
   const showSkillsDot = Boolean(effectiveSkillsNeedsUpdate && effectiveMachine?.online);
+  const isNativeNotifShell = getNotificationRuntimeShell() !== "browser";
 
   const navItems: Array<{
     id: SettingsSection;
@@ -286,8 +288,12 @@ export function SettingsModal({
     },
     {
       id: "notifications",
-      label: t("settings.nav.notifications"),
-      summary: t("settings.mobileSummary.notifications"),
+      label: isNativeNotifShell
+        ? t("settings.nav.notificationsNative")
+        : t("settings.nav.notifications"),
+      summary: isNativeNotifShell
+        ? t("settings.mobileSummary.notificationsNative")
+        : t("settings.mobileSummary.notifications"),
       icon: <Bell className="h-3.5 w-3.5 shrink-0" />,
       hasDot: false,
     },
@@ -335,7 +341,9 @@ export function SettingsModal({
     section === "appearance"
       ? t("settings.subtitle.appearance")
       : section === "notifications"
-      ? t("settings.subtitle.notifications")
+      ? isNativeNotifShell
+        ? t("settings.subtitle.notificationsNative")
+        : t("settings.subtitle.notifications")
       : section === "mobile_tailscale"
       ? t("settings.subtitle.mobileTailscale")
       : section === "machine_skills"
