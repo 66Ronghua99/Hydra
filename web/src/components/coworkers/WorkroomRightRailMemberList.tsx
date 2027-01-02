@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   ChevronDown,
   ChevronUp,
@@ -63,6 +63,11 @@ export function WorkroomRightRailMemberList({
   const [resetNoticedIds, setResetNoticedIds] = useState<Record<string, boolean>>({});
   const canEditWorkspaceAccess =
     !isArchived && workroom.workspaces.length > 0 && Boolean(onUpdateMemberAccess);
+
+  useEffect(() => {
+    setExpandedAccessId(null);
+    setResetNoticedIds({});
+  }, [workroom.id]);
   return (
     <div className="flex flex-col gap-2">
       {workroom.members.map((member) => {

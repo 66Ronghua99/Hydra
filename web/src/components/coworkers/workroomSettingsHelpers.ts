@@ -1,10 +1,24 @@
-import type { WorkroomWorkspaceMount } from "@hydra/protocol";
+import type { UpdateWorkroomRequest, WorkroomSummary, WorkroomWorkspaceMount } from "@hydra/protocol";
 import {
   normalizeWorkspaceMounts,
   normalizeWorkspacePath,
   workspaceBaseName,
   type WorkspaceMountDraft,
 } from "./newWorkroomDraft.js";
+import {
+  DEFAULT_STALL_HARD_MIN,
+  DEFAULT_STALL_WARN_MIN,
+  parseAndValidateStallMinutes,
+  secondsToStallMinutes,
+} from "./stallConfig.js";
+import { utf8ByteLength } from "./workGroupHelpers.js";
+import { MAX_WORKROOM_CHARTER_BYTES } from "./workroomOrgHelpers.js";
+import {
+  parseAndValidateMaxConcurrentTurns,
+  resolveAllowLeadStaffing,
+  resolveEffectiveMaxConcurrentTurns,
+} from "./workroomStaffingConfig.js";
+import type { MessageKey } from "../../i18n/index.js";
 
 export type WorkroomSettingsSection = "general" | "workspaces" | "guardrails" | "danger";
 
@@ -222,4 +236,88 @@ export function buildNextMemberWorkspaceAccess(
     }
   }
   return out;
+}
+
+export interface WorkroomSettingsFormDraft {
+  title: string;
+  goal: string;
+  charter: string;
+  autoRotate: boolean;
+  workspaces: SettingsWorkspaceDraft[];
+  removeRemovedWorktrees: boolean;
+  allowLeadStaffing: boolean;
+  maxConcurrentTurns: string;
+  softTurns: string;
+  maxTurns: string;
+  stallWarnMin: string;
+  stallHardMin: string;
+}
+
+export function buildInitialSettingsDraft(workroom: WorkroomSummary): WorkroomSettingsFormDraft {
+  return {
+    title: workroom.title,
+    goal: workroom.goal ?? "",
+    charter: workroom.charter ?? "",
+    autoRotate: Boolean(workroom.auto_rotate_on_idle),
+    workspaces: workroomMountsToDrafts(workroom.workspaces),
+    removeRemovedWorktrees: false,
+    allowLeadStaffing: resolveAllowLeadStaffing(workroom.allow_lead_staffing),
+    maxConcurrentTurns: String(resolveEffectiveMaxConcurrentTurns(workroom.max_concurrent_turns)),
+    softTurns: String(resolveEffectiveSoftEscalateTurns(workroom.soft_escalate_turns)),
+    maxTurns: String(resolveEffectiveMaxAutonomousTurns(workroom.max_autonomous_turns)),
+    stallWarnMin: secondsToStallMinutes(workroom.turn_stall_warn_sec, DEFAULT_STALL_WARN_MIN),
+    stallHardMin: secondsToStallMinutes(workroom.turn_stall_hard_sec, DEFAULT_STALL_HARD_MIN),
+  };
+}
+
+export type SettingsPayloadBuildResult =
+  | { ok: true; payload: UpdateWorkroomRequest }
+  | { ok: false; section: WorkroomSettingsSection; errorKey: MessageKey };
+
+export function validateAndBuildUpdateWorkroomPayload(
+  workroom: WorkroomSummary,
+  draft: WorkroomSettingsFormDraft
+): SettingsPayloadBuildResult {
+  if (utf8ByteLength(draft.charter) > MAX_WORKROOM_CHARTER_BYTES) {
+    return { ok: false, section: "general", errorKey: "groups.errCharterTooLong" };
+  }
+  const turnFuse = parseAndValidateTurnFuse(draft.softTurns, draft.maxTurns);
+  if (!turnFuse.ok) {
+    return { ok: false, section: "guardrails", errorKey: turnFuse.errorKey };
+  }
+  const stall = parseAndValidateStallMinutes(draft.stallWarnMin, draft.stallHardMin);
+  if (!stall.ok) {
+    return { ok: false, section: "guardrails", errorKey: stall.errorKey };
+  }
+  const maxConcurrent = parseAndValidateMaxConcurrentTurns(draft.maxConcurrentTurns);
+  if (!maxConcurrent.ok) {
+    return { ok: false, section: "guardrails", errorKey: maxConcurrent.errorKey };
+  }
+  const workspacesChanged = hasWorkspaceDraftChanges(workroom.workspaces, draft.workspaces);
+  const removedWorktrees = getRemovedManagedWorktrees(workroom.workspaces, draft.workspaces);
+
+  return {
+    ok: true,
+    payload: {
+      room_id: workroom.id,
+      title: draft.title.trim() || workroom.title,
+      goal: draft.goal.trim(),
+      charter: draft.charter,
+      max_autonomous_turns: turnFuse.maxTurns,
+      soft_escalate_turns: turnFuse.softTurns,
+      turn_stall_warn_sec: stall.warnSec,
+      turn_stall_hard_sec: stall.hardSec,
+      allow_lead_staffing: draft.allowLeadStaffing,
+      max_concurrent_turns: maxConcurrent.value,
+      auto_rotate_on_idle: draft.autoRotate,
+      ...(workspacesChanged
+        ? {
+            workspaces: buildUpdatedWorkspaceMounts(draft.workspaces, workroom.workspaces),
+            ...(removedWorktrees.length > 0 && draft.removeRemovedWorktrees
+              ? { remove_removed_worktrees: true }
+              : {}),
+          }
+        : {}),
+    },
+  };
 }

@@ -65,7 +65,19 @@ vi.mock("react", async (importOriginal) => {
     return [hookState.slots[idx], setState];
   }) as unknown as typeof actual.useState;
   const useMemo = ((fn: () => unknown) => fn()) as unknown as typeof actual.useMemo;
-  const useEffect = (() => {}) as unknown as typeof actual.useEffect;
+  const useEffect = ((fn: () => unknown, deps?: ReadonlyArray<unknown>) => {
+    const idx = hookState.cursor++;
+    const prevDeps = hookState.slots[idx] as ReadonlyArray<unknown> | undefined;
+    const changed =
+      !deps ||
+      !prevDeps ||
+      prevDeps.length !== deps.length ||
+      deps.some((d, i) => !Object.is(d, prevDeps[i]));
+    hookState.slots[idx] = deps;
+    if (changed) {
+      fn();
+    }
+  }) as unknown as typeof actual.useEffect;
   const useRef = ((init: unknown) => {
     const idx = hookState.cursor++;
     if (idx >= hookState.slots.length) {
@@ -748,6 +760,54 @@ describe("EventWorkroomDeleted real-time cleanup, RightRail parity, member acces
       "ws-ro": "ro",
     });
     expect(ActionUpdateWorkroomMemberAccess).toBe("update_workroom_member_access");
+
+    // Verify reset notice shows for room 1, then switching workroom.id clears both expanded panel and reset notice [M1].
+    mTree = renderMembers();
+    expect(
+      findElement(mTree, (el) => el.props["data-testid"] === "member-access-panel-swarm")
+    ).not.toBeNull();
+    expect(
+      findElement(mTree, (el) => el.props["data-testid"] === "member-access-reset-notice-swarm")
+    ).not.toBeNull();
+
+    const room2 = makeRoom({
+      id: "rm-life-2",
+      members: [makeMember({ room_id: "rm-life-2", coworker_id: "swarm" })],
+    });
+    hookState.cursor = 0;
+    WorkroomRightRailMemberList({
+      workroom: room2,
+      unreadCountsByMember: new Map(),
+      isArchived: false,
+      writesDisabled: false,
+      busyKey: null,
+      onInspectMember: vi.fn(),
+      onRequestConfirm: vi.fn(),
+      onSetLead: vi.fn(),
+      onUpdateMemberAccess,
+      locale: "en",
+      t: tEn,
+    });
+    hookState.cursor = 0;
+    const room2Tree = WorkroomRightRailMemberList({
+      workroom: room2,
+      unreadCountsByMember: new Map(),
+      isArchived: false,
+      writesDisabled: false,
+      busyKey: null,
+      onInspectMember: vi.fn(),
+      onRequestConfirm: vi.fn(),
+      onSetLead: vi.fn(),
+      onUpdateMemberAccess,
+      locale: "en",
+      t: tEn,
+    });
+    expect(
+      findElement(room2Tree, (el) => el.props["data-testid"] === "member-access-panel-swarm")
+    ).toBeNull();
+    expect(
+      findElement(room2Tree, (el) => el.props["data-testid"] === "member-access-reset-notice-swarm")
+    ).toBeNull();
 
     const wsNoticeMsg: WorkroomMessage = {
       id: 77,
